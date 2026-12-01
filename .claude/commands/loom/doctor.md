@@ -407,6 +407,14 @@ only upstreaming or pinning will make it stick — change strategy, do not repea
 the edit. A file added under those prefixes needs the same decision made
 explicitly, not by default. Full rule: `.loom/docs/repo-owned-files.md`.
 
+### Resync PR whose findings are all in upstream-matching files (#16050)
+
+On a `chore: resync installed Loom surfaces` PR, a finding in a file byte-identical to the upstream release is neither fixed here, pinned, nor routed to the operator: file it upstream and hand the PR back (operator ruling 2026-11-29). The proof and the hand-back are in:
+
+| File | Load when |
+|---|---|
+| [`resync-pr-upstream-defects.md`](resync-pr-upstream-defects.md) | The PR title begins `chore: resync installed Loom surfaces` and a finding sits in a copied Loom file |
+
 ### Scope Verification
 
 **Before every commit**, verify your changes are scoped:
@@ -795,7 +803,7 @@ LOOM_AGENT_SESSION_PID="${LOOM_AGENT_SESSION_PID:-${CLAUDE_PID:-$PPID}}" loom-da
 8. **Verify what the fix touched** (#11690: CI is the test gate): it compiles, plus the tests for the code you changed and the failing ones from step 6. Never the full suite or `buildGate.command`; remote CI (step 10) is the verdict.
 9. **Commit and push**: Push your fixes to the PR branch
    - **Pre-push head-SHA recheck (MANDATORY)**: before the push, re-compare the PR's `headRefOid` against the `CLAIM_HEAD_SHA` you captured in step 2 — see "Pre-Push Head-SHA Recheck" below. If the head moved, another agent pushed while you were working; re-verify the blocker is still unaddressed and stand down rather than duplicating (or clobbering) their fix.
-   - **Then run "Pin the lease" below, top to bottom**: update from the PR's verified base (mandatory, #7668), then push (#9487). Use a merge unless `loom-daemon branch-update strategy` says rebase (#10771). On a conflict resolve in place (`git add`, then `git commit --no-edit` or `git rebase --continue`) and run the block again from its top: the update verb then finds the branch current, and the block carries on through the workflow-lint gate to the push.
+   - **Then run "Pin the lease" below, top to bottom**: update from the PR's verified base (mandatory, #7668), then push (#9487). Use a merge unless `loom-daemon branch-update strategy` says rebase (#10771). On a conflict resolve in place (`git add`, then `git commit --no-edit` or `git rebase --continue`) and run the block again from its top: the update verb then finds the branch current, and the block carries on through the workflow-lint gate — and, on a resync PR, the resync drift gate (#16126) — to the push.
    - **Lease fence (MANDATORY)**: its `lease pr fence` runs right before the push.
    - **DCO / sign-off**: never pass `--signoff` / `-s` or write a `Signed-off-by:` trailer — no role attests a DCO sign-off (operator ruling 2026-10-25, #13089). If the PR's required checks match `dco` / `sign-?off` and it lacks `loom:operator`, stop: apply `loom:operator` with a comment saying an operator-signed replacement is needed, and do not fix anything else. Reference: `defaults/docs/commit-signoff.md`.
    - **9a. Rebase any stacked children** (best-effort): if the just-pushed branch matches `feature/issue-<N>` (i.e. you amended a stacked *parent*), run:
@@ -1065,6 +1073,19 @@ if [ "$BRANCH_UPDATE" = rebase ]; then BU_UPDATE=(--mode rebase); else BU_UPDATE
 # Workflow-lint gate (#13896): the update above — and any conflict resolution in it — can textually union two copies of one setup block, leaving a touched workflow with a duplicate step id or a duplicate mapping key. GitHub rejects such a file at validation with zero jobs, so its gate vanishes and every rollup reads green. Lint every workflow the resolved result touched BEFORE pushing; a defect — or the lint being unable to run (a stale loom-daemon without the subcommand exits non-zero) — blocks the push and any "conflict resolved" claim. Fail closed: never treat silence as a pass.
 WL_FILES=$(git diff --name-only --diff-filter=ACMR "$BASE_TIP"...HEAD -- '.github/workflows/') || { echo "Aborting: cannot list touched workflow files; verify .github/workflows by hand before pushing." >&2; exit 1; }
 [ -z "$WL_FILES" ] || loom-daemon workflow-lint $WL_FILES || { echo "Aborting: workflow-lint failed above — resolve the defect; do not push and do not claim the conflict resolved." >&2; exit 1; }
+# Resync drift gate (#16126): on a resync PR the correct content of every installed file is DEFINED by the pinned release, so a conflict resolution that keeps both sides of an installed path is always wrong — and nothing else compares the installed tree against that release (one such PR passed every CI check with 1 of 60 installed files diverged). Keyed on the title, so any other PR only reads it. Runs on every push from such a PR, not only after a conflict: whether one happened is exactly the belief that failed. Re-derives the tree with the real dry-run (--output is the only form legal from a worktree, #4563; .loom/resync-ignore pins and installer-rendered files are skipped, never drift): exit 0 = every copied file is the release's; 2 = drift, the lines above name the files; anything else = the check could not run. Both block the push. Fail closed: never treat silence as a pass.
+RS_TITLE=$(gh pr view "$N" --json title --jq .title) || RS_TITLE=
+[ -n "$RS_TITLE" ] || { echo "Aborting: cannot read the PR title, so cannot tell whether this is a resync PR. Do not push." >&2; exit 1; }
+case "$RS_TITLE" in "chore(loom): resync installed Loom to v"*|"chore: resync installed Loom surfaces"*)
+  RS_COMMIT=$(jq -r .loom_commit .loom/install-metadata.json 2>/dev/null) || RS_COMMIT=
+  case "$RS_COMMIT" in ''|null) echo "Aborting: a resync PR, but .loom/install-metadata.json records no loom_commit — the pinned release is unknown. Do not push." >&2; exit 1 ;; esac
+  RS_REL=$(mktemp -d) || { echo "Aborting: resync drift gate could not get a scratch directory. Do not push." >&2; exit 1; }
+  ( set -o pipefail; gh api "repos/2AMLogic/loom/tarball/$RS_COMMIT" | tar -xz -C "$RS_REL" ) || { echo "Aborting: could not read release $RS_COMMIT from 2AMLogic/loom. Do not push." >&2; exit 1; }
+  RS_REL=$(printf '%s\n' "$RS_REL"/*/); [ -d "$RS_REL/defaults" ] || { echo "Aborting: release $RS_COMMIT has no defaults/ tree. Do not push." >&2; exit 1; }
+  RS_RC=0; ./.loom/scripts/resync-installed.sh --dry-run --output "$(mktemp -d)/staging" --source "$RS_REL" || RS_RC=$?
+  [ "$RS_RC" = 0 ] || { echo "Aborting: resync drift gate rc=$RS_RC — rc=2: the installed file(s) the dry-run names above are not release $RS_COMMIT's (a hand-resolved union); restore each from 2AMLogic/loom@$RS_COMMIT and run this block again from its top. Any other rc: the check could not run. Do not push and do not claim the conflict resolved." >&2; exit 1; }
+;; esac
+# End resync drift gate (#16126)
 if [ -x ./.loom/scripts/version-check-gate.sh ] && ! ./.loom/scripts/version-check-gate.sh --fix-hint "then push."; then
   echo "Aborting: version-bearing files out of sync after update (see BLOCKER:/Fix:)." >&2
   exit 1
@@ -1193,12 +1214,24 @@ loom-daemon forge wait-checks <PR_NUMBER> --timeout 20
 
 ### Step 2: Fetch Logs for Each Failure
 
-For each failing check, fetch the relevant logs:
+For each failing check, fetch the relevant logs. Step 1's snapshot is early RED
+(no `--settle-red`), so the failing check's run may still be in progress, and
+`gh run view --log-failed` refuses then (`run <RUN_ID> is still in progress`,
+no log). On that refusal read the finished job's log through the API instead;
+do not wait for the run (#16081):
 
 ```bash
 # RUN_ID: 3rd field of a RED stderr line (else gh run list --limit 5)
 gh run view <RUN_ID> --log-failed | tail -100
+# Refused as "still in progress": list the run's failed jobs, then read each one's log
+gh api repos/{owner}/{repo}/actions/runs/<RUN_ID>/jobs --paginate --jq '.jobs[] | select(.conclusion=="failure") | "\(.id)\t\(.name)"'
+gh api --allow-escape-sequences repos/{owner}/{repo}/actions/jobs/<JOB_ID>/logs | tail -100
 ```
+
+`--allow-escape-sequences` is required for the log read —
+without it `gh api` exits 1 with an empty body (CI logs carry terminal escape
+sequences). A failed job whose log is still not readable leaves the verdict's
+named test and job URL: plan with those, not with a wait.
 
 ### Step 3: Create Comprehensive Fix Plan
 
@@ -1232,7 +1265,7 @@ pnpm exec tsc --noEmit # TypeScript
 shellcheck scripts/*.sh # Shell scripts (if applicable)
 ```
 
-**Your local shell is not clean (#5388)**: a dispatched sweep/daemon child inherits `LOOM_FORCE_SCOPE=protected` and `LOOM_GUARD_DECISION_LOG=1`, which can make a guard-hook suite asserting *factory-default* behavior fail where a clean shell (and CI) never would. Before treating such a failure as real, re-run with `env -u LOOM_FORCE_SCOPE -u LOOM_GUARD_DECISION_LOG <command>` — see `.loom/docs/guard-hooks.md` → "Known consequence".
+**Your local shell is not clean (#5388)**: a dispatched sweep/daemon child inherits `LOOM_FORCE_SCOPE=protected` and `LOOM_GUARD_DECISION_LOG=1`, plus the agent-step markers and role name the shipped guards read (`LOOM_SWEEP_ID`, `LOOM_WORKTREE_PATH`, `LOOM_WORKSPACE`, `LOOM_ROLE`). Any of them can make a guard-hook suite asserting *factory-default* behavior fail where a clean shell (and CI) never would. Before treating such a failure as real, re-run with `env -u LOOM_FORCE_SCOPE -u LOOM_GUARD_DECISION_LOG -u LOOM_SWEEP_ID -u LOOM_WORKTREE_PATH -u LOOM_WORKSPACE -u LOOM_ROLE <command>` — see `.loom/docs/guard-hooks.md` → "Known consequence".
 
 | File | Load when |
 |---|---|
@@ -1282,7 +1315,7 @@ An unreadable required-context lookup leaves the result *unknown*, never green: 
 err="$(mktemp)"; out="$(loom-daemon forge wait-checks <PR_NUMBER> --timeout 1200 2>"$err")"; first="${out%%$'\n'*}"
 case "$first" in
   LOOM-CHECKS-GREEN*|LOOM-CHECKS-NONE*) ;;   # settled green
-  LOOM-CHECKS-RED*) cat "$err" ;;            # <name>\t<url>\t<run_id> per failure; gh run view <run_id> --log-failed
+  LOOM-CHECKS-RED*) cat "$err" ;;            # <name>\t<url>\t<run_id> per failure; logs (Step 2): gh run view <run_id> --log-failed, else gh api repos/{owner}/{repo}/actions/jobs/<job_id>/logs if still in progress
   LOOM-CHECKS-TIMEOUT*|LOOM-CHECKS-HEAD-MOVED*|LOOM-CHECKS-ERROR*) echo "CI unsettled after the bounded wait; hand back to Judge" ;;
   *) gh pr checks <PR_NUMBER> ;;             # no sentinel (older binary / Gitea): one snapshot, no loop
 esac
@@ -1532,6 +1565,19 @@ if [ "$BRANCH_UPDATE" = rebase ]; then BU_UPDATE=(--mode rebase); else BU_UPDATE
 # Workflow-lint gate (#13896): the merge above — and any conflict resolution in it — can textually union two copies of one setup block, leaving a touched workflow with a duplicate step id or a duplicate mapping key. GitHub rejects such a file at validation with zero jobs, so its gate vanishes and every rollup reads green. Lint every workflow the resolved result touched BEFORE pushing; a defect — or the lint being unable to run (a stale loom-daemon without the subcommand exits non-zero) — blocks the push and any "conflict resolved" claim. Fail closed: never treat silence as a pass.
 WL_FILES=$(git diff --name-only --diff-filter=ACMR "$BASE_TIP"...HEAD -- '.github/workflows/') || { echo "Aborting: cannot list touched workflow files; verify .github/workflows by hand before pushing." >&2; exit 1; }
 [ -z "$WL_FILES" ] || loom-daemon workflow-lint $WL_FILES || { echo "Aborting: workflow-lint failed above — resolve the defect; do not push and do not claim the conflict resolved." >&2; exit 1; }
+# Resync drift gate (#16126): on a resync PR the correct content of every installed file is DEFINED by the pinned release, so a conflict resolution that keeps both sides of an installed path is always wrong — and nothing else compares the installed tree against that release (one such PR passed every CI check with 1 of 60 installed files diverged). Keyed on the title, so any other PR only reads it. Runs on every push from such a PR, not only after a conflict: whether one happened is exactly the belief that failed. Re-derives the tree with the real dry-run (--output is the only form legal from a worktree, #4563; .loom/resync-ignore pins and installer-rendered files are skipped, never drift): exit 0 = every copied file is the release's; 2 = drift, the lines above name the files; anything else = the check could not run. Both block the push. Fail closed: never treat silence as a pass.
+RS_TITLE=$(gh pr view "$N" --json title --jq .title) || RS_TITLE=
+[ -n "$RS_TITLE" ] || { echo "Aborting: cannot read the PR title, so cannot tell whether this is a resync PR. Do not push." >&2; exit 1; }
+case "$RS_TITLE" in "chore(loom): resync installed Loom to v"*|"chore: resync installed Loom surfaces"*)
+  RS_COMMIT=$(jq -r .loom_commit .loom/install-metadata.json 2>/dev/null) || RS_COMMIT=
+  case "$RS_COMMIT" in ''|null) echo "Aborting: a resync PR, but .loom/install-metadata.json records no loom_commit — the pinned release is unknown. Do not push." >&2; exit 1 ;; esac
+  RS_REL=$(mktemp -d) || { echo "Aborting: resync drift gate could not get a scratch directory. Do not push." >&2; exit 1; }
+  ( set -o pipefail; gh api "repos/2AMLogic/loom/tarball/$RS_COMMIT" | tar -xz -C "$RS_REL" ) || { echo "Aborting: could not read release $RS_COMMIT from 2AMLogic/loom. Do not push." >&2; exit 1; }
+  RS_REL=$(printf '%s\n' "$RS_REL"/*/); [ -d "$RS_REL/defaults" ] || { echo "Aborting: release $RS_COMMIT has no defaults/ tree. Do not push." >&2; exit 1; }
+  RS_RC=0; ./.loom/scripts/resync-installed.sh --dry-run --output "$(mktemp -d)/staging" --source "$RS_REL" || RS_RC=$?
+  [ "$RS_RC" = 0 ] || { echo "Aborting: resync drift gate rc=$RS_RC — rc=2: the installed file(s) the dry-run names above are not release $RS_COMMIT's (a hand-resolved union); restore each from 2AMLogic/loom@$RS_COMMIT and run this block again from its top. Any other rc: the check could not run. Do not push and do not claim the conflict resolved." >&2; exit 1; }
+;; esac
+# End resync drift gate (#16126)
 
 # Version-gate: if it fires, stop and report; never hand-bump.
 if [ -x ./.loom/scripts/version-check-gate.sh ] && ! ./.loom/scripts/version-check-gate.sh --fix-hint "then push."; then
