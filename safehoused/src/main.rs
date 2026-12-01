@@ -17,6 +17,7 @@ mod rpc;
 mod test_support;
 mod transcribe;
 mod transcripts;
+mod tts;
 
 use std::{
     env, fs,
@@ -54,6 +55,7 @@ use crate::{
     rpc::Registry,
     transcribe::{TranscribeConfig, Transcriber, Transcription},
     transcripts::{TranscriptStore, VoiceNotes},
+    tts::{Synthesizer, TtsConfig},
 };
 
 /// The egress subsystem is optional; when absent from config the daemon runs
@@ -89,7 +91,9 @@ type AloneWatchHandle = Option<Arc<AloneWatch>>;
 /// `6` (issue #215): `password_file`, `store_passphrase_file`,
 /// `recovery_passphrase_file` and `[egress].sink_url_file` credential
 /// references.
-const CONFIG_SCHEMA_VERSION: u32 = 6;
+///
+/// `7` (issue #277): the optional `[tts]` block (local text-to-speech).
+const CONFIG_SCHEMA_VERSION: u32 = 7;
 
 /// The daemon's config file.
 ///
@@ -203,6 +207,14 @@ struct Config {
     /// [`validate_transcribe_config`](crate::transcribe::validate_transcribe_config).
     #[serde(default)]
     transcribe: Option<TranscribeConfig>,
+    /// Optional local text-to-speech (#277). Absent = no reply is ever
+    /// synthesized or posted as a voice message, and a `send` that asks
+    /// (`"speak": true`) still succeeds and reports `audio_error`. When
+    /// present, the configured command must be an absolute local path and
+    /// every bound non-zero, or the daemon refuses to boot — see
+    /// [`validate_tts_config`](crate::tts::validate_tts_config).
+    #[serde(default)]
+    tts: Option<TtsConfig>,
     /// Config schema version this file was written against (issue #101,
     /// provisioning parity). Absent defaults to `0` — "predates this
     /// versioning scheme" — and the daemon boots identically either way;
@@ -281,9 +293,15 @@ fn config_field_names() -> Vec<String> {
     let mut names = config_secrets::struct_field_names::<Config>();
     names.extend(config_secrets::struct_field_names::<EgressConfig>());
     names.extend(config_secrets::struct_field_names::<TranscribeConfig>());
+    names.extend(config_secrets::struct_field_names::<TtsConfig>());
     // Enum values are not secrets either; keep them readable in "unknown
     // variant" errors.
     names.extend(["sealed".to_owned(), "federated".to_owned()]);
+    names.extend([
+        "voice_reply".to_owned(),
+        "explicit".to_owned(),
+        "always".to_owned(),
+    ]);
     names
 }
 
@@ -561,6 +579,16 @@ async fn run() -> Result<()> {
         }
         None => None,
     };
+
+    // Optional local text-to-speech (#277). Same shape once more: built (and
+    // its boot guard enforced) only when configured, and handed to the
+    // registry for the `send` op; otherwise `Registry::tts` stays unset and
+    // no reply is ever synthesized.
+    if let Some(cfg) = config.tts.clone() {
+        let synth = Synthesizer::open(cfg).context("initializing text-to-speech")?;
+        println!("safehoused: text-to-speech enabled: {}", synth.describe());
+        registry.set_tts(synth);
+    }
 
     // Optional `leave_when_alone` watching (#201). Same shape again: `None`
     // unless the operator turned it on, in which case `on_member_change`
@@ -875,6 +903,13 @@ async fn replay_thread_history(client: &Client, registry: &Registry) {
                         &events,
                     )
                     .await;
+                    replay_inbound_media(
+                        &registry.threads,
+                        client.user_id().map(|id| id.as_str()),
+                        room.room_id().as_str(),
+                        &events,
+                    )
+                    .await;
                     println!(
                         "safehoused: replayed {} event(s) of {} history to rebuild thread state",
                         events.len(),
@@ -959,6 +994,43 @@ async fn replay_thread_events(
                 envelope::Inbound::UnsupportedVersion(_) => continue,
             };
         threads.observe(room_id, &thread_root, event_id, &env).await;
+    }
+}
+
+/// #277: replay a chronological slice of room-event JSON through
+/// [`rpc::ThreadState::observe_inbound_media`], the same per-event logic
+/// `on_message` applies to live non-own messages, so a reply to a voice note
+/// sent before a restart is still spoken (D6: thread state is rebuilt from
+/// the room, never persisted). Own events and TTS voice replies are skipped
+/// for the same reasons the live path skips them.
+async fn replay_inbound_media(
+    threads: &rpc::ThreadState,
+    own: Option<&str>,
+    room_id: &str,
+    events: &[Value],
+) {
+    for parsed in events {
+        if parsed.get("type").and_then(Value::as_str) != Some("m.room.message") {
+            continue;
+        }
+        let Some(event_id) = parsed.get("event_id").and_then(Value::as_str) else {
+            continue;
+        };
+        let sender = parsed.get("sender").and_then(Value::as_str).unwrap_or("");
+        if own == Some(sender) {
+            continue;
+        }
+        let content = parsed.get("content").cloned().unwrap_or(Value::Null);
+        if tts::is_tts_event(&content) {
+            continue;
+        }
+        let relation_root = envelope::thread_root_from_content(&content);
+        let threaded = relation_root.is_some();
+        let thread_root = relation_root.unwrap_or_else(|| event_id.to_owned());
+        let is_audio = content.get("msgtype").and_then(Value::as_str) == Some("m.audio");
+        threads
+            .observe_inbound_media(room_id, &thread_root, threaded, sender, is_audio)
+            .await;
     }
 }
 
@@ -1203,6 +1275,17 @@ async fn on_message(
         .and_then(|v: Value| v.get("content").cloned())
         .unwrap_or(Value::Null);
 
+    // #277: a daemon-synthesized voice reply — this daemon's own, or a peer
+    // safehoused's — is a copy of text that has already been through here.
+    // It is never transcribed (that would "deliver" the text a second time
+    // as if the human had said it), never synthesized into an envelope, and
+    // never filed into a mailbox: `from_event_json` would otherwise invent a
+    // human-style envelope for it and every local persona would hear the
+    // bot's own speech as a message from the bot's account.
+    if tts::is_tts_event(&content) {
+        return;
+    }
+
     // #200: voice notes. An `m.audio` event's Matrix `body` is just a file
     // name, so without this an agent behind the socket receives "Voice
     // message.ogg" and nothing it can act on. When `[transcribe]` is
@@ -1286,6 +1369,25 @@ async fn on_message(
         .threads
         .observe(room.room_id().as_str(), &thread_root, &event_id, &env)
         .await;
+
+    // #277: whether the latest inbound turn here was spoken, for
+    // `tts.when = "voice_reply"`. Only non-own messages count: an agent's
+    // own reply in the thread is not what its next reply answers. Recorded
+    // before dispatch, like the observe above, so a same-tick reply sees it.
+    if !own_event {
+        let threaded = envelope::thread_root_from_content(&content).is_some();
+        let is_audio = content.get("msgtype").and_then(Value::as_str) == Some("m.audio");
+        registry
+            .threads
+            .observe_inbound_media(
+                room.room_id().as_str(),
+                &thread_root,
+                threaded,
+                event.sender.as_str(),
+                is_audio,
+            )
+            .await;
+    }
 
     let push = json!({
         "event": "message",
@@ -1933,6 +2035,57 @@ mod config_tests {
     }
 
     #[test]
+    fn config_without_tts_leaves_it_disabled() {
+        // #277: the load-bearing regression. No `[tts]` block means no reply
+        // is ever synthesized or posted as a voice message — the daemon
+        // behaves exactly as it did before.
+        let config: Config = toml::from_str(&config_toml("")).unwrap();
+        assert!(config.tts.is_none());
+    }
+
+    #[test]
+    fn config_parses_a_tts_block_and_defaults_its_bounds() {
+        let config: Config = toml::from_str(&config_toml(
+            "[tts]\n\
+             command = [\"/usr/local/bin/piper-wrapper\"]\n",
+        ))
+        .unwrap();
+        let tts = config.tts.expect("tts block present");
+        assert_eq!(tts.command.len(), 1);
+        // Every bound has a conservative default, so a minimal block is still
+        // fully bounded, and the policy defaults to answering voice notes.
+        assert_eq!(tts.when, tts::SpeakWhen::VoiceReply);
+        assert_eq!(tts.max_chars, 2000);
+        assert_eq!(tts.timeout_seconds, 30);
+        assert_eq!(tts.max_bytes, 10_485_760);
+        assert_eq!(tts.content_type, "audio/ogg");
+        assert!(tts::validate_tts_config(&tts).is_ok());
+    }
+
+    #[test]
+    fn tts_block_with_a_path_resolved_command_is_a_boot_error() {
+        // The boot guard: what runs against E2EE reply text must be an
+        // absolute path, not whatever PATH resolves.
+        let config: Config = toml::from_str(&config_toml(
+            "[tts]\n\
+             command = [\"piper\", \"-m\", \"en_US\"]\n",
+        ))
+        .unwrap();
+        let tts = config.tts.expect("tts block present");
+        assert!(tts::validate_tts_config(&tts).is_err());
+    }
+
+    #[test]
+    fn tts_block_rejects_an_unknown_key() {
+        assert!(toml::from_str::<Config>(&config_toml(
+            "[tts]\n\
+             command = [\"/bin/true\"]\n\
+             voice = \"en_US\"\n",
+        ))
+        .is_err());
+    }
+
+    #[test]
     fn unknown_config_key_is_rejected() {
         // `deny_unknown_fields` still holds with the new optional field present.
         assert!(toml::from_str::<Config>(&config_toml("bogus_key = true\n")).is_err());
@@ -1956,8 +2109,9 @@ mod config_tests {
     // ---- #215: credential references and --print-config ------------------
 
     #[test]
-    fn schema_version_is_bumped_for_credential_references() {
-        assert_eq!(CONFIG_SCHEMA_VERSION, 6);
+    fn schema_version_is_bumped_for_tts() {
+        // 6 was #215's credential references; 7 is #277's `[tts]` block.
+        assert_eq!(CONFIG_SCHEMA_VERSION, 7);
     }
 
     #[test]
@@ -2193,6 +2347,11 @@ mod config_tests {
             config_secrets::struct_field_names::<TranscribeConfig>()
                 .into_iter()
                 .map(|f| format!("transcribe.{f}")),
+        );
+        fields.extend(
+            config_secrets::struct_field_names::<TtsConfig>()
+                .into_iter()
+                .map(|f| format!("tts.{f}")),
         );
         assert!(fields.contains(&"egress.sink_url".to_owned()), "{fields:?}");
         let declared: Vec<&str> = SECRET_FIELDS.iter().map(|f| f.path).collect();
@@ -2557,6 +2716,83 @@ mod replay_tests {
         });
         replay_thread_events(&threads, &personas(), ROOM, &[malformed]).await;
         assert!(threads.target_for_thread("$anything").await.is_none());
+    }
+
+    // --- #277: replaying which inbound turns were voice notes --------------
+
+    /// A human's event in `ROOM`: a voice note (`audio`) or a typed message.
+    fn human_event(event_id: &str, sender: &str, audio: bool, root: Option<&str>) -> Value {
+        let mut content = if audio {
+            json!({"msgtype": "m.audio", "body": "Voice message.ogg", "url": "mxc://x/y"})
+        } else {
+            json!({"msgtype": "m.text", "body": "hello"})
+        };
+        if let Some(root) = root {
+            content["m.relates_to"] = envelope::thread_relation(root, root);
+        }
+        json!({
+            "type": "m.room.message", "event_id": event_id, "sender": sender, "content": content,
+        })
+    }
+
+    #[tokio::test]
+    async fn replay_records_voice_turns_for_threads_and_main_timeline_per_user() {
+        let threads = rpc::ThreadState::default();
+        replay_inbound_media(
+            &threads,
+            Some("@safehoused:x"),
+            ROOM,
+            &[
+                human_event("$v1", "@alice:x", true, None),
+                human_event("$t1", "@bob:x", false, None),
+                human_event("$v2", "@alice:x", true, Some("$t1")),
+                human_event("$t2", "@alice:x", false, None),
+            ],
+        )
+        .await;
+        // Alice's latest main-timeline message was typed, bob's too, so an
+        // unthreaded reply to either is text-only...
+        assert!(!threads.inbound_was_voice(ROOM, None, "@alice:x").await);
+        assert!(!threads.inbound_was_voice(ROOM, None, "@bob:x").await);
+        // ...but bob's thread's latest inbound turn was alice's voice note.
+        assert!(threads.inbound_was_voice(ROOM, Some("$t1"), "@bob:x").await);
+        // The main-timeline slot is per room: a sender is not unique to one.
+        replay_inbound_media(
+            &threads,
+            None,
+            ROOM,
+            &[human_event("$v3", "@bob:x", true, None)],
+        )
+        .await;
+        assert!(threads.inbound_was_voice(ROOM, None, "@bob:x").await);
+        assert!(!threads.inbound_was_voice(OTHER_ROOM, None, "@bob:x").await);
+    }
+
+    #[tokio::test]
+    async fn replay_skips_own_events_and_tts_voice_replies() {
+        let threads = rpc::ThreadState::default();
+        let own_reply = human_event("$own", "@safehoused:x", true, None);
+        // A daemon voice reply, by this account or a peer's.
+        let mut tts_reply = human_event("$tts", "@peer-bot:y", true, None);
+        tts_reply["content"][tts::TTS_KEY] =
+            json!({"v": 1, "from": "peer_bot", "source_event_id": "$s"});
+        replay_inbound_media(
+            &threads,
+            Some("@safehoused:x"),
+            ROOM,
+            &[
+                human_event("$v", "@alice:x", true, None),
+                own_reply.clone(),
+                tts_reply,
+            ],
+        )
+        .await;
+        // The bot's own `m.audio` and the peer's voice reply never reset
+        // alice's "spoken" slot — only a message from alice does.
+        assert!(threads.inbound_was_voice(ROOM, None, "@alice:x").await);
+        // The own event's slot (keyed by sender) is not recorded at all.
+        assert!(!threads.inbound_was_voice(ROOM, None, "@safehoused:x").await);
+        assert!(!threads.inbound_was_voice(ROOM, None, "@peer-bot:y").await);
     }
 }
 

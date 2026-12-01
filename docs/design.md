@@ -240,6 +240,60 @@ When configured (`safehoused/src/transcribe.rs`, hooked into `on_message` *befor
   replies inside an agent-resolved thread already route via §5.2. Deliberately not "fixed" in §5.1 or
   the body shape (operator ruling, 2026-10-02).
 
+#### 4.1.4 Local text-to-speech (#277)
+
+The reverse of §4.1.3: an agent's text reply is synthesized into speech on the host and posted as a
+voice message, so a human who spoke to an agent gets a spoken answer and the exchange can run as a
+conversation.
+
+**Off by default.** With no `tts` block in the daemon config no reply is ever synthesized. A `send`
+that asks for speech anyway still succeeds and reports why there is no audio.
+
+When configured (`safehoused/src/tts.rs`, driven from `handle_op("send")` in `rpc.rs`):
+
+- **Text first, always.** The `send` op posts the text envelope event *before* synthesis starts.
+  Every TTS failure — missing binary, non-zero exit, empty or oversized output, a slot, process or
+  upload timeout, an upload error — is logged to stderr and reported in band as `audio_error` on an
+  `ok: true` reply carrying the text `event_id`; a success adds `audio_event_id`. Nothing about
+  speech can lose the text or hold it up beyond the bounds below.
+- **Local subprocess only, deliberately.** `tts.command` is an absolute local path run with the
+  plain spoken text on stdin; the module opens no network connection of its own. The reply arrived
+  end-to-end encrypted, and a hosted speech API would undo that. The recommended engine is `piper`
+  piped into `ffmpeg` for Opus-in-Ogg (the wrapper is the operator's; `example-config.toml` sketches
+  one). Synthesis cost on a small host is unbenchmarked.
+- **Bounded, four ways.** `max_chars` on the text handed to the engine — Markdown stripped via
+  `pulldown-cmark`, the `<from> → <to>` header never included, cut on a UTF-8 character/whitespace
+  boundary — while the room's text event keeps the full body; `timeout_seconds` on each of three
+  *sequential* stages (single-flight slot wait, subprocess, attachment upload), so a speaking send
+  answers within ~3x it; a daemon-wide single-flight slot, so a burst of replies cannot fan out into
+  N engines; and `max_bytes` on the output, enforced while reading (`take(max_bytes + 1)`). A
+  synthesizer runs as the leader of its own process group and is stopped as one, through the same
+  `transcribe::Running` the transcriber uses, so a wrapper's `piper`/`ffmpeg` children stop with it.
+- **When to speak: a `speak` option on `send`, plus `tts.when`.** There is no separate `send_audio`
+  op — agents hold neither engines nor audio bytes, and a second op would duplicate `send`'s
+  envelope/thread/task_id routing or force two calls per reply. `"speak": true` speaks regardless of
+  policy (and of envelope type); `"speak": false` declines; omitted, `tts.when` decides: `"explicit"`
+  never; `"always"` on every `chat` reply; `"voice_reply"` (the default) only when the message being
+  answered was an `m.audio` event. That is tracked in `ThreadState` from non-own inbound events —
+  per thread (the latest non-own message in the thread), and on the main timeline per Matrix user
+  the reply is addressed to — and reset by the next typed message. Own replies never count: the
+  question is whether the message *being answered* was spoken. `safehouse-mcp` forwards `speak` on
+  `safehouse_send` and takes `--speak` / `--no-speak` on `send`.
+- **A separate `m.audio` event related to the text, not a caption.** `AttachmentInfo::Voice` makes
+  it an MSC3245 voice message (`msgtype: "m.audio"` plus `org.matrix.msc3245.voice`), encrypted like
+  any attachment in an encrypted room, with `duration` derived from the Ogg Opus granule position
+  when it can be. It relates to the text event via `m.relates_to`: an `m.thread` reply inside a
+  thread (a known root, or a `task_id` send that just became the root), otherwise a plain rich
+  reply. An `m.audio` with an MSC2530 caption was rejected — the text would wait on synthesis, and a
+  voice bubble is not a Markdown renderer — as was always starting a new thread, which would hide
+  the bubble behind a thread indicator on a main-timeline conversation.
+- **Never its own input.** Every voice reply carries `org.safehouse.tts` (`{v, from,
+  source_event_id}`). `on_message` returns early for any event carrying it, and `read` never queues
+  one for transcript backfill — on the sending host *and* on a peer safehoused sharing the room.
+  Without that, `from_event_json` would synthesize a human-style envelope from the bot's account
+  and deliver the bot's own speech into every persona's mailbox, and a peer daemon would transcribe
+  it and deliver it a second time.
+
 ### 4.2 Agents — ephemeral, behind the daemon
 
 - Spawn and die freely (per-task). **Never touch keys, never verify, never hit "unable to decrypt."**
