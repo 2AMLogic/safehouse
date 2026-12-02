@@ -198,6 +198,15 @@ onto `main` with `-s`), never a force-push of the agent's branch. The rule above
 and rejected, because it would replace a per-commit human attestation with one covering whatever
 the fleet writes.
 
+**Reversed 2026-12-02** (operator, #193): the sign-off requirement is removed. Contributions stay
+inbound = outbound Apache-2.0, with no `Signed-off-by` trailer, no `dco.yml` check and no
+operator-signed replacement commit for fleet PRs. Why: the requirement had only ever bound the
+project's own agents (no outside contribution had arrived), and the machinery it needed to let
+agent work merge (a hook, then replacement commits, then a per-PR operator step) had become more
+complex than the thing it protected. Everything above this paragraph in D11 is history. Known
+trade-off, accepted: commits merged from here on carry no per-commit certificate of origin, so
+if outside contributions arrive and a certificate is wanted, that is a new decision.
+
 ## D12 — Homeserver: **tuwunel**, pinned ≥ v1.8.2 (reverses the provisional pick)
 **Decision:** run **tuwunel** ≥ v1.8.2, federation off. Runner-up continuwuity v26.6.2.
 **Switch trigger:** if tuwunel's two-person team stops shipping, or once continuwuity refreshes its
