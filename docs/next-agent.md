@@ -265,8 +265,8 @@ live note cancels a running backfill, so the backfill never stalls the sync loop
   snapshot → attach to the instance → copy of `/var/lib/tuwunel` boots a second tuwunel on
   port 8009 → password login succeeds. Full runbook in the closing comment on #23. Note: a volume
   freshly created from a snapshot lazy-loads blocks from S3 — first reads are slow; that's normal.
-- **Public since 2026-07-26:** https://github.com/rjwalters/safehouse (Apache-2.0, DCO
-  contributions per `CONTRIBUTING.md`).
+- **Public since 2026-07-26:** https://github.com/rjwalters/safehouse (Apache-2.0; the DCO
+  sign-off requirement was removed 2026-12-02, see `CONTRIBUTING.md` and D11).
 - Provenance for every decision lives in `research/` — eight passes, all 2026-07-26.
 - Reference source (baibot, rust-mxlink, matrix-rust-sdk, tuwunel, continuwuity) was cloned to a
   scratchpad during research; re-clone as needed. Remember: read, don't copy.

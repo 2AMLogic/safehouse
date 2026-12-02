@@ -36,16 +36,16 @@ Done and on `main`:
 - **Operations**: one-command host installer (`scripts/install.sh`), provision and deprovision
   scripts, a scripted room cutover with a runbook (`runbooks/room-cutover.md`), and a portable agent
   skill with its installer (`skills/safehouse/`, `scripts/install-skill.sh`).
-- **CI** (`.github/workflows/ci.yml`, `dco.yml`): rustfmt, clippy with `-D warnings`, build, test,
-  the room-cutover dry run, the skill installer test, and a sign-off check on every commit.
+- **CI** (`.github/workflows/ci.yml`): rustfmt, clippy with `-D warnings`, build, test,
+  the room-cutover dry run and the skill installer test.
 
-## The constraint on everything below
+## The constraint that was lifted (2026-12-02)
 
-D11 requires `Signed-off-by` on every commit, and its 2026-10-23 amendment says an agent cannot
-attest: an agent-authored PR lands only through a replacement commit that the maintainer authors
-and signs. So agent work here can be built and reviewed, but it does not merge on its own. All five
-open PRs are in that state. #193 holds the open question of whether anything mechanical may change
-this; until it is answered, each merged change costs one maintainer action.
+Until 2026-12-02, D11 required `Signed-off-by` on every commit and an agent could not attest, so
+an agent-authored PR landed only through a replacement commit the maintainer authored and signed.
+The maintainer removed the sign-off requirement on #193 (D11, "Reversed 2026-12-02"). Agent PRs
+now merge through the ordinary review path. Entries below that still say "waits on a signed
+replacement commit" predate this and wait only on review.
 
 ## Now
 
@@ -111,8 +111,6 @@ Direction, each with the question to answer first.
 
 ## Blocked and waiting
 
-- **Maintainer decision, #193:** may a repo-local hook add `Signed-off-by` to agent commits, or does
-  the D11 amendment stand as written? Every open PR waits on this or on a signed replacement.
 - **Live verification that needs a person:** voice-note transcription end to end with measured
   whisper.cpp latency (#204), and the four-runtime skill check (#184). Both are held for the
   maintainer; an agent cannot run either.
@@ -128,4 +126,3 @@ comes from the three Now items once they are filed.
 - An appservice or Synapse-based design (D5); sliding sync in the daemon (D13); hand-written
   cryptography (D3); code copied from `baibot` or `mxlink` (D8).
 - Hosted transcription: audio stays on the host (`design.md` §4.1.3).
-- A bot exemption or blanket attestation in the sign-off check (D11).
