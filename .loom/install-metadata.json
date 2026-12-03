@@ -1,6 +1,6 @@
 {
-  "loom_version": "0.20.82",
-  "loom_commit": "da14a612f3a9ff4c64c3c459d266bdfb51b85930",
+  "loom_version": "0.20.84",
+  "loom_commit": "166501271d0d5a7927493205fc2b4b1920430036",
   "install_date": "2026-07-29",
   "installed_files": [
     ".loom/credentials.md.example",
@@ -705,9 +705,11 @@
     ".loom/scripts/tests/test-verify-install-scope-tmpfail.sh",
     ".loom/hooks/hook-wiring.sh",
     ".loom/scripts/tests/test-commit-attribution.sh",
-    ".loom/scripts/tests/test-jq-reserved-word-args.sh"
+    ".loom/scripts/tests/test-jq-reserved-word-args.sh",
+    ".loom/scripts/lib/source-remote.sh",
+    ".loom/scripts/tests/test-version-bump-notify-failure.sh"
   ],
   "last_resync": "2026-12-03",
   "loom_source_remote": "https://github.com/rjwalters/loom.git",
-  "requires_daemon": "0.20.62"
+  "requires_daemon": "0.20.84"
 }
