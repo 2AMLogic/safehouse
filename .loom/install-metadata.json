@@ -1,6 +1,6 @@
 {
-  "loom_version": "0.20.84",
-  "loom_commit": "166501271d0d5a7927493205fc2b4b1920430036",
+  "loom_version": "0.20.86",
+  "loom_commit": "9e92f9d7319f76daece69e771b7e3b7725e9f0dc",
   "install_date": "2026-07-29",
   "installed_files": [
     ".loom/credentials.md.example",
@@ -707,9 +707,26 @@
     ".loom/scripts/tests/test-commit-attribution.sh",
     ".loom/scripts/tests/test-jq-reserved-word-args.sh",
     ".loom/scripts/lib/source-remote.sh",
-    ".loom/scripts/tests/test-version-bump-notify-failure.sh"
+    ".loom/scripts/tests/test-version-bump-notify-failure.sh",
+    ".loom/scripts/tests/test-worktree-unclaimed-recovery.sh",
+    ".loom/hooks/guard-destructive.sh",
+    ".loom/scripts/agent-metrics.sh",
+    ".loom/scripts/check-label-descriptions.sh",
+    ".loom/scripts/check-labels-drift.sh",
+    ".loom/scripts/check-onidle-status.sh",
+    ".loom/scripts/check-shutdown.sh",
+    ".loom/scripts/check-stale-blocked.sh",
+    ".loom/scripts/clean.sh",
+    ".loom/scripts/cleanup.sh",
+    ".loom/scripts/detect-unlabeled-epics.sh",
+    ".loom/scripts/generate-agent-skills.sh",
+    ".loom/scripts/lib/live-daemon-guard.sh",
+    ".loom/scripts/premise-check.sh",
+    ".loom/scripts/random-file.sh",
+    ".loom/scripts/recover-orphaned-shepherds.sh",
+    ".loom/scripts/run-job.sh"
   ],
-  "last_resync": "2026-12-03",
+  "last_resync": "2026-12-04",
   "loom_source_remote": "https://github.com/rjwalters/loom.git",
   "requires_daemon": "0.20.84"
 }
