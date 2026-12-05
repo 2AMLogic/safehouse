@@ -174,7 +174,7 @@ the same secret-storage-based self-signing approach.
   in backup, so a passphrase typo would silently destroy history.
 - Pin `matrix-sdk` **≥ 0.18.0**. CVE-2026-45056 (fixed 0.16.1) is a sender-binding gap in to-device
   attribution — directly our threat model, since the daemon decrypts to-device traffic and dispatches
-  it to agents that act on it.
+  it to agents that act on it. (Raised to 0.19 on 2026-10-23 by #242, PR #245.)
 
 Optional and cosmetic: a one-time human user-to-user verification from Element gets a green check on
 `@safehoused:host`. Operator confidence only. If we ever implement the daemon side, auto-`confirm()`

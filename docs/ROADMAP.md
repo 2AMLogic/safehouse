@@ -3,7 +3,7 @@
 safehouse is a FOSS, end-to-end-encrypted, bot-first messaging substrate on Matrix: a per-host
 daemon (`safehoused`) holds the keys and keyless local agents reach it over a unix socket.
 
-Status as of 2026-11-13, `main` @ `e5d6f8d`.
+Status as of 2026-12-05, `main` @ `26cdb8f`.
 
 This file is the hand-written direction. [`WORK_PLAN.md`](../WORK_PLAN.md) is a generated snapshot
 of tracker labels and is currently stale (it still lists #178 and #181, both closed), because the
@@ -49,22 +49,22 @@ replacement commit" predate this and wait only on review.
 
 ## Now
 
-Can start today. None has an issue yet; drafts exist for each.
+Each item below is tracked by an issue and PR.
 
-1. **Advisory check for the locked dependency graph.** Three advisory rounds were found and fixed by
-   hand (#240, #242, #247) and CI has no advisory job. Done when a script runs a RustSec advisory
-   check against `Cargo.lock`, a CI job calls it without gating unrelated PRs, and the README says
-   how to run it locally. Blocked by: nothing.
-2. **Reconcile the handoff docs with `main`.** `CLAUDE.md` says "decisions D1–D17" and
-   `next-agent.md` says "all seventeen" while `decisions.md` ends at D19; `next-agent.md` and the
-   README stack table give the pin as `matrix-sdk` ≥ 0.18.0 while `Cargo.toml` requires 0.19;
-   `open-questions.md` still lists the Oct 2026 device-exclusion deadline as upcoming while the
-   README records it as cleared. Done when those statements agree with `Cargo.toml`,
-   `decisions.md` and the README. Blocked by: nothing.
-3. **Close the "track it" on matrix-rust-sdk#5018.** `open-questions.md` Q-B asks for that upstream
-   issue to be tracked through the Oct 2026 window and records no outcome. Done when Q-B states the
-   upstream issue's current state with a link, and says whether the recovery-from-backup path in
-   `safehoused` is affected at `matrix-sdk` 0.19. Blocked by: nothing.
+1. **Advisory check for the locked dependency graph** (#261, PR #266). Three advisory rounds were
+   found and fixed by hand (#240, #242, #247) and CI has no advisory job. Done when a script runs a
+   RustSec advisory check against `Cargo.lock`, a CI job calls it without gating unrelated PRs, and
+   the README says how to run it locally. Blocked by: nothing.
+2. **Reconcile the remaining handoff doc line with `main`** (#267, PR #269). Earlier passes landed
+   on `main` (#262 / PR #265 for `CLAUDE.md`, `README.md`, `next-agent.md` decision count /
+   `matrix-sdk` pin and `open-questions.md` deadline; #281 for the `matrix-sdk ≥ 0.19` floor in
+   `design.md`, `open-questions.md` and `decisions.md`). What remains open is `docs/next-agent.md`
+   item 1, which still frames the cleared Oct 2026 device-exclusion rollout in the future tense
+   (#267, PR #269). Done when #267 lands. Blocked by: nothing.
+3. **Done (#263, PR #264): close the "track it" on matrix-rust-sdk#5018.** Outcome recorded in
+   `docs/open-questions.md` Q-B (checked 2026-11-14): the upstream issue is still open with no
+   linked branch or PR and no fixing release, so the fix is not in the `matrix-sdk` `0.19.1` pinned
+   in `Cargo.lock` and the bug stays open to re-check on future upgrades.
 
 ## Next
 
