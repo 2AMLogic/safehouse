@@ -466,8 +466,8 @@ read from anywhere, so raw HTML in it is **escaped**, never passed through, and 
 images, which become links) keep their target only for `http`, `https`, `mailto` and `matrix`
 URLs. `send_image` captions use the same renderer.
 
-There is one exception to the escaping: an inline **colour wrapper**, as the Matrix spec allows
-`data-mx-color` on `span` (preferred) and `font` (legacy). For example, the body
+The renderer accepts inline **colour wrappers** because Matrix supports `data-mx-color` on
+`span` (preferred) and `font` (legacy). For example, the body
 
 ```
 <span data-mx-color="#21918c">●</span> building
@@ -483,11 +483,14 @@ text, as before:
   `data-mx-color`, …), unquoted or entity-encoded values and self-closing `/>` are rejected;
 - the value is `#` followed by exactly six hex digits (`#[0-9A-Fa-f]{6}`);
 - it is closed by a matching `</span>` / `</font>` within the same inline context (same paragraph,
-  list item, emphasis, link text, table cell, …). Wrappers may be nested or adjacent. An unclosed
+  list item, emphasis, link text, table cell, …). Wrappers may be nested or adjacent. A literal
+  `span` or `font` inside a wrapper keeps its own closing tag in both outputs. An unclosed
   wrapper, a closer that does not match the innermost open wrapper, and pairs that would cross a
   Markdown boundary all stay escaped, so colour cannot run into later text or into the header;
-- it is inline. A tag on a line of its own begins a CommonMark HTML block and stays escaped. Tags
-  inside code spans and fenced code blocks are code and stay literal.
+- it is inline. A `span` or `font` tag on a line of its own can start an HTML block at the
+  beginning of the body or after a blank line. Tags in that block stay escaped. Within an
+  existing paragraph, a tag can occupy its own line and still form an inline wrapper.
+  Tags inside code spans and fenced code blocks stay literal.
 
 The renderer emits a fresh, canonical tag (`<span data-mx-color="#rrggbb">`) rather than copying
 the source fragment. The event `body` (plain fallback) is the Markdown source with only the

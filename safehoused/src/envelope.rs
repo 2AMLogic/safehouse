@@ -440,11 +440,9 @@ enum ColorTagName {
 
 impl ColorTagName {
     fn parse(name: &str) -> Option<Self> {
-        match name {
-            "span" => Some(Self::Span),
-            "font" => Some(Self::Font),
-            _ => None,
-        }
+        [Self::Span, Self::Font]
+            .into_iter()
+            .find(|tag| name.eq_ignore_ascii_case(tag.as_str()))
     }
 
     fn as_str(self) -> &'static str {
@@ -455,35 +453,50 @@ impl ColorTagName {
     }
 }
 
-/// One raw inline-HTML tag that is syntactically a colour wrapper.
+/// A span or font tag that participates in inline nesting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ColorTag<'a> {
-    /// `<span data-mx-color="#rrggbb">`; the `&str` is the validated colour.
-    Open(ColorTagName, &'a str),
-    /// `</span>`.
-    Close(ColorTagName),
+    /// A literal opener still needs to consume its own closing tag.
+    Open(ColorTagName, Option<&'a str>),
+    Close {
+        name: ColorTagName,
+        allowed: bool,
+    },
 }
 
-/// Strictly parse one raw inline-HTML fragment as a colour wrapper tag, or
-/// `None` for anything else. Deliberately narrow — this is an allowlist, not
-/// an HTML parser:
-///
-/// - open: `<span` or `<font` (lowercase), one or more spaces/tabs, exactly
-///   one `data-mx-color=` attribute (lowercase), a value in double or single
-///   quotes that is `#` + six hex digits (either case), optional spaces/tabs,
-///   then `>`. No other attribute (so no duplicates), no unquoted or
-///   entity-encoded value, no self-closing `/>`.
-/// - close: `</span>` or `</font>`, optionally with spaces/tabs before `>`.
+/// Pulldown-cmark has already recognized an inline HTML tag. Match its name
+/// case-insensitively for nesting. Only the lowercase allowlisted spelling
+/// and syntax are eligible to emit markup.
 fn parse_color_tag(raw: &str) -> Option<ColorTag<'_>> {
-    const WS: [char; 2] = [' ', '\t'];
     let inner = raw.strip_prefix('<')?.strip_suffix('>')?;
-    if let Some(rest) = inner.strip_prefix('/') {
-        return ColorTagName::parse(rest.trim_end_matches(WS)).map(ColorTag::Close);
+    if inner.ends_with('/') {
+        return None;
     }
-    let name_end = inner.find(WS)?;
-    let name = ColorTagName::parse(&inner[..name_end])?;
-    let rest = inner[name_end..]
-        .trim_start_matches(WS)
+    let tag = inner.strip_prefix('/').unwrap_or(inner);
+    let name_end = tag
+        .find(|c: char| c.is_ascii_whitespace())
+        .unwrap_or(tag.len());
+    let (spelling, rest) = tag.split_at(name_end);
+    let name = ColorTagName::parse(spelling)?;
+    let lowercase = spelling == name.as_str();
+    if inner.starts_with('/') {
+        return Some(ColorTag::Close {
+            name,
+            allowed: lowercase && rest.trim_matches([' ', '\t']).is_empty(),
+        });
+    }
+    let color = if lowercase {
+        parse_color_attribute(rest)
+    } else {
+        None
+    };
+    Some(ColorTag::Open(name, color))
+}
+
+/// Exactly one quoted hex colour, with only spaces or tabs around the attribute.
+fn parse_color_attribute(rest: &str) -> Option<&str> {
+    let rest = rest
+        .trim_start_matches([' ', '\t'])
         .strip_prefix("data-mx-color=")?;
     let quote = match rest.as_bytes().first()? {
         b'"' => '"',
@@ -493,10 +506,10 @@ fn parse_color_tag(raw: &str) -> Option<ColorTag<'_>> {
     let rest = &rest[1..];
     let value_end = rest.find(quote)?;
     let (value, tail) = (&rest[..value_end], &rest[value_end + 1..]);
-    if !tail.chars().all(|c| WS.contains(&c)) || !is_hex_color(value) {
+    if !tail.trim_matches([' ', '\t']).is_empty() || !is_hex_color(value) {
         return None;
     }
-    Some(ColorTag::Open(name, value))
+    Some(value)
 }
 
 /// `#` followed by exactly six ASCII hex digits — the Matrix spec's colour form.
@@ -506,18 +519,7 @@ fn is_hex_color(value: &str) -> bool {
         .is_some_and(|hex| hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
-impl ColorTag<'_> {
-    /// The canonical markup for this tag, rebuilt from the parsed parts — the
-    /// original source fragment is never forwarded.
-    fn markup(self) -> String {
-        match self {
-            Self::Open(name, color) => format!("<{} data-mx-color=\"{color}\">", name.as_str()),
-            Self::Close(name) => format!("</{}>", name.as_str()),
-        }
-    }
-}
-
-/// For each event, `Some(markup)` (see [`ColorTag::markup`]) when it is an
+/// For each event, `Some(markup)` when it is an
 /// inline-HTML colour wrapper tag that has a matching partner, `None`
 /// otherwise (and for every non-HTML event).
 ///
@@ -540,26 +542,31 @@ fn pair_color_tags(
 
     let mut paired: Vec<Option<String>> = vec![None; events.len()];
     let mut depth = 0usize;
-    // (event index, parsed tag, container depth at the opener)
-    let mut open: Vec<(usize, ColorTag<'_>, usize)> = Vec::new();
+    // (event index, tag name, validated colour if any, Markdown container depth)
+    let mut open: Vec<(usize, ColorTagName, Option<&str>, usize)> = Vec::new();
     for (i, (event, _)) in events.iter().enumerate() {
         match event {
             Event::Start(_) => depth += 1,
             Event::End(_) => {
                 depth = depth.saturating_sub(1);
-                while open.last().is_some_and(|&(_, _, d)| d > depth) {
+                while open.last().is_some_and(|&(_, _, _, d)| d > depth) {
                     open.pop();
                 }
             }
             Event::InlineHtml(raw) => match parse_color_tag(raw) {
-                Some(tag @ ColorTag::Open(..)) => open.push((i, tag, depth)),
-                Some(tag @ ColorTag::Close(name)) => {
-                    if let Some(&(j, opener @ ColorTag::Open(open_name, _), d)) = open.last() {
-                        if open_name == name && d == depth {
-                            open.pop();
-                            paired[j] = Some(opener.markup());
-                            paired[i] = Some(tag.markup());
-                        }
+                Some(ColorTag::Open(name, color)) => open.push((i, name, color, depth)),
+                Some(ColorTag::Close { name, allowed }) => {
+                    let Some(&(j, open_name, color, d)) = open.last() else {
+                        continue;
+                    };
+                    if name != open_name || d != depth {
+                        continue;
+                    }
+                    open.pop();
+                    if let (Some(color), true) = (color, allowed) {
+                        let name = name.as_str();
+                        paired[j] = Some(format!("<{name} data-mx-color=\"{color}\">"));
+                        paired[i] = Some(format!("</{name}>"));
                     }
                 }
                 None => {}
@@ -1419,6 +1426,36 @@ mod tests {
     }
 
     #[test]
+    fn color_wrapper_preserves_literal_inner_tags() {
+        for name in ["span", "font"] {
+            let outer = format!("<{name} data-mx-color=\"#21918c\">");
+            let uppercase = name.to_ascii_uppercase();
+            let with_attr = format!("{name} class=note");
+            let with_color = format!("{name} data-mx-color='#123456'");
+            for (inner, closer) in [
+                (name, name),
+                (with_attr.as_str(), name),
+                (uppercase.as_str(), name),
+                (name, uppercase.as_str()),
+                (with_color.as_str(), uppercase.as_str()),
+            ] {
+                let body = format!("{outer}A<{inner}>B</{closer}>C</{name}>");
+                let (plain, html) = render_colored(&body);
+                assert_eq!(plain, format!("A<{inner}>B</{closer}>C"), "{body}");
+                assert_eq!(
+                    html,
+                    format!("<p>{outer}A&lt;{inner}&gt;B&lt;/{closer}&gt;C</{name}></p>"),
+                    "{body}"
+                );
+            }
+
+            let (plain, html) = render_colored(&format!("{outer}A<{name}/>B</{name}>"));
+            assert_eq!(plain, format!("A<{name}/>B"));
+            assert_eq!(html, format!("<p>{outer}A&lt;{name}/&gt;B</{name}></p>"));
+        }
+    }
+
+    #[test]
     fn color_rejects_other_or_extra_attributes() {
         for body in [
             "<span style=\"color:red\">x</span>",
@@ -1545,13 +1582,20 @@ mod tests {
 
     #[test]
     fn color_block_level_html_stays_escaped() {
-        // A tag alone on its own line starts a CommonMark HTML block, not
-        // inline HTML; wrappers are only recognized inline.
+        // The tag starts an HTML block at the beginning of the body.
         let body = "<span data-mx-color=\"#21918c\">\nx\n</span>";
         let (plain, html) = render_colored(body);
         assert!(!html.contains("<span"), "{html}");
         assert!(!html.contains("</span>"), "{html}");
         assert_eq!(plain, body);
+    }
+
+    #[test]
+    fn color_tag_on_its_own_line_in_a_paragraph_is_inline() {
+        let body = "intro\n<span data-mx-color=\"#21918c\">\nx\n</span>";
+        let (plain, html) = render_colored(body);
+        assert_eq!(plain, "intro\n\nx\n");
+        assert_eq!(html, format!("<p>{body}</p>"));
     }
 
     #[test]
@@ -1625,13 +1669,25 @@ mod tests {
         use ColorTagName::*;
         assert_eq!(
             parse_color_tag("<span data-mx-color=\"#00ff00\">"),
-            Some(ColorTag::Open(Span, "#00ff00"))
+            Some(ColorTag::Open(Span, Some("#00ff00")))
         );
-        assert_eq!(parse_color_tag("</font>"), Some(ColorTag::Close(Font)));
-        assert_eq!(parse_color_tag("<SPAN data-mx-color=\"#00ff00\">"), None);
+        assert_eq!(
+            parse_color_tag("</font>"),
+            Some(ColorTag::Close {
+                name: Font,
+                allowed: true
+            })
+        );
+        assert_eq!(
+            parse_color_tag("<SPAN data-mx-color=\"#00ff00\">"),
+            Some(ColorTag::Open(Span, None))
+        );
         assert_eq!(parse_color_tag("</ span>"), None);
         assert_eq!(parse_color_tag("<span data-mx-color=\"#00ff00\"/>"), None);
-        assert_eq!(parse_color_tag("<span data-mx-color = \"#00ff00\">"), None);
+        assert_eq!(
+            parse_color_tag("<span data-mx-color = \"#00ff00\">"),
+            Some(ColorTag::Open(Span, None))
+        );
         assert_eq!(parse_color_tag("<spanx data-mx-color=\"#00ff00\">"), None);
     }
 
