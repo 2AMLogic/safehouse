@@ -542,7 +542,7 @@ shorthand is refused.
 |----|-----------------|-----------------|---------|-----|---------------|
 | `hello` | `persona` | | n/a (it is the handshake) | | [Scripting the socket](#scripting-the-socket), [which ops a daemon answers](#scripting-the-socket) (#220) |
 | `status` | | | no | `status` | [Diagnosing "healthy and idle"](#scripting-the-socket) (#85), `rooms` (#222) |
-| `send` | `to`, `body` | `room`, `type`, `task_id`, `wake`, `meta` (only for `completion`), `thread_root` | yes | `send` | [envelope-v1 §7](docs/protocol/envelope-v1.md) |
+| `send` | `to`, `body` | `room`, `type`, `task_id`, `wake`, `speak`, `meta` (only for `completion`), `thread_root` | yes | `send` | [envelope-v1 §7](docs/protocol/envelope-v1.md), `speak` (#277) |
 | `send_image` | `image_base64`, `content_type` | `room`, `filename`, `caption`, `to`, `width`, `height`, `reply_to` | yes | | [Status](#status) |
 | `fetch_media` | `event_id` | `room` | yes | | [Status](#status) |
 | `react` | `room` (required), `event_id`, `key` | | yes | | Reactions: `react` and `redact` (#220) |
