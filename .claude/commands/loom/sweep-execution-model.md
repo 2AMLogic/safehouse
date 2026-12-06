@@ -1,3 +1,6 @@
+---
+disable-model-invocation: true
+---
 # Sweep — Execution model — dispatch, parallelism, model selection
 
 > **Reference file for [`sweep.md`](sweep.md)**, the `/loom:sweep` dispatcher.
@@ -53,7 +56,7 @@ file) instead of `git stash` for WIP — see `defaults/roles/builder.md`.
 
 **Never dispatch two or more issue-creating agents concurrently.** Agents that **create issues** — Architect proposals, Curator oversized-issue decomposition, Champion epic-phase creation — mutate the forge's **shared, server-assigned issue-number space** with no client-side coordination, transaction, or idempotency key. When two such agents run `gh issue create` bursts at the same time they **race on issue numbers and cross-contaminate bodies** (one epic's title paired with another's body), and any recovery/retry loop that PATCHes-by-title amplifies the damage by winning every write race against the other still-active filer. This is not hypothetical: it was observed 2026-07-21 on a 4-wide wave (1 builder + 3 architects) — 2 duplicate issues, 3 with mismatched title/body, and a corrupted roadmap comment, all needing manual reconciliation (#3707).
 
-This rule targets roles whose **primary output is an issue-creation burst** — Architect, Curator-decomposition, Champion epic-phase — not any single `create-issue.sh` call anywhere in a wave: a Builder, Judge, or Doctor filing one follow-up issue for an out-of-scope discovery it hit mid-task is not the hazard this section guards against and remains permitted, and expected, even inside a parallel wave.
+This rule targets roles whose **primary output is an issue-creation burst** — Architect, Curator-decomposition, Champion epic-phase — not any single `create-issue.sh` call anywhere in a wave: a Builder, Judge, or Doctor filing one follow-up issue for an out-of-scope discovery it hit mid-task is not the hazard this section guards against and remains permitted even inside a parallel wave. *Whether* to file at all is each role's own bar (`builder-complexity.md` → "Scope Management", `judge.md` → "Creating Follow-up Issues") — the default is a PR comment, not an issue (#16379).
 
 Concrete rules for anyone extending this skill or hand-driving a wave:
 
@@ -98,7 +101,19 @@ Concretely, when this skill says "dispatch builders for the wave", that means: i
 
 If a future maintainer is tempted to "simplify" by replacing the wave-loop with parallel `/loom:sweep` calls: don't. Read #3289, then read this section again.
 
-**Per-phase runtime (#11285).** Before a Builder/Doctor (not Judge/Curator) Task run `loom-daemon worker run --role builder --issue N --json` (Doctor: `--role doctor --pr N`). `delegate-to-claude` ⇒ dispatch the Task; else its exit replaces it. Background Bash + in-turn poll; flags, wait loop: `native-sweep.md`.
+**Per-phase runtime (#11285).** Only a daemon-dispatched child (`LOOM_SWEEP_CLAIM_OWNED` set or `--claim-owned N` passed, `sweep-backend-detection.md` Stage -1 rule 3) runs this step; an attended in-session sweep (neither) never calls `worker run` and dispatches Builder/Doctor as Claude Tasks directly (#15299). For a marker-bearing sweep, before a Builder/Doctor (not Judge/Curator) Task run `LOOM_SWEEP_RUN_ID="$RUN_ID" loom-daemon worker run --role builder --issue N --json` (Doctor: `--role doctor --pr N`). `delegate-to-claude` ⇒ dispatch the Task; else its exit replaces it. Only this Claude orchestration path launches a phase worker. For the applicable flags, background Bash call and in-turn poll, read only the bounded excerpt below. Leave the rest of the runtime guide unloaded.
+
+```bash
+doc=.loom/docs/runtime-adapters.md
+[ -r "$doc" ] || doc=defaults/docs/runtime-adapters.md
+awk '
+  /^### Per-phase runtime:/ { reading=1 }
+  reading && /^#### Usage attribution/ { complete=1; printf "%s", section; exit }
+  reading { section=section $0 ORS }
+  END { exit !complete }
+' "$doc"
+```
+If the extract is unavailable, report the missing procedure and stop that phase. The native sequential sweep executes its phases directly.
 
 ### Model selection for subagent dispatch (issue #3477, Phase 1)
 
@@ -109,13 +124,27 @@ Every role subagent dispatched by this skill (`loom-curator`, `loom-builder`, `l
 3. **Role default** — `.loom/roles/<role>.json` → `suggestedModel` (ships as an alias: `sonnet`, `opus`, or `haiku`).
 4. **Session default** — if none of the above resolves (or resolves to an empty string), **omit the `model` parameter entirely** so the subagent inherits the parent session's model. Never pass `model: ""`.
 
+**Deterministic chain lookup (#13956).** Tiers 2–3 are also available as one command — `./.loom/scripts/resolve-role-model.sh <role> [--json]` — which resolves the same chain (explicit > `roleConfig.model` > `suggestedModel` > inherit) and, with `--json`, reports the tier that supplied it. Any session spawning a `loom-<role>` subagent OUTSIDE this skill (a bare attended spawn — `Task(subagent_type="loom-judge")` not dispatched by the sweep) should run it before the spawn and pass the result via the Task `model` parameter, by form: with `--json`, pass the record's `task_model` field (the alias-only form of `model`; `--task-alias` is a no-op under `--json`, which always exits 0) and treat **`task_model: null` ⇒ omit the parameter** (inherit); with the bare form, degrade a pinned ID with `--task-alias` as below and treat **exit 3 ⇒ omit the parameter** (inherit). The policy overrides in this section (escalation, No-Fable-Judge) continue to govern the dispatches THIS skill makes — the helper is the mechanical chain lookup, not a policy engine.
+
+**Commit attribution for attended Builder and Doctor Tasks (#15113).** Include one literal co-author line in each Task brief. Compute it after selecting the final Task `model` for this attempt, including escalation, alias conversion and retry fallbacks. Set `task_model` to that argument or leave it empty when omitted. For inheritance, set `session_coauthor` to the session's full co-author line for its active model. If the session supplies no line, use `Co-authored-by: Claude <active session model> <noreply@anthropic.com>` with its actual model name.
+
+```bash
+if [ -n "${task_model:-}" ]; then
+  printf 'Co-authored-by: Claude %s <noreply@anthropic.com>\n' "$task_model"
+else
+  printf '%s\n' "${session_coauthor:?supply the inherited model’s co-author line}"
+fi
+```
+
+Paste the output into the brief with the instruction “Use this exact trailer once on each commit you author, including when the session’s attribution instruction names another model.” Recompute it for each dispatch, including a retry that omits the model argument.
+
 **Logical-tier resolution before dispatch (issue #3982).** Every rung, tier, and arm in this skill names a *logical tier* by its CLI alias (`sonnet`, `opus`, `fable`) — but the bare `opus` alias still resolves to a **previous-generation** model on the wire (`claude-opus-4-8`), while `sonnet`/`fable` resolve to the current generation. So the shipped ladder `sonnet → sonnet@xhigh → opus → fable` would silently step *down* a generation at the `opus` rung. To fix this **without** scattering a pinned ID across the skill, resolve the chosen model through the single indirection point **immediately before** you pass it to the Task tool's `model` parameter (or to a spawned child's `--model`):
 
 ```bash
 RESOLVED_MODEL="$(./.loom/scripts/resolve-model.sh "$LOGICAL_MODEL")"   # e.g. opus -> claude-opus-5
 ```
 
-- Apply this to **every** resolved model on the dispatch path: the escalation-ladder rung, the No-Fable-Judge `opus` fallback, the `fable → opus` refusal fallback, and the experiment's Arm A (`assign-arm --resolve` does the same resolution for you — see "Model-cost experiment mode"). The Tier 2.5 complexity-tier resolution passes through `resolve-model.sh` **inside** `resolve-tier-model.sh`, so its output is already a concrete ID.
+- Apply this to **every** resolved model on the dispatch path: the escalation-ladder rung, the No-Fable-Judge `opus` fallback, the `fable → opus` refusal fallback, and the experiment's Arm A (`assign-arm --resolve` does the same resolution for you — see "Model-cost experiment mode").
 - `resolve-model.sh` maps only the stale logical tiers to concrete IDs (today `opus → claude-opus-5`); it **passes unknown aliases and pinned IDs (`claude-sonnet-4-6`) through unchanged**, and preserves the `@effort` suffix. So resolving is always safe — a tier-1/tier-2 operator pin, a `sonnet` rung, or a `sonnet@xhigh` rung all survive untouched.
 - The mapping is configurable in `.loom/config.json` → `sweep.modelAliases` (an additive tier → ID object), so an operator can repoint a tier — or drop the pin once the CLI's own `opus` alias rolls to gen-5 — with no code change. Absent block ⇒ shipped default.
 - The pinned ladder strings in this document (`sonnet → sonnet@xhigh → opus → fable`) stay written in **logical aliases** on purpose — the resolution happens at dispatch time, not in this prose.
@@ -132,28 +161,7 @@ RESOLVED_MODEL="$(./.loom/scripts/resolve-model.sh "$LOGICAL_MODEL")"   # e.g. o
   e.g. `model resolution: pinned ID 'claude-opus-5' not passable on Task-tool dispatch — degraded to alias 'opus' (gen 5 → gen 4)`. `--task-alias` strips any `@effort` suffix too (the Task tool has no effort knob — same as the #3705 rule). **Exit 3** ⇒ no Task-passable alias (a non-Claude runtime ID, an unparseable value) ⇒ **omit the `model` parameter** so the subagent inherits the parent/agent-definition model; never dispatch a guessed alias, and never block a sweep on resolution.
 - **Retirement (AC-style, like the `@effort` rule):** this degradation exists only because the CLI/harness `opus` alias still lags a generation. When it rolls to gen 5, drop the pin via `.loom/config.json` → `sweep.modelAliases: {"opus": "opus"}`: `resolve-model.sh` then returns the bare `opus` alias, `--task-alias` is the identity, and the degradation disappears with **no code or prose change**.
 
-**Tier 2.5 — complexity marker (issues #3702, #4238, Builder dispatch only)**: between tier 2 and tier 3, at **Builder** dispatch, resolve the Builder's model from the Curator-emitted `<!-- loom:complexity=<tier> -->` marker (an HTML comment; values `mechanical` | `routine` | `complex`, absent ⇒ `routine`; see `curator.md`). The marker classifies the issue on one axis — *would a mistake be caught?* — into three cost-of-being-wrong strata, and the model for that stratum is resolved from `sweep.tierModels[<runtime>][<tier>]` (a runtime-neutral map of logical tiers), falling back to the active **`sweep.optimization` profile preset** (`cost` | `speed` | `balanced`, see below) when `tierModels` has no entry for that runtime/tier. **Resolve by command, not by judgement** — do not read a model out of the config yourself:
-
-```bash
-MODEL="$(./.loom/scripts/resolve-tier-model.sh <issue> <runtime>)"   # e.g. mechanical -> haiku, complex -> opus
-```
-
-- **Exit 0** ⇒ `$MODEL` is the resolved concrete ID (already passed through `resolve-model.sh`); pass it to the Task tool's `model` parameter (or export `LOOM_MODEL` / pass `--model "$MODEL"` to a spawned child). This **replaces** the tier-3 `suggestedModel` resolution for the Builder. On the Task-tool path this concrete ID degrades via `resolve-model.sh --task-alias` — see "Pinned-ID degradation on Task-tool dispatch" above.
-- **Exit 3** ⇒ neither `sweep.tierModels` nor the optimization preset has an entry for the runtime/tier (the default — no such block ships in `defaults/config.json`, and the default `balanced` profile's preset is empty); **fall through to the tier-3 role default unchanged.** An unconfigured repo (or one with `sweep.optimization` unset/`"balanced"`) therefore dispatches **byte-for-byte identically to today**. Existing curated issues (which carry no marker) are unaffected.
-
-**`sweep.optimization` — cost/speed policy switch (issue #4238 Phase B).** An operator-facing profile in `.loom/config.json` → `sweep.optimization`: `"cost"` | `"speed"` | `"balanced"` (default `"balanced"`), with env override `LOOM_SWEEP_OPTIMIZATION` (precedence **env > config > default**, the standard pattern used by `sweep.escalation` / `sweep.max_doctor_cycles`). It selects a **preset** over the `sweep.tierModels` map above rather than a fixed bump — see `resolve-tier-model.sh` / `resolve_optimization_profile` / `optimization_preset` in `loom-daemon/src/script_helpers/model_tiers.rs` for the implementation, and `defaults/docs/model-selection.md` for the full preset table. An explicit `sweep.tierModels[<runtime>][<tier>]` entry, if the operator has set one, still wins over the preset — the preset only fills tiers `tierModels` leaves unmapped. An invalid `sweep.optimization` value warns and falls back to `balanced`; it never fails dispatch.
-
-Hard bounds, all enforced here (apply identically to both `sweep.tierModels` and the `sweep.optimization` preset — the profile is just an alternate source for the same tier-2.5 resolution, not a separate mechanism with separate rules):
-
-> **Experiment-mode suppression (issue #3725).** When `sweep.modelExperiment` resolves to `experiment` (see "Model-cost experiment mode" below), the forced arm **overrides and SUPPRESSES this tier-2.5 resolution** for the Builder: the marker is still *read* (same grep) and used **only as the stratification key**, never as a model override (the experiment strata `complex` vs. the rest, so `mechanical` collapses with `routine` there). This is load-bearing — without it, a `complex`-marked issue on Arm B (sonnet-first) would silently jump models and confound the A/B. The tier map (and the `sweep.optimization` preset behind it) applies normally whenever the experiment is `off`/`observe` — or for an issue the #9122 budget cap samples **out** (no arm to suppress).
-
-- **Never resolves to `fable`.** `resolve-tier-model.sh` refuses a tier map or optimization preset that names (or resolves to) `fable` and falls through instead. Fable is reached only via the escalation ladder (objective Judge-rejection evidence) or an explicit operator param, never on a Curator's speculation or an operator's cost/speed profile.
-- **It is not a label** and creates no label — it lives only in the issue body.
-- **Tier-1 and tier-2 pins still win.** The marker (and the optimization profile behind it) sits *strictly between* tiers 2 and 3: an explicit dispatch param (tier 1) or a `roleConfig.model` workspace pin (tier 2) overrides it, exactly as they override tier 3.
-- The marker applies **only to the Builder path**. It never influences Curator, Judge, or Doctor resolution. (The fork's cost-of-being-wrong design additionally raises the Judge to match a `complex` Builder; that Judge-side change is deferred to a follow-up so this change stays byte-identical when the tier map is unconfigured.)
-- Log the resolved model and reason per dispatch, e.g. `model: builder=haiku (complexity=mechanical)`.
-
-**No-Fable-Judge hard invariant (issue #3702)**: **Judge model resolution can never resolve to `fable`, regardless of `sweep.escalation` contents or any marker.** The escalation ladder and the tier-2.5 marker apply only to the Curator-marker→Builder path and to the rejection-triggered Doctor — never to Judge. The Judge is the escalation sensor (see #3481); reviewing security-adjacent diffs is precisely Fable's refusal surface, and a refusing Judge would deadlock the control loop. If a resolved Judge model would ever be `fable` (alias or pinned ID), fall back to `opus` for the Judge dispatch and log the substitution. **Ordering matters on the Task-tool path**: apply this No-Fable fallback **first** (fall to `opus`), *then* run the resolved model through the Task-tool degradation (`resolve-model.sh --task-alias` — see "Pinned-ID degradation on Task-tool dispatch") — `task_alias_of` maps a fable-family ID to `fable` mechanically, so aliasing before the No-Fable fallback would defeat the invariant.
+**No-Fable-Judge hard invariant (issue #3702)**: **Judge model resolution can never resolve to `fable`, regardless of `sweep.escalation` contents or any marker.** The escalation ladder applies only to the Builder path and to the rejection-triggered Doctor — never to Judge. The Judge is the escalation sensor (see #3481); reviewing security-adjacent diffs is precisely Fable's refusal surface, and a refusing Judge would deadlock the control loop. If a resolved Judge model would ever be `fable` (alias or pinned ID), fall back to `opus` for the Judge dispatch and log the substitution. **Ordering matters on the Task-tool path**: apply this No-Fable fallback **first** (fall to `opus`), *then* run the resolved model through the Task-tool degradation (`resolve-model.sh --task-alias` — see "Pinned-ID degradation on Task-tool dispatch") — `task_alias_of` maps a fable-family ID to `fable` mechanically, so aliasing before the No-Fable fallback would defeat the invariant.
 
 Rules:
 
@@ -192,11 +200,12 @@ Rules:
 3. **Composes with the cap, does not extend it**: escalation composes with the configurable Doctor→Judge cycle cap (`sweep.max_doctor_cycles`, default 1 — see "Doctor-cycle cap" below); it never raises the cap on its own. Consume the ladder generically as `ladder[min(attempt - 1, len - 1)]`: cycle 1 (attempt 2) resolves `ladder[1]`, cycle 2 (attempt 3) resolves `ladder[2]`, and so on. When the cap is at its default of 1, only `ladder[1]` is reached on the normal path (a configured third rung stays dormant); raising `max_doctor_cycles` above 1 — or granting the default-cap distinct-defect grace cycle — activates deeper rungs automatically, with no change here.
 4. **Mode C inherits the rule** — C1b runs the identical Doctor phase under the identical cap, so the identical `ladder[1]` rule applies. No separate policy.
 5. **Resume safety**: the escalation decision derives from the `loom:changes-requested` label/phase, **not** from a stored counter — so a sweep killed between Doctor dispatch and the follow-up Judge resumes correctly: re-entry routes back through the Doctor/Judge phases per the checkpoint skip rules, and any re-dispatched rejection-triggered Doctor escalates again. The optional `attempt` field on the sweep checkpoint (`sweep-checkpoint.sh write N doctor-done ... --attempt 2`) is forward-compat bookkeeping for a future cap raise; readers treat an absent field as attempt 1.
-6. **The orchestrator decides, never the wrapper**: escalation is resolved here at Doctor-dispatch time. `claude-wrapper.sh` / `spawn-claude.sh` retries always keep their model (transport failures are not quality signals), and no wrapper change is involved.
+6. **GLM handoff (#11359)**: after `sweep.glmDoctorRejectionsBeforeEscalation` (default 2) Judge rejections of completed GLM Doctor attempts, the next Doctor resolves through THIS ladder (not the GLM preference); see `sweep-doctor-glm-escalation.md`. The cap is unchanged.
+7. **The orchestrator decides, never the wrapper**: escalation is resolved here at Doctor-dispatch time. `claude-wrapper.sh` / `spawn-claude.sh` retries always keep their model (transport failures are not quality signals), and no wrapper change is involved.
 
 ### Effort-aware rung grammar, the `fable` rung, and refusal fallback (issue #3702)
 
-This subsection extends the `sweep.escalation` ladder above with an optional richer rung grammar and a top `fable` rung. It is **fully additive and opt-in**: the shipped default ladder stays `["sonnet", "opus"]` with `max_doctor_cycles` `1`, and bare-alias configs parse and behave byte-for-byte as documented above. Nothing here changes default behaviour.
+This subsection extends the `sweep.escalation` ladder above with an optional richer rung grammar and a top `fable` rung. It is **additive and opt-in**: the default ladder stays `["sonnet", "opus"]` with `max_doctor_cycles` `1`; bare-alias configs behave as documented above.
 
 **Rung grammar — `model@effort`.** Each rung in `sweep.escalation` is either:
 
@@ -249,10 +258,10 @@ The grammar ships either way so configs stay stable across environments: a `sonn
 4. **Log the substitution loudly**, matching the refusal-fallback / Task-degradation log conventions:
    `credit exhaustion: issue #N builder killed (MODEL_CREDITS_EXHAUSTED) — re-dispatching same attempt at 'sonnet' (was 'opus'); no Doctor cycle consumed`
 
-**Recover the whole wave, not one subagent.** Credit exhaustion is **correlated across a wave by construction** — every builder in a wave shares one account and, absent per-issue tier-2.5 overrides, one model. N simultaneous deaths is the *expected* observation, not a coincidence. So:
+**Recover the whole wave, not one subagent.** Credit exhaustion is **correlated across a wave by construction** — every builder in a wave shares one account and, absent a per-issue operator pin or experiment arm, one model. N simultaneous deaths is the *expected* observation, not a coincidence. So:
 
 - Re-dispatch **every** affected member of the wave at its downgraded model **in a single tool-call block**, exactly as the wave was originally dispatched. Do not serialize the recovery — that turns one wave-width-6 outage into six sequential retries.
-- Downgrade **per subagent, from that subagent's own resolved model**. A tier-2.5 `complex` builder on `opus` and a `mechanical` builder on `haiku` are not on the same rung; never pick one replacement model for the whole wave.
+- Downgrade **per subagent, from that subagent's own resolved model**. A builder on `opus` and one on `haiku` are not on the same rung; never pick one replacement model for the whole wave.
 - Never re-dispatch a phase that already wrote a checkpoint, and never re-dispatch a member that exited cleanly.
 
 **Terminal behavior — when there is no rung below.** If `resolve-model.sh --downgrade` exits 3 (the phase was already at `haiku`, or the model is not Claude-family), **stop downgrading**: there is no cheaper tier, and retrying the same one dies the same way. Fall through to the "Mid-phase-death recovery" procedure below — re-verify forge state, complete only the missing steps — and if the phase still cannot be completed, record the issue as `rate-limited (unresumable: <phase> MODEL_CREDITS_EXHAUSTED mid-phase, no cheaper model rung available)` and advance. **One rung per kill, never a blind loop**: if the re-dispatch at the cheaper rung dies with the same signature, downgrade once more *from that rung*. The ladder terminates at `haiku`; never re-dispatch the same phase at the same model on this signature.
@@ -316,7 +325,7 @@ Three states:
 
 **Counting.** A "cycle" is one Doctor pass plus the re-Judge that evaluates it. The cap reuses the existing `attempt` checkpoint field: attempt 1 is the Builder's PR (or the PR as it enters Mode C); the Doctor dispatched after the first Judge rejection is attempt 2 (cycle 1), the Doctor after the second rejection is attempt 3 (cycle 2), and so on. Doctor cycle `k` is permitted while `k <= max_doctor_cycles` (equivalently `attempt <= max_doctor_cycles + 1`). When the cap is reached and Judge still requests changes, park the PR (`loom-daemon park-record apply --pr <P> --reason "doctor cap" --by sweep`, #10152), leaving the Judge's `loom:changes-requested` in place (that label pair is what Champion's recovery pass below keys on) — log `PR #P blocked: doctor cycle exhausted after <k> Doctor→Judge round(s); human attention required`, and advance to the next candidate. The `attempt` value written on each Doctor cycle is `k + 1`.
 
-**Rebase pass — not a cycle (#9265).** A Doctor dispatched because the PR conflicts with its base (`DIRTY`/`CONFLICTING`) with **no Judge `loom:changes-requested` verdict outstanding** is a **rebase pass**: `main` moved — not a quality signal. It does **not consume a Doctor cycle**, does not advance `attempt`, and never climbs the escalation ladder (Doctor's unescalated Phase 1 model). The reason is fixed at dispatch: a conflicting PR with a rejection outstanding is an ordinary cycle. Afterwards write `doctor-done` (if a checkpoint is in scope) with `attempt` unchanged, run `./.loom/scripts/verdict-staleness-guard.sh P --clear` (exit `12` re-queues the stale `loom:pr`) and re-Judge (fast-track on Doctor's `<!-- loom:conflict-only -->` marker). A rejection there is an ordinary quality rejection: it counts against `sweep.max_doctor_cycles`, and feeds the distinct-defect test, exactly as if no rebase pass had run.
+**Rebase pass — not a cycle (#9265).** A Doctor dispatched because the PR conflicts with its base (`DIRTY`/`CONFLICTING`) with **no `loom:changes-requested` verdict outstanding** is a **rebase pass**: `main` moved, not a quality signal. It does **not consume a Doctor cycle**, does not advance `attempt`, and never climbs the escalation ladder (Doctor's unescalated Phase 1 model). The reason is fixed at dispatch (a conflicting PR with a rejection outstanding is an ordinary cycle); log `PR #P: rebase pass dispatched (no outstanding rejection)`. Then write `doctor-done` (if a checkpoint is in scope), `attempt` unchanged, run `./.loom/scripts/verdict-staleness-guard.sh P --clear` (exit `12` re-queues the stale `loom:pr`) and re-Judge (fast-track on Doctor's `<!-- loom:conflict-only -->` marker). A rejection there is an ordinary cycle: it counts against `sweep.max_doctor_cycles` and feeds the distinct-defect test.
 
 **Rebase budget: 3 rebase passes per PR per sweep run** — fixed (no config key), so no PR loops against a fast-moving `main`. Tally in-run; if lost, recount the PR's trusted `<!-- loom:conflict-only -->` comments newer than `$RUN_ID`'s timestamp. On a 4th conflict dispatch nothing: `loom-daemon park-record apply --pr <P> --reason "rebase budget exhausted after 3 conflict-only passes; main is moving" --by sweep`, log `PR #P parked: rebase budget exhausted after 3 conflict-only passes; main is moving`, and advance. The approval stands: leave `loom:pr`, write no `judge-rejected`.
 
@@ -375,39 +384,33 @@ The three states:
 | `observe` | Passive measurement. No model forcing, no arm. One JSONL record appended per phase (`arm` null). Safe to run anywhere. |
 | `experiment` | Active A/B, or N arms (#9122). Builder is forced to the assigned arm's model; records are tagged with the `arm`. **Canary-only** (see Guardrails). |
 
-**Two arms map onto #3718's inequality.** `resolve-mode` in `experiment` picks a per-issue arm via `./.loom/scripts/sweep-experiment.sh assign-arm --issue N --complexity <routine|complex>` → prints `<arm> <model>`:
+**Two arms map onto #3718's inequality.** `resolve-mode` in `experiment` picks a per-issue arm via `./.loom/scripts/sweep-experiment.sh assign-arm --issue N` → prints `<arm> <model>`:
 
 - **Arm A = opus-first** — Builder forced to `opus`; the normal escalation ladder still applies on Judge rejection. Resolve the printed `<model>` through `./.loom/scripts/resolve-model.sh` (or pass `--resolve` to `assign-arm`, which prints the already-resolved ID) before dispatch, so Arm A reaches **Opus 5** (`claude-opus-5`) on the wire rather than the stale gen-4 `opus` alias (issue #3982). Arm B's `sonnet` is unaffected (it passes through unchanged). On the Task-tool path the pinned ID degrades as usual — see "Pinned-ID degradation on Task-tool dispatch" (#4282).
 - **Arm B = sonnet-first + escalate** — Builder forced to `sonnet`; on Judge rejection the Doctor escalates via the existing `sweep.escalation` ladder (#3481), exactly as documented in "Model escalation on Judge rejection". Arm B *is* the candidate policy #3718 is evaluating.
 
-**Deterministic, resume-safe, stratified assignment.** The arm is a pure function of the issue number and the #3702 complexity stratum, so a killed-and-resumed sweep re-running the same issue **lands on the same arm**. The complexity marker is read once (the same grep at the tier-2.5 site) and serves two purposes: the **stratification key** (so both arms see a comparable difficulty mix) and — **only when the experiment is off/observe** — the tier-2.5 tier-map resolution (in `experiment` mode that resolution is suppressed — see "Experiment-mode suppression" under tier 2.5).
+**Deterministic, resume-safe assignment.** The arm is a pure function of the issue number alone, so a killed-and-resumed sweep re-running the same issue **lands on the same arm**. No body read, no stratum (the complexity tier was retired in #11665).
 
-**N arms and a budget cap (#9122).** `sweep.modelExperimentArms` (2+ weighted **Claude-only** arms, not just A/B) and `sweep.modelExperimentBudgetFraction` / `LOOM_MODEL_EXPERIMENT_BUDGET_FRACTION` (default `1.0` — fraction of issues getting *any* forced arm) are read by `assign-arm`/`banner` themselves; a bad value warns and falls back to A/B, never failing the sweep. **Your only handling:** `assign-arm` printing `none -` means sampled **out** — treat as `observe` (null `arm`, no forcing, **normal tier-2.5/tier-3 resolution**). Everything else: `.loom/docs/model-cost-experiment.md`.
+**N arms and a budget cap (#9122).** `sweep.modelExperimentArms` (2+ weighted **Claude-only** arms, not just A/B) and `sweep.modelExperimentBudgetFraction` / `LOOM_MODEL_EXPERIMENT_BUDGET_FRACTION` (default `1.0` — fraction of issues getting *any* forced arm) are read by `assign-arm`/`banner` themselves; a bad value warns and falls back to A/B, never failing the sweep. **Your only handling:** `assign-arm` printing `none -` means sampled **out** — treat as `observe` (null `arm`, no forcing, **normal tier-3 resolution**). Everything else: `.loom/docs/model-cost-experiment.md`.
 
-**Forced-arm precedence.** The forced arm slots into the Builder model-resolution chain **above tier 2.5 / tier 3** but **below tier 1 / tier 2 operator pins**: an explicit dispatch param (tier 1) or a `roleConfig.model` workspace pin (tier 2) still wins — a pinned canary is intentionally opted out of the experiment. The forced arm only ever replaces what tier 2.5 / tier 3 would have resolved for the Builder.
-
-**Usage record (every mode, #9303).** Immediately after **each** `sweep-checkpoint.sh write` — `off` included (telemetry, not the experiment) — journal that subagent's per-model tokens + USD into the issue's story trace (always exits 0):
-
-```bash
-loom-daemon usage-record --issue N --role <role> --attempt <k> --agent-id <agent-id> --task-id "$RUN_ID" || true
-```
+**Forced-arm precedence.** The forced arm slots into the Builder model-resolution chain **above tier 3** but **below tier 1 / tier 2 operator pins**: an explicit dispatch param (tier 1) or a `roleConfig.model` workspace pin (tier 2) still wins — a pinned canary is intentionally opted out of the experiment. The forced arm only ever replaces what tier 3 would have resolved for the Builder.
 
 **Durable stats store (`observe`/`experiment` only).** Also append one JSONL record per role phase to `.loom/stats/sweep-model-stats.jsonl` (gitignored; outlives the checkpoint):
 
 ```bash
 ./.loom/scripts/sweep-experiment.sh record --mode <mode> --issue N --phase <curator|builder|judge|doctor|merge> \
-  --role <role> --model <resolved-model> --arm <arm-id|"" > --attempt <k> --complexity <routine|complex> \
+  --role <role> --model <resolved-model> --arm <arm-id|"" > --attempt <k> --story-points <N|omit-if-unsized> \
   --verdict <pass|changes|""> --agent-id <agent-id> --stats-file .loom/stats/sweep-model-stats.jsonl
 ```
 
-Each record carries the **HARD deterministic outcome-chain** (`arm`, `model`, `attempt`, `judge_verdict`, `cycle_count`, `complexity`) — alone enough for #3718's inequality — **plus the `agent-id` join key** (Task-result metadata), which the harvest joins against #3726's transcript index for exact cost.
+Each record carries the **HARD deterministic outcome-chain** (`arm`, `model`, `attempt`, `judge_verdict`, `cycle_count`, `story_points`, the issue's `points:*` label from the labels you already hold at dispatch — absent when unsized) — alone enough for #3718's inequality — **plus the `agent-id` join key** (Task-result metadata), which the harvest joins against #3726's transcript index for exact cost.
 
 **Token fidelity.** The Task result carries no tokens; the harvest recovers the exact split from each subagent's `agent-<id>.jsonl` `usage` blocks (below). Each record stamps `token_fidelity` (`none` | `sweep-aggregate-log` | `transcript`). The outcome-chain is the load-bearing signal; exact cost makes it precise.
 
 **Guardrails (load-bearing).** `off` by default; `observe` is safe anywhere. `experiment` is **canary-only**: `resolve-mode` refuses to honor it on a non-canary target and **loudly downgrades to `observe`** unless the operator confirms a canary via an **uncommitted** signal — the `LOOM_MODEL_EXPERIMENT_CANARY=1` env var or the gitignored `.loom/CANARY` sentinel file. The committed `sweep.modelExperimentCanary` config flag is **no longer** an accepted confirmation (#3731): it would propagate with a copied config and fire experiment on production. A git-tracked `.loom/CANARY` is refused for the same reason. The `sweep.modelExperiment` *mode* may still live in committed config — it stays inert without the uncommitted confirmation. At lifecycle entry, print the loud banner naming the active mode, the canary confirmation source, and — in `experiment` — the arm assigned to the issue:
 
 ```bash
-./.loom/scripts/sweep-experiment.sh banner --issue N --complexity <routine|complex>
+./.loom/scripts/sweep-experiment.sh banner --issue N
 ```
 
 **Harvest (exact per-role cost).** After a canary run, aggregate the store into the per-arm inequality inputs #3718 consumes — first-attempt Judge-pass rate, mean Doctor cycles, exact cache-aware cost per arm, and the merge-rate quality floor — via the reader alongside `agent-metrics.sh`:

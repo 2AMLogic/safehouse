@@ -16,6 +16,7 @@ mod rpc;
 #[cfg(test)]
 mod test_support;
 mod transcribe;
+mod transcripts;
 
 use std::{
     env, fs,
@@ -37,7 +38,7 @@ use matrix_sdk::{
         events::room::{
             encrypted::OriginalSyncRoomEncryptedEvent,
             member::{OriginalSyncRoomMemberEvent, StrippedRoomMemberEvent},
-            message::{MessageType, OriginalSyncRoomMessageEvent},
+            message::{MessageType, OriginalSyncRoomMessageEvent, RoomMessageEventContent},
             redaction::OriginalSyncRoomRedactionEvent,
         },
     },
@@ -52,6 +53,7 @@ use crate::{
     mailbox::Mailbox,
     rpc::Registry,
     transcribe::{TranscribeConfig, Transcriber, Transcription},
+    transcripts::{TranscriptStore, VoiceNotes},
 };
 
 /// The egress subsystem is optional; when absent from config the daemon runs
@@ -61,8 +63,9 @@ type EgressHandle = Option<Arc<Egress>>;
 
 /// Voice-note transcription (#200) is optional the same way egress is: absent
 /// from config means `None` threads through `on_message` and not one line of
-/// `transcribe.rs` executes.
-type TranscribeHandle = Option<Arc<Transcriber>>;
+/// `transcribe.rs` executes. When present it also carries the stored
+/// transcripts and the `read` backfill queue (#231, `transcripts.rs`).
+type TranscribeHandle = Option<Arc<VoiceNotes>>;
 
 /// `leave_when_alone` (#201) is optional the same way egress and transcription
 /// are: absent (the default) means `None` threads through the membership
@@ -166,6 +169,17 @@ struct Config {
     /// falls through to a broadcast either way; only the ack is suppressed.
     #[serde(default = "default_true")]
     unknown_persona_ack: bool,
+    /// The `msgtype` envelope events are sent with. Default `"notice"`:
+    /// `m.notice`, the Matrix convention for bot output, which clients do not
+    /// notify for — so daemon narration stops pinging every room member. An
+    /// envelope addressed to a Matrix user id stays `m.text` either way so the
+    /// person it is for is still notified. `"text"` restores `m.text` for
+    /// every envelope. Receivers accept both (see
+    /// [`envelope::EnvelopeMsgtype`]), so daemons on either setting share a
+    /// room. Not a schema bump: the new default takes effect without an
+    /// operator edit.
+    #[serde(default)]
+    envelope_msgtype: envelope::EnvelopeMsgtype,
     /// Whether to leave (and forget) a room once the daemon is its only
     /// remaining joined member (issue #201). Default `false` — today's
     /// behavior, in which the bot stays in a room everyone else has left,
@@ -470,6 +484,9 @@ async fn run() -> Result<()> {
     // otherwise come up accepting invites from anyone on any server (#198).
     validate_homeserver_mode(config.homeserver_mode, &config.invite_allowlist)
         .map_err(|err| anyhow::anyhow!(err))?;
+    // Before any handler or RPC can send: every envelope event this process
+    // writes takes its msgtype from here.
+    envelope::set_envelope_msgtype(config.envelope_msgtype);
     // #215: every secret — literal or `*_file` — is resolved here, once,
     // before any homeserver I/O, so a missing/ambiguous/over-permissive
     // reference fails the boot by name instead of halfway through login.
@@ -520,6 +537,10 @@ async fn run() -> Result<()> {
     // built (and its boot guard enforced) only when configured, otherwise
     // `None` threads through `on_message` and the daemon behaves exactly as
     // it did before this feature existed.
+    //
+    // #231: with it comes the encrypted per-event transcript store (in the
+    // state store opened with `store_passphrase`) and the background worker
+    // that transcribes old voice notes the `read` op queues, one at a time.
     let transcriber: TranscribeHandle = match config.transcribe.clone() {
         Some(cfg) => {
             let transcriber = Transcriber::open(cfg).context("initializing transcription")?;
@@ -527,7 +548,16 @@ async fn run() -> Result<()> {
                 "safehoused: voice-note transcription enabled: {}",
                 transcriber.describe()
             );
-            Some(transcriber)
+            let store = TranscriptStore::open(client.clone(), &secrets.store_passphrase)
+                .await
+                .context("opening the transcript store")?;
+            let (voice, backfill) = VoiceNotes::new(transcriber, store);
+            let media_client = client.clone();
+            tokio::spawn(voice.clone().run_backfill(backfill, move |content| {
+                fetch_audio(media_client.clone(), content)
+            }));
+            registry.set_voice_notes(voice.clone());
+            Some(voice)
         }
         None => None,
     };
@@ -838,7 +868,13 @@ async fn replay_thread_history(client: &Client, registry: &Registry) {
         match collect_recent_events(&room, THREAD_REPLAY_MAX_EVENTS).await {
             Ok(events) => {
                 if !events.is_empty() {
-                    replay_thread_events(&registry.threads, &registry.personas, &events).await;
+                    replay_thread_events(
+                        &registry.threads,
+                        &registry.personas,
+                        room.room_id().as_str(),
+                        &events,
+                    )
+                    .await;
                     println!(
                         "safehoused: replayed {} event(s) of {} history to rebuild thread state",
                         events.len(),
@@ -893,9 +929,16 @@ async fn collect_recent_events(room: &Room, max: usize) -> Result<Vec<Value>> {
 /// `on_message` does for live events: resolve the thread root, resolve the
 /// currently-addressed agent from the state rebuilt so far, interpret the
 /// envelope (skipping unsupported versions, as the live path drops them), then
-/// observe. Non-`m.room.message` events are ignored. Factored out of the boot
+/// observe. `events` all come from `room_id`, and every observation is recorded
+/// against it, so a `task_id` replayed from one room never supplies the root
+/// for a send to another. Non-`m.room.message` events are ignored. Factored out of the boot
 /// path so it can be unit-tested without a live homeserver.
-async fn replay_thread_events(threads: &rpc::ThreadState, personas: &[String], events: &[Value]) {
+async fn replay_thread_events(
+    threads: &rpc::ThreadState,
+    personas: &[String],
+    room_id: &str,
+    events: &[Value],
+) {
     for parsed in events {
         if parsed.get("type").and_then(Value::as_str) != Some("m.room.message") {
             continue;
@@ -915,7 +958,7 @@ async fn replay_thread_events(threads: &rpc::ThreadState, personas: &[String], e
                 // the live path drops it, so replay must too.
                 envelope::Inbound::UnsupportedVersion(_) => continue,
             };
-        threads.observe(&thread_root, event_id, &env).await;
+        threads.observe(room_id, &thread_root, event_id, &env).await;
     }
 }
 
@@ -1241,7 +1284,7 @@ async fn on_message(
     // (e.g. this daemon's own subsequent `send`) already sees it.
     registry
         .threads
-        .observe(&thread_root, &event_id, &env)
+        .observe(room.room_id().as_str(), &thread_root, &event_id, &env)
         .await;
 
     let push = json!({
@@ -1410,34 +1453,40 @@ async fn post_transcript_notice(
 /// [`transcribe::fallback_body`]) and logs the reason. Silently dropping a
 /// human's voice note, or delivering it as an unexplained file name, are both
 /// worse than a noisy body.
+///
+/// #231: a final outcome (a transcript, or a failure a retry cannot change)
+/// is stored under the event id so the `read` op returns the same body. A
+/// transient failure (download error, killed or crashed transcriber, ...) is
+/// delivered with its note but not stored, so a later `read` can backfill the
+/// transcript. A live note never waits behind a backfill run: it cancels it
+/// (`Transcriber::transcribe`). An event that already has a stored
+/// body (a `read` backfilled it first, or the event is seen again) reuses it
+/// and is not transcribed a second time; its transcript is not re-posted.
 async fn transcribe_audio_body(
-    transcriber: Option<&Arc<Transcriber>>,
+    voice: Option<&Arc<VoiceNotes>>,
     client: &Client,
     event: &OriginalSyncRoomMessageEvent,
     room_id: &str,
     content: &mut Value,
 ) -> Option<String> {
-    let transcriber = transcriber?;
+    let voice = voice?;
+    let transcriber = voice.transcriber();
     let note = transcribe::audio_note_from_content(content)?;
-    let MessageType::Audio(audio) = &event.content.msgtype else {
+    let MessageType::Audio(_) = &event.content.msgtype else {
         return None;
     };
-    let media = client.media();
+    let event_id = event.event_id.as_str();
+    if let Some(body) = voice.stored(event_id).await {
+        transcribe::apply_body(content, &body);
+        return None;
+    }
+    let audio_content = content.clone();
     let outcome = transcriber
-        .transcribe(&note, || async move {
-            // `use_cache: false` — the media store would otherwise persist
-            // decrypted voice-note audio on disk for a one-shot read. The
-            // transcript is the artifact worth keeping; the plaintext audio
-            // is not.
-            media
-                .get_file(audio, false)
-                .await
-                .map_err(|err| format!("{err:#}"))?
-                .ok_or_else(|| "the event carries no media source".to_owned())
-        })
+        .transcribe(&note, || fetch_audio(client.clone(), audio_content))
         .await;
 
     transcribe::apply_to_content(content, &outcome);
+    voice.persist(event_id, &outcome).await;
 
     match outcome {
         Transcription::Transcribed { transcript, .. } => {
@@ -1447,14 +1496,40 @@ async fn transcribe_audio_body(
             );
             transcriber.post_transcript().then_some(transcript)
         }
-        Transcription::Fallback { reason, .. } => {
+        Transcription::Fallback { reason, kind, .. } => {
             eprintln!(
-                "safehoused: {} in {room_id} not transcribed ({}): {reason}",
-                event.event_id, note.filename
+                "safehoused: {} in {room_id} not transcribed ({}): {reason}{}",
+                event.event_id,
+                note.filename,
+                if kind.is_final() {
+                    ""
+                } else {
+                    " (not stored; a later read retries)"
+                }
             );
             None
         }
     }
+}
+
+/// Download and decrypt an `m.audio` event's media from its raw `content`:
+/// the live path and the `read` backfill (#231) both go through here.
+///
+/// `use_cache: false`: the media store would otherwise persist decrypted
+/// voice-note audio on disk for a one-shot read. The transcript is the
+/// artifact worth keeping; the plaintext audio is not.
+async fn fetch_audio(client: Client, content: Value) -> std::result::Result<Vec<u8>, String> {
+    let content: RoomMessageEventContent = serde_json::from_value(content)
+        .map_err(|err| format!("the event content is not a message: {err}"))?;
+    let MessageType::Audio(audio) = &content.msgtype else {
+        return Err("the event is not m.audio".to_owned());
+    };
+    client
+        .media()
+        .get_file(audio, false)
+        .await
+        .map_err(|err| format!("{err:#}"))?
+        .ok_or_else(|| "the event carries no media source".to_owned())
 }
 
 /// #30: a native Matrix redaction of a source event suppresses any completion
@@ -1465,8 +1540,12 @@ async fn transcribe_audio_body(
 /// completion already published). The `redacts` target is read from the raw
 /// event JSON so this stays correct across room versions (v11 moved `redacts`
 /// into `content`).
+///
+/// #229: the same observation also files a **durable redaction notification**
+/// into every local persona's mailbox (envelope-v1 §7b), *before and
+/// independently of* the egress half — see [`handle_redaction`].
 async fn on_redaction(
-    _event: OriginalSyncRoomRedactionEvent,
+    event: OriginalSyncRoomRedactionEvent,
     room: Room,
     raw: RawEvent,
     Ctx(egress): Ctx<EgressHandle>,
@@ -1474,29 +1553,76 @@ async fn on_redaction(
 ) {
     // #85: counts as liveness too — see `on_message`'s doc comment.
     registry.record_event_received();
-    let Some(egress) = egress.as_ref() else {
+    handle_redaction(
+        registry.as_ref(),
+        egress.as_ref(),
+        room.room_id().as_str(),
+        event.event_id.as_str(),
+        event.sender.as_str(),
+        raw.get(),
+    )
+    .await;
+}
+
+/// #229: the target of an `m.room.redaction`, read from raw event JSON —
+/// `content.redacts` in v11+ (the modern authoritative field, checked first),
+/// top-level `redacts` pre-v11. `None` when the event is unparseable or
+/// carries no usable target (absent, empty, or not a string): an invalid
+/// redaction produces no deletion notification.
+fn redaction_target(raw: &str) -> Option<String> {
+    let parsed: Value = serde_json::from_str(raw).ok()?;
+    parsed
+        .get("content")
+        .and_then(|c| c.get("redacts"))
+        .and_then(Value::as_str)
+        .or_else(|| parsed.get("redacts").and_then(Value::as_str))
+        .filter(|t| !t.is_empty())
+        .map(str::to_owned)
+}
+
+/// #229: the redaction handler core, split out of [`on_redaction`] so the
+/// full delivery path is exercisable without a homeserver — the regression
+/// this issue fixed lived exactly here: with egress unconfigured, the old
+/// early return meant *nothing* ever reached the mailbox, so an
+/// archive-keeping client could never learn a message was redacted.
+///
+/// Two independent consumers, in fixed order, each error contained so a
+/// failure in one can never suppress the attempt at the other:
+///
+/// 1. **Durable mailbox notification** — always attempted for a valid
+///    target, regardless of egress configuration or room allowlists. Fanned
+///    out to every local persona by [`Registry::mailbox_deliver_redaction`].
+/// 2. **Egress retraction** (#30) — the pre-#229 behavior, guards unchanged:
+///    only when egress is configured *and* the room is opted in.
+///
+/// A redaction with no extractable target produces neither (there is nothing
+/// to identify — neither a deletion target nor a retract key).
+async fn handle_redaction(
+    registry: &Registry,
+    egress: Option<&Arc<Egress>>,
+    room_id: &str,
+    event_id: &str,
+    sender: &str,
+    raw: &str,
+) {
+    let Some(redacts) = redaction_target(raw) else {
         return;
     };
-    let room_id = room.room_id().as_str().to_owned();
-    if !egress.is_egress_room(&room_id) {
-        return;
+    if let Err(err) = registry
+        .mailbox_deliver_redaction(room_id, event_id, sender, &redacts)
+        .await
+    {
+        eprintln!(
+            "safehoused: redaction mailbox delivery for {event_id} in {room_id} failed: {err:#}"
+        );
     }
-    let parsed: Value = match serde_json::from_str(raw.get()) {
-        Ok(v) => v,
-        Err(_) => return,
-    };
-    // `redacts` is top-level pre-v11 and under `content` in v11+ — accept either.
-    let target = parsed.get("redacts").and_then(Value::as_str).or_else(|| {
-        parsed
-            .get("content")
-            .and_then(|c| c.get("redacts"))
-            .and_then(Value::as_str)
-    });
-    if let Some(target) = target {
-        if let Err(err) = egress.retract(&room_id, target).await {
-            eprintln!(
-                "safehoused: egress retract (redaction of {target}) in {room_id} failed: {err:#}"
-            );
+    if let Some(egress) = egress {
+        if egress.is_egress_room(room_id) {
+            if let Err(err) = egress.retract(room_id, &redacts).await {
+                eprintln!(
+                    "safehoused: egress retract (redaction of {redacts}) in {room_id} failed: {err:#}"
+                );
+            }
         }
     }
 }
@@ -1580,6 +1706,15 @@ mod config_tests {
         assert!(config.unknown_persona_ack);
         let config: Config = toml::from_str(&config_toml("unknown_persona_ack = false\n")).unwrap();
         assert!(!config.unknown_persona_ack);
+    }
+
+    #[test]
+    fn envelope_msgtype_defaults_to_notice_and_can_be_set_to_text() {
+        let config: Config = toml::from_str(&config_toml("")).unwrap();
+        assert_eq!(config.envelope_msgtype, envelope::EnvelopeMsgtype::Notice);
+        let config: Config = toml::from_str(&config_toml("envelope_msgtype = \"text\"\n")).unwrap();
+        assert_eq!(config.envelope_msgtype, envelope::EnvelopeMsgtype::Text);
+        assert!(toml::from_str::<Config>(&config_toml("envelope_msgtype = \"m.text\"\n")).is_err());
     }
 
     #[test]
@@ -1764,6 +1899,10 @@ mod config_tests {
         assert_eq!(transcribe.timeout_seconds, 120);
         assert_eq!(transcribe.max_bytes, transcribe::DEFAULT_MAX_BYTES);
         assert!(!transcribe.post_transcript);
+        assert_eq!(
+            transcribe.backfill_per_read,
+            transcribe::DEFAULT_BACKFILL_PER_READ
+        );
         assert!(transcribe::validate_transcribe_config(&transcribe).is_ok());
     }
 
@@ -2215,6 +2354,9 @@ mod replay_tests {
 
     use super::*;
 
+    const ROOM: &str = "!a:example.org";
+    const OTHER_ROOM: &str = "!b:example.org";
+
     fn personas() -> Vec<String> {
         vec!["writer_agent".to_owned(), "research_agent".to_owned()]
     }
@@ -2267,9 +2409,12 @@ mod replay_tests {
         // thread: the task's root, the latest event, and who's addressed.
         let threads = rpc::ThreadState::default();
         let events = vec![agent_event("$root", None, "research_agent", Some("t"))];
-        replay_thread_events(&threads, &personas(), &events).await;
+        replay_thread_events(&threads, &personas(), ROOM, &events).await;
 
-        assert_eq!(threads.root_for_task("t").await.as_deref(), Some("$root"));
+        assert_eq!(
+            threads.root_for_task(ROOM, "t").await.as_deref(),
+            Some("$root")
+        );
         assert_eq!(
             threads.target_for_thread("$root").await.as_deref(),
             Some("research_agent")
@@ -2295,7 +2440,7 @@ mod replay_tests {
             agent_event("$reply1", Some("$root"), "writer_agent", Some("t")),
             human_thread_reply("$reply2", "$root", "and one more thing"),
         ];
-        replay_thread_events(&threads, &personas(), &events).await;
+        replay_thread_events(&threads, &personas(), ROOM, &events).await;
 
         // Was empty before replay (the bug) — now resolves the last agent
         // addressed, so the un-tokened reply above routed to it, not "*".
@@ -2308,9 +2453,63 @@ mod replay_tests {
             Some("$reply2")
         );
         assert_eq!(
-            threads.root_for_task("t").await.as_deref(),
+            threads.root_for_task(ROOM, "t").await.as_deref(),
             Some("$root"),
             "the first root seen for a task_id must never be overwritten"
+        );
+    }
+
+    /// Replay runs room by room, and a task root replayed from one room must
+    /// not leak into another: the same `task_id` in two rooms gets two roots,
+    /// and a room that never saw the `task_id` has none.
+    #[tokio::test]
+    async fn replay_is_per_room() {
+        let threads = rpc::ThreadState::default();
+        replay_thread_events(
+            &threads,
+            &personas(),
+            ROOM,
+            &[agent_event("$rootA", None, "research_agent", Some("t"))],
+        )
+        .await;
+        assert!(
+            threads.root_for_task(OTHER_ROOM, "t").await.is_none(),
+            "a root replayed from one room must not resolve in another"
+        );
+        replay_thread_events(
+            &threads,
+            &personas(),
+            OTHER_ROOM,
+            &[agent_event("$rootB", None, "research_agent", Some("t"))],
+        )
+        .await;
+        assert_eq!(
+            threads.root_for_task(ROOM, "t").await.as_deref(),
+            Some("$rootA")
+        );
+        assert_eq!(
+            threads.root_for_task(OTHER_ROOM, "t").await.as_deref(),
+            Some("$rootB")
+        );
+        assert!(threads.root_for_task("!c:example.org", "t").await.is_none());
+    }
+
+    /// The replay path reads envelopes regardless of msgtype: a history mixing
+    /// `m.text` (older daemons) and `m.notice` (newer) rebuilds the same index.
+    #[tokio::test]
+    async fn replay_reads_notice_and_text_envelopes() {
+        let threads = rpc::ThreadState::default();
+        let mut root = agent_event("$root", None, "research_agent", Some("t"));
+        root["content"]["msgtype"] = json!("m.notice");
+        let reply = agent_event("$reply", Some("$root"), "writer_agent", Some("t"));
+        replay_thread_events(&threads, &personas(), ROOM, &[root, reply]).await;
+        assert_eq!(
+            threads.root_for_task(ROOM, "t").await.as_deref(),
+            Some("$root")
+        );
+        assert_eq!(
+            threads.target_for_thread("$root").await.as_deref(),
+            Some("writer_agent")
         );
     }
 
@@ -2339,10 +2538,10 @@ mod replay_tests {
             "sender": "@robb:x",
             "content": { "m.relates_to": { "rel_type": "m.annotation", "event_id": "$x" } },
         });
-        replay_thread_events(&threads, &personas(), &[unsupported, reaction]).await;
+        replay_thread_events(&threads, &personas(), ROOM, &[unsupported, reaction]).await;
 
         // Neither event contributed to the index.
-        assert!(threads.root_for_task("t").await.is_none());
+        assert!(threads.root_for_task(ROOM, "t").await.is_none());
         assert!(threads.target_for_thread("$bad").await.is_none());
     }
 
@@ -2356,8 +2555,364 @@ mod replay_tests {
             "sender": "@robb:x",
             "content": { "body": "no event id here" },
         });
-        replay_thread_events(&threads, &personas(), &[malformed]).await;
+        replay_thread_events(&threads, &personas(), ROOM, &[malformed]).await;
         assert!(threads.target_for_thread("$anything").await.is_none());
+    }
+}
+
+/// #229: the redaction delivery path, exercised without a homeserver.
+/// [`handle_redaction`] is the exact code `on_redaction` runs (the handler
+/// only supplies the typed event's ids, the room, and the raw JSON), so these
+/// cover the acceptance criteria at the point the bug lived: with egress
+/// unconfigured, the old early return meant no notification ever reached the
+/// mailbox.
+#[cfg(test)]
+mod redaction_tests {
+    use super::*;
+    use crate::envelope::Envelope;
+    use crate::mailbox::Mailbox;
+
+    fn test_registry(personas: &[&str]) -> Arc<Registry> {
+        Registry::new(
+            personas.iter().map(|&p| p.to_owned()).collect(),
+            Mailbox::open_in_memory().unwrap(),
+        )
+    }
+
+    /// A v11+ `m.room.redaction`: the target lives under `content.redacts`.
+    fn v11_redaction(event_id: &str, sender: &str, target: &str) -> String {
+        json!({
+            "type": "m.room.redaction",
+            "event_id": event_id,
+            "sender": sender,
+            "origin_server_ts": 1,
+            "content": { "redacts": target, "reason": "withdrawn" },
+        })
+        .to_string()
+    }
+
+    /// A pre-v11 `m.room.redaction`: the target is a top-level `redacts` key.
+    fn pre_v11_redaction(event_id: &str, sender: &str, target: &str) -> String {
+        json!({
+            "type": "m.room.redaction",
+            "event_id": event_id,
+            "sender": sender,
+            "origin_server_ts": 1,
+            "redacts": target,
+            "content": { "reason": "withdrawn" },
+        })
+        .to_string()
+    }
+
+    fn egress_config(rooms: &[&str], sink: PathBuf) -> EgressConfig {
+        EgressConfig {
+            rooms: rooms.iter().map(|s| (*s).to_owned()).collect(),
+            deny_patterns: vec!["secret".to_owned()],
+            delay_seconds: 0,
+            sink_path: Some(sink),
+            sink_url: None,
+            sink_url_file: None,
+        }
+    }
+
+    /// A feed-eligible `completion` envelope (public visibility), so tests can
+    /// queue a pending egress row through the public `consider` path.
+    fn public_completion_env() -> Envelope {
+        let mut meta = crate::test_support::completion_meta();
+        meta["visibility"] = json!("public");
+        Envelope {
+            meta: Some(meta),
+            ..crate::test_support::envelope("writer_agent", "*", "completion", "done")
+        }
+    }
+
+    async fn assert_one_notification(
+        registry: &Registry,
+        personas: &[&str],
+        room_id: &str,
+        event_id: &str,
+        sender: &str,
+        redacts: &str,
+    ) {
+        for persona in personas {
+            let got = registry.check(persona, true, None).await.unwrap();
+            assert_eq!(got.len(), 1, "persona {persona} must see the redaction");
+            assert_eq!(got[0].room_id, room_id);
+            assert_eq!(got[0].event_id, event_id);
+            assert_eq!(got[0].sender, sender);
+            assert_eq!(
+                got[0]
+                    .redaction
+                    .as_ref()
+                    .expect("explicit redaction meta")
+                    .redacts,
+                redacts
+            );
+        }
+    }
+
+    // ---- redaction_target ---------------------------------------------------
+
+    #[test]
+    fn redaction_target_reads_both_wire_shapes() {
+        assert_eq!(
+            redaction_target(&v11_redaction("$r", "@s:x", "$t")).as_deref(),
+            Some("$t")
+        );
+        assert_eq!(
+            redaction_target(&pre_v11_redaction("$r", "@s:x", "$t")).as_deref(),
+            Some("$t")
+        );
+        // v11 wins when both are somehow present (the modern shape).
+        assert_eq!(
+            redaction_target(r#"{"redacts":"$old","content":{"redacts":"$new"}}"#).as_deref(),
+            Some("$new")
+        );
+    }
+
+    #[test]
+    fn redaction_target_rejects_absent_malformed_and_empty() {
+        // No target anywhere.
+        assert!(redaction_target(r#"{"content":{"reason":"x"}}"#).is_none());
+        // Non-string target.
+        assert!(redaction_target(r#"{"redacts":42}"#).is_none());
+        assert!(redaction_target(r#"{"content":{"redacts":{}}}"#).is_none());
+        // Empty-string target is not a deletion signal.
+        assert!(redaction_target(r#"{"redacts":""}"#).is_none());
+        // Unparseable raw event.
+        assert!(redaction_target("not json").is_none());
+    }
+
+    // ---- delivery: egress off (the #229 regression) --------------------------
+
+    #[tokio::test]
+    async fn redaction_with_egress_off_reaches_every_persona() {
+        // Before #229 this was the bug: `on_redaction` returned the moment it
+        // saw `egress: None`, so nothing ever reached the mailbox.
+        let registry = test_registry(&["writer_agent", "research_agent"]);
+        handle_redaction(
+            registry.as_ref(),
+            None,
+            "!room:x",
+            "$redaction1",
+            "@robb:x",
+            &v11_redaction("$redaction1", "@robb:x", "$target1"),
+        )
+        .await;
+        assert_one_notification(
+            registry.as_ref(),
+            &["writer_agent", "research_agent"],
+            "!room:x",
+            "$redaction1",
+            "@robb:x",
+            "$target1",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn pre_v11_top_level_redacts_also_notifies() {
+        let registry = test_registry(&["writer_agent"]);
+        handle_redaction(
+            registry.as_ref(),
+            None,
+            "!room:x",
+            "$redaction1",
+            "@robb:x",
+            &pre_v11_redaction("$redaction1", "@robb:x", "$target1"),
+        )
+        .await;
+        assert_one_notification(
+            registry.as_ref(),
+            &["writer_agent"],
+            "!room:x",
+            "$redaction1",
+            "@robb:x",
+            "$target1",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn own_account_redaction_notifies_all_personas() {
+        // The daemon's own Matrix account sent the redaction (e.g. the
+        // `redact` op): no own-author suppression applies — every persona may
+        // hold an archived copy of the target.
+        let registry = test_registry(&["writer_agent", "research_agent"]);
+        handle_redaction(
+            registry.as_ref(),
+            None,
+            "!room:x",
+            "$redaction1",
+            "@safehoused:x",
+            &v11_redaction("$redaction1", "@safehoused:x", "$target1"),
+        )
+        .await;
+        assert_one_notification(
+            registry.as_ref(),
+            &["writer_agent", "research_agent"],
+            "!room:x",
+            "$redaction1",
+            "@safehoused:x",
+            "$target1",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn malformed_target_produces_no_notification() {
+        let registry = test_registry(&["writer_agent"]);
+        for raw in [
+            r#"{"content":{"reason":"no target"}}"#,
+            r#"{"redacts":42}"#,
+            r#"{"redacts":""}"#,
+            "not json",
+        ] {
+            handle_redaction(registry.as_ref(), None, "!room:x", "$r", "@s:x", raw).await;
+        }
+        let got = registry.check("writer_agent", true, None).await.unwrap();
+        assert!(
+            got.is_empty(),
+            "an invalid redaction must not produce deletion signals"
+        );
+    }
+
+    // ---- egress interplay: independence --------------------------------------
+
+    /// Queue a pending egress row for `event_id` in `!egressroom:x` via the
+    /// public `consider` path, so retraction is observable through
+    /// `publish_due` (a retracted row never publishes).
+    async fn queued_egress(egress: &Egress, event_id: &str) {
+        let queued = egress
+            .consider("!egressroom:x", event_id, &public_completion_env())
+            .await
+            .unwrap();
+        assert!(queued, "fixture must queue a pending row first");
+    }
+
+    #[tokio::test]
+    async fn egress_room_notifies_mailbox_and_retracts_independently() {
+        let dir = crate::test_support::tempdir("safehoused-redaction-test");
+        let egress = Egress::open(
+            egress_config(&["!egressroom:x"], dir.join("sink.jsonl")),
+            &dir.join("egress.sqlite3"),
+        )
+        .unwrap();
+        queued_egress(egress.as_ref(), "$target1").await;
+
+        let registry = test_registry(&["writer_agent"]);
+        handle_redaction(
+            registry.as_ref(),
+            Some(&egress),
+            "!egressroom:x",
+            "$redaction1",
+            "@robb:x",
+            &v11_redaction("$redaction1", "@robb:x", "$target1"),
+        )
+        .await;
+
+        // Half 1: the mailbox notification was filed.
+        assert_one_notification(
+            registry.as_ref(),
+            &["writer_agent"],
+            "!egressroom:x",
+            "$redaction1",
+            "@robb:x",
+            "$target1",
+        )
+        .await;
+        // Half 2: the pending completion was retracted (never publishes).
+        let published = egress.publish_due(4_000_000_000_000).await.unwrap();
+        assert!(
+            published.is_empty(),
+            "the redaction must still retract the pending egress row"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn non_egress_room_still_notifies_and_never_retracts() {
+        // Egress is configured with one allowlisted room; the redaction
+        // happens in a different room. The mailbox notification is
+        // room-independent; the retraction is not — the pending row for the
+        // same target id, queued in the allowlisted room, is untouched
+        // (retract is keyed by (room, event)).
+        let dir = crate::test_support::tempdir("safehoused-redaction-test");
+        let egress = Egress::open(
+            egress_config(&["!egressroom:x"], dir.join("sink.jsonl")),
+            &dir.join("egress.sqlite3"),
+        )
+        .unwrap();
+        queued_egress(egress.as_ref(), "$target1").await;
+
+        let registry = test_registry(&["writer_agent"]);
+        handle_redaction(
+            registry.as_ref(),
+            Some(&egress),
+            "!otherroom:x",
+            "$redaction1",
+            "@robb:x",
+            &v11_redaction("$redaction1", "@robb:x", "$target1"),
+        )
+        .await;
+
+        assert_one_notification(
+            registry.as_ref(),
+            &["writer_agent"],
+            "!otherroom:x",
+            "$redaction1",
+            "@robb:x",
+            "$target1",
+        )
+        .await;
+        let published = egress.publish_due(4_000_000_000_000).await.unwrap();
+        assert_eq!(
+            published.len(),
+            1,
+            "a redaction outside the egress room must not retract anything"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn mailbox_failure_does_not_suppress_egress_retraction() {
+        // Independence in the other direction: sabotage the mailbox store
+        // (drop its table from a second connection), then verify the
+        // notification attempt fails *loudly but harmlessly* while the
+        // egress retraction still happens.
+        let dir = crate::test_support::tempdir("safehoused-redaction-test");
+        let mailbox = Mailbox::open(&dir.join("mailbox.sqlite3")).unwrap();
+        let registry = Registry::new(vec!["writer_agent".to_owned()], mailbox);
+        let egress = Egress::open(
+            egress_config(&["!egressroom:x"], dir.join("sink.jsonl")),
+            &dir.join("egress.sqlite3"),
+        )
+        .unwrap();
+        queued_egress(egress.as_ref(), "$target1").await;
+
+        {
+            let saboteur = rusqlite::Connection::open(dir.join("mailbox.sqlite3")).unwrap();
+            saboteur
+                .execute("DROP TABLE messages", [])
+                .expect("sabotaging the mailbox store");
+        }
+
+        handle_redaction(
+            registry.as_ref(),
+            Some(&egress),
+            "!egressroom:x",
+            "$redaction1",
+            "@robb:x",
+            &v11_redaction("$redaction1", "@robb:x", "$target1"),
+        )
+        .await;
+
+        let published = egress.publish_due(4_000_000_000_000).await.unwrap();
+        assert!(
+            published.is_empty(),
+            "a mailbox delivery failure must not suppress the egress retraction"
+        );
+        std::fs::remove_dir_all(dir).ok();
     }
 }
 
@@ -2502,5 +3057,142 @@ mod sync_retry_tests {
             retries_seen.borrow().is_empty(),
             "a fatal error must never invoke the retry-state hook"
         );
+    }
+}
+
+/// #231: the live path stores its outcome per event id, and reuses a stored
+/// body rather than transcribing the same event twice.
+#[cfg(test)]
+mod live_transcript_tests {
+    use super::*;
+
+    async fn offline_client() -> Client {
+        Client::builder()
+            .homeserver_url("http://127.0.0.1:1")
+            .build()
+            .await
+            .expect("building a client does not require network access")
+    }
+
+    async fn voice(client: &Client, runs: &std::path::Path) -> Arc<VoiceNotes> {
+        let transcriber = Transcriber::open(TranscribeConfig {
+            command: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                format!("echo run >>{}; cat", runs.display()),
+            ],
+            max_seconds: 600,
+            timeout_seconds: 10,
+            max_bytes: transcribe::DEFAULT_MAX_BYTES,
+            post_transcript: true,
+            backfill_per_read: 2,
+        })
+        .unwrap();
+        let store = TranscriptStore::with_cipher(
+            client.clone(),
+            matrix_sdk_store_encryption::StoreCipher::new().unwrap(),
+        );
+        VoiceNotes::new(transcriber, store).0
+    }
+
+    fn audio_event() -> (OriginalSyncRoomMessageEvent, Value) {
+        audio_event_lasting(41_500)
+    }
+
+    fn audio_event_lasting(duration_ms: u64) -> (OriginalSyncRoomMessageEvent, Value) {
+        let content = json!({
+            "msgtype": "m.audio",
+            "body": "voice-message-recording.ogg",
+            "url": "mxc://example.org/abc",
+            "info": { "duration": duration_ms },
+        });
+        let event = serde_json::from_value(json!({
+            "type": "m.room.message",
+            "event_id": "$voice:example.org",
+            "sender": "@alice:example.org",
+            "origin_server_ts": 1,
+            "content": content,
+        }))
+        .unwrap();
+        (event, content)
+    }
+
+    #[tokio::test]
+    async fn a_transient_live_failure_is_delivered_but_not_stored() {
+        let dir = test_support::tempdir("safehoused-live-voice");
+        let client = offline_client().await;
+        let voice = voice(&client, &dir.join("runs")).await;
+        let (event, mut content) = audio_event();
+        // The offline client cannot download the media: a failure note, but a
+        // passing one, so a later `read` may still backfill the transcript.
+        let posted = transcribe_audio_body(
+            Some(&voice),
+            &client,
+            &event,
+            "!r:example.org",
+            &mut content,
+        )
+        .await;
+        assert!(posted.is_none());
+        let body = content["body"].as_str().unwrap().to_owned();
+        assert!(body.contains("voice-message-recording.ogg"), "{body}");
+        assert!(body.contains("transcription failed"), "{body}");
+        assert_eq!(voice.stored("$voice:example.org").await, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_final_live_failure_is_stored_under_the_event_id() {
+        let dir = test_support::tempdir("safehoused-live-voice");
+        let client = offline_client().await;
+        let voice = voice(&client, &dir.join("runs")).await;
+        // Twenty minutes, over the 600s cap with no placeholder to trim with:
+        // no retry can change that.
+        let (event, mut content) = audio_event_lasting(20 * 60 * 1000);
+        transcribe_audio_body(
+            Some(&voice),
+            &client,
+            &event,
+            "!r:example.org",
+            &mut content,
+        )
+        .await;
+        let body = content["body"].as_str().unwrap().to_owned();
+        assert!(body.contains("max_seconds"), "{body}");
+        assert_eq!(
+            voice.stored("$voice:example.org").await.as_deref(),
+            Some(body.as_str())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_stored_body_is_reused_without_a_model_run() {
+        let dir = test_support::tempdir("safehoused-live-voice");
+        let runs = dir.join("runs");
+        let client = offline_client().await;
+        let voice = voice(&client, &runs).await;
+        voice
+            .persist(
+                "$voice:example.org",
+                &Transcription::Transcribed {
+                    body: "🎙 (voice note, 0:42) already done".into(),
+                    transcript: "already done".into(),
+                },
+            )
+            .await;
+        let (event, mut content) = audio_event();
+        let posted = transcribe_audio_body(
+            Some(&voice),
+            &client,
+            &event,
+            "!r:example.org",
+            &mut content,
+        )
+        .await;
+        assert!(posted.is_none(), "a reused transcript is not re-posted");
+        assert_eq!(content["body"], "🎙 (voice note, 0:42) already done");
+        assert!(!runs.exists(), "the model ran again");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

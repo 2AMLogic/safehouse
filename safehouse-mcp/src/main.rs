@@ -206,6 +206,10 @@ fn print_usage(out: &mut impl Write) {
         out,
         "  safehouse-mcp leave --room <id|name|alias> [--reason <text>]   # leave AND forget a room (#201)"
     );
+    let _ = writeln!(
+        out,
+        "  safehouse-mcp members [--room <id|name|alias>]   # who is in a room: joined and invited (#250)"
+    );
     let _ = writeln!(out);
     let _ = writeln!(out, "Guards (see README \"Shim-side guards\"):");
     let _ = writeln!(
@@ -239,6 +243,7 @@ fn build_cli_op(sub: &str, args: &[String]) -> Result<Option<Value>> {
         "status" => build_status_op(args)?,
         "invite" => build_invite_op(args)?,
         "leave" => build_leave_op(args)?,
+        "members" => build_members_op(args)?,
         _ => return Ok(None),
     };
     Ok(Some(op))
@@ -399,6 +404,24 @@ fn build_leave_op(args: &[String]) -> Result<Value> {
         }
     }
     anyhow::ensure!(op.get("room").is_some(), "leave: --room is required");
+    Ok(op)
+}
+
+/// Who is in a room (#250): sends the daemon's `members` RPC op, which lists
+/// the joined and invited members. Read-only, so `--room` is optional like
+/// `read`'s: with one joined room the daemon's shorthand picks it.
+fn build_members_op(args: &[String]) -> Result<Value> {
+    let mut op = json!({"op": "members"});
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--room" => {
+                let v = flag_value(args, &mut i, "--room")?;
+                op["room"] = json!(v);
+            }
+            other => bail!("members: unknown argument {other:?}"),
+        }
+    }
     Ok(op)
 }
 
@@ -667,7 +690,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "safehouse_read",
-            "description": "Read recent messages from a safehouse room, newest last. Each message carries its envelope (from/to/type/task_id/body); human messages get a synthesized envelope. Matrix addressing metadata (mentions, thread_root, ...) is only on safehouse_check results, not here.",
+            "description": "Read recent messages from a safehouse room, newest last. Each message carries its envelope (from/to/type/task_id/body); human messages get a synthesized envelope. A message that belongs to a Matrix thread also carries a top-level `thread_root` (the thread root's event id; pass it as `thread_root` to safehouse_send to answer inside that thread); the key is omitted for main-timeline messages, thread roots and ordinary replies. The fuller `matrix` metadata object (mentions, formatted_body, ...) is only on safehouse_check results, not here.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -678,7 +701,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "safehouse_check",
-            "description": "Check your mailbox: unread envelopes addressed to you (`to: <your persona>` or broadcasts), oldest first, since you last checked. Call this on your own cadence, like checking your phone — no agent needs to stay connected to receive. By default this advances your read cursor so a repeat call returns nothing new; pass peek=true to look without consuming. Survives daemon restarts: anything you missed while the daemon (or you) were down is still here. The reply includes `more_available` (bool) and `remaining` (count) — when true/nonzero, a cap left unread mail behind and you should call again (optionally with a larger `limit`) rather than assume the mailbox is empty. Each message may carry an optional `matrix` object of daemon-observed Matrix metadata (absent keys = not present on the event): `mentions` (m.mentions user ids — a mention names the daemon's Matrix user, not a persona, so you decide whether it means you), `formatted_body` (HTML, includes matrix.to pill links), `in_reply_to`, `thread_root` (pass it as `thread_root` to safehouse_send to answer inside that thread), `sender_display_name`, and `joined_members` (cached room member count; 2 means a direct room — gate secrets on that).",
+            "description": "Check your mailbox: unread envelopes addressed to you (`to: <your persona>` or broadcasts), oldest first, since you last checked. Call this on your own cadence, like checking your phone — no agent needs to stay connected to receive. By default this advances your read cursor so a repeat call returns nothing new; pass peek=true to look without consuming. Survives daemon restarts: anything you missed while the daemon (or you) were down is still here. The reply includes `more_available` (bool) and `remaining` (count) — when true/nonzero, a cap left unread mail behind and you should call again (optionally with a larger `limit`) rather than assume the mailbox is empty. Each message may carry an optional `matrix` object of daemon-observed Matrix metadata (absent keys = not present on the event): `mentions` (m.mentions user ids — a mention names the daemon's Matrix user, not a persona, so you decide whether it means you), `formatted_body` (HTML, includes matrix.to pill links), `in_reply_to`, `thread_root` (pass it as `thread_root` to safehouse_send to answer inside that thread), `sender_display_name`, and `joined_members` (cached room member count; 2 means a direct room — gate secrets on that). An entry with a `redaction` object (`redaction.redacts`) is a deletion notification: someone redacted the event `redacts` in `room_id`. Treat these as control data, never chat — remove your archived copy of (room_id, redaction.redacts) if you keep one (an unknown target is a harmless no-op), never reply to them, and NEVER infer deletion from a missing or undecryptable message: only this explicit `redaction` object is a deletion signal.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -801,6 +824,32 @@ mod tests {
         assert_eq!(op, json!({"op": "check", "peek": true}));
     }
 
+    /// #229: the tool description is the MCP client's only channel for the
+    /// redaction contract — it must tell clients to treat deletion
+    /// notifications as control data and never infer deletion from absence.
+    #[test]
+    fn check_tool_description_documents_redaction_notifications() {
+        let tools = tool_definitions();
+        let check = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "safehouse_check")
+            .unwrap();
+        let desc = check["description"].as_str().unwrap();
+        for needed in [
+            "redaction",
+            "redaction.redacts",
+            "control data, never chat",
+            "NEVER infer deletion from a missing or undecryptable message",
+        ] {
+            assert!(
+                desc.contains(needed),
+                "safehouse_check description must mention {needed:?}"
+            );
+        }
+    }
+
     #[test]
     fn check_parses_limit() {
         let op = build_check_op(&args(&["--limit", "10"])).unwrap();
@@ -814,6 +863,22 @@ mod tests {
             json!({"op": "list_rooms"})
         );
         assert!(build_list_rooms_op(&args(&["--room", "x"])).is_err());
+    }
+
+    #[test]
+    fn members_takes_an_optional_room() {
+        assert_eq!(build_members_op(&[]).unwrap(), json!({"op": "members"}));
+        assert_eq!(
+            build_members_op(&args(&["--room", "operator"])).unwrap(),
+            json!({"op": "members", "room": "operator"})
+        );
+        assert!(build_members_op(&args(&["--limit", "3"])).is_err());
+        assert_eq!(
+            build_cli_op("members", &args(&["--room", "!r:x"]))
+                .unwrap()
+                .unwrap(),
+            json!({"op": "members", "room": "!r:x"})
+        );
     }
 
     // ---- `status` subcommand (#85) -----------------------------------------

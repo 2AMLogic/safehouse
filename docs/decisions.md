@@ -174,7 +174,7 @@ the same secret-storage-based self-signing approach.
   in backup, so a passphrase typo would silently destroy history.
 - Pin `matrix-sdk` **≥ 0.18.0**. CVE-2026-45056 (fixed 0.16.1) is a sender-binding gap in to-device
   attribution — directly our threat model, since the daemon decrypts to-device traffic and dispatches
-  it to agents that act on it.
+  it to agents that act on it. (Raised to 0.19 on 2026-10-23 by #242, PR #245.)
 
 Optional and cosmetic: a one-time human user-to-user verification from Element gets a green check on
 `@safehoused:host`. Operator confidence only. If we ever implement the daemon side, auto-`confirm()`
@@ -190,6 +190,22 @@ D8 chose Apache-2.0 exactly to keep every downstream option open rather than to 
 Known trade-off, accepted: once outside DCO'd work is merged, relicensing requires every
 contributor's consent. Decided before the repo went public so the first drive-by PR can't land in
 the gap.
+
+**Fleet-authored commits** (ruled 2026-10-23, #242/#245): an agent can't attest, so no agent signs
+off. A fleet PR lands through a replacement commit that the operator authors and signs (cherry-pick
+onto `main` with `-s`), never a force-push of the agent's branch. The rule above is unchanged:
+`dco.yml` has no bot exemption, and a standing blanket attestation for the fleet App was considered
+and rejected, because it would replace a per-commit human attestation with one covering whatever
+the fleet writes.
+
+**Reversed 2026-12-02** (operator, #193): the sign-off requirement is removed. Contributions stay
+inbound = outbound Apache-2.0, with no `Signed-off-by` trailer, no `dco.yml` check and no
+operator-signed replacement commit for fleet PRs. Why: the requirement had only ever bound the
+project's own agents (no outside contribution had arrived), and the machinery it needed to let
+agent work merge (a hook, then replacement commits, then a per-PR operator step) had become more
+complex than the thing it protected. Everything above this paragraph in D11 is history. Known
+trade-off, accepted: commits merged from here on carry no per-commit certificate of origin, so
+if outside contributions arrive and a certificate is wanted, that is a new decision.
 
 ## D12 — Homeserver: **tuwunel**, pinned ≥ v1.8.2 (reverses the provisional pick)
 **Decision:** run **tuwunel** ≥ v1.8.2, federation off. Runner-up continuwuity v26.6.2.

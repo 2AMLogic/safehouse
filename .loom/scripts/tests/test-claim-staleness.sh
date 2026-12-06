@@ -25,55 +25,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HELPERS_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 TARGET_SCRIPT="$HELPERS_DIR/claim-staleness.sh"
 
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-NC='\033[0m'
-
-TESTS_RUN=0
-TESTS_PASSED=0
-TESTS_FAILED=0
-
-assert_eq() {
-    local expected="$1" actual="$2" msg="$3"
-    TESTS_RUN=$((TESTS_RUN + 1))
-    if [[ "$expected" == "$actual" ]]; then
-        TESTS_PASSED=$((TESTS_PASSED + 1))
-        echo -e "  ${GREEN}PASS${NC}: $msg"
-    else
-        TESTS_FAILED=$((TESTS_FAILED + 1))
-        echo -e "  ${RED}FAIL${NC}: $msg"
-        echo "    Expected: '$expected'"
-        echo "    Actual:   '$actual'"
-    fi
-}
-
-assert_contains() {
-    local haystack="$1" needle="$2" msg="$3"
-    TESTS_RUN=$((TESTS_RUN + 1))
-    if grep -qF -- "$needle" <<<"$haystack"; then
-        TESTS_PASSED=$((TESTS_PASSED + 1))
-        echo -e "  ${GREEN}PASS${NC}: $msg"
-    else
-        TESTS_FAILED=$((TESTS_FAILED + 1))
-        echo -e "  ${RED}FAIL${NC}: $msg"
-        echo "    Expected substring: '$needle'"
-        echo "    In: '$haystack'"
-    fi
-}
-
-assert_not_contains() {
-    local haystack="$1" needle="$2" msg="$3"
-    TESTS_RUN=$((TESTS_RUN + 1))
-    if grep -qF -- "$needle" <<<"$haystack"; then
-        TESTS_FAILED=$((TESTS_FAILED + 1))
-        echo -e "  ${RED}FAIL${NC}: $msg"
-        echo "    Unexpected substring: '$needle'"
-        echo "    In: '$haystack'"
-    else
-        TESTS_PASSED=$((TESTS_PASSED + 1))
-        echo -e "  ${GREEN}PASS${NC}: $msg"
-    fi
-}
+# shellcheck source=lib/assert.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/assert.sh"
 
 [[ -x "$TARGET_SCRIPT" ]] || {
     echo -e "${RED}FATAL${NC}: $TARGET_SCRIPT missing or not executable"
@@ -134,11 +87,22 @@ case "$path" in
   *"/timeline"*) serve timeline.json ;;
   *"/comments"*) serve comments.json ;;
   */issues/[0-9]*)
-    if [[ "${LOOM_TEST_ISSUE_READ_FAILS:-}" == "1" ]]; then
+    # Count issue reads: the #15044 guard re-reads the item live AFTER the
+    # label read at the top, so read #2+ is the guard's independent read.
+    reads=$(( $(cat "$D/issue-reads" 2>/dev/null || echo 0) + 1 ))
+    echo "$reads" >"$D/issue-reads"
+    f="issue.json"
+    if (( reads >= 2 )) && [[ -n "${LOOM_TEST_LIVE_DROP_LABEL:-}" ]]; then
+      jq --arg l "$LOOM_TEST_LIVE_DROP_LABEL" 'del(.labels[] | select(.name == $l))' \
+        "$D/issue.json" >"$D/issue-live.json"
+      f="issue-live.json"
+    fi
+    if [[ "${LOOM_TEST_ISSUE_READ_FAILS:-}" == "1" ]] || \
+       { (( reads >= 2 )) && [[ "${LOOM_TEST_LIVE_READ_FAILS:-}" == "1" ]]; }; then
       echo '{"message":"Not Found"}' >&2
       exit 1
     fi
-    serve issue.json
+    serve "$f"
     ;;
   *) echo "stub gh: unhandled path: $path" >&2; exit 3 ;;
 esac
@@ -152,6 +116,24 @@ echo '#!/usr/bin/env bash' >"$STUB_DIR/loom-daemon"
 # one (lib/write-scope-fixture.sh), else answers as a pre-verb binary.
 write_scope_stub_verb_snippet >>"$STUB_DIR/loom-daemon"
 cat >>"$STUB_DIR/loom-daemon" <<'STUB'
+# #10235: `forge claim-liveness` is the daemon's extra liveness evidence.
+if [[ "$1 $2" == "forge claim-liveness" ]]; then
+  # Record the target repo the caller named; answer only for that repo.
+  want=""; prev=""; for a in "$@"; do [[ "$prev" == "--repo" ]] && want="$a"; prev="$a"; done
+  printf '%s\n' "$want" >"$LOOM_TEST_STUB_DIR/liveness-repo"
+  [[ -z "${LOOM_TEST_EXTRA_LIVENESS_REPO:-}" || "$want" == "$LOOM_TEST_EXTRA_LIVENESS_REPO" ]] && printf '%s' "${LOOM_TEST_EXTRA_LIVENESS:-}"
+  exit 0
+fi
+# #11947: `lease pr check` stub. $LOOM_TEST_LEASE_STATE is the PR_LEASE_STATE
+# to print (unset => binary without the verb); the role asked for is recorded.
+if [[ "$1 $2 $3" == "lease pr check" ]]; then
+  prev=""; for a in "$@"; do [[ "$prev" == "--role" ]] && printf '%s\n' "$a" >"$LOOM_TEST_STUB_DIR/lease-role"; prev="$a"; done
+  [[ -z "${LOOM_TEST_LEASE_STATE:-}" ]] && exit 64
+  echo "PR_LEASE_STATE=$LOOM_TEST_LEASE_STATE"
+  [[ "$LOOM_TEST_LEASE_STATE" == "held-peer" ]] && exit 4
+  [[ "$LOOM_TEST_LEASE_STATE" == "unknown" ]] && exit 5
+  exit 0
+fi
 [[ "$1 $2" == "forge trusted-comments" ]] || { echo "stub loom-daemon: $*" >&2; exit 64; }
 [[ "${LOOM_TEST_NO_TRUST_VERB:-}" == "1" ]] && exit 2
 exec jq -c '[.[] | select(((.author_association // "") | IN("OWNER","MEMBER","COLLABORATOR"))
@@ -178,9 +160,18 @@ ago() { # <minutes> -> RFC3339 UTC timestamp that many minutes in the past
         date -u -v-"$1"M +%Y-%m-%dT%H:%M:%SZ
 }
 
-set_labels() { # <label>...
-    printf '%s\n' "$*" | jq -R 'split(" ") | map(select(length > 0) | {name: .}) | {labels: .}' \
+set_labels() { # <label>...  (the issue fixture also carries the live-read
+    # updated_at the #15044 guard compares; default LOOM_TEST_UPDATED_AT,
+    # else long-idle so a verdict is never rescued by accident)
+    local u="${LOOM_TEST_UPDATED_AT:-$(ago 90)}"
+    printf '%s\n' "$*" | jq -R --arg u "$u" \
+        'split(" ") | map(select(length > 0) | {name: .}) | {labels: ., updated_at: $u}' \
         >"$STUB_DIR/issue.json"
+}
+
+set_updated_at() { # <iso-ts> — stamp the live-read updated_at on the issue fixture
+    jq --arg u "$1" '.updated_at = $u' "$STUB_DIR/issue.json" >"$STUB_DIR/issue.json.new"
+    mv "$STUB_DIR/issue.json.new" "$STUB_DIR/issue.json"
 }
 
 set_claim() { # <label> <iso-ts>  (empty ts => no claim event in the timeline)
@@ -199,7 +190,9 @@ set_comments() { # reads a JSON array on stdin; an item without `user` is the fl
 
 reset() {
     : >"$STUB_DIR/gh-calls.log"
-    unset LOOM_TEST_MUTATION_FAILS LOOM_TEST_ISSUE_READ_FAILS LOOM_TEST_NO_TRUST_VERB
+    unset LOOM_TEST_MUTATION_FAILS LOOM_TEST_ISSUE_READ_FAILS LOOM_TEST_NO_TRUST_VERB LOOM_TEST_EXTRA_LIVENESS LOOM_TEST_LEASE_STATE
+    unset LOOM_TEST_UPDATED_AT LOOM_TEST_LIVE_READ_FAILS LOOM_TEST_LIVE_DROP_LABEL
+    rm -f "$STUB_DIR/issue-reads" "$STUB_DIR/issue-live.json"
     set_labels "loom:reviewing"
     echo '[]' >"$STUB_DIR/comments.json"
 }
@@ -416,8 +409,11 @@ out="$("$TARGET_SCRIPT" marker --repo owner/repo --number 6513 --label loom:revi
 assert_eq "<!-- loom:claim-activity claim=$CLAIM_TS -->" "$out" \
     "T16: marker prints the activity marker for the live claim"
 set_labels "loom:review-requested"
-out="$("$TARGET_SCRIPT" marker --repo owner/repo --number 6513 --label loom:reviewing)"
-assert_eq "" "$out" "T16: marker prints nothing when there is no live claim"
+out="$(env -u LOOM_SWEEP_ID "$TARGET_SCRIPT" marker --repo owner/repo --number 6513 --label loom:reviewing)"
+assert_eq "" "$out" "T16: marker prints nothing when there is no live claim and no sweep id"
+out="$(LOOM_SWEEP_ID=step-judge-6513-1 "$TARGET_SCRIPT" marker --repo owner/repo --number 6513 --label loom:reviewing)"
+assert_eq "<!-- loom:claim-activity sweep=step-judge-6513-1 -->" "$out" \
+    "T16: marker falls back to a sweep-identified marker when there is no claim (#13134)"
 
 # --- T17: per-label thresholds -------------------------------------------
 reset
@@ -500,6 +496,202 @@ assert_eq "stale" "$(field "$out" CLAIM_STATE)" "T20a: outsider / bare-slug acti
 assert_eq "0" "$(field "$out" ACTIVITY_COUNT)" "T20b: neither is counted as claimant activity"
 out="$(LOOM_TEST_NO_TRUST_VERB=1 "$TARGET_SCRIPT" check --repo owner/repo --number 6513 --label loom:reviewing)"
 assert_eq "unknown" "$(field "$out" CLAIM_STATE)" "T20c: no trust filter -> unknown (fail safe, never stomp)"
+
+# --- T21: the daemon's extra liveness evidence keeps a claim fresh (#10235) --
+# A Judge-progress comment / claimant force-push after the claim (what
+# `loom-daemon forge claim-liveness` reports) resets the idle clock, exactly as
+# the daemon's own anchor does; with none, the same claim is stale.
+reset
+set_claim loom:reviewing "$(ago 40)"
+out="$("$TARGET_SCRIPT" check --repo owner/repo --number 6513 --label loom:reviewing)"
+assert_eq "stale" "$(field "$out" CLAIM_STATE)" "T21a: no extra evidence -> a 40m-old claim is stale"
+out="$(LOOM_TEST_EXTRA_LIVENESS="$(ago 5)" "$TARGET_SCRIPT" check --repo owner/repo --number 6513 --label loom:reviewing)"
+assert_eq "fresh" "$(field "$out" CLAIM_STATE)" "T21b: a recent Judge-progress/force-push signal keeps it fresh"
+assert_eq "5" "$(field "$out" IDLE_MINUTES)" "T21c: the idle clock anchors on that signal"
+assert_eq "0" "$(field "$out" ACTIVITY_COUNT)" "T21d: it is not counted as a claim-activity marker"
+out="$(LOOM_TEST_EXTRA_LIVENESS="not a timestamp" "$TARGET_SCRIPT" check --repo owner/repo --number 6513 --label loom:reviewing)"
+assert_eq "stale" "$(field "$out" CLAIM_STATE)" "T21e: a malformed daemon answer is ignored"
+
+# --- T22: the explicit --repo reaches the liveness lookup (#10235) ----------
+# Evidence exists only in target/other; a lookup that drops --repo borrows the
+# checkout's (empty) evidence and reclaims a live remote claim.
+reset
+set_claim loom:reviewing "$(ago 40)"
+out="$(LOOM_TEST_EXTRA_LIVENESS_REPO=target/other LOOM_TEST_EXTRA_LIVENESS="$(ago 5)" "$TARGET_SCRIPT" check --repo target/other --number 6513 --label loom:reviewing)"
+assert_eq "target/other" "$(cat "$STUB_DIR/liveness-repo")" "T22a: claim-liveness is called with the explicit --repo"
+assert_eq "fresh" "$(field "$out" CLAIM_STATE)" "T22b: target-repo activity keeps the claim fresh"
+out="$(LOOM_TEST_EXTRA_LIVENESS_REPO=checkout/repo LOOM_TEST_EXTRA_LIVENESS="$(ago 5)" "$TARGET_SCRIPT" check --repo target/other --number 6513 --label loom:reviewing)"
+assert_eq "stale" "$(field "$out" CLAIM_STATE)" "T22c: the checkout repo's activity is not borrowed"
+
+# --- T23: a live PR lease outranks the stale clocks (#11947) ----------------
+# Streak at the cap and claim older than the floor: the bounded fallback fires
+# unless the holder's lease is live.
+reset
+CLAIM_TS="$(ago 40)"
+set_claim loom:reviewing "$CLAIM_TS"
+jq -n --arg s "$(ago 2)" --arg sm "<!-- loom:standdown claim=$CLAIM_TS seq=3 -->" \
+    '[{id:701,created_at:$s,body:("Judge pass: standing down.\n" + $sm)}]' | set_comments
+for st in held-peer held-self; do
+    out="$(LOOM_TEST_LEASE_STATE=$st "$TARGET_SCRIPT" check --repo owner/repo --number 6513 --label loom:reviewing)"
+    assert_eq "fresh" "$(field "$out" CLAIM_STATE)" "T23a: a $st lease downgrades stale-bounded-fallback to fresh"
+done
+assert_eq "judge" "$(cat "$STUB_DIR/lease-role")" "T23b: loom:reviewing maps to --role judge"
+for st in free unknown; do
+    out="$(LOOM_TEST_LEASE_STATE=$st "$TARGET_SCRIPT" check --repo owner/repo --number 6513 --label loom:reviewing)"
+    assert_eq "stale-bounded-fallback" "$(field "$out" CLAIM_STATE)" "T23c: a $st lease leaves the bounded fallback unchanged"
+done
+out="$("$TARGET_SCRIPT" check --repo owner/repo --number 6513 --label loom:reviewing)"
+assert_eq "stale-bounded-fallback" "$(field "$out" CLAIM_STATE)" "T23d: a binary without lease pr check leaves the state unchanged"
+# The plain idle-clock `stale` path is downgraded too, and the other lanes map.
+reset
+set_claim loom:reviewing "$(ago 40)"
+out="$(LOOM_TEST_LEASE_STATE=held-peer "$TARGET_SCRIPT" check --repo owner/repo --number 6513 --label loom:reviewing)"
+assert_eq "fresh" "$(field "$out" CLAIM_STATE)" "T23e: a live lease downgrades plain stale to fresh"
+set_labels "loom:treating"; set_claim loom:treating "$(ago 90)"
+out="$(LOOM_TEST_LEASE_STATE=held-peer "$TARGET_SCRIPT" check --repo owner/repo --number 6513 --label loom:treating)"
+assert_eq "fresh" "$(field "$out" CLAIM_STATE)" "T23f: a live doctor lease downgrades a stale loom:treating claim"
+assert_eq "doctor" "$(cat "$STUB_DIR/lease-role")" "T23g: loom:treating maps to --role doctor"
+set_labels "loom:custom"; set_claim loom:custom "$(ago 90)"
+rm -f "$STUB_DIR/lease-role"
+out="$(LOOM_TEST_LEASE_STATE=held-peer "$TARGET_SCRIPT" check --repo owner/repo --number 6513 --label loom:custom)"
+assert_eq "stale" "$(field "$out" CLAIM_STATE)" "T23h: a label with no role mapping is never downgraded"
+assert_eq "false" "$([[ -e "$STUB_DIR/lease-role" ]] && echo true || echo false)" "T23i: no lease lookup for an unmapped label"
+
+# --- T24: #15044 frozen timeline, replacement claimant active -> fresh -------
+# The timeline still reports the PRE-reclaim claim time; a trusted reclaim
+# marker for that exact timestamp exists, and the live item was updated
+# recently (the replacement claimant claimed and is working). The stale
+# verdict must be downgraded to fresh — never stomp the replacement.
+reset
+CLAIM_TS="$(ago 90)"
+set_claim loom:reviewing "$CLAIM_TS"
+set_updated_at "$(ago 5)"
+jq -n --arg t "$(ago 60)" --arg m "<!-- loom:reclaim claim=$CLAIM_TS -->" \
+    '[{id:801,created_at:$t,body:("Judge: reclaiming stale claim.\n" + $m)}]' | set_comments
+out="$("$TARGET_SCRIPT" check --repo owner/repo --number 6513 --label loom:reviewing)"
+assert_eq "fresh" "$(field "$out" CLAIM_STATE)" \
+    "T24: a lagged timeline plus a reclaim marker and an active live item reads fresh, not stale"
+
+# --- T25: #15044 frozen timeline, live item idle -> unknown -------------------
+reset
+CLAIM_TS="$(ago 90)"
+set_claim loom:reviewing "$CLAIM_TS"
+set_updated_at "$(ago 40)"
+jq -n --arg t "$(ago 60)" --arg m "<!-- loom:reclaim claim=$CLAIM_TS -->" \
+    '[{id:801,created_at:$t,body:("Judge: reclaiming stale claim.\n" + $m)}]' | set_comments
+out="$("$TARGET_SCRIPT" check --repo owner/repo --number 6513 --label loom:reviewing)"
+assert_eq "unknown" "$(field "$out" CLAIM_STATE)" \
+    "T25: a reclaim marker with the live item idle >= threshold downgrades stale to unknown (fail safe)"
+
+# --- T26: #15044 no marker -> the first reclaim of a claim is unaffected ------
+reset
+set_claim loom:reviewing "$(ago 90)"
+set_updated_at "$(ago 5)"
+jq -n --arg t "$(ago 60)" \
+    '[{id:801,created_at:$t,body:"Judge: unrelated comment."}]' | set_comments
+out="$("$TARGET_SCRIPT" check --repo owner/repo --number 6513 --label loom:reviewing)"
+assert_eq "stale" "$(field "$out" CLAIM_STATE)" \
+    "T26: with no reclaim marker a stale verdict stands even on a recently updated item"
+
+# --- T27: #15044 a failed guard live read -> unknown --------------------------
+reset
+CLAIM_TS="$(ago 90)"
+set_claim loom:reviewing "$CLAIM_TS"
+jq -n --arg t "$(ago 60)" --arg m "<!-- loom:reclaim claim=$CLAIM_TS -->" \
+    '[{id:801,created_at:$t,body:("Judge: reclaiming stale claim.\n" + $m)}]' | set_comments
+out="$(LOOM_TEST_LIVE_READ_FAILS=1 "$TARGET_SCRIPT" check --repo owner/repo --number 6513 --label loom:reviewing)"
+assert_eq "unknown" "$(field "$out" CLAIM_STATE)" \
+    "T27: a failed independent live read downgrades stale to unknown, never stomps"
+
+# --- T28: #15044 an unparseable updated_at -> unknown -------------------------
+reset
+CLAIM_TS="$(ago 90)"
+set_claim loom:reviewing "$CLAIM_TS"
+set_updated_at "not-a-timestamp"
+jq -n --arg t "$(ago 60)" --arg m "<!-- loom:reclaim claim=$CLAIM_TS -->" \
+    '[{id:801,created_at:$t,body:("Judge: reclaiming stale claim.\n" + $m)}]' | set_comments
+out="$("$TARGET_SCRIPT" check --repo owner/repo --number 6513 --label loom:reviewing)"
+assert_eq "unknown" "$(field "$out" CLAIM_STATE)" \
+    "T28: an unparseable live updated_at downgrades stale to unknown"
+
+# --- T29: #15044 the claim label absent from the live read -> unknown ---------
+reset
+CLAIM_TS="$(ago 90)"
+set_claim loom:reviewing "$CLAIM_TS"
+set_updated_at "$(ago 5)"
+jq -n --arg t "$(ago 60)" --arg m "<!-- loom:reclaim claim=$CLAIM_TS -->" \
+    '[{id:801,created_at:$t,body:("Judge: reclaiming stale claim.\n" + $m)}]' | set_comments
+out="$(LOOM_TEST_LIVE_DROP_LABEL=loom:reviewing "$TARGET_SCRIPT" check --repo owner/repo --number 6513 --label loom:reviewing)"
+assert_eq "unknown" "$(field "$out" CLAIM_STATE)" \
+    "T29: the timeline and the live read disagreeing on the label gives unknown"
+
+# --- T30: #15044 an untrusted reclaim marker is prose (#9548) -----------------
+reset
+CLAIM_TS="$(ago 90)"
+set_claim loom:reviewing "$CLAIM_TS"
+set_updated_at "$(ago 5)"
+jq -n --arg t "$(ago 60)" --arg m "<!-- loom:reclaim claim=$CLAIM_TS -->" \
+    '[{id:801,created_at:$t,body:("drive-by: reclaiming, honest.\n" + $m),user:{login:"drive-by",type:"User"},author_association:"NONE"}]' | set_comments
+out="$("$TARGET_SCRIPT" check --repo owner/repo --number 6513 --label loom:reviewing)"
+assert_eq "stale" "$(field "$out" CLAIM_STATE)" \
+    "T30: an outsider's reclaim marker is ignored — the stale verdict stands"
+
+# --- T31: #15044 a marker naming a different claim is ignored -----------------
+reset
+CLAIM_TS="$(ago 90)"
+OTHER_TS="$(ago 200)"
+set_claim loom:reviewing "$CLAIM_TS"
+set_updated_at "$(ago 5)"
+jq -n --arg t "$(ago 60)" --arg m "<!-- loom:reclaim claim=$OTHER_TS -->" \
+    '[{id:801,created_at:$t,body:("Judge: older reclaim of an older claim.\n" + $m)}]' | set_comments
+out="$("$TARGET_SCRIPT" check --repo owner/repo --number 6513 --label loom:reviewing)"
+assert_eq "stale" "$(field "$out" CLAIM_STATE)" \
+    "T31: a reclaim marker keyed to another CLAIMED_AT does not downgrade the verdict"
+
+# --- T32: #15044 recovery — once the timeline advances, the old marker misses -
+reset
+OLD_TS="$(ago 200)"
+CLAIM_TS="$(ago 40)"
+set_claim loom:reviewing "$CLAIM_TS"
+set_updated_at "$(ago 35)"
+jq -n --arg o "$(ago 100)" --arg om "<!-- loom:reclaim claim=$OLD_TS -->" \
+    --arg n "$(ago 10)" --arg nm "<!-- loom:reclaim claim=$OLD_TS -->" \
+    '[{id:811,created_at:$o,body:("Judge pass: reclaim of the old claim.\n" + $om)},
+      {id:812,created_at:$n,body:("Judge: new note, old marker.\n" + $nm)}]' | set_comments
+out="$("$TARGET_SCRIPT" check --repo owner/repo --number 6513 --label loom:reviewing)"
+assert_eq "stale" "$(field "$out" CLAIM_STATE)" \
+    "T32: a new CLAIMED_AT stops the old reclaim marker matching — evaluation resumes normally"
+
+# --- T33: #15044 the bounded fallback is guarded too --------------------------
+reset
+CLAIM_TS="$(ago 90)"
+set_claim loom:reviewing "$CLAIM_TS"
+set_updated_at "$(ago 5)"
+jq -n --arg s "$(ago 30)" --arg sm "<!-- loom:standdown claim=$CLAIM_TS seq=3 -->" \
+    --arg t "$(ago 60)" --arg m "<!-- loom:reclaim claim=$CLAIM_TS -->" \
+    '[{id:821,created_at:$t,body:("Judge: reclaiming stale claim.\n" + $m)},
+      {id:822,created_at:$s,body:("Judge pass: standing down.\n" + $sm)}]' | set_comments
+out="$("$TARGET_SCRIPT" check --repo owner/repo --number 6513 --label loom:reviewing)"
+assert_eq "fresh" "$(field "$out" CLAIM_STATE)" \
+    "T33a: stale-bounded-fallback plus a marker and an active live item reads fresh"
+set_updated_at "$(ago 40)"
+out="$("$TARGET_SCRIPT" check --repo owner/repo --number 6513 --label loom:reviewing)"
+assert_eq "unknown" "$(field "$out" CLAIM_STATE)" \
+    "T33b: stale-bounded-fallback plus a marker and an idle live item reads unknown"
+
+# --- T34: #15044 the live-lease downgrade is preserved ------------------------
+# A live lease downgrades stale to fresh FIRST; the #15044 guard then never
+# fires (it only consults stale*), so an idle live item cannot flip it to
+# unknown through the back door.
+reset
+CLAIM_TS="$(ago 90)"
+set_claim loom:reviewing "$CLAIM_TS"
+set_updated_at "$(ago 40)"
+jq -n --arg t "$(ago 60)" --arg m "<!-- loom:reclaim claim=$CLAIM_TS -->" \
+    '[{id:801,created_at:$t,body:("Judge: reclaiming stale claim.\n" + $m)}]' | set_comments
+out="$(LOOM_TEST_LEASE_STATE=held-peer "$TARGET_SCRIPT" check --repo owner/repo --number 6513 --label loom:reviewing)"
+assert_eq "fresh" "$(field "$out" CLAIM_STATE)" \
+    "T34: a live PR lease still downgrades stale to fresh — the reclaim guard does not override it"
 
 # --- Summary ---
 echo ""

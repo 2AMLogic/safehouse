@@ -74,41 +74,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 GATE="$(cd "$SCRIPT_DIR/.." && pwd)/version-check-gate.sh"
 REAL_VERSION_SCRIPT="$(cd "$SCRIPT_DIR/../../.." && pwd)/scripts/version.sh"
 
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-NC='\033[0m'
+# shellcheck source=lib/assert.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/assert.sh"
 
-TESTS_RUN=0
-TESTS_PASSED=0
-TESTS_FAILED=0
-
-assert_eq() {
-  local expected="$1" actual="$2" msg="$3"
-  TESTS_RUN=$((TESTS_RUN + 1))
-  if [[ "$expected" == "$actual" ]]; then
-    TESTS_PASSED=$((TESTS_PASSED + 1))
-    echo -e "  ${GREEN}PASS${NC}: $msg"
-  else
-    TESTS_FAILED=$((TESTS_FAILED + 1))
-    echo -e "  ${RED}FAIL${NC}: $msg"
-    echo "    Expected: '$expected'"
-    echo "    Actual:   '$actual'"
-  fi
-}
-
-assert_contains() {
-  local haystack="$1" needle="$2" msg="$3"
-  TESTS_RUN=$((TESTS_RUN + 1))
-  if [[ "$haystack" == *"$needle"* ]]; then
-    TESTS_PASSED=$((TESTS_PASSED + 1))
-    echo -e "  ${GREEN}PASS${NC}: $msg"
-  else
-    TESTS_FAILED=$((TESTS_FAILED + 1))
-    echo -e "  ${RED}FAIL${NC}: $msg"
-    echo "    Looking for: '$needle'"
-    echo "    In output:   '$haystack'"
-  fi
-}
 
 if [[ ! -x "$GATE" ]]; then
   echo "ERROR: $GATE is not executable" >&2
@@ -195,7 +163,7 @@ assert_eq "1" "$EXIT_CODE" "Explicit LOOM_VERSION_CHECK_SCRIPT override is honor
 
 make_fixture_repo() {
   local dir="$1" version="$2" meta_version="${3-__omit__}"
-  mkdir -p "$dir/mcp-loom" "$dir/loom-daemon" "$dir/loom-api" "$dir/scripts" "$dir/.loom"
+  mkdir -p "$dir/mcp-loom" "$dir/loom-daemon" "$dir/scripts" "$dir/.loom"
   cp "$REAL_VERSION_SCRIPT" "$dir/scripts/version.sh"
   chmod +x "$dir/scripts/version.sh"
 
@@ -203,16 +171,10 @@ make_fixture_repo() {
   printf '{"version": "%s"}\n' "$version" > "$dir/mcp-loom/package.json"
   # Since #7780 the members inherit version from [workspace.package], so
   # version.sh reads/edits the ROOT Cargo.toml — the fixture must provide it.
-  printf '[workspace]\nmembers = ["loom-daemon", "loom-api"]\nresolver = "2"\n\n[workspace.package]\nversion = "%s"\n' "$version" > "$dir/Cargo.toml"
+  printf '[workspace]\nmembers = ["loom-daemon"]\nresolver = "2"\n\n[workspace.package]\nversion = "%s"\n' "$version" > "$dir/Cargo.toml"
   printf '[package]\nname = "loom-daemon"\nversion.workspace = true\n' > "$dir/loom-daemon/Cargo.toml"
-  printf '[package]\nname = "loom-api"\nversion.workspace = true\n' > "$dir/loom-api/Cargo.toml"
   printf '%s\n' "$version" > "$dir/VERSION"
   cat > "$dir/Cargo.lock" <<EOF
-[[package]]
-name = "loom-api"
-version = "$version"
-dependencies = []
-
 [[package]]
 name = "loom-daemon"
 version = "$version"
@@ -289,7 +251,7 @@ rm -rf "$FIXTURE7"
 # so the whole recipe runs unmodified.
 make_rebase_base() {
   local dir="$1" version="$2"
-  mkdir -p "$dir/mcp-loom" "$dir/loom-daemon" "$dir/loom-api" "$dir/scripts" "$dir/.loom"
+  mkdir -p "$dir/mcp-loom" "$dir/loom-daemon" "$dir/scripts" "$dir/.loom"
   cp "$REAL_VERSION_SCRIPT" "$dir/scripts/version.sh"
   chmod +x "$dir/scripts/version.sh"
   cp "$GATE" "$dir/version-check-gate.sh"
@@ -299,16 +261,10 @@ make_rebase_base() {
   printf '{"version": "%s"}\n' "$version" > "$dir/mcp-loom/package.json"
   # Since #7780 the members inherit version from [workspace.package], so
   # version.sh reads/edits the ROOT Cargo.toml — the fixture must provide it.
-  printf '[workspace]\nmembers = ["loom-daemon", "loom-api"]\nresolver = "2"\n\n[workspace.package]\nversion = "%s"\n' "$version" > "$dir/Cargo.toml"
+  printf '[workspace]\nmembers = ["loom-daemon"]\nresolver = "2"\n\n[workspace.package]\nversion = "%s"\n' "$version" > "$dir/Cargo.toml"
   printf '[package]\nname = "loom-daemon"\nversion.workspace = true\n' > "$dir/loom-daemon/Cargo.toml"
-  printf '[package]\nname = "loom-api"\nversion.workspace = true\n' > "$dir/loom-api/Cargo.toml"
   printf '%s\n' "$version" > "$dir/VERSION"
   cat > "$dir/Cargo.lock" <<EOF
-[[package]]
-name = "loom-api"
-version = "$version"
-dependencies = []
-
 [[package]]
 name = "loom-daemon"
 version = "$version"
@@ -349,7 +305,7 @@ bump_version_files() {
   printf '%s\n' "$new" > "$dir/VERSION"
   sed -i.bak "s/version = \"$old\"/version = \"$new\"/g" "$dir/Cargo.lock"
   sed -i.bak "s/\"version\": \"$old\"/\"version\": \"$new\"/g" "$dir/mcp-loom/package-lock.json"
-  rm -f "$dir"/*.bak "$dir"/mcp-loom/*.bak "$dir"/loom-daemon/*.bak "$dir"/loom-api/*.bak
+  rm -f "$dir"/*.bak "$dir"/mcp-loom/*.bak "$dir"/loom-daemon/*.bak
 }
 
 # T8: local branch bumps every VERSION_FILES entry in one commit, then a
@@ -510,7 +466,7 @@ rm -f "$FIXTURE12"/.loom/*.bak
   # $(scripts/version.sh list)'s entries plus install-metadata.json -- never
   # the lockfiles -- and commit. Cargo.lock/mcp-loom/package-lock.json stay
   # modified-but-uncommitted.
-  mapfile -t _t12_version_files < <(./scripts/version.sh list)
+  _t12_version_files=(); while IFS= read -r _l; do _t12_version_files+=("$_l"); done < <(./scripts/version.sh list)
   git add "${_t12_version_files[@]}" .loom/install-metadata.json
   git commit -q -m "chore: bump version to $NEW_V"
 )

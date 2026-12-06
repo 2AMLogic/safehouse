@@ -58,27 +58,6 @@ chmod 600 "$KEY_PATH"
 # Isolate the token cache from the real $HOME for the whole test run.
 export LOOM_GITHUB_APP_CACHE_DIR="$WORK_DIR/cache"
 
-# Isolate the proxied-host gate (#9988) from the host: pin the daemon that
-# answers `forge egress policy` to a stub reporting "unconfigured", so a
-# fleet host with a real machine policy cannot gate the mint tests below.
-# The gate section near the end swaps this stub for policy-bearing ones.
-STUB_DAEMON_DIR="$WORK_DIR/stub-daemon"
-mkdir -p "$STUB_DAEMON_DIR"
-cat > "$STUB_DAEMON_DIR/loom-daemon" <<'STUB'
-#!/usr/bin/env bash
-# Stub `loom-daemon forge egress policy`: the real command's JSON shape,
-# reading the document named by $LOOM_FORGE_EGRESS_POLICY (if any).
-[[ "$*" == "forge egress policy" ]] || exit 2
-if [[ -n "${LOOM_FORGE_EGRESS_POLICY:-}" ]]; then
-    jq -c --arg p "$LOOM_FORGE_EGRESS_POLICY" '{origin:"env", path:$p, ignored:[], policy:.}' "$LOOM_FORGE_EGRESS_POLICY"
-else
-    echo '{"origin":"unconfigured","path":null}'
-fi
-STUB
-chmod +x "$STUB_DAEMON_DIR/loom-daemon"
-export LOOM_DAEMON_SELF_BIN="$STUB_DAEMON_DIR/loom-daemon"
-unset LOOM_FORGE_EGRESS_POLICY 2>/dev/null || true
-
 # Source the library under test.
 # shellcheck source=../lib/github-app-token.sh
 source "$LIB_DIR/github-app-token.sh"
@@ -336,8 +315,11 @@ echo "Testing installation-id validation (#4456)..."
 # constant so no signing is required.
 STUB_INSTALL_BODY='{"id": 55}'
 STUB_INSTALL_CODE='200'
+export STUB_CURL_ARGV_LOG="$WORK_DIR/curl-argv.log"
+: > "$STUB_CURL_ARGV_LOG"
 curl() {
     local url=""
+    printf '%s\n' "$*" >> "$STUB_CURL_ARGV_LOG"
     for _a in "$@"; do url="$_a"; done
     case "$url" in
         */installation) printf '%s\n%s' "$STUB_INSTALL_BODY" "$STUB_INSTALL_CODE" ;;
@@ -349,6 +331,16 @@ github_app_jwt() { echo "fake.jwt.signature"; }
 
 export LOOM_GITHUB_APP_ID="424242"
 export LOOM_GITHUB_APP_KEY_PATH="$KEY_PATH"
+
+# Credentials must never reach curl's argv (#10463): the stub records every
+# invocation's argv; run both API helpers, then assert no Authorization header.
+_github_app_api_get_installation "acme/widgets" >/dev/null 2>&1 || true
+_github_app_api_mint_token "55" >/dev/null 2>&1 || true
+if [[ -s "$STUB_CURL_ARGV_LOG" ]] && ! grep -q 'Authorization:\|fake\.jwt' "$STUB_CURL_ARGV_LOG"; then
+    pass "curl argv carries no Authorization header or JWT (#10463)"
+else
+    fail "curl argv must not contain 'Authorization:' or the JWT" "$(cat "$STUB_CURL_ARGV_LOG")"
+fi
 
 # Valid numeric id -> echoed, success.
 STUB_INSTALL_BODY='{"id": 55}'
@@ -439,8 +431,163 @@ else
     fail "\`get-token\` CLI envelope should carry a non-empty, correct installation_id" "$cli_get_token_output"
 fi
 
+# ============================================================================
+# `scoped-token` narrow issuance (#14716): ONE repository, Contents read,
+# the repository ids and permissions the issuer bound PAIRED with the token
+# in the envelope. The writer mint (`get-token`) is untouched by this mode.
+# ============================================================================
+echo "Testing scoped-token narrow issuance (#14716)..."
+
+# The scoped stub answers the access_tokens route with repository-bound
+# evidence; a response naming no repository must refuse, never patch up.
+# Exported like STUB_INSTALL_BODY: the curl stub runs in the CHILD shell.
+export scoped_curl_body='{
+    "token": "ghs_scopedvalue",
+    "expires_at": "2099-01-01T00:00:00Z",
+    "repository_selection": "selected",
+    "repositories": [{"id": 907216439, "full_name": "cliowner/repo"}],
+    "permissions": {"contents": "read", "metadata": "read"}
+}'
+curl() {
+    local url=""
+    printf '%s\n' "$*" >> "$STUB_CURL_ARGV_LOG"
+    for _a in "$@"; do url="$_a"; done
+    case "$url" in
+        */installation) printf '%s\n%s' "$STUB_INSTALL_BODY" "$STUB_INSTALL_CODE" ;;
+        */access_tokens) printf '%s\n%s' "$scoped_curl_body" '200' ;;
+        *) printf '%s\n%s' '{}' '404' ;;
+    esac
+}
+export -f curl
+: > "$STUB_CURL_ARGV_LOG"
+if cli_scoped_output=$(bash "$LIB_DIR/github-app-token.sh" scoped-token cliowner/repo) && \
+    jq -e '. == {
+        status:"ok", token:"ghs_scopedvalue", installation_id:"55", app_id:"424242",
+        expires_at:"2099-01-01T00:00:00Z", repository_ids:[907216439],
+        permissions:{contents:"read", metadata:"read"}
+    }' <<< "$cli_scoped_output" >/dev/null; then
+    pass "\`scoped-token\` pairs the credential and issuer evidence from a multiline response"
+else
+    fail "multiline scoped mint should return the complete envelope" "got: $cli_scoped_output"
+fi
+if [[ -s "$STUB_CURL_ARGV_LOG" ]] && ! grep -q 'Authorization:\|fake\.jwt' "$STUB_CURL_ARGV_LOG"; then
+    pass "scoped mint keeps credentials off curl's argv (#10463)"
+else
+    fail "the scoped mint must not put Authorization or the JWT on argv" "$(cat "$STUB_CURL_ARGV_LOG")"
+fi
+
+# The narrow request must name the BARE repository (GitHub's `repositories`
+# contract), never `owner/repo` (#14726).
+if grep -q '"repositories":\["repo"\]' "$STUB_CURL_ARGV_LOG" \
+    && ! grep -q '"repositories":\["cliowner/repo"\]' "$STUB_CURL_ARGV_LOG"; then
+    pass "scoped mint request names the bare repository, not owner/repo (#14726)"
+else
+    fail "the scoped mint request must send repositories:[\"repo\"]" "$(cat "$STUB_CURL_ARGV_LOG")"
+fi
+
+# The verifier decides Contents read from the issuer's answer, even if it
+# differs from the requested permissions.
+scoped_curl_body=$(jq -c 'del(.permissions.contents)' <<< "$scoped_curl_body")
+cli_scoped_output=$(bash "$LIB_DIR/github-app-token.sh" scoped-token cliowner/repo)
+if jq -e '.status == "ok" and .permissions == {"metadata":"read"}' <<< "$cli_scoped_output" >/dev/null; then
+    pass "metadata-only scoped mint carries only the granted permission"
+else
+    fail "metadata-only scoped mint reported the wrong permissions" "$cli_scoped_output"
+fi
+
+scoped_curl_body=$(jq -c 'del(.permissions)' <<< "$scoped_curl_body")
+cli_scoped_output=$(bash "$LIB_DIR/github-app-token.sh" scoped-token cliowner/repo)
+if jq -e '.status == "ok" and .permissions == {}' <<< "$cli_scoped_output" >/dev/null; then
+    pass "scoped mint with omitted permissions carries an empty permission map"
+else
+    fail "missing permissions must supply no scope evidence" "$cli_scoped_output"
+fi
+
+# A scoped mint whose response names no repository is refused.
+scoped_curl_body='{"token":"ghs_scopedvalue","expires_at":"2099-01-01T00:00:00Z"}'
+cli_scoped_bad=$(bash "$LIB_DIR/github-app-token.sh" scoped-token cliowner/repo)
+if [[ "$(echo "$cli_scoped_bad" | jq -r '.status')" == "error" ]]; then
+    pass "\`scoped-token\` refuses a mint response with no repository ids"
+else
+    fail "a repository-less scoped mint must be an error envelope" "$cli_scoped_bad"
+fi
+# A scoped mint whose response names no token is refused.
+scoped_curl_body='{"expires_at":"2099-01-01T00:00:00Z","repositories":[{"id":1}]}'
+cli_scoped_notok=$(bash "$LIB_DIR/github-app-token.sh" scoped-token cliowner/repo)
+if [[ "$(echo "$cli_scoped_notok" | jq -r '.status')" == "error" ]]; then
+    pass "\`scoped-token\` refuses a mint response with no token"
+else
+    fail "a token-less scoped mint must be an error envelope" "$cli_scoped_notok"
+fi
+
+# ============================================================================
+# A FAILED mint must carry its reason out of the subshell (#14680 review of
+# #14726): both CLI envelopes used to report status:"error" with an EMPTY
+# message — the mint failed inside a nested `$( )`, `_GH_APP_LAST_ERROR` died
+# in that inner subshell, and the envelope read the parent's empty value.
+# ============================================================================
+echo "Testing failed-mint error text survives the CLI envelope (#14680)..."
+
+export STUB_INSTALL_BODY='{"id": 55}'
+export STUB_INSTALL_CODE='200'
+export scoped_curl_body='{"token":"ghs_scopedvalue","expires_at":"2099-01-01T00:00:00Z","repositories":[{"id":907216439}],"permissions":{"contents":"read"}}'
+export scoped_curl_code='200'
+export LOOM_GITHUB_APP_ID="424242"
+export LOOM_GITHUB_APP_KEY_PATH="$KEY_PATH"
+curl() {
+    local url=""
+    for _a in "$@"; do url="$_a"; done
+    case "$url" in
+        */installation) printf '%s\n%s' "$STUB_INSTALL_BODY" "$STUB_INSTALL_CODE" ;;
+        */access_tokens) printf '%s\n%s' "$scoped_curl_body" "$scoped_curl_code" ;;
+        *) printf '%s\n%s' '{}' '404' ;;
+    esac
+}
+github_app_jwt() { echo "fake.jwt.signature"; }
+export -f curl github_app_jwt
+
+# A scoped mint the API refuses (403): the envelope must carry the helper's
+# own reason, not an empty message.
+scoped_curl_code='403'
+export LOOM_GITHUB_APP_CACHE_DIR="$WORK_DIR/cache-errtext-scoped"
+cli_scoped_refused=$(bash "$LIB_DIR/github-app-token.sh" scoped-token cliowner/repo)
+cli_scoped_message=$(echo "$cli_scoped_refused" | jq -r '.message')
+if [[ "$(echo "$cli_scoped_refused" | jq -r '.status')" == "error" \
+    && "$cli_scoped_message" == *403* && "$cli_scoped_message" == *scoped* ]]; then
+    pass "\`scoped-token\` error envelope carries the failed mint's reason"
+else
+    fail "a refused scoped mint must report a non-empty reason" "$cli_scoped_refused"
+fi
+
+# A writer mint the API refuses (403): same rule for \`get-token\`.
+export LOOM_GITHUB_APP_CACHE_DIR="$WORK_DIR/cache-errtext-writer"
+cli_writer_refused=$(bash "$LIB_DIR/github-app-token.sh" get-token cliowner/repo)
+cli_writer_message=$(echo "$cli_writer_refused" | jq -r '.message')
+if [[ "$(echo "$cli_writer_refused" | jq -r '.status')" == "error" \
+    && "$cli_writer_message" == *403* && "$cli_writer_message" == *installation* ]]; then
+    pass "\`get-token\` error envelope carries the failed mint's reason"
+else
+    fail "a refused writer mint must report a non-empty reason" "$cli_writer_refused"
+fi
+
+# An installation the API cannot resolve (404): the scoped envelope names it.
+scoped_curl_code='200'
+STUB_INSTALL_CODE='404'
+export LOOM_GITHUB_APP_CACHE_DIR="$WORK_DIR/cache-errtext-install"
+cli_install_refused=$(bash "$LIB_DIR/github-app-token.sh" scoped-token cliowner/repo)
+cli_install_message=$(echo "$cli_install_refused" | jq -r '.message')
+if [[ "$(echo "$cli_install_refused" | jq -r '.status')" == "error" \
+    && "$cli_install_message" == *installation* && -n "$cli_install_message" ]]; then
+    pass "\`scoped-token\` error envelope carries a failed installation resolve"
+else
+    fail "a failed installation resolve must report a non-empty reason" "$cli_install_refused"
+fi
+
+unset scoped_curl_code
+STUB_INSTALL_CODE='200'
 unset -f curl github_app_jwt
 unset LOOM_GITHUB_APP_ID LOOM_GITHUB_APP_KEY_PATH
+export LOOM_GITHUB_APP_CACHE_DIR="$WORK_DIR/cache"
 
 # ============================================================================
 # Installation cache is keyed by (owner, app id), not owner alone (#5912): two
@@ -508,136 +655,366 @@ unset -f curl github_app_jwt
 unset LOOM_GITHUB_APP_ID LOOM_GITHUB_APP_KEY_PATH STUB_INSTALL_BODY STUB_INSTALL_CODE
 
 # ============================================================================
-# Proxied-host gate (#9988, C5 of #9983): when the resolved forge egress
-# policy names `principal.credentialRef`, minting is gateway-owned --
-# `get-token` exits non-zero with the "gateway-owned" message and makes NO
-# request. Without one, behaviour is unchanged. `curl` here is a recording
-# stub first on PATH (a real executable, not a shell function), so any
-# request the script makes -- however it spells the call -- is counted.
+# Per-owner writer selection (forge.identities.writers[], #12446)
 # ============================================================================
-echo "Testing proxied-host gate (#9988)..."
+echo "Testing per-owner writer selection..."
 
-STUB_BIN="$WORK_DIR/stub-bin"
-CURL_LOG="$WORK_DIR/curl-calls.log"
-mkdir -p "$STUB_BIN"
-cat > "$STUB_BIN/curl" <<'STUB'
-#!/usr/bin/env bash
-url=""
-for a in "$@"; do url="$a"; done
-echo "$url" >> "$CURL_LOG"
-case "$url" in
-    */installation) printf '%s\n%s' '{"id": 77}' '200' ;;
-    */access_tokens) printf '%s\n%s' '{"token":"ghs_gatevalue","expires_at":"2099-01-01T00:00:00Z"}' '200' ;;
-    *) printf '%s\n%s' '{}' '404' ;;
-esac
-STUB
-chmod +x "$STUB_BIN/curl"
-export CURL_LOG
+WRITERS_REPO="$WORK_DIR/writers-repo"
+mkdir -p "$WRITERS_REPO/.loom"
+cat > "$WRITERS_REPO/.loom/config.json" <<CFG
+{"forge":{"githubApp":{"appId":"100","privateKeyPath":"$KEY_PATH"},
+  "identities":{"writers":[
+    {"appId":"200","privateKeyPath":"$KEY_PATH","owners":["OrgTwo","org-three"]},
+    {"appId":"300","privateKeyPath":"$KEY_PATH","owners":["orgtwo"]}]}}}
+CFG
+unset LOOM_GITHUB_APP_ID LOOM_GITHUB_APP_KEY_PATH 2>/dev/null || true
 
-POLICY_PROXIED="$WORK_DIR/policy-proxied.json"
-POLICY_NO_REF="$WORK_DIR/policy-no-ref.json"
-jq -n '{schemaVersion:1, principal:{profile:"fleet-automation", credentialRef:"keychain:loom-fleet-proxy"}}' > "$POLICY_PROXIED"
-jq -n '{schemaVersion:1, principal:{profile:"fleet-automation"}}' > "$POLICY_NO_REF"
-
-# run_gate_case <policy-or-empty> <cache-dir> -> runs `get-token` as a child
-# process exactly as loom-daemon does; sets GATE_OUT / GATE_ERR / GATE_RC /
-# GATE_CALLS.
-run_gate_case() {
-    local policy="$1" cache="$2"
-    : > "$CURL_LOG"
-    GATE_RC=0
-    GATE_OUT=$(PATH="$STUB_BIN:$PATH" LOOM_GITHUB_APP_ID="515151" LOOM_GITHUB_APP_KEY_PATH="$KEY_PATH" \
-        LOOM_GITHUB_APP_CACHE_DIR="$cache" LOOM_FORGE_EGRESS_POLICY="$policy" \
-        bash "$LIB_DIR/github-app-token.sh" get-token gateowner/repo 2>"$WORK_DIR/gate.err") || GATE_RC=$?
-    GATE_ERR=$(cat "$WORK_DIR/gate.err")
-    GATE_CALLS=$(wc -l < "$CURL_LOG" | tr -d ' ')
+resolved_app_for() {
+    REPO_ROOT="$WRITERS_REPO" LOOM_CONFIG_DEFAULTS_FILE="" bash -c "
+        source '$LIB_DIR/github-app-token.sh'
+        github_app_configured '$1' && printf '%s' \"\$_GH_APP_ID\"
+      "
 }
 
-# Proxied: credentialRef set -> non-zero, gateway-owned message, zero calls.
-run_gate_case "$POLICY_PROXIED" "$WORK_DIR/gate-cache-proxied"
-if [[ "$GATE_RC" -ne 0 && "$GATE_CALLS" == "0" \
-      && "$GATE_ERR" == *"gateway-owned"* \
-      && "$(echo "$GATE_OUT" | jq -r '.status')" == "error" \
-      && "$(echo "$GATE_OUT" | jq -r '.message')" == *"proxied host: App minting is gateway-owned"* ]]; then
-    pass "proxied host (credentialRef set): get-token exits $GATE_RC with the gateway-owned message and makes zero requests"
+if [[ "$(resolved_app_for orgtwo)" == "200" && "$(resolved_app_for ORG-THREE)" == "200" ]]; then
+    pass "a listed owner resolves its writer app (case-insensitive, first match wins)"
 else
-    fail "proxied host must refuse to mint without any request" "rc=$GATE_RC calls=$GATE_CALLS out=$GATE_OUT err=$GATE_ERR"
+    fail "listed owner should resolve writers[0]" "orgtwo=$(resolved_app_for orgtwo) org-three=$(resolved_app_for ORG-THREE)"
+fi
+if [[ "$(resolved_app_for someone-else)" == "100" && "$(resolved_app_for '')" == "100" ]]; then
+    pass "an unlisted owner (or none) falls back to forge.githubApp"
+else
+    fail "unlisted owner should fall back to forge.githubApp"
+fi
+if [[ "$(LOOM_GITHUB_APP_ID=999 LOOM_GITHUB_APP_KEY_PATH="$KEY_PATH" resolved_app_for orgtwo)" == "999" ]]; then
+    pass "env LOOM_GITHUB_APP_ID still beats a per-owner writer"
+else
+    fail "env override should beat writers[]"
 fi
 
-# Proxied, with a still-valid cached installation token on disk: a cache hit
-# is no exception -- the gate runs before the cache is consulted.
-mkdir -p "$WORK_DIR/gate-cache-warm"
-chmod 700 "$WORK_DIR/gate-cache-warm"
-printf '%s' "77" > "$WORK_DIR/gate-cache-warm/owner-gateowner-app-515151.installation"
-jq -cn '{token:"ghs_cachedvalue", expires_at:"2099-01-01T00:00:00Z", installation_id:"77"}' \
-    > "$WORK_DIR/gate-cache-warm/installation-77.json"
-run_gate_case "$POLICY_PROXIED" "$WORK_DIR/gate-cache-warm"
-if [[ "$GATE_RC" -ne 0 && "$GATE_CALLS" == "0" && "$GATE_OUT" != *"ghs_cachedvalue"* ]]; then
-    pass "proxied host: a warm token cache is not served either"
+# The shell filter must agree with `forge_identity::writer_for_owner` on
+# malformed entries (Rust drops one bad element / skips one bad entry; it never
+# turns the whole `writers[]` off).
+WRITERS_REPO_ORIG="$WRITERS_REPO"
+WRITERS_REPO="$WORK_DIR/writers-repo-edge"
+mkdir -p "$WRITERS_REPO/.loom"
+cat > "$WRITERS_REPO/.loom/config.json" <<CFG
+{"forge":{"githubApp":{"appId":"100","privateKeyPath":"$KEY_PATH"},
+  "identities":{"writers":[
+    {"appId":"  ","privateKeyPath":"$KEY_PATH","owners":["emptyid"]},
+    {"appId":"400","privateKeyPath":"   ","owners":["emptykey"]},
+    {"appId":"500","privateKeyPath":"$KEY_PATH","owners":[7,null," Spaced ","mixed","bad_name","-lead"]},
+    {"appId":600,"privateKeyPath":"$KEY_PATH","owners":["emptyid","emptykey","numid"]}]}}}
+CFG
+if [[ "$(resolved_app_for spaced)" == "500" && "$(resolved_app_for mixed)" == "500" ]]; then
+    pass "a non-string owners element is dropped alone; surrounding whitespace is trimmed"
 else
-    fail "proxied host must not hand out a cached direct-minted token" "rc=$GATE_RC out=$GATE_OUT"
+    fail "bad owners element must not hide the list" "spaced=$(resolved_app_for spaced) mixed=$(resolved_app_for mixed)"
 fi
-
-# Sourced callers: both network functions refuse before curl.
-if (
-    export PATH="$STUB_BIN:$PATH" LOOM_FORGE_EGRESS_POLICY="$POLICY_PROXIED"
-    export LOOM_GITHUB_APP_ID="515151" LOOM_GITHUB_APP_KEY_PATH="$KEY_PATH"
-    : > "$CURL_LOG"
-    _GH_APP_EGRESS_GATE=""
-    _github_app_api_get_installation "gateowner/repo" >/dev/null 2>&1 && exit 1
-    [[ "$_GH_APP_LAST_ERROR" == *"gateway-owned"* ]] || exit 1
-    _github_app_api_mint_token "77" >/dev/null 2>&1 && exit 1
-    [[ "$_GH_APP_LAST_ERROR" == *"gateway-owned"* ]] || exit 1
-    [[ ! -s "$CURL_LOG" ]]
-); then
-    pass "proxied host: _github_app_api_get_installation / _github_app_api_mint_token refuse with zero requests"
+if [[ "$(resolved_app_for emptyid)" == "600" && "$(resolved_app_for emptykey)" == "600" && "$(resolved_app_for numid)" == "600" ]]; then
+    pass "an entry with an empty appId / privateKeyPath is skipped; numeric appId accepted"
 else
-    fail "sourced network functions must refuse on a proxied host" "curl log: $(cat "$CURL_LOG")"
+    fail "invalid entries should be skipped" "emptyid=$(resolved_app_for emptyid) emptykey=$(resolved_app_for emptykey) numid=$(resolved_app_for numid)"
 fi
+if [[ "$(resolved_app_for bad_name)" == "100" && "$(resolved_app_for -lead)" == "100" ]]; then
+    pass "an owner that is not a valid GitHub login is dropped, as valid_owner drops it"
+else
+    fail "invalid owner names should not match a writer" "bad_name=$(resolved_app_for bad_name) -lead=$(resolved_app_for -lead)"
+fi
+WRITERS_REPO="$WRITERS_REPO_ORIG"
 
-# Unchanged: no policy at all, and a policy without credentialRef.
-for gate_case in "" "$POLICY_NO_REF"; do
-    gate_label="${gate_case:+policy without credentialRef}"
-    gate_label="${gate_label:-no policy}"
-    run_gate_case "$gate_case" "$WORK_DIR/gate-cache-open-${#gate_case}"
-    if [[ "$GATE_RC" -eq 0 && "$GATE_CALLS" == "2" \
-          && "$(echo "$GATE_OUT" | jq -r '.status')" == "ok" \
-          && "$(echo "$GATE_OUT" | jq -r '.token')" == "ghs_gatevalue" ]]; then
-        pass "$gate_label: get-token unchanged (exit 0, both requests made, token minted)"
+# Two owners mint with two different app ids through the CLI envelope.
+export LOOM_GITHUB_APP_CACHE_DIR="$WORK_DIR/cache-writers"
+curl() {
+    local url="" arg
+    for arg in "$@"; do [[ "$arg" == https://* ]] && url="$arg"; done
+    if [[ "$url" == */installation ]]; then
+        printf '{"id": 77}\n200'
     else
-        fail "$gate_label: get-token behaviour must be unchanged" "rc=$GATE_RC calls=$GATE_CALLS out=$GATE_OUT err=$GATE_ERR"
+        printf '{"token":"ghs_stub","expires_at":"2099-01-01T00:00:00Z"}\n201'
+    fi
+}
+export -f curl
+listed_out=$(REPO_ROOT="$WRITERS_REPO" LOOM_CONFIG_DEFAULTS_FILE="" bash "$LIB_DIR/github-app-token.sh" get-token "orgtwo/repo")
+other_out=$(REPO_ROOT="$WRITERS_REPO" LOOM_CONFIG_DEFAULTS_FILE="" bash "$LIB_DIR/github-app-token.sh" get-token "someone-else/repo")
+if [[ "$(echo "$listed_out" | jq -r '.app_id')" == "200" && "$(echo "$other_out" | jq -r '.app_id')" == "100" ]]; then
+    pass "get-token mints with a different app id per owner"
+else
+    fail "get-token should report per-owner app ids" "listed=$listed_out other=$other_out"
+fi
+unset -f curl
+
+# ============================================================================
+# forge.githubApp.{appId,privateKeyPath} come from the config
+# _github_app_load_config already resolved (#15895). They used to go back
+# through the resolver's dotted-path getter, which merges the tier chain once
+# more per key and, when jq failed inside it, left the status non-zero but
+# $_GH_APP_LAST_ERROR empty -- the CLI envelope said "error" with no message.
+# ============================================================================
+echo "Testing forge.githubApp is read from the resolved config, once (#15895)..."
+
+unset LOOM_GITHUB_APP_ID LOOM_GITHUB_APP_KEY_PATH 2>/dev/null || true
+REAL_JQ="$(command -v jq)"
+
+# cfg_repo <name> <json> -> a non-git fixture root whose legacy tier
+# (.loom/config.json) is <json>.
+cfg_repo() {
+    local root="$WORK_DIR/15895-$1"
+    mkdir -p "$root/.loom"
+    printf '%s\n' "$2" > "$root/.loom/config.json"
+    echo "$root"
+}
+
+# cfg_probe <root> [owner] -> sources the library in a child with CFG_JQ_DIR
+# (a stub jq, when set) first on PATH and REPO_ROOT=<root>, calls
+# github_app_configured in an `|| rc=$?` context (the shape of every
+# production caller) and reports on stdout, one "[<value>]" field per line:
+# rc / id / key / last_error. Pass the App env vars to override config.
+cfg_probe() {
+    local root="$1" owner="${2:-}"
+    PATH="${CFG_JQ_DIR:+$CFG_JQ_DIR:}$PATH" REPO_ROOT="$root" LOOM_CONFIG_DEFAULTS_FILE="" \
+      LOOM_GITHUB_APP_ID="${LOOM_GITHUB_APP_ID-}" LOOM_GITHUB_APP_KEY_PATH="${LOOM_GITHUB_APP_KEY_PATH-}" \
+      bash -c '
+        source "$1"
+        rc=0
+        github_app_configured "$2" || rc=$?
+        printf "rc=[%s]\nid=[%s]\nkey=[%s]\nlast_error=[%s]\n" \
+          "$rc" "$_GH_APP_ID" "$_GH_APP_KEY_PATH" "${_GH_APP_LAST_ERROR:-}"
+      ' _ "$LIB_DIR/github-app-token.sh" "$owner" 2>/dev/null
+}
+
+# cfg_field <rc|id|key|last_error> <probe output> -> that field's value.
+cfg_field() {
+    sed -n "s/^$1=\[\(.*\)\]$/\1/p" <<<"$2"
+}
+
+RESOLVED_REPO="$(cfg_repo resolved "{\"forge\":{\"githubApp\":{\"appId\":\"99999\",\"privateKeyPath\":\"$KEY_PATH\"}}}")"
+
+# The read matches the resolver's dotted-path getter: a scalar is stringified
+# (a numeric appId), null reads as absent, and a missing key leaves the
+# "not configured" statuses -- 1, the fallback -- exactly as before.
+probe_out="$(cfg_probe "$RESOLVED_REPO")"
+if [[ "$(cfg_field rc "$probe_out")" == 0 && "$(cfg_field id "$probe_out")" == "99999" \
+      && "$(cfg_field key "$probe_out")" == "$KEY_PATH" ]]; then
+    pass "forge.githubApp is read from the resolved config (strings)"
+else
+    fail "forge.githubApp strings should resolve from the resolved config" "$probe_out"
+fi
+
+NUMERIC_REPO="$(cfg_repo numeric "{\"forge\":{\"githubApp\":{\"appId\":99999,\"privateKeyPath\":\"$KEY_PATH\"}}}")"
+probe_out="$(cfg_probe "$NUMERIC_REPO")"
+if [[ "$(cfg_field rc "$probe_out")" == 0 && "$(cfg_field id "$probe_out")" == "99999" ]]; then
+    pass "a numeric forge.githubApp.appId is stringified, as the getter prints it"
+else
+    fail "a numeric appId should read as its string form" "$probe_out"
+fi
+
+NULL_REPO="$(cfg_repo null "{\"forge\":{\"githubApp\":{\"appId\":null,\"privateKeyPath\":\"$KEY_PATH\"}}}")"
+probe_out="$(cfg_probe "$NULL_REPO")"
+if [[ "$(cfg_field rc "$probe_out")" == 1 && -z "$(cfg_field id "$probe_out")" \
+      && "$(cfg_field last_error "$probe_out")" == *"github app not configured"* ]]; then
+    pass "a null forge.githubApp.appId reads as absent -> not configured (status 1)"
+else
+    fail "a null appId should read as absent and report not configured" "$probe_out"
+fi
+
+SCALAR_REPO="$(cfg_repo scalar '{"forge":"not-an-object"}')"
+probe_out="$(cfg_probe "$SCALAR_REPO")"
+if [[ "$(cfg_field rc "$probe_out")" == 1 && "$(cfg_field last_error "$probe_out")" == *"github app not configured"* ]]; then
+    pass "a path through a non-object reads as absent, not as a failure"
+else
+    fail "a non-object forge should read as absent and report not configured" "$probe_out"
+fi
+
+NOKEY_REPO="$(cfg_repo nokey '{"forge":{"githubApp":{"appId":"99999"}}}')"
+probe_out="$(cfg_probe "$NOKEY_REPO")"
+if [[ "$(cfg_field rc "$probe_out")" == 1 && "$(cfg_field last_error "$probe_out")" == *"private key path not configured"* ]]; then
+    pass "an absent forge.githubApp.privateKeyPath keeps the existing not-configured error"
+else
+    fail "a missing privateKeyPath should report the existing not-configured error" "$probe_out"
+fi
+
+# One resolve serves the whole call. This stub records each of the resolver's
+# final merges; the getter used to add one per key still missing after the
+# writer lookup, for an unlisted owner too.
+COUNT_BIN="$WORK_DIR/15895-count-bin"
+mkdir -p "$COUNT_BIN"
+cat >"$COUNT_BIN/jq" <<'STUB'
+#!/usr/bin/env bash
+# Pass-through jq that records each of the resolver's final merges.
+for arg in "$@"; do
+  case "$arg" in
+    'reduce .[] as $t'*) echo merge >>"$MERGE_LOG" ;;
+  esac
+done
+exec "$REAL_JQ" "$@"
+STUB
+chmod +x "$COUNT_BIN/jq"
+export REAL_JQ MERGE_LOG="$WORK_DIR/15895-merge.log"
+
+count_merges() {
+    : >"$MERGE_LOG"
+    CFG_JQ_DIR="$COUNT_BIN" cfg_probe "$@" >/dev/null
+    grep -c . "$MERGE_LOG" || true
+}
+
+for count_case in "" "someone-else"; do
+    merges="$(count_merges "$RESOLVED_REPO" "$count_case")"
+    if [[ "$merges" -eq 1 ]]; then
+        pass "one config resolve per call, owner='${count_case}' (the keys add none)"
+    else
+        fail "forge.githubApp must not be re-resolved per key, owner='${count_case}'" "merges=$merges, want 1"
     fi
 done
+merges="$(LOOM_GITHUB_APP_ID=11111 LOOM_GITHUB_APP_KEY_PATH="$KEY_PATH" count_merges "$RESOLVED_REPO")"
+if [[ "$merges" -eq 0 ]]; then
+    pass "env-supplied id/key still short-circuit the config read (no resolve)"
+else
+    fail "env-supplied id/key should resolve no config" "merges=$merges, want 0"
+fi
 
-# A daemon that cannot answer (older build without `forge egress`, or none
-# resolvable) is "no policy": unchanged, never a refusal.
-cat > "$STUB_DAEMON_DIR/old-loom-daemon" <<'STUB'
+# A jq that lets the up-front resolve complete and refuses every later call
+# (exit $REFUSE_RC): the shape of the issue's probe, where the read failed
+# with a reason nobody set. The stub runs the resolver's final merge against
+# the real jq, then refuses each later call -- except the CLI's own envelope
+# emitters, whose program starts with "{status", so an envelope can still be
+# asserted.
+REFUSE_BIN="$WORK_DIR/15895-refuse-bin"
+mkdir -p "$REFUSE_BIN"
+cat >"$REFUSE_BIN/jq" <<'STUB'
 #!/usr/bin/env bash
-echo "error: unrecognized subcommand 'egress'" >&2
-exit 2
+if [[ -s "$REFUSE_STATE" && "${@: -1}" != '{status'* ]]; then
+  echo "stub jq: call after the resolve refused" >&2
+  exit "${REFUSE_RC:-126}"
+fi
+for arg in "$@"; do
+  case "$arg" in
+    'reduce .[] as $t'*) echo resolved >"$REFUSE_STATE" ;;
+  esac
+done
+exec "$REAL_JQ" "$@"
 STUB
-chmod +x "$STUB_DAEMON_DIR/old-loom-daemon"
-LOOM_DAEMON_SELF_BIN="$STUB_DAEMON_DIR/old-loom-daemon" run_gate_case "$POLICY_PROXIED" "$WORK_DIR/gate-cache-old"
-if [[ "$GATE_RC" -eq 0 && "$GATE_CALLS" == "2" && "$(echo "$GATE_OUT" | jq -r '.status')" == "ok" ]]; then
-    pass "daemon without \`forge egress\`: treated as no policy, get-token unchanged"
-else
-    fail "an older daemon must not turn into a refusal" "rc=$GATE_RC calls=$GATE_CALLS out=$GATE_OUT"
-fi
+chmod +x "$REFUSE_BIN/jq"
+export REFUSE_STATE="$WORK_DIR/15895-refuse-state" REFUSE_RC=126
 
-# Contract leg: the REAL `forge egress policy` output shape, when this host
-# has a daemon build that supports it (skipped otherwise -- the stub above
-# mirrors that shape for hermetic CI).
-REAL_DAEMON="$(LOOM_DAEMON_SELF_BIN="" loom_resolve_self_daemon_bin 2>/dev/null || true)"
-if [[ -n "$REAL_DAEMON" ]] && LOOM_FORGE_EGRESS_POLICY="$POLICY_PROXIED" "$REAL_DAEMON" forge egress policy >/dev/null 2>&1; then
-    LOOM_DAEMON_SELF_BIN="$REAL_DAEMON" run_gate_case "$POLICY_PROXIED" "$WORK_DIR/gate-cache-real"
-    if [[ "$GATE_RC" -ne 0 && "$GATE_CALLS" == "0" && "$GATE_ERR" == *"gateway-owned"* ]]; then
-        pass "real \`loom-daemon forge egress policy\` ($REAL_DAEMON): proxied policy gates minting with zero requests"
+# refuse_case <owner> <key the reason must name> [env app id] -> a refused
+# read must come back non-zero, never 1 (the fallback status), with a
+# non-empty $_GH_APP_LAST_ERROR naming the key and the root.
+refuse_case() {
+    local owner="$1" key="$2" env_id="${3:-}" probe_out probe_rc probe_err
+    : >"$REFUSE_STATE"
+    probe_out="$(CFG_JQ_DIR="$REFUSE_BIN" LOOM_GITHUB_APP_ID="$env_id" cfg_probe "$RESOLVED_REPO" "$owner")"
+    probe_rc="$(cfg_field rc "$probe_out")"
+    probe_err="$(cfg_field last_error "$probe_out")"
+    if [[ -n "$probe_rc" && "$probe_rc" -ne 0 && "$probe_rc" -ne 1 && -n "$probe_err" \
+          && "$probe_err" == *"forge.githubApp.$key"* && "$probe_err" == *"$RESOLVED_REPO"* ]]; then
+        pass "a jq refusing after the resolve (exit $REFUSE_RC): non-zero, not 1, reason names forge.githubApp.$key (owner='$owner', env id='${env_id:-none}')"
     else
-        fail "real daemon's policy output must drive the gate" "rc=$GATE_RC calls=$GATE_CALLS out=$GATE_OUT err=$GATE_ERR"
+        fail "a failed forge.githubApp.$key read must set a reason and never return 1 (owner='$owner', env id='${env_id:-none}')" "$probe_out"
     fi
-else
-    echo "  SKIP: no loom-daemon build with \`forge egress policy\` -- real-binary contract leg not run"
-fi
+}
+refuse_case "" appId
+refuse_case acme appId
+# Only the key path is read when the env supplies the id: the reason must
+# name that read, not the one that was skipped.
+refuse_case "" privateKeyPath 11111
+# jq itself never exits 1 (that takes -e) but a wrapper can. Status 1 is
+# "not configured" to every caller -- the ambient-auth fallback (#15873) --
+# so a failed read must not arrive as 1 whatever jq returned.
+REFUSE_RC=1
+refuse_case "" appId
+
+# The same failure through the CLI: the envelope must carry the reason
+# instead of the empty message the issue observed -- and for a jq that exits
+# 1 it must still say "error", never "not_configured".
+# cli_refused <label> <cli args...> -> runs the CLI under the refusing jq.
+cli_refused() {
+    local label="$1" cli_out
+    shift
+    : >"$REFUSE_STATE"
+    cli_out=$(PATH="$REFUSE_BIN:$PATH" REPO_ROOT="$RESOLVED_REPO" LOOM_CONFIG_DEFAULTS_FILE="" \
+      LOOM_GITHUB_APP_ID='' LOOM_GITHUB_APP_KEY_PATH='' \
+      bash "$LIB_DIR/github-app-token.sh" "$@" 2>/dev/null)
+    if [[ "$(jq -r '.status' <<<"$cli_out")" == "error" \
+          && "$(jq -r '.message' <<<"$cli_out")" == *"forge.githubApp.appId"* ]]; then
+        pass "\`$label\` envelope carries the failed read's reason (jq exit $REFUSE_RC)"
+    else
+        fail "a failed forge.githubApp read (jq exit $REFUSE_RC) must report error with its reason, never not_configured" "$cli_out"
+    fi
+}
+for REFUSE_RC in 126 1; do
+    cli_refused status status
+    cli_refused "get-token acme/repo" get-token acme/repo
+done
+
+# The resolve itself failing with status 1 (#16021). Real jq never exits 1
+# without -e, but a wrapper or shim can, and the resolve site used to hand
+# that status straight through: github_app_configured returned 1 -- "not
+# configured", the ambient-auth fallback -- for a config it could not read,
+# and the CLI envelope said "not_configured" with a resolve-failure message.
+# This stub refuses ONLY the resolver's final merge (exit $MERGE_RC); every
+# other call -- the tier reads, the key reads, the CLI's envelope emitters --
+# goes to the real jq.
+MERGE_BIN="$WORK_DIR/16021-merge-bin"
+mkdir -p "$MERGE_BIN"
+cat >"$MERGE_BIN/jq" <<'STUB'
+#!/usr/bin/env bash
+for arg in "$@"; do
+  case "$arg" in
+    'reduce .[] as $t'*) echo "stub jq: the resolver's merge refused" >&2; exit "${MERGE_RC:-1}" ;;
+  esac
+done
+exec "$REAL_JQ" "$@"
+STUB
+chmod +x "$MERGE_BIN/jq"
+export MERGE_RC=1
+
+# resolve_refused_case <owner> -> github_app_configured under the
+# merge-refusing jq: non-zero, never 1 (jq's 1 comes back as 2; any other
+# status propagates unchanged), with a non-empty reason naming the failed
+# resolve and the root.
+resolve_refused_case() {
+    local owner="$1" probe_out probe_rc probe_err want_rc="$MERGE_RC"
+    [[ "$want_rc" -ne 1 ]] || want_rc=2
+    probe_out="$(CFG_JQ_DIR="$MERGE_BIN" cfg_probe "$RESOLVED_REPO" "$owner")"
+    probe_rc="$(cfg_field rc "$probe_out")"
+    probe_err="$(cfg_field last_error "$probe_out")"
+    if [[ "$probe_rc" == "$want_rc" && -n "$probe_err" \
+          && "$probe_err" == *"config resolution failed"* && "$probe_err" == *"$RESOLVED_REPO"* ]]; then
+        pass "a jq refusing the resolver's merge (exit $MERGE_RC): github_app_configured returns $want_rc, never 1, reason names the failed resolve (owner='$owner')"
+    else
+        fail "a failed config resolve (jq exit $MERGE_RC) must return $want_rc, never 1, with a reason (owner='$owner')" "$probe_out"
+    fi
+}
+for MERGE_RC in 1 126 3; do
+    resolve_refused_case ""
+    resolve_refused_case acme
+done
+
+# The same failure through the CLI: for a jq that exits 1 on the merge the
+# envelope must say "error", never "not_configured" -- the status the daemon
+# maps to GithubAppOutcome::NotConfigured, the ambient-auth path.
+# cli_merge_refused <label> <cli args...> -> runs the CLI under the
+# merge-refusing jq.
+cli_merge_refused() {
+    local label="$1" cli_out
+    shift
+    cli_out=$(PATH="$MERGE_BIN:$PATH" REPO_ROOT="$RESOLVED_REPO" LOOM_CONFIG_DEFAULTS_FILE="" \
+      LOOM_GITHUB_APP_ID='' LOOM_GITHUB_APP_KEY_PATH='' \
+      bash "$LIB_DIR/github-app-token.sh" "$@" 2>/dev/null)
+    if [[ "$(jq -r '.status' <<<"$cli_out")" == "error" \
+          && "$(jq -r '.message' <<<"$cli_out")" == *"config resolution failed"* ]]; then
+        pass "\`$label\` envelope says error for a failed resolve (jq exit $MERGE_RC), never not_configured"
+    else
+        fail "a failed config resolve (jq exit $MERGE_RC) must report error with its reason, never not_configured" "$cli_out"
+    fi
+}
+for MERGE_RC in 1 126; do
+    cli_merge_refused status status
+    cli_merge_refused "get-token acme/repo" get-token acme/repo
+done
+
+unset REAL_JQ MERGE_LOG REFUSE_STATE REFUSE_RC MERGE_RC
 
 # --- Summary ---
 echo ""

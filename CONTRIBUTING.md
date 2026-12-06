@@ -2,17 +2,11 @@
 
 Thanks for considering it. Ground rules are few but firm.
 
-## License and sign-off (DCO)
+## License
 
-safehouse is **Apache-2.0**, inbound = outbound. Every commit must carry a
-`Signed-off-by` line certifying the [Developer Certificate of Origin](https://developercertificate.org/):
-
-```
-git commit -s
-```
-
-That's the whole process — no CLA, no paperwork. Unsigned commits can't be merged (see
-`docs/decisions.md` D11).
+safehouse is **Apache-2.0**, inbound = outbound: a contribution is offered under the same
+licence as the project. There is no CLA and no sign-off line to add; commits need no
+`Signed-off-by` trailer (`docs/decisions.md` D11, reversed 2026-12-02).
 
 ## Non-negotiable invariants
 

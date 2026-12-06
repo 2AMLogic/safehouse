@@ -54,67 +54,8 @@ CHAMPION_PROMO_MD="$PROMPT_DIR/champion-issue-promo.md"
 source "$TEST_DIR/lib/require-daemon-bin.sh"
 loom_test_require_daemon_bin "$SCRIPTS_DIR" "detect-dependency-cycle"
 
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-NC='\033[0m'
-
-TESTS_RUN=0
-TESTS_PASSED=0
-TESTS_FAILED=0
-
-assert_eq() {
-    local expected="$1" actual="$2" msg="$3"
-    TESTS_RUN=$((TESTS_RUN + 1))
-    if [[ "$expected" == "$actual" ]]; then
-        TESTS_PASSED=$((TESTS_PASSED + 1))
-        echo -e "  ${GREEN}PASS${NC}: $msg"
-    else
-        TESTS_FAILED=$((TESTS_FAILED + 1))
-        echo -e "  ${RED}FAIL${NC}: $msg"
-        echo "    Expected: '$expected'"
-        echo "    Actual:   '$actual'"
-    fi
-}
-
-assert_contains() {
-    local haystack="$1" needle="$2" msg="$3"
-    TESTS_RUN=$((TESTS_RUN + 1))
-    if [[ "$haystack" == *"$needle"* ]]; then
-        TESTS_PASSED=$((TESTS_PASSED + 1))
-        echo -e "  ${GREEN}PASS${NC}: $msg"
-    else
-        TESTS_FAILED=$((TESTS_FAILED + 1))
-        echo -e "  ${RED}FAIL${NC}: $msg"
-        echo "    Expected to contain: '$needle'"
-        echo "    Actual: '$haystack'"
-    fi
-}
-
-assert_not_contains() {
-    local haystack="$1" needle="$2" msg="$3"
-    TESTS_RUN=$((TESTS_RUN + 1))
-    if [[ "$haystack" != *"$needle"* ]]; then
-        TESTS_PASSED=$((TESTS_PASSED + 1))
-        echo -e "  ${GREEN}PASS${NC}: $msg"
-    else
-        TESTS_FAILED=$((TESTS_FAILED + 1))
-        echo -e "  ${RED}FAIL${NC}: $msg"
-        echo "    Expected NOT to contain: '$needle'"
-        echo "    Actual: '$haystack'"
-    fi
-}
-
-assert_doc_contains() {
-    local file="$1" needle="$2" msg="$3"
-    TESTS_RUN=$((TESTS_RUN + 1))
-    if grep -qF -- "$needle" "$file"; then
-        TESTS_PASSED=$((TESTS_PASSED + 1))
-        echo -e "  ${GREEN}PASS${NC}: $msg"
-    else
-        TESTS_FAILED=$((TESTS_FAILED + 1))
-        echo -e "  ${RED}FAIL${NC}: $msg (missing literal in $file: $needle)"
-    fi
-}
+# shellcheck source=lib/assert.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/assert.sh"
 
 # =====================================================================
 # Where the pure-helper unit tests went (epic #7810, PR 3)
@@ -244,14 +185,44 @@ assert_eq "1" "$RC" "exit 1 on a 3-hop cycle"
 assert_contains "$OUT" "CYCLE_PATH: o/r#1 -> o/r#2 -> o/r#3 -> o/r#1" "3-hop path reported in order"
 
 echo
-echo "--- cycle that does not pass through the root ---"
+echo "--- a downstream cycle is an ordinary dependency wait, not the root's deadlock (#14732) ---"
 reset_state
 fixture 'o/r#1' OPEN 'Depends on #2'
 fixture 'o/r#2' OPEN 'Depends on #3'
 fixture 'o/r#3' OPEN 'Depends on #2'
 run_ddc --issue 1 --repo o/r
-assert_eq "1" "$RC" "exit 1 - a cycle downstream of the root still deadlocks the root"
+assert_eq "0" "$RC" "exit 0 - the loop belongs to #2 and #3, not the root"
+assert_contains "$OUT" "NO_CYCLE" "no cycle reported for an issue not on the loop"
+run_ddc --issue 2 --repo o/r
+assert_eq "1" "$RC" "exit 1 - walked from a member, the same loop is found"
 assert_contains "$OUT" "CYCLE_PATH: o/r#2 -> o/r#3 -> o/r#2" "reports the loop itself, not the approach path"
+
+echo
+echo "--- a loop elsewhere does not stop the search for the root's own loop (#14732) ---"
+reset_state
+fixture 'o/r#1' OPEN 'Depends on #2 and #9'
+fixture 'o/r#2' OPEN 'Depends on #3'
+fixture 'o/r#3' OPEN 'Depends on #2'
+fixture 'o/r#9' OPEN 'Depends on #1'
+run_ddc --issue 1 --repo o/r
+assert_eq "1" "$RC" "exit 1 - the #2 -> #3 loop is met first but is not the answer"
+assert_contains "$OUT" "CYCLE_PATH: o/r#1 -> o/r#9 -> o/r#1" "the reported loop is the one through the root"
+
+echo
+echo "--- a Part of parent reference is not a dependency edge (#14732) ---"
+reset_state
+fixture 'o/r#1' OPEN 'Part of #2. Depends on #4'
+fixture 'o/r#2' OPEN 'Depends on #3'
+fixture 'o/r#3' OPEN 'Depends on #2'
+fixture 'o/r#4' CLOSED 'Done.'
+run_ddc --issue 1 --repo o/r
+assert_eq "0" "$RC" "the mixed Part-of line does not walk into the parent's cycle"
+assert_contains "$OUT" "NO_CYCLE" "the incident shape reports no cycle"
+assert_contains "$OUT" "SCANNED: 2" "only #1 and its real dependency #4 were fetched - the parent was never an edge"
+fixture 'o/r#1' OPEN $'Part of #2\nDepends on #4'
+run_ddc --issue 1 --repo o/r
+assert_eq "0" "$RC" "the separate-line Part-of layout also reports no cycle"
+assert_contains "$OUT" "SCANNED: 2" "same two fetches: the parent on its own line was never an edge"
 
 echo
 echo "--- cross-repo cycle (the motivating incident's shape) ---"
@@ -356,7 +327,7 @@ assert_eq "0" "$RC" "exit 0 when a referenced issue is not visible to this token
 assert_contains "$OUT" "UNREADABLE: private/repo#9" "unreadable node is surfaced as partial coverage"
 
 echo
-echo "--- --report: surfaces the cycle and routes to loom:operator-only ---"
+echo "--- --report: surfaces the cycle and routes to loom:operator (#11795) ---"
 reset_state
 fixture 'example-org/downstream-repo#101' OPEN 'Blocked by example-org/tool-repo#202'
 fixture 'example-org/tool-repo#202' OPEN 'Depends on example-org/downstream-repo#101'
@@ -369,8 +340,13 @@ assert_contains "$COMMENT" "example-org/downstream-repo#101" "comment names this
 assert_contains "$COMMENT" "example-org/tool-repo#202" "comment names the OTHER side of the cycle"
 assert_contains "$COMMENT" "champion:dep-cycle:" "comment carries the idempotency marker"
 LABELS="$(cat "$STUB_DIR/labels-example-org_downstream-repo_101.log" 2>/dev/null || true)"
-assert_contains "$LABELS" "loom:operator-only" "routes to loom:operator-only"
-assert_contains "$LABELS" "loom:operator-decision" "routes to the loom:operator-decision sub-kind (#5671) — breaking a cycle is a judgement call"
+# Exact-line match: a substring check would also accept the retired names.
+assert_eq "loom:operator" "$(grep -x 'loom:operator' <<<"$LABELS" | head -1)" \
+    "routes to loom:operator — breaking a cycle is a human call (#5671, #11795)"
+# The pre-#11795 names are retired: the cycle route must never apply them
+# (the old operator-only + operator-decision pair folds into loom:operator).
+assert_not_contains "$LABELS" "loom:operator-only" "does not apply the retired loom:operator-only (#11795)"
+assert_not_contains "$LABELS" "loom:operator-decision" "does not apply the retired loom:operator-decision (#11795)"
 # The blocker list is `sort -u`-ordered, so it reads downstream-repo before
 # tool-repo for these fixture names.
 assert_contains "$COMMENT" "Blocked by example-org/downstream-repo#101 example-org/tool-repo#202" "comment names the blocker(s) in machine-readable form (#5671)"
@@ -382,6 +358,22 @@ assert_eq "1" "$RC" "second pass still reports the cycle to its caller"
 assert_contains "$OUT" "ALREADY_REPORTED: example-org/downstream-repo#101" "second pass skips the comment"
 COMMENT_COUNT="$(jq '.comments | length' "$STUB_DIR/issue-example-org_downstream-repo_101.json")"
 assert_eq "1" "$COMMENT_COUNT" "exactly one comment posted across two passes"
+
+echo
+echo "--- --report on a downstream cycle writes nothing to the forge (#14732) ---"
+reset_state
+fixture 'o/r#1' OPEN 'Depends on #2'
+fixture 'o/r#2' OPEN 'Depends on #3'
+fixture 'o/r#3' OPEN 'Depends on #2'
+run_ddc --issue 1 --repo o/r --report
+assert_eq "0" "$RC" "--report exits 0 when the root is not on the loop"
+assert_contains "$OUT" "NO_CYCLE" "no cycle, so no report"
+TESTS_RUN=$((TESTS_RUN + 1))
+if ! ls "$STUB_DIR"/comments-*.log "$STUB_DIR"/labels-*.log >/dev/null 2>&1; then
+    TESTS_PASSED=$((TESTS_PASSED + 1)); echo -e "  ${GREEN}PASS${NC}: an issue waiting on a cyclic blocker gets no comment and no operator label"
+else
+    TESTS_FAILED=$((TESTS_FAILED + 1)); echo -e "  ${RED}FAIL${NC}: an issue waiting on a cyclic blocker gets no comment and no operator label"
+fi
 
 echo
 echo "--- default (no --report) is strictly read-only ---"
@@ -420,7 +412,7 @@ echo "--- Doc pins: the Champion prose actually calls the detector ---"
     assert_doc_contains "$CHAMPION_MERGE_MD" 'if [ "$ALL_RESOLVED" = false ]; then' \
         "the walk is gated on the 'still blocked' branch, not run on every pass"
     assert_doc_contains "$CHAMPION_MERGE_MD" '"$GH_READ" issue view "$blocked" --json labels' \
-        "an already-surfaced cycle (loom:operator-only) short-circuits the walk with one cached read"
+        "an already-surfaced cycle (loom:operator) short-circuits the walk with one cached read"
     assert_doc_contains "$CHAMPION_PROMO_MD" "detect-dependency-cycle.sh" \
         "champion-issue-promo.md's Technical Feasibility check invokes the detector"
     assert_doc_contains "$CHAMPION_PROMO_MD" 'if [ "$DECLARES_DEP" -gt 0 ]; then' \

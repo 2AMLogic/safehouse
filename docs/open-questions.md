@@ -61,7 +61,7 @@ thread reply, or no-wake broadcast). Both round-2 constraints honored: `[A-Za-z0
 sender-identity gating enforced in the daemon.
 
 ### Q-D. Daemon language / SDK — ✅ **ANSWERED**
-**Rust, directly on matrix-rust-sdk ≥ 0.18.0.** Settled by D8 (no wrapper crate) and confirmed by
+**Rust, directly on matrix-rust-sdk ≥ 0.19.** Settled by D8 (no wrapper crate) and confirmed by
 Q-G, which read the SDK source and verified the full headless path exists at that version. matrix-nio
 (Python) remains ruled out for the crypto-holding daemon — non-core-team and libolm-era. Agents
 remain any-language; they only speak the socket protocol.
@@ -103,9 +103,19 @@ online anyway?
 Largely dissolved by Q-G: the daemon accumulates Megolm keys, stays online, and — with
 `BackupDownloadStrategy::OneShot` plus a recovery passphrase — recovers all room keys after a store
 loss. Two landmines to watch during Q-J:
-- **matrix-rust-sdk#5018**, "Megolm session retrieved from backup incorrectly marked as insecure" —
-  an open blocker on Element's exclusion rollout that would hit a daemon restoring history from
-  backup, right in the Oct 2026 window. **Track it.**
+- **matrix-rust-sdk#5018**, "Megolm session retrieved from backup incorrectly marked as insecure"
+  (<https://github.com/matrix-org/matrix-rust-sdk/issues/5018>). **Outcome, checked 2026-11-14:
+  still open** (opened 2025-05-09), with no linked branch or PR and no fixing release. So the fix is
+  **not** included in the `matrix-sdk` `0.19.1` pinned in `Cargo.lock`, and the bug stays open here;
+  re-check when upgrading `matrix-sdk`. Upstream symptom: a session restored from backup is first
+  labelled as from an unknown device with `legacy_session: true`; after a `keys/query` update for the
+  sender it flips to `legacy_session: false`, and with "hide messages from insecure devices" enabled
+  the message is then hidden. **What to look for in the daemon** (inferred from that report, not
+  observed): after a store-loss recovery (`BackupDownloadStrategy::OneShot` plus the recovery
+  passphrase), old messages decrypt at first but their `EncryptionInfo`/shield state degrades to
+  unverified-sender or insecure once the sender's device keys are fetched, and a strict
+  insecure-device filter would drop them. A live store-wipe check (Q-J) should compare shield state
+  before and after the first `keys/query`.
 - The session-file/database consistency invariant: if the session blob is missing but the SQLite
   store exists, the store is undecryptable — purge and cold-start. A half-written state here is the
   most likely way to brick the daemon.
@@ -139,5 +149,5 @@ Synapse-only (tuwunel shipped MSC3202/4203 in July 2026 — D5 still stands, on 
 the "64–256 MB RAM" target was wrong (**budget 2–4 GB**, clamp cache modifiers). Also produced **D13:
 the daemon uses sync v2, not sliding sync.**
 
-**Deadline to keep in view:** Element's "exclude insecure devices" rollout lands ~**Oct 2026**. A
-daemon without cross-signing bootstrap silently stops working then. That's why D10 is v0, not v1.
+**Deadline (cleared):** Element's "exclude insecure devices" rollout was due ~**Oct 2026** and is now **cleared** (README Status: Element X shows no reduced-trust indicator for the self-signed daemon device, verified on a real phone). A
+daemon would have silently stopped working then. That's why D10 is v0, not v1.

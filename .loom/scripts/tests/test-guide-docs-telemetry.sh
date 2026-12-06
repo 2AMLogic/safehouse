@@ -23,10 +23,9 @@
 #   7. `docs-guide-lock.sh age` — the phase-duration proxy source — reports
 #      0 (no error) when unheld, a live in-progress lock's age, and errors
 #      (exit 1) when the lock is not held.
-#   8. Static wiring: guide.md's create_docs_pr() calls both
-#      `docs-guide-lock.sh age` and `guide-docs-telemetry.sh record` on the
-#      success path, and does so BEFORE releasing the lock (so `age` still
-#      reports this tick's elapsed time).
+#   8. Static wiring: Step 5 (`loom-daemon guide create-docs-pr` since
+#      #15851) is documented to record the telemetry and release the lock;
+#      the record/`age`/release ORDER is asserted in the verb's Rust tests.
 #
 # Hermetic: throwaway git repo under mktemp -d, no forge/network calls.
 
@@ -38,23 +37,9 @@ REPO_ROOT="$(cd "$SCRIPTS_DIR/../.." && pwd)"
 
 TELEMETRY_SH="$SCRIPTS_DIR/guide-docs-telemetry.sh"
 LOCK_SH="$SCRIPTS_DIR/docs-guide-lock.sh"
-GUIDE_MD="$REPO_ROOT/defaults/.claude/commands/loom/guide.md"
+GUIDE_MD="$REPO_ROOT/defaults/.claude/commands/loom/guide-documents.md"
 
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-NC='\033[0m'
-
-TESTS_RUN=0
-TESTS_PASSED=0
-TESTS_FAILED=0
-
-pass() { TESTS_RUN=$((TESTS_RUN + 1)); TESTS_PASSED=$((TESTS_PASSED + 1)); echo -e "  ${GREEN}PASS${NC}: $1"; }
-fail() { TESTS_RUN=$((TESTS_RUN + 1)); TESTS_FAILED=$((TESTS_FAILED + 1)); echo -e "  ${RED}FAIL${NC}: $1"; }
-
-assert_grep() {
-    local pattern="$1" file="$2" msg="$3"
-    if grep -qE "$pattern" "$file"; then pass "$msg"; else fail "$msg (missing pattern: $pattern)"; fi
-}
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/assert.sh"
 
 for bin in "$TELEMETRY_SH" "$LOCK_SH"; do
     if [[ ! -x "$bin" ]]; then
@@ -162,6 +147,19 @@ if [[ "$(jq -c '.record.files_changed' <<<"$LAST_LINE")" == '["WORK_LOG.md","REA
 else
     fail "unexpected record.files_changed: $(jq -c '.record.files_changed' <<<"$LAST_LINE")"
 fi
+
+# Archive paths (#12636): the CSV shape slice 2's Guide PRs pass is recorded verbatim.
+RC=0
+(cd "$SANDBOX_REPO" && "$TELEMETRY_SH" record --pr 4243 --repo acme/widgets --files "WORK_LOG.md,work_log/WORK_LOG_2026-08.md" >/dev/null 2>&1) || RC=$?
+ARCHIVE_LINE="$(tail -1 "$LOG_FILE" 2>/dev/null)"
+if [[ "$RC" == "0" ]] && [[ "$(jq -c '.record.files_changed' <<<"$ARCHIVE_LINE")" == '["WORK_LOG.md","work_log/WORK_LOG_2026-08.md"]' ]]; then
+    pass "record.files_changed records archive paths verbatim (#12636)"
+else
+    fail "archive paths not recorded verbatim (rc=$RC): $(jq -c '.record.files_changed' <<<"$ARCHIVE_LINE")"
+fi
+# Drop the probe record so later window/count tests see only their own data.
+PROBE_TRIM="$(mktemp)"
+sed '$ d' "$LOG_FILE" > "$PROBE_TRIM" && mv "$PROBE_TRIM" "$LOG_FILE"
 
 if [[ -n "$(jq -r '.emitted_at_epoch' <<<"$LAST_LINE")" ]] && [[ "$(jq -r '.emitted_at_epoch | type' <<<"$LAST_LINE")" == "number" ]]; then
     pass "emitted_at_epoch is present and numeric (used for window filtering)"
@@ -295,31 +293,55 @@ fi
 (cd "$SANDBOX_REPO" && "$LOCK_SH" release >/dev/null 2>&1)
 
 # --- Test 10: guide.md wiring -------------------------------------------------
+# The record call and the lock `age` read it takes its duration from are the
+# Step 5 verb's since #15851; guide.md documents both, and the ORDER (after
+# gh pr create so the record carries the PR number, before the lock is
+# released so `age` still reports this tick) is proven where the code is.
 echo ""
-echo "Test 10: guide.md's create_docs_pr() emits telemetry before releasing the lock"
+echo "Test 10: Step 5 records telemetry through guide-docs-telemetry.sh (#6136, #15851)"
 
-assert_grep 'guide-docs-telemetry\.sh record' "$GUIDE_MD" \
-    "create_docs_pr() calls guide-docs-telemetry.sh record"
-assert_grep 'docs-guide-lock\.sh age' "$GUIDE_MD" \
-    "create_docs_pr() reads docs-guide-lock.sh age for the duration proxy"
+assert_grep "Records the doc-maintenance telemetry \(#6136\)" "$GUIDE_MD" \
+    "guide.md documents that the Step 5 verb records the doc-maintenance telemetry"
+assert_grep "releases the docs-guide lock" "$GUIDE_MD" \
+    "guide.md documents that the verb releases the lock after it"
+retired "Test 10's line-order greps (the record call after gh pr create and before the final lock release; the docs-guide-lock.sh age read)" \
+    "a successful Step 5 records the telemetry after gh pr create, so the record carries the PR number, and before the lock is released, so the phase's lock-hold age is still readable" \
+    "neither call is a line of guide.md any more; both are steps of the verb, which reads the age and passes it as --duration-sec" \
+    "a_tick_with_a_delta_commits_rechecks_pushes_and_opens_the_pr_with_the_rendered_body (guide_docs_pr_tests.rs) asserts the record carries --pr <N> --duration-sec 42 --files <changed> and precedes lock:release in one shared call log; test-guide-work-plan-receipt.sh Test 3b-b asserts the same order through the real binary"
 
-RECORD_LINE="$(grep -n 'guide-docs-telemetry\.sh record' "$GUIDE_MD" | head -1 | cut -d: -f1)"
-# The success-path release (the one following `gh pr create`, not Step 1's or
-# the "no changes"/cross-host-recheck early releases) — find the LAST release
-# call site in the file, which is create_docs_pr()'s final one.
-FINAL_RELEASE_LINE="$(grep -n 'docs-guide-lock\.sh release' "$GUIDE_MD" | tail -1 | cut -d: -f1)"
-if [[ -n "$RECORD_LINE" && -n "$FINAL_RELEASE_LINE" && "$RECORD_LINE" -lt "$FINAL_RELEASE_LINE" ]]; then
-    pass "telemetry is recorded BEFORE the lock is released (line $RECORD_LINE < $FINAL_RELEASE_LINE)"
+# --- Test: host_id comes from `loom-daemon host-id`, not the hostname (#10023)
+echo ""
+echo "Test: host_id equals loom-daemon host-id, not \$HOSTNAME"
+
+HID_DIR="$(mktemp -d)"
+cat > "$HID_DIR/fake-daemon" <<'STUB'
+#!/usr/bin/env bash
+[[ "${1:-}" == "host-id" ]] && { echo "persisted-host-abc"; exit 0; }
+exit 0
+STUB
+chmod +x "$HID_DIR/fake-daemon"
+RC=0
+(cd "$SANDBOX_REPO" && env -u LOOM_HOST_ID HOSTNAME="some-distinct-hostname" \
+    LOOM_DAEMON_BIN="$HID_DIR/fake-daemon" LOOM_GUIDE_DOCS_TELEMETRY_LOG="$HID_DIR/out.jsonl" \
+    "$TELEMETRY_SH" record --pr 77 >/dev/null 2>&1) || RC=$?
+if [[ "$RC" == "0" && "$(jq -r '.host_id' "$HID_DIR/out.jsonl" 2>/dev/null)" == "persisted-host-abc" ]]; then
+    pass "host_id is the loom-daemon host-id output, not \$HOSTNAME"
 else
-    fail "expected the telemetry record call (line ${RECORD_LINE:-?}) before the final lock release (line ${FINAL_RELEASE_LINE:-?})"
+    fail "host_id was '$(jq -r '.host_id' "$HID_DIR/out.jsonl" 2>/dev/null)' (rc=$RC), expected persisted-host-abc"
 fi
 
-CREATE_LINE="$(grep -n '&& gh pr create' "$GUIDE_MD" | head -1 | cut -d: -f1)"
-if [[ -n "$CREATE_LINE" && -n "$RECORD_LINE" && "$CREATE_LINE" -lt "$RECORD_LINE" ]]; then
-    pass "telemetry is recorded AFTER gh pr create (line $CREATE_LINE < $RECORD_LINE), so it can carry the PR number"
+printf '#!/usr/bin/env bash\nexit 1\n' > "$HID_DIR/failing-daemon"
+chmod +x "$HID_DIR/failing-daemon"
+rm -f "$HID_DIR/out.jsonl"
+(cd "$SANDBOX_REPO" && env -u LOOM_HOST_ID HOSTNAME="some-distinct-hostname" \
+    LOOM_DAEMON_BIN="$HID_DIR/failing-daemon" LOOM_GUIDE_DOCS_TELEMETRY_LOG="$HID_DIR/out.jsonl" \
+    "$TELEMETRY_SH" record --pr 77 >/dev/null 2>&1) || true
+if [[ "$(jq -r '.host_id' "$HID_DIR/out.jsonl" 2>/dev/null)" == "unknown-host" ]]; then
+    pass "a failing host-id yields the unknown-host literal, not the hostname"
 else
-    fail "expected the telemetry record call (line ${RECORD_LINE:-?}) after gh pr create (line ${CREATE_LINE:-?})"
+    fail "failing host-id produced '$(jq -r '.host_id' "$HID_DIR/out.jsonl" 2>/dev/null)', expected unknown-host"
 fi
+rm -rf "$HID_DIR"
 
 # ---------------------------------------------------------------------------
 echo ""

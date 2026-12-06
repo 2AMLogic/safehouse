@@ -55,9 +55,10 @@
 #      endpoint takes no labels. A label failure after a successful create
 #      still exits 0 with the URL (the PR exists; re-running would only adopt
 #      it) and names the unapplied labels on stderr.
-#   6. PRIORITY-LABEL COPY (#10518). The priority labels (operator star and
-#      levels) of every issue the body closes are added to --label, so a
-#      caller passes only `loom:review-requested`. Never for `Part of #N`.
+#   6. PRIORITY-LABEL COPY (#10518). The priority labels (`loom:important` /
+#      `loom:very-important`, #11103) of every issue the body closes are added
+#      to --label, so a caller passes only `loom:review-requested`. Never for
+#      `Part of #N`.
 #
 # Usage:
 #   create-pr.sh --title TITLE (--body BODY | --body-file PATH) \
@@ -68,7 +69,10 @@
 # Flags are a subset of `gh pr create`'s, chosen so a role prompt's existing
 # invocation can be switched over by changing the command name:
 #   --title, -t TITLE     PR title (required).
-#   --body, -b BODY       PR body as literal text.
+#   --body, -b BODY       PR body as literal text. A value that is a lone
+#                         `@path` / `@-` token is refused (exit 2, nothing
+#                         created): `gh` would post it literally, not read
+#                         it from a file -- use --body-file instead.
 #   --body-file, -F PATH  Read the body from PATH ("-" = stdin). Mutually
 #                         exclusive with --body.
 #   --label, -l LABEL     Label to apply at creation. Repeatable. A single
@@ -111,7 +115,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
 source "$SCRIPT_DIR/lib/forge-helpers.sh"
 
 usage() {
-  sed -n '2,84p' "${BASH_SOURCE[0]:-$0}" | sed 's/^# \{0,1\}//'
+  sed -n '2,109p' "${BASH_SOURCE[0]:-$0}" | sed 's/^# \{0,1\}//'
 }
 
 TITLE=""
@@ -168,6 +172,23 @@ if [[ -n "$BODY_FILE" ]]; then
     echo "create-pr.sh: cannot read --body-file: $BODY_FILE" >&2
     exit 2
   fi
+fi
+
+# --- Lone `@path` body guard (#14161) ---------------------------------------
+#
+# `gh pr create --body @path` posts the literal string `@path`; the same
+# pitfall documented for `gh pr comment` / `gh api -f body=@path` (#9258,
+# comment-body-literal-path.md) and refused by post-verdict.sh. The body is
+# never read from the file, so the PR loses its Test Plan, rationale and
+# closing keyword (`Closes #N`) -- and the target issue orphans on merge --
+# silently: the create still exits 0 and prints the URL. Refuse before any
+# forge call when the ENTIRE `--body` value is one `@`-token; a body that
+# merely CONTAINS `@` (a mention, an email-shaped token, a line starting
+# with `@` inside a longer body) passes, and `--body-file` content is the
+# author's own text, never inspected.
+if [[ "$HAVE_BODY" == "true" && "$BODY" =~ ^[[:space:]]*@[^[:space:]]*[[:space:]]*$ ]]; then
+  echo "create-pr.sh: refusing --body '${BODY:0:80}': a lone '@' token is posted literally, not read from a file. Use --body-file <path> (or --body-file -). Nothing was created." >&2
+  exit 2
 fi
 
 forge_detect
@@ -258,9 +279,118 @@ fi
 # authority -- this is a defense-in-depth pre-check, not the only gate.
 EX_REVIEW_GATE_COLLISION=6
 
+# One keyword-reference extractor shared by the review-gate lookup (#9453
+# phase 5) and the superseded-target lookup (#6277) below, so the two cannot
+# drift (#13939). LAST-match semantics (#14255): the declared reference is the
+# trailing one (builder-pr.md puts `Closes #N` / `Part of #N` last), so a
+# narrated keyword earlier in the body (`v1.2 fixed #123, and this PR
+# Closes #456`, `PR #14082 (which fixes #13939)`) must not outrank it.
+#
+# The leading-guard alternation skips a keyword whose immediately preceding
+# token is a PR/issue reference: `PR #605 fixed #597` narrates history, it
+# does not close #597, so it must not win over the real trailing
+# `Closes #N` (#13939). The guard branches:
+#   ^[[:space:]]*                keyword opens the line, optionally indented
+#                                -- a one-space/one-tab prefix satisfies no
+#                                branch under the bare `^` of #13939, so
+#                                ` Closes #N` extracted nothing and both
+#                                guards were skipped (#14157)
+#   (^|[[:space:]])[^#[:space:]]*[0-9][[:space:]]+
+#                                a whitespace-delimited token that ENDS in a
+#                                digit and contains no `#` (`Phase 3`,
+#                                `v1.2`, `ADR-0015`) -- the #13939 prose
+#                                branch rejected ANY digit before the
+#                                whitespace run, over-rejecting these; the
+#                                no-`#` class keeps `PR #605 fixed #597`
+#                                narration unmatched
+#   [^#0-9][[:space:]]+          ordinary prose before the keyword -- a
+#                                digit/`#` right before the whitespace run
+#                                is the `#N`-reference narration signature
+#   [^[:alnum:]_#[:space:]]      punctuation attached with no space, the
+#                                `**Fixes #1**` / `(closes #1)` shapes the
+#                                old bare `\b` also admitted
+# Only the digit-ending-token branch can put a number run in the match
+# before the trailing `#N`, so the extraction takes the LAST number run of
+# the LAST match -- for every other branch first and last coincide.
+#
+# Multi-reference bodies (#14351): when the body declares several references
+# (`Closes #14059` / `Closes #14052` on consecutive lines), the one named by
+# the head branch's `feature/issue-N` wins -- the branch records the issue the
+# Builder actually claimed, which is what the review gate and the
+# superseded-target check should consult. With no such branch, or a branch
+# number absent from the body's references, the last match applies as above.
+#
+# Both guards ignore examples in fenced blocks, inline code and quoted prose
+# (#15404, #15415). Mask each span with punctuation so removing evidence
+# between a keyword and a number cannot manufacture a reference.
+_cpr_body_ref_issue() {
+  # $1 = keyword alternation, e.g. 'close[sd]?|closing|fix(e[sd])?|resolve[sd]?'
+  local refs branch_n body
+  body="$(awk -v quote="'" '
+    # Pair straight quotes within a line. An apostrophe inside a word can
+    # neither open nor close a citation. Keep unmatched quotes verbatim.
+    function mask_quotes(line,    parts, count, i, result, opening) {
+      count = split(line, parts, quote)
+      result = parts[1]
+      for (i = 2; i <= count; i++) {
+        if (opening && parts[i-1] ~ /[^[:space:]]$/ && parts[i] !~ /^[[:alnum:]_]/) {
+          result = substr(result, 1, opening - 1) " ; "
+          opening = 0
+        } else {
+          if (parts[i-1] !~ /[[:alnum:]_]$/ && parts[i] ~ /^[^[:space:]]/)
+            opening = length(result) + 1
+          result = result quote
+        }
+        result = result parts[i]
+      }
+      return result
+    }
+    # Fence lines allow up to three leading spaces. A backtick in a
+    # backtick info string instead makes this an ordinary line
+    # (e.g. a same-line inline code span).
+    match($0, /^ ? ? ?(```+|~~~+)/) {
+      run = substr($0, 1, RLENGTH)
+      rest = substr($0, RLENGTH + 1)
+      sub(/^ */, "", run)
+      if (fence && index(run, fence) == 1 && rest ~ /^[[:space:]]*$/) {
+        fence = ""
+        print " ; "
+        next
+      }
+      if (!fence && (run ~ /^~/ || rest !~ /`/))
+        fence = run
+    }
+    fence { print " ; "; next }
+    {
+      gsub(/```([^`]|`[^`]|``[^`])*```/, " ; ")
+      gsub(/``([^`]|`[^`])*``/, " ; ")
+      gsub(/`[^`]*`/, " ; ")
+      gsub(/"[^"]*"/, " ; ")
+      print mask_quotes($0)
+    }
+  ' <<< "$BODY")"
+  # One number per match: each match ends in `#<digits>`, so the trailing
+  # digit run is the reference itself (never an earlier digit-token prefix).
+  refs="$(grep -ioE "((^[[:space:]]*)|((^|[[:space:]])[^#[:space:]]*[0-9][[:space:]]+)|([^#0-9][[:space:]]+)|([^[:alnum:]_#[:space:]]))($1)[[:space:]]+#[0-9]+" <<< "$body" \
+    | grep -oE '[0-9]+$' || true)"
+  [[ -n "$refs" ]] || return 0
+  if [[ "$HEAD_BRANCH" =~ ^feature/issue-([0-9]+)($|[^0-9]) ]]; then
+    branch_n="${BASH_REMATCH[1]}"
+    if grep -qxF "$branch_n" <<< "$refs"; then
+      echo "$branch_n"
+      return 0
+    fi
+  fi
+  tail -1 <<< "$refs"
+}
+
 # An empty body matches nothing (grep's no-match is absorbed by `|| true`).
-TARGET_ISSUE="$(grep -ioE '\b(close[sd]?|closing|fix(e[sd])?|resolve[sd]?|part of|contributes to)[[:space:]]+#[0-9]+' <<< "$BODY" \
-  | head -1 | grep -oE '[0-9]+' || true)"
+# A closing reference outranks a partial one regardless of order (#14255): with
+# `Closes #A` ... `Part of #B` the PR's target is A, and the review gate must
+# not consult B (a family/epic that routinely has open sibling PRs). Only when
+# the body has no closing reference does the last partial reference apply.
+CLOSES_ISSUE="$(_cpr_body_ref_issue 'close[sd]?|closing|fix(e[sd])?|resolve[sd]?')"
+TARGET_ISSUE="${CLOSES_ISSUE:-$(_cpr_body_ref_issue 'part of|contributes to')}"
 
 # One daemon resolution, shared by every daemon call below (#10518).
 # shellcheck source=./lib/locate-daemon-bin.sh
@@ -291,11 +421,11 @@ close this branch as a duplicate." >&2
 fi
 
 # --- Pre-PR gate receipt (#10476) ---------------------------------------------
-# requires-daemon: preflight optional   no binary, or one predating `preflight`, skips this (only an exact exit 7 refuses)
+# requires-daemon: preflight optional   no binary, or one predating `preflight`, skips this (only exit 7, or 8 = a skip-CI marker in a commit #11389, refuses)
 if [[ -n "$_cpr_loom_daemon" ]]; then
   _cpr_pf_rc=0
-  "$_cpr_loom_daemon" preflight --check || _cpr_pf_rc=$?
-  [[ "$_cpr_pf_rc" -ne 7 ]] || exit 7
+  LOOM_PR_BASE="$BASE_BRANCH" "$_cpr_loom_daemon" preflight --check || _cpr_pf_rc=$?
+  [[ "$_cpr_pf_rc" -ne 7 && "$_cpr_pf_rc" -ne 8 ]] || exit "$_cpr_pf_rc"
 fi
 
 # --- Superseded-target-issue freshness check (#6277) -------------------------
@@ -312,8 +442,7 @@ fi
 # partial-increment references for a family/epic issue that intentionally
 # stays open across multiple PRs -- never match this pattern, so those PRs
 # are exempt by construction; no separate carve-out is needed.
-CLOSES_ISSUE="$(grep -ioE '\b(close[sd]?|closing|fix(e[sd])?|resolve[sd]?)[[:space:]]+#[0-9]+' <<< "$BODY" \
-  | head -1 | grep -oE '[0-9]+' || true)"
+# (CLOSES_ISSUE is computed once above, alongside TARGET_ISSUE.)
 
 if [[ -n "$CLOSES_ISSUE" ]]; then
   # shellcheck disable=SC2054  # the comma is inside a single --json value, not an array separator
@@ -340,30 +469,24 @@ if [[ -n "$CLOSES_ISSUE" ]]; then
     # If the closing PR IS this branch (re-running after our own PR already
     # merged the issue closed), this is not a supersede -- fall through.
     if [[ -z "$SUPERSEDING_PR_NUMBER" || "$SUPERSEDING_HEAD" != "$HEAD_BRANCH" ]]; then
+      # #15404: the recovery advice must be survivable on a false positive.
+      # A body whose reference is quoted evidence (a citation of another PR's
+      # closing line) should be corrected and retried, not discarded -- and
+      # "discard this branch's work" steered a builder with a perfectly good
+      # branch toward deleting it. Keep the branch, inspect the matched
+      # reference, fix it if it cited another issue, re-run.
       echo "create-pr.sh: target issue #$CLOSES_ISSUE is already CLOSED\
 ${SUPERSEDING_PR_NUMBER:+ by #$SUPERSEDING_PR_NUMBER}\
 ${SUPERSEDING_PR_URL:+ ($SUPERSEDING_PR_URL)} -- refusing to open a \
 duplicate PR for $HEAD_BRANCH. Your commits are already pushed; do NOT push \
-further and do NOT delete the branch. Rebase onto the superseding PR, \
-retarget this PR at a different issue, or discard this branch's work as \
-redundant." >&2
+further and keep the branch (do NOT delete it). Inspect the PR body's \
+reference to #$CLOSES_ISSUE: if it merely cites another PR's closing line \
+as evidence rather than declaring this PR's own target, correct that \
+reference and re-run this script to retry; otherwise rebase onto the \
+superseding PR or retarget this PR at a different issue." >&2
       exit 1
     fi
   fi
-fi
-
-# --- Provenance record (#9027, harness-ops D33) ------------------------------
-#
-# Append ONE hidden `<!-- loom:provenance v1 ... -->` line to the body. Its
-# fields, format, and the D32 story choice (from the body's closing refs) are
-# `loom-daemon provenance pr-marker`'s; no format logic lives here. A body that
-# already carries a record at the start of a line (a re-run) is left alone --
-# prose quoting the marker mid-line does not count. With no daemon that knows
-# the subcommand the record is still written, every part the literal
-# `unknown` in its field's shape -- D33 forbids omitting it.
-if [[ $'\n'"$BODY" != *$'\n<!-- loom:provenance '* ]] && source "$SCRIPT_DIR/lib/locate-daemon-bin.sh"; then
-  _unk='<!-- loom:provenance v1 build=unknown unknown unknown prompts=unknown unknown sweep=unknown story=unknown trace=unknown host=unknown base=unknown run=unknown -->'
-  BODY+=$'\n\n'"$("$(loom_resolve_self_daemon_bin 2>/dev/null)" provenance pr-marker --body-file - ${BASE_BRANCH:+--base-ref "origin/$BASE_BRANCH"} <<< "$BODY" 2>/dev/null || echo "$_unk")"
 fi
 
 # --- Create -----------------------------------------------------------------
@@ -373,17 +496,16 @@ fi
 REPO_NWO="$(loom_write_repo "${REPO_NWO:-${LOOM_REPO:-}}")" || { echo "create-pr.sh: not opening a PR for $HEAD_BRANCH: loom-daemon forge may-write refused the repo (#9548)" >&2; exit 1; }
 
 # --- Priority labels from the closing issues (#10518) ------------------------
-# The PR carries each priority label (the operator star and its levels) of
-# every issue its body closes, on the GraphQL and REST paths alike. WHICH
+# The PR carries each priority label (`loom:important` / `loom:very-important`)
+# of every issue its body closes, on the GraphQL and REST paths alike. WHICH
 # issues and labels is `loom-daemon forge priority-labels`'s decision (closing
 # refs + this repo's Loom-Issue trailers; never `Part of #N`); this only
 # appends its output (deduplicated). Fail open: a failed lookup warns, naming
-# the issue; the verb's own warnings go straight to stderr. `_cpr_stars` is
-# emptied again if the labels do not land, so no audit comment claims them.
-# requires-daemon: forge optional   #10518 -- absent or pre-#10518 binary: the star is not copied, with a one-line warning naming the issue
-_cpr_stars="$("${_cpr_loom_daemon:-false}" forge priority-labels --body-file - --repo "$REPO_NWO" <<< "$BODY")" || { _cpr_stars=""
-  [[ -z "$CLOSES_ISSUE" ]] || echo "create-pr.sh: WARNING: issue #$CLOSES_ISSUE was NOT checked for priority labels (no loom-daemon with \`forge priority-labels\`); if it is starred, add the star to this PR by hand (#10518)" >&2; }
-while IFS= read -r _l; do [[ -z "$_l" || " ${LABELS[*]-} " == *" $_l "* ]] || LABELS+=("$_l"); done <<< "$_cpr_stars"
+# the issue; the verb's own warnings go straight to stderr.
+# requires-daemon: forge optional   #10518 -- absent or pre-#10518 binary: the priority label is not copied, with a one-line warning naming the issue
+_cpr_prio="$("${_cpr_loom_daemon:-false}" forge priority-labels --body-file - --repo "$REPO_NWO" <<< "$BODY")" || { _cpr_prio=""
+  [[ -z "$CLOSES_ISSUE" ]] || echo "create-pr.sh: WARNING: issue #$CLOSES_ISSUE was NOT checked for priority labels (no loom-daemon with \`forge priority-labels\`); if it carries loom:important or loom:very-important, add that label to this PR by hand (#10518)" >&2; }
+while IFS= read -r _l; do [[ -z "$_l" || " ${LABELS[*]-} " == *" $_l "* ]] || LABELS+=("$_l"); done <<< "$_cpr_prio"
 
 CREATE_ARGS=(pr create --head "$HEAD_BRANCH" --title "$TITLE" --body "$BODY")
 if [[ -n "$BASE_BRANCH" ]]; then
@@ -413,7 +535,7 @@ if [[ $_cpr_rc -ne 0 ]] && is_rate_limit_error "$(cat "$_cpr_ef")"; then
       '{title: $t, head: $h, base: $b, body: $body, draft: $d}' | gh api --method POST "repos/$REPO_NWO/pulls" --input - --jq '.html_url, .number' 2>"$_cpr_ef")"; then
     _cpr_rc=0; PR_URL="${_cpr_rest%%$'\n'*}"; _cpr_num="${_cpr_rest##*$'\n'}"
     if [[ ${#LABELS[@]} -gt 0 ]] && ! jq -nc '{labels: $ARGS.positional}' --args "${LABELS[@]}" | gh api --method POST "repos/$REPO_NWO/issues/$_cpr_num/labels" --input - >/dev/null 2>"$_cpr_ef"; then
-      _cpr_stars=""; echo "create-pr.sh: WARNING: PR $PR_URL was opened over REST but its label(s) were NOT applied: ${LABELS[*]} ($(cat "$_cpr_ef")). Apply them by hand: gh api --method POST repos/$REPO_NWO/issues/$_cpr_num/labels -f 'labels[]=<label>' (#9226)" >&2
+      echo "create-pr.sh: WARNING: PR $PR_URL was opened over REST but its label(s) were NOT applied: ${LABELS[*]} ($(cat "$_cpr_ef")). Apply them by hand: gh api --method POST repos/$REPO_NWO/issues/$_cpr_num/labels -f 'labels[]=<label>' (#9226)" >&2
     fi
   else echo "create-pr.sh: the REST fallback also failed: $(cat "$_cpr_ef")" >&2; fi
 fi
@@ -428,12 +550,6 @@ fi
 # caller parsing the URL needs no change) — echoed before the best-effort
 # footer step below, which only ever adds stderr.
 echo "$PR_URL"
-
-# #10518: `loom-daemon forge priority-labels --audit-pr` gives a copied star
-# #10012 §2's `inherited_from=#N` audit comment, so it reads as inherited from
-# its issue, not as the operator's own. Best-effort; only once the labels landed.
-[[ -z "$_cpr_stars" ]] || "$_cpr_loom_daemon" forge priority-labels --body-file - --repo "$REPO_NWO" --audit-pr "$PR_URL" <<< "$BODY" >/dev/null ||
-  echo "create-pr.sh: note: could not post the inherited-star audit comment on $PR_URL (best-effort, #10518)" >&2
 
 # --- #9774: the opened PR's body ends with the dashboard footer -------------
 # Best-effort, via the daemon's --patch-created (fetch, footer, PATCH — the

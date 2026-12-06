@@ -12,8 +12,9 @@ linked doc disagree, the linked doc wins.
 
 | Owns | Doc |
 |---|---|
-| Model precedence chain, escalation ladder, `sweep.tierModels`, `sweep.optimization` | [`model-selection.md`](model-selection.md) |
+| Model precedence chain, escalation ladder | [`model-selection.md`](model-selection.md) |
 | `runtimes.*` — runtime resolution, `roles`, `preference`, `rolePreference`, `backstopCeiling`, observability markers | [`runtime-adapters.md`](runtime-adapters.md) |
+| `runtimes.roleDraw`, `runtimes.excludeProviders` — weighted per-stage, per-attempt runtime draw | [`role-draw.md`](role-draw.md) |
 | Model profiles, the API-key account pool (`loom-daemon api-keys`) | [`runtime-model-trials.md`](runtime-model-trials.md) |
 | Claude OAuth account pool, rotation, exhaustion holds | [`token-pool.md`](token-pool.md) |
 
@@ -37,9 +38,9 @@ is two of them being conflated:
 | Axis | The question | Keys |
 |---|---|---|
 | **Tap** | which CLI, drawing on which credential pool | `runtimes.default`, `runtimes.roles`, `runtimes.preference`, `runtimes.rolePreference` |
-| **Model** | which model on that tap | `terminals[].roleConfig.model`, `sweep.tierModels`, `sweep.optimization`, `autonomous.roleRunner.roleModels`, `sweep.escalation` |
+| **Model** | which model on that tap | `terminals[].roleConfig.model`, `autonomous.roleRunner.roleModels`, `sweep.escalation` |
 | **Capacity** | how many accounts, and what happens when they run dry | `loom-daemon tokens` / `accounts` / `api-keys` |
-| **Spend bound** | how much work may fall through to a metered endpoint | `runtimes.backstopCeiling`, `api-keys limit --max-concurrent` |
+| **Spend bound** | how much work may fall through to a metered endpoint | `runtimes.backstopCeiling`, `runtimes.apiKeyLimits`, `api-keys limit --max-concurrent` |
 
 A **tap** is `(runtime, credential source)`, not a runtime id — the same model
 family is reachable through a flat-rate subscription and a metered endpoint with
@@ -163,8 +164,9 @@ and the model tier are resolved independently; a Claude-shaped alias forwarded t
 a Codex adapter is an HTTP 400 that the classifier treats as recoverable, so the
 tick retries forever. Since #5028 a pre-spawn check refuses instead — which is
 better, but still means *zero* ticks for that role. Pin both axes, or pin the
-model to the `"default"` sentinel (the only shape a ChatGPT-plan Codex seat
-accepts):
+model to the `"default"` sentinel (the guaranteed-working shape on a
+ChatGPT-plan Codex seat; an explicit pin also works there when the account's
+catalog, `codex debug models`, lists it):
 
 ```json
 {
@@ -179,66 +181,27 @@ see Recipe 4 for the worked example where this silently stopped a fleet's Judge.
 
 ## Recipe 2 — minimize wall-clock on code work
 
-The one-line answer:
-
-```json
-{ "sweep": { "optimization": "speed" } }
-```
-
-`sweep.optimization` is `"cost"` | `"speed"` | `"balanced"` (default
-`"balanced"`), with env override `LOOM_SWEEP_OPTIMIZATION` (**env > config >
-default**). The shipped presets, quoted from
-[`model-selection.md`](model-selection.md#optimization-profile-switch-sweepoptimization-issue-4238-phase-b):
-
-| Profile | `mechanical` | `routine` | `complex` |
-|---|---|---|---|
-| `balanced` (default) | *(unset)* | *(unset)* | *(unset)* |
-| `cost` | `haiku` | `sonnet` | `opus` |
-| `speed` | `sonnet` | `opus` | `opus` |
-
-**Why `speed` starts a tier higher rather than picking a faster model.**
 Wall-clock in a sweep is dominated by Judge-rejection / Doctor **round-trip
 count**, not per-turn latency. One avoided rejection is worth more than every
-token of latency you could shave, so `speed` buys fewer retries. `complex` is
-already at the ceiling under `balanced`, so `speed` raises `mechanical` and
-`routine` and leaves `complex` alone.
-
-### What decides which stratum an issue lands in
-
-The Curator's `<!-- loom:complexity=<tier> -->` marker, on the one axis *how
-expensive is it to be wrong?* An issue with no marker counts as `routine`. This
-is a Curator output, so an unenriched issue gets the middle tier by default — if
-your `mechanical` work is not getting the cheap rung, check the marker before
-touching the config.
-
-### Hand-tuning one stratum
-
-An explicit `sweep.tierModels[<runtime>][<tier>]` entry **wins over the preset**,
-so you can take a profile and override exactly one cell:
+token of latency you could shave, so buy fewer retries with a stronger Builder:
+pin Builder's model at tier 2, exactly as Recipe 1 Path A pins Judge.
 
 ```json
 {
-  "sweep": {
-    "optimization": "speed",
-    "tierModels": { "claude": { "mechanical": "haiku" } }
-  }
+  "terminals": [
+    {
+      "id": "terminal-1",
+      "name": "Builder",
+      "role": "claude-code-worker",
+      "roleConfig": {
+        "workerType": "claude",
+        "roleFile": "builder.md",
+        "model": "opus"
+      }
+    }
+  ]
 }
 ```
-
-That is `speed` everywhere except `mechanical`, which stays cheap. The map is
-runtime-neutral in its *tier* names, keyed by runtime for its *model IDs*
-(`"codex": { "routine": "gpt-5", … }`).
-
-### The bounds you cannot configure around
-
-Tier routing is **Builder-only**, **never resolves to `fable`**, is suppressed
-for the forced arm in model-cost experiment mode, and — the one that bites —
-**tier-1 and tier-2 pins still win**:
-
-> Pinning `terminals[].roleConfig.model` for **Builder** disables tier routing
-> for Builder entirely. Tier routing sits at precedence 2.5, *below* the
-> workspace pin. `sweep.optimization` and a Builder `roleConfig.model` pin are
-> mutually exclusive in practice — pick one.
 
 Raising `sweep.max_doctor_cycles` above its default of `1` does the opposite of
 this recipe: it buys more repair attempts at the cost of more round trips (and
@@ -289,7 +252,7 @@ before writing one (full contract in
   effectively `claude → opencode` for build work; the skip is recorded as
   `not-admitted(worktreeIsolation)`, which is not the same as "no credential".
 - **An operator pin disables fall-through outright.** `LOOM_RUNTIME`,
-  `LOOM_RUNTIME_<ROLE>`, or an explicit per-dispatch runtime short-circuits to
+  `LOOM_RUNTIME_<ROLE>` short-circuits to
   static resolution — deliberately, so a pin stays useful for debugging.
 - **`modelProfile` gates *and* pins** (#8602): availability is read against the
   named profile's pool, and the chosen tap's profile is pinned at launch as
@@ -313,8 +276,7 @@ backlog through it, unnoticed, because falling through is what the resolver is
     "preference": ["claude", "codex", {"runtime": "opencode", "modelProfile": "zai-metered"}],
     "backstopCeiling": {
       "maxConcurrent": 2,          // most concurrent metered dispatches this HOST may hold
-      "appliesFrom": 2,            // first tier the ceiling governs (default 1)
-      "minComplexity": "complex"   // work below this stratum never reaches a governed tap
+      "appliesFrom": 2             // first tier the ceiling governs (default 1)
     }
   }
 }
@@ -347,6 +309,47 @@ Selection **enforces** the cap: an account already holding N live spawns is
 skipped in favour of another eligible one and becomes selectable the instant a
 spawn exits — no cooldown, no operator action. A pool whose every account is
 capped out fails closed at `78` naming the cap.
+
+The cap is a **spend governor**, so it must also be declarable through a
+config store — reviewable, reproducible, and back on a rebuilt host with no
+hand step. `runtimes.apiKeyLimits` is that second source (#14932):
+
+```jsonc
+{
+  "runtimes": {
+    "apiKeyLimits": {
+      "zai": {
+        "alice": { "maxConcurrent": 1, "exhaustionWindowSecs": 604800 }
+      }
+    }
+  }
+}
+```
+
+- The block is read from the **calling workspace's** resolved config (fleet and
+  local tiers included), once per spawn or `api-keys` command. It reaches
+  selection, the role draw's slot reservations and — for the window —
+  automatic bad marks. It caps a shared machine-level pool account used from
+  that repo too, because the config belongs to the caller, not to the pool
+  directory.
+- With both sources declaring a limit: **`maxConcurrent` — the stricter
+  (smaller) value wins**, so config can never loosen a hand-set cap on one
+  host; **`exhaustionWindowSecs` — config wins**. `planTokenLimit` is not
+  configurable — `api-keys limit --plan-token-limit` only.
+- An account the pool does not hold, or a provider this host does not pool, is
+  simply unaffected: a fleet-wide block names accounts that exist only on some
+  hosts.
+- **Fail-closed, like an unreadable `.limits.json`.** `0`, a wrong type, an
+  unknown key (a typo in `maxConcurrent`) or a name that is not a lowercase
+  slug withholds *that provider's* accounts as `unverifiable` until the config
+  is repaired — a typo must never read as "no cap". `loom-daemon validate`
+  names the offending key.
+- `loom-daemon api-keys list` reports where each limit came from:
+  `maxConcurrentSource` / `exhaustionWindowSecsSource` read `file`, `config`,
+  `both-config` or `both-file` (both declare it; the named one's value is in
+  effect), or `absent`. To raise a cap that config holds down, edit the
+  config: `api-keys limit` writes the file, which the stricter-wins rule would
+  leave ineffective.
 
 **Bad marks are automatic as well as operator-invoked.** After a native sweep or
 role tick exits, Loom re-reads that run's own retained log and bad-marks the
@@ -382,6 +385,7 @@ ROLE CONFIGURATION ERRORS:
   - runtimes preference: runtimes.preference lists claude more than once; a duplicate
     entry can never be reached and is more likely a typo than an intent
   - runtimes backstop ceiling: runtimes.backstopCeiling.appliesFrom must be >= 1 …
+  - runtimes api-key limits: runtimes.apiKeyLimits.zai.alice.maxConcurrent must be > 0 …
 ```
 
 It does **not** catch a model/runtime *mismatch* — `runtimes.roles.judge =
@@ -548,6 +552,12 @@ majority on flash. (If you do pin it, pin something the native runtime
 accepts — a qualified `provider/model` or the profile's model name. A Claude
 alias trips the #5028 mismatch preflight: Recipe 1's trap, same shape.)
 
+To run full-strength GLM instead, set `runtimes.defaultModelProfile` to the
+shipped `zai-full`: `zai-flash` with `glm-5.3` in place of `glm-5.3-flash`,
+the same providers, credential pool and Judge/Curator exclusion. Loom can scope
+bad marks by model class. Both profiles draw on the same seat's five-hour and
+weekly Z.ai GLM Coding Plan credit windows.
+
 ### Promotion: the native pin rule, and the judge-independence trap
 
 The per-role pins work exactly as in Recipe 1; two things differ on a native
@@ -580,7 +590,6 @@ pin outranks the `sweep.escalation` ladder for that role.
 
 | If you… | Then… | Owner |
 |---|---|---|
-| pin `terminals[].roleConfig.model` for Builder | `sweep.optimization` / `sweep.tierModels` stop applying to Builder (tier 2 beats tier 2.5) | [`model-selection.md`](model-selection.md) |
 | set `runtimes.roles.<role>` without `roleModels.<role>` | the tick is refused before spawn, forever, and `validate` stays green | [`runtime-adapters.md`](runtime-adapters.md) |
 | set `runtimes.rolePreference.judge` expecting it to govern a sweep's Judge phase | it does not — a sweep resolves under `sweep-lifecycle` and runs one runtime throughout | [`runtime-adapters.md`](runtime-adapters.md) |
 | set `LOOM_RUNTIME` / `LOOM_RUNTIME_<ROLE>` | fall-through is disabled; the preference list is bypassed entirely | [`runtime-adapters.md`](runtime-adapters.md) |

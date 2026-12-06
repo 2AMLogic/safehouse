@@ -1,3 +1,6 @@
+---
+disable-model-invocation: true
+---
 # Sweep — Wave lifecycle (Modes A and B only — issue-set)
 
 > **Reference file for [`sweep.md`](sweep.md)**, the `/loom:sweep` dispatcher.
@@ -55,11 +58,24 @@ MAIN_CLEAN_BASELINE=".loom/sweep-checkpoint/main-clean-baseline-${RUN_ID}.txt"
 ./.loom/scripts/check-main-clean.sh --snapshot "$MAIN_CLEAN_BASELINE"
 ```
 
-Capture this **once, before wave 1 — never per-wave**. The baseline must reflect the pre-sweep state so that if an early wave contaminates main and the dirt is not reverted, every later wave's backstop still flags it (a per-wave re-snapshot would silently absorb that contamination into the "pre-existing" set). The baseline path is **keyed by this sweep's `RUN_ID`** (`main-clean-baseline-${RUN_ID}.txt`, not a fixed `main-clean-baseline.txt`) so that a **concurrent peer `/loom:sweep` never reads or clobbers this run's baseline** (#3768): before the RUN_ID keying, a second sweep re-snapshotting the shared fixed path mid-run of the first could silently absorb real contamination into the "pre-existing" set. The path is a per-sweep-run transient under `.loom/sweep-checkpoint/` whose lifetime is this sweep invocation — enforced by `sweep-run-registry.sh cleanup "$RUN_ID"` at sweep end (Step 0a), with `loom-daemon clean` as the bulk backstop for crashed runs (#4450); do not delete it mid-sweep. `.loom/sweep-checkpoint/` is gitignored in a current install, but a consumer repo's installed loom-managed `.gitignore` block can drift and omit it — so rather than depend on the consumer's `.gitignore` being up to date, `check-main-clean.sh` also excludes `.loom/sweep-checkpoint/` (and the other Loom-owned transient state paths) internally (#3778), so a stale consumer `.gitignore` no longer false-positives the backstop on it. `check-main-clean.sh` needs no change — it already accepts an arbitrary `--snapshot FILE` / `--baseline FILE` path; only this caller-side path construction is keyed by `RUN_ID`. If the snapshot step fails for any reason, proceed anyway — step 4's backstop falls back to the whole-status hard-fail when the baseline file is missing (fail-safe, never a silent pass).
+Capture this **once, before wave 1 — never per-wave**. The baseline must reflect the pre-sweep state so that if an early wave contaminates main and the dirt is not reverted, every later wave's backstop still flags it (a per-wave re-snapshot would silently absorb that contamination into the "pre-existing" set). The baseline path is **keyed by this sweep's `RUN_ID`** (`main-clean-baseline-${RUN_ID}.txt`, not a fixed `main-clean-baseline.txt`) so that a **concurrent peer `/loom:sweep` never reads or clobbers this run's baseline** (#3768): before the RUN_ID keying, a second sweep re-snapshotting the shared fixed path mid-run of the first could silently absorb real contamination into the "pre-existing" set. The path is a per-sweep-run transient under `.loom/sweep-checkpoint/` whose lifetime is this sweep invocation — enforced by `sweep-run-registry.sh cleanup "$RUN_ID"` at sweep end (Step 0a), with `loom-daemon clean` as the bulk backstop for crashed runs (#4450); do not delete it mid-sweep. `.loom/sweep-checkpoint/` is gitignored in a current install, but a consumer repo's installed loom-managed `.gitignore` block can drift and omit it — so rather than depend on the consumer's `.gitignore` being up to date, `check-main-clean.sh` also excludes `.loom/sweep-checkpoint/` (and the other Loom-owned transient state paths) internally (#3778), so a stale consumer `.gitignore` no longer false-positives the backstop on it. `check-main-clean.sh` needs no change — it already accepts an arbitrary `--snapshot FILE` / `--baseline FILE` path; only this caller-side path construction is keyed by `RUN_ID`. If the snapshot step fails for any reason, proceed anyway — step 4's backstop falls back to the whole-status hard-fail when the baseline file is missing (fail-safe, never a silent pass); with `--quarantine`, a missing baseline now refuses (exit 3) and lists the candidate paths instead of stashing them (#13535).
+
+#### Backlog snapshot (once, before wave 1, #16379)
+
+Same once-per-run rule as the baseline above: capture the open-issue count and the run's start timestamp **before wave 1**, so step 8b can report what the run did to the backlog ([`sweep-summary-output.md`](sweep-summary-output.md) → "Backlog accounting"). Plain `gh api`, not `$GH_READ` — a baseline must not be a 30s-old cached value — and REST, not `gh issue list --limit`, which truncates at 100 and spends GraphQL quota. PRs are excluded (`select(.pull_request == null)`) because the `/issues` endpoint returns both and the metric is *issues*:
+
+```bash
+SWEEP_START_TS="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+OPEN_ISSUES_START=$(gh api --paginate "repos/{owner}/{repo}/issues?state=open&per_page=100" \
+  --jq '[.[] | select(.pull_request == null)] | length' | awk '{s+=$1} END {print s+0}')
+echo "open issues at sweep start: ${OPEN_ISSUES_START} (${SWEEP_START_TS})"
+```
+
+Carry `SWEEP_START_TS` and `OPEN_ISSUES_START` forward like `RUN_ID`, and start a per-run **filed-this-run list** — `FILED_THIS_RUN`, a running string such as `judge=#86 builder=#82` — that grows as the run proceeds: each time a role subagent's result reports an issue it created, or you file one yourself, append `role=#M` to it (`judge` / `builder` / `curator` / `doctor` / `orchestrator`). Step 8b reconciles that list against the forge; a filing it does not name is reported as `external`, never attributed by guesswork. If the snapshot read fails, proceed with `OPEN_ISSUES_START` empty — step 8b then prints the end count without the delta, never a fabricated start.
 
 ### Checkpoint-driven resume (#3373)
 
-Sweep persists a per-issue phase checkpoint after each successful lifecycle phase so that a killed-and-relaunched sweep can pick up where it left off. The checkpoint is the **only** state required to resume — worktree preservation is handled by `worktree.sh`'s idempotency (re-running for an existing worktree is a no-op).
+Sweep persists a per-issue phase checkpoint after each successful lifecycle phase so that a killed-and-relaunched sweep can pick up where it left off. The checkpoint is the **only** state required to resume — worktree preservation is handled by `worktree.sh`'s idempotency (re-running reuses a managed, claimed worktree; partial or unclaimed checkout setup is refused).
 
 - **Checkpoint file**: `.loom/sweep-checkpoint/issue-<N>.json` (gitignored).
 - **Schema**: `{phase: "<curator-done|builder-done|judge-rejected|judge-done|doctor-done|merge-done>", task_id, timestamp, pr_number?, attempt?, model?}`.
@@ -67,7 +83,6 @@ Sweep persists a per-issue phase checkpoint after each successful lifecycle phas
 - **Phase start (#9935)**: immediately before dispatching each phase's subagent (Curator, each Builder — one call per issue before the wave's dispatch block — each Judge/re-Judge, each Doctor) and before step 7's merge, run `./.loom/scripts/sweep-checkpoint.sh begin N <curator|builder|judge|doctor|merge> [--attempt <a>] [--model <m>] || true`. Telemetry only (gives the phase span a real start): never changes the checkpoint or resume, never fails the sweep.
 - **Model field (#3482, Phase 3a observability)**: when you resolved a model for the phase's subagent (i.e., you actually passed a `model` param to the Task tool — any tier above session default), record it on the checkpoint write with `--model <resolved>` (alias or pinned ID). When the subagent inherited the session default (tier 4, no `model` param passed), omit `--model` entirely. Observability-only: readers MUST tolerate its absence (legacy/default/unknown), and it never feeds model selection or escalation.
 - **Write timing**: After the *successful completion* of each lifecycle phase below. Never write a checkpoint speculatively before the phase finishes — a kill mid-phase must resume at the start of that phase.
-- **Usage record (#9303)**: after every write, run the Execution Model "Usage record" step.
 - **Read timing**: At the start of per-issue pre-flight (step 1) for every issue in the candidate list, before any worktree or label mutation for that issue.
 - **Delete timing**: On `merge-done` (step 7) and on stale-checkpoint detection (step 1).
 - **Scope limit (no mid-builder recovery)**: A kill during the Builder phase resumes at *builder start* — the worktree state and partial diff survive, but sweep does not inspect the diff or attempt to resume mid-edit. This is intentional per #3372/#3373. **This assumes the killed Builder subagent is actually dead** — on some resume paths it is not; see "Task-liveness check before Builder re-dispatch (#5897)" under "Mid-builder kill semantics" below before treating an in-flight partial diff as proof of death.
@@ -78,7 +93,7 @@ The skip rules per `phase` value are documented inline in each step below.
 
 A checkpoint is written only after a phase *completes* (see "Write timing"), so a subagent that is killed mid-phase — an account-level rate-limit kill (`TOKEN_EXPIRED` / `TOKEN_EXHAUSTED`, the same vocabulary `.loom/scripts/lib/classify-error.sh` uses), a per-model-tier credit exhaustion (`MODEL_CREDITS_EXHAUSTED`), a crash, an API error, or any other abnormal termination — leaves **no fresh checkpoint** even though it may already have pushed a commit, moved a label, or posted a comment. When you resume a **Judge, Doctor, or Merge** phase whose subagent was not observed to exit cleanly and no new checkpoint was written for it, **do not assume no work happened, and do not blindly re-run the whole phase.**
 
-**`TOKEN_EXPIRED`/`TOKEN_EXHAUSTED` (account-side) vs. a forge GraphQL rate limit — do not conflate these (#4856).** The vocabulary above classifies the *Claude account credential* dying mid-turn (weekly/session limit, expired OAuth token) — the fix is to rotate to a different token in the pool; the same account retried immediately fails again. A **GitHub GraphQL quota exhaustion** (`gh` emitting `API rate limit already exceeded` / `secondary rate limit` / etc. — the same five-signature table documented under "GraphQL-exhaustion fallback" above and in judge.md/doctor.md's "REST Fallback for Labels/Comments") is a **different axis entirely**: the Claude account is perfectly healthy, only the shared `gh` credential's GraphQL quota (independent from REST, and shared across every agent + tool) is temporarily out. Rotating the Claude account does **nothing** for it. Most of the time this is invisible at the sweep-orchestrator level — a well-behaved Judge/Doctor subagent detects the rejection and falls back to REST inline (per the REST equivalents documented in judge.md/doctor.md), so the phase still completes normally and a checkpoint is written. It only becomes a **mid-phase-death** case when the rejection itself brings down the subagent (or its parent) before it can retry — in which case, treat it as **retryable, not exhausted**: no token rotation is needed, and a `gh api rate_limit --jq .resources.graphql` check tells you the reset time to wait out (typically well under an hour) before simply re-dispatching the same phase. Do not route this case through the token pool's bad-token/exhausted bookkeeping — that machinery exists for the Claude account axis, not the forge's.
+**`TOKEN_EXPIRED`/`TOKEN_EXHAUSTED` (account-side) vs. a forge GraphQL rate limit — do not conflate these (#4856).** The vocabulary above classifies the *Claude account credential* dying mid-turn (weekly/session limit, expired OAuth token) — the fix is to rotate to a different token in the pool; the same account retried immediately fails again. A **GitHub GraphQL quota exhaustion** (`gh` emitting `api rate limit·already exceeded` / `secondary rate limit` / etc. — the same five-signature table documented under "GraphQL-exhaustion fallback" above and in judge.md/doctor.md's "REST Fallback for Labels/Comments") is a **different axis entirely**: the Claude account is perfectly healthy, only the shared `gh` credential's GraphQL quota (independent from REST, and shared across every agent + tool) is temporarily out. Rotating the Claude account does **nothing** for it. Most of the time this is invisible at the sweep-orchestrator level — a well-behaved Judge/Doctor subagent detects the rejection and falls back to REST inline (per the REST equivalents documented in judge.md/doctor.md), so the phase still completes normally and a checkpoint is written. It only becomes a **mid-phase-death** case when the rejection itself brings down the subagent (or its parent) before it can retry — in which case, treat it as **retryable, not exhausted**: no token rotation is needed, and a `gh api rate_limit --jq .resources.graphql` check tells you the reset time to wait out (typically well under an hour) before simply re-dispatching the same phase. Do not route this case through the token pool's bad-token/exhausted bookkeeping — that machinery exists for the Claude account axis, not the forge's.
 
 **`MODEL_CREDITS_EXHAUSTED` is a THIRD axis — try the model fallback before treating it as a mid-phase death (#5687).** "You're out of usage credits" means the *account's credits for one model tier* ran out: the credential is fine, the forge is fine, and the same account on a cheaper model still works. It therefore has a remedy the other two axes do not — **re-dispatch the same attempt one rung down**, per "Credit-exhaustion fallback" above — and that remedy must be attempted **first**, because it usually completes the phase outright and leaves nothing to reconstruct. Only when it is unavailable (already at the cheapest rung ⇒ `resolve-model.sh --downgrade` exits 3) or the re-dispatch itself cannot finish does this become an ordinary mid-phase-death case, handled by the forge-state re-verification below. Rotating the Claude account may *also* work if a pool exists, but on the in-session Task-dispatch path there is no pool to rotate — the model rung is the only lever.
 
@@ -101,7 +116,7 @@ A "stale checkpoint" is one whose issue is already closed on the forge (e.g., th
 
 ### 1. Per-issue pre-flight (still per-issue, before the wave dispatch)
 
-> **Aggressive-mode override (`all` sentinel).** When `SWEEP_ALL_AGGRESSIVE=true` (set **only** by the build-everything `all` sentinel — see "Build-everything sentinel (`all`)" under Validation rules), the hard-skip rules below are replaced by the recovery routing in the "Aggressive candidate taxonomy" table: stale `loom:building` is reclaimed (after the one-time `recover-orphaned-shepherds.sh --recover` pass), `loom:blocked` is probed and cleared where the blocker has resolved, `loom:epic` containers fan out to their `loom:epic-phase` children, and uncurated / `loom:triage` / `loom:curating` issues are curated inline before promotion. The existing-PR probe still runs first and still wins (an issue with an open PR is driven to Judge/Merge, never rebuilt). Only `loom:operator-only` and `loom:needs-capability` remain a hard skip — with the single narrow exception of a capability-matched `loom:operator-mechanical` item, which routes to the propose-only lane (#6893, see "Capability-aware `loom:operator-mechanical` lane"). Mode A/B explicit-list and NL sweeps leave the flag unset and use the conservative skips exactly as written below.
+> **Aggressive-mode override (`all` sentinel).** When `SWEEP_ALL_AGGRESSIVE=true` (set **only** by the build-everything `all` sentinel — see "Build-everything sentinel (`all`)" under Validation rules), the hard-skip rules below are replaced by the recovery routing in the "Aggressive candidate taxonomy" table: stale `loom:building` is reclaimed (after the one-time `recover-orphaned-shepherds.sh --recover` pass), `loom:blocked` is probed and cleared where the blocker has resolved, `loom:epic` containers fan out to their `loom:epic-phase` children, and uncurated / `loom:triage` / `loom:curating` issues are curated inline before promotion. The existing-PR probe still runs first and still wins (an issue with an open PR is driven to Judge/Merge, never rebuilt). Only `loom:operator`, `loom:frozen` and a `loom:blocked` item waiting on a capability marker remain a hard skip — with the single narrow exception of a capability-matched `loom:blocked` item, which routes to the propose-only lane (#6893, #11861, see "Capability-aware lane"). Mode A/B explicit-list and NL sweeps leave the flag unset and use the conservative skips exactly as written below.
 
 For each issue `N` in the wave, before any role skill is invoked:
 
@@ -133,6 +148,7 @@ For each issue `N` in the wave, before any role skill is invoked:
      --jq '{state, labels: [.labels[].name], linked_prs: [.closedByPullRequestsReferences[].url]}'
    ```
    - If the issue is closed, skip it (log a warning). It does NOT contribute to this wave.
+   - **Split-parent skip (#13635).** Run `loom-daemon forge parent split-state --parent N` before claiming. Exit `0` (`SPLIT_ALL_CLOSED #a #b`: children exist and every one is closed) means the children carry the code: skip it, log "split parent, all children closed", and release any `loom:building` claim WITHOUT adding `loom:issue` (it re-enters intake/curation, where Curator closes it as already covered). Exit `1` (no children, or one is open) proceeds. Any other exit is unanswered, not an all-clear: treat it like exit `0` for the label rules above (never add `loom:issue` on its account). Does NOT contribute to this wave.
    - **`loom:epic` skip (#8881).** If the issue carries the label `loom:epic` — exact match; `loom:epic-phase` is a normal buildable unit and is NOT skipped — skip it: a tracking container has no buildable work. Log a warning with reason "needs decomposition (run Champion/Architect)". Does NOT contribute to this wave. (Conservative skip: under the `all` override above the taxonomy's fan-out row applies instead.) **This overrides Step 1a below**: an epic is skipped even when `--claim-owned` / `LOOM_SWEEP_CLAIM_OWNED` names `N`, and even when the operator listed `N` explicitly. It does not dispute that the claim is this session's own — it releases it. **NEVER add `loom:issue` to a skipped epic**: that re-arms the work finder, which re-claims it — a claim/release loop.
      ```bash
      # CLAIM_OWNED = the N of `--claim-owned N`, when passed.
@@ -143,7 +159,7 @@ For each issue `N` in the wave, before any role skill is invoked:
      fi
      ```
    - **Step 1a — daemon self-claim check (#3823, flag added #4111). MANDATORY: evaluate this FIRST, for every issue in the wave, before the claim-CAS probe immediately below — not only when a `loom:building` label happens to be noticed on `N`.** Two equivalent signals, either sufficient on its own:
-     - `--claim-owned N` was present in this invocation's `$ARGUMENTS` (stripped during argument classification — see "Optional flags"), where `N` is the issue currently being pre-flighted; OR
+     - `--claim-owned N` was present in this invocation's arguments (stripped during argument classification — see "Optional flags"), where `N` is the issue currently being pre-flighted; OR
      - the env var `LOOM_SWEEP_CLAIM_OWNED` is set and equals `N`.
 
      If either is true for `N`: `SweepRegistry::dispatch` flipped `loom:issue → loom:building` on the forge *immediately before spawning THIS session* (for immediate external visibility of the claim), and told this session so directly through two independent channels — the flag is literally part of the prompt this session is reading, the env var is in this session's own process environment. The `loom:building` label on `N` is therefore **this session's OWN daemon claim**, full stop. **Do NOT skip (sole exception: the `loom:epic` skip above). Do NOT run the claim-CAS probe below for this issue.** Proceed straight to step 2 as if you had just claimed `N` yourself, and do **not** reason further about `loom:building` label timing, `loom-daemon status` output, PID tables, or worktree presence to "double-check" whether another worker owns it — issue #4111 is precisely a daemon-dispatched child that built a plausible, evidence-citing case that it was racing a competing worker using those exact signals, while the conclusive `--claim-owned`/`LOOM_SWEEP_CLAIM_OWNED` marker for its own issue sat unread the entire time. Once either signal names `N`, no other signal can override that ownership.
@@ -167,10 +183,10 @@ For each issue `N` in the wave, before any role skill is invoked:
 
      If neither signal is present, or both name a *different* issue than `N`, this step does not apply to `N` — fall through to the claim-CAS probe below. This is the normal case for an operator-run `/loom:sweep`, a GH Actions cron invocation, and every *other* issue in a daemon-dispatched wave (the flag/env var name only the ONE issue the daemon dispatched THIS session for).
    - If the issue has `loom:blocked`, skip it. Log a warning. Does NOT contribute to this wave.
-   - If the issue has `loom:operator-only`, skip it — requires human action outside automation (credentials, infra rotations, manual deploys, hardware access). Log a warning with reason "operator-only". Does NOT contribute to this wave. **Checked before the existing-PR probe** so operator-only issues aren't probed at all.
-   - If the issue has `loom:needs-capability`, skip it — blocked on a missing tool/agent capability, not an operator-by-right decision, but automation still cannot complete it (#5817). Log a warning with reason "needs-capability". Does NOT contribute to this wave. **Checked before the existing-PR probe**, same as the `loom:operator-only` bullet above.
+   - If the issue has `loom:operator` or `loom:frozen`, skip it — a human must act or decide (credentials, infra rotations, manual deploys, hardware access, a ruling), or it is frozen. Log a warning with reason "operator" / "frozen". Does NOT contribute to this wave. **Checked before the existing-PR probe** so held issues aren't probed at all.
    - **Claim-CAS probe (#9453)** — `loom-daemon forge check-claim "$N"` (uncached) replaces the `loom:building` and open-PR skips and front-runs Step 1b's race window. Run only when Step 1a did **not** fire (`--claim-owned` claims carry their own label/lease):
-     - **Exit 0 — skip `N`**, log the token: `BUILDING`, `LEASE_ALREADY_HELD <host> <sweep-id>`, `BRANCH_EXISTS feature/issue-N` (never a suffix branch — #9447), or `OPEN_PR #X` — which routes instead (Existing-PR probe below, never a Builder).
+     - **Exit 0 — skip `N`** (except `TRIAGE`, below), log the token: `BUILDING`, `LEASE_ALREADY_HELD <host> <sweep-id>`, `BRANCH_EXISTS feature/issue-N` (never a suffix branch — #9447), or `OPEN_PR #X` — which routes instead (Existing-PR probe below, never a Builder).
+     - **Exit 0 with `TRIAGE` — continue pre-flight.** Curator has not decided `N` yet, so step 2 gives it a Curator pass, and step 2's route keeps a still-triaged issue away from the Builder. The token stops the probe before its lease and branch legs: Step 1b's exit `4` still skips a peer's fresh lease, and `worktree.sh` handles an existing branch when a Builder later runs (it resumes an orphan branch and refuses one that heads a PR closed unmerged). No Builder can hold an issue while `loom:triage` is on.
      - **Exit 1 — verified safe** (no open PR — the probe below is moot — no label, lease, or branch): go to step 2.
      - **Any other exit — skip `N`** (unanswered/Gitea, never an all-clear).
      - `--force-claim` (operator only) overrides label/lease/branch legs, never `OPEN_PR`.
@@ -213,10 +229,10 @@ For each issue `N` in the wave, before any role skill is invoked:
      | Open linked PRs | Action |
      |-----------------|--------|
      | 0 | Continue with pre-flight (no behavior change). This includes the case where source 2's only hit(s) were bare mentions discarded by the phrase filter — the issue proceeds to Builder normally. |
-     | 1, and it **is a draft** and/or carries **none** of `{loom:review-requested, loom:changes-requested, loom:pr}` (#8160) | **Skip the issue — dispatch neither Judge nor Builder.** Log `skip (existing PR #X is a draft / has no actionable label — not sweep-actionable)` with the PR URL; record it `skipped` in the summary. The issue-side twin of Mode C's C0 `no actionable label` skip (#6218): a PR that never entered the Loom pipeline (a human's draft, a `gh api`-opened PR, a bot bump) is not a freshly-built PR standing in for this wave's Builder, so Judge would post a verdict and flip labels on work nobody submitted for review, and a Builder would duplicate it. **Evaluated before every row below.** If the PR also carries `loom:operator`, log the hold row's reason instead — both are skips, that one is more useful. |
+     | 1, and it **is a draft** and/or carries **none** of `{loom:review-requested, loom:changes-requested, loom:pr}` (#8160) | **Skip the issue — dispatch neither Judge nor Builder.** Log `skip (existing PR #X is a draft / has no actionable label — not sweep-actionable)` with the PR URL; record it `skipped` in the summary. The issue-side twin of Mode C's C0 `no actionable label` skip (#6218): a PR that never entered the Loom pipeline (a human's draft, a `gh api`-opened PR, a bot bump) is not a freshly-built PR standing in for this wave's Builder, so Judge would post a verdict and flip labels on work nobody submitted for review, and a Builder would duplicate it. **Evaluated before every row below.** If the PR also carries `loom:operator` or `loom:blocked`, log the hold row's reason instead — both are skips, that one is more useful. |
      | 1, no `loom:pr` label, not caught above (not a draft; has `loom:review-requested` and/or `loom:changes-requested`) | **Skip Builder phase.** Log `skip (existing PR #X in flight)` with the PR URL. The existing PR is routed into the Judge phase (step 5) **for this wave** in place of a freshly-built PR; the Builder is not dispatched. Wave size shrinks by one per the pre-flight skip rule. |
-     | 1, has `loom:pr` label, no `loom:operator` | **Skip Curator + Builder + Judge.** Route the PR directly to Merge (step 7). The PR has already been judged. |
-     | 1, has `loom:pr` label **and** `loom:operator` | **Do NOT route to Merge.** The `labels` array from the same `gh pr view` read above already carries this — no extra call. Champion's merge-risk hold (`.loom/docs/label-state-machine.md`) is still in force on this PR; the engine may not act on it further, but the label stays re-evaluable so **skip the issue** rather than mutating anything — log `skip (PR #X held by loom:operator — human required)` with the PR URL. Do not remove `loom:operator` or `loom:pr`, and do not call `merge-pr.sh`. |
+     | 1, has `loom:pr` label, no `loom:operator` / `loom:blocked` | **Skip Curator + Builder + Judge.** Route the PR directly to Merge (step 7). The PR has already been judged. |
+     | 1, has `loom:pr` label **and** `loom:operator` or `loom:blocked` | **Do NOT route to Merge.** The `labels` array from the same `gh pr view` read above already carries this — no extra call. A human hold, or Champion's merge-risk / critical-file hold (`loom:blocked` beside `loom:pr`, #11861), is in force; **skip the issue** rather than mutating anything — log `skip (PR #X held — <label>)` with the PR URL. Do not remove either label, and do not call `merge-pr.sh`. |
      | 2 or more | Log all PR URLs and skip the issue. This is a human-attention case (which PR is canonical?) — sweep does not pick one. |
 
      **The draft / no-actionable-label row is not "skip every unlabeled PR forever" (#8160).** Two shapes land in it. A PR that never entered the pipeline (human draft, bot bump) is correctly terminal — skip and move on. A **Loom-produced PR that merely lost its label** is recoverable: most often a Judge that removed `loom:review-requested` on claim and then died, leaving a stale `loom:reviewing` (or Doctor's `loom:treating`) overlay and no state label. Still skip — sweep does not relabel a PR to manufacture work for itself — but not silently: emit one advisory line beside it, e.g. `note: PR #X has a stale loom:reviewing overlay and no state label (branch feature/issue-N) — looks Loom-produced; re-adding loom:review-requested routes it to Judge next pass`. Tells: a `feature/issue-<N>` head branch, a claim overlay with no state label, a Loom bot author. **Advisory only** (the `all --prs` advisory's contract, #6218) — never a label write, never a routing change — and **fail closed**: ambiguous tells ⇒ skip without the advisory, since a missing note costs a line of output while a wrong Judge dispatch costs a verdict on a human's unfinished work.
@@ -237,12 +253,12 @@ For each issue `N` in the wave, before any role skill is invoked:
    # Publishes the lease, then keeps it fresh for this session's lifetime.
    # `$RUN_ID` is Step 0a's stable run id — reuse that literal, never a fresh one.
    set +e
-   LEASE_IDENT="$(./.loom/scripts/sweep-lease-publish.sh publish "$N" --sweep-id "$RUN_ID")"
+   LEASE_IDENT="$(./.loom/scripts/sweep-lease-publish.sh publish "$N" --sweep-id "$RUN_ID" --require-ownership)"
    LEASE_RC=$?
    set -e
-   if [ "$LEASE_RC" -eq 4 ]; then
-     echo "WARNING: skipping #$N — a live peer host holds a fresh lease on it"
-   elif [ -n "$LEASE_IDENT" ]; then
+   if [ "$LEASE_RC" -ne 0 ] || [ -z "$LEASE_IDENT" ]; then
+     echo "WARNING: skipping #$N — lease ownership was refused or could not be verified"
+   else
      # Split with `read` (bash AND zsh); `set -- $LEASE_IDENT` never splits under zsh (#7876).
      read -r LEASE_HOST LEASE_SWEEP <<<"$LEASE_IDENT"
      ./.loom/scripts/sweep-lease-renew.sh start "$N" --watch-pid "$PPID" \
@@ -251,14 +267,14 @@ For each issue `N` in the wave, before any role skill is invoked:
    ```
 
    - **Exit `4` means another sweep (any host) holds a fresh lease** — a live peer owns this claim. **Skip `N`** exactly like the claim-CAS probe's blockers above (log a warning; it does NOT contribute to this wave). Do not publish over it or contest the label.
-   - **Every other outcome proceeds.** Exit `0` is "published, or this sweep already holds a fresh lease"; exit `2` is a best-effort write failure — proceed **without** a lease, as this skill behaved before #6320 (`loom:building` remains the authoritative claim; a lease only improves a reclaim decision's evidence). A `gh` read failure fails open and publishes anyway.
+   - **Only exit `0` with the published host/sweep pair proceeds.** Every other exit or missing pair skips `N` before Builder dispatch. Strict publication refuses an unreadable or unauthenticated prestate and a failed write; never retry without `--require-ownership`.
    - **End renewal when `N` completes or aborts** (#10229): `./.loom/scripts/sweep-lease-renew.sh release "$N" --host "$LEASE_HOST" --sweep-id "$LEASE_SWEEP"`, so a long-lived session does not leave `N`'s loop spending the REST pool (it also stops itself once `N` closes).
    - **Run the `start` line verbatim** (#7876): `--host`/`--sweep-id` (the two fields `publish` prints) pin renewal to *this* sweep's lease — without them it is "newest lease wins", so a peer's later comment stays fresh while this sweep's own expires; `--watch-pid "$PPID"` is explicit because the tool-call shell is reaped instantly (as in Step 0a, #4691); and `> /dev/null 2>&1` must stay — the disowned loop inherits any pipe (e.g. `| tail`) and blocks the calling tool call indefinitely.
    - **Publishing happens at pre-flight, before the Builder claims `loom:building`** — deliberately: the record's forge comment `id` then sorts **earlier** than a racing daemon dispatch's — exactly what the daemon's dispatch-time claim-then-verify-order check (#6287) reads to yield instead of co-occupying the worktree.
 
    The record is byte-compatible with the daemon's (`defaults/docs/lease-record.md`), so every reader consumes it: the reclamation gate (#6286) refuses to reclaim while it is fresh, dispatch-time ordering (#6287) yields to it, and this sweep's pre-push fence (`sweep-lease-fence.sh`, #6309) has a lease to fence against in-session too.
 
-> **Pre-flight skip rule.** If `K` of the wave's `N` candidates are skipped at pre-flight (closed, claim-CAS `0` (#9453), `loom:blocked`, `loom:operator-only`, `loom:needs-capability`, `loom:epic`, a fresh peer lease from Step 1b's exit `4` (#6320), or multi-PR ambiguity), dispatch only `N - K` builders for this wave. Issues routed to Judge or Merge via the existing-PR rules consume a wave slot but skip the Builder dispatch. **Do not pull a candidate forward** from the next wave to backfill. Wave boundaries stay clean, and the next wave runs at its originally planned size.
+> **Pre-flight skip rule.** If `K` of the wave's `N` candidates are skipped at pre-flight (closed, claim-CAS `0` other than `TRIAGE` (#9453), `loom:blocked`, `loom:operator`, `loom:frozen`, `loom:epic`, any refused or unverified Step 1b publication (including a fresh peer lease, #6320), or multi-PR ambiguity), dispatch only `N - K` builders for this wave. Issues routed to Judge or Merge via the existing-PR rules consume a wave slot but skip the Builder dispatch. **Do not pull a candidate forward** from the next wave to backfill. Wave boundaries stay clean, and the next wave runs at its originally planned size.
 
 > **This per-issue check is not the only re-verification point.** When a daemon/champion is active in the repo (roleRunner/champion-on-idle, or the legacy daemon), the wave *plan* itself can go stale between waves — see "8a. Wave-boundary candidate re-verification" below, which re-runs this same existing-PR probe and these same skip rules across the **whole remaining candidate list** once per wave boundary, complementing (not replacing) this per-issue check (#4884).
 
@@ -266,25 +282,106 @@ For each issue `N` in the wave, before any role skill is invoked:
 
 For each surviving issue `N` in the wave:
 
-- **Premise gate, BEFORE any Curator dispatch (#8396).** `./.loom/scripts/premise-check.sh --issue N` — `0` proceeds; anything else means **do not dispatch a Curator for this issue**. On `11`, comment the disagreement axis and `gh issue edit N --add-label "loom:operator-only,loom:operator-decision"`; on `10`/`12`/`13`/`1`, drop it from the wave, with the reason. After enrichment a reversal is already scoped and Champion is the next place it can be caught (#7855). Contract: `.loom/docs/premise-gate.md`.
-- **Checkpoint skip.** If `CHECKPOINT_PHASE` is one of `curator-done`, `builder-done`, `judge-rejected`, `judge-done`, `doctor-done`, skip the curator phase entirely (it already completed in a prior sweep run). Do NOT re-invoke the curator skill: re-curating churns an issue that is already mid-lifecycle.
-- Otherwise (no checkpoint, or `CHECKPOINT_PHASE` is empty): if the issue does not already have `loom:curated` or `loom:issue`, run the curator skill on it.
-  - Load and follow `.claude/commands/loom/curator.md` for issue `N`.
-  - Expected exit state: issue has `loom:curated`.
-- If the issue already has `loom:curated` or `loom:issue`, skip the curator skill but still write the checkpoint below (so later runs skip the redundant label probe).
-- **On successful completion** (curator ran, or was skipped as already-curated), write the checkpoint:
-  ```bash
-  # Append --model <resolved> when you passed a model param to the curator subagent (#3482).
-  ./.loom/scripts/sweep-checkpoint.sh write N curator-done --task-id "$RUN_ID"
-  ```
+- **Premise gate, BEFORE any Curator dispatch (#8396).** `./.loom/scripts/premise-check.sh --issue N` — `0` proceeds; anything else means **do not dispatch a Curator for this issue**. On `11`, file the ruling with `loom-daemon operator-decision apply N --input d.json` (ranked options whose whys name the disagreement axis; adds `loom:operator`); on `10`/`12`/`13`/`1`, drop it from the wave, with the reason. After enrichment a reversal is already scoped and Champion is the next place it can be caught (#7855). Contract: `.loom/docs/premise-gate.md`.
+- Decide the Curator invocation from the live issue with the block below, passing step 1a's `CLAIM_OWNED` when `--claim-owned` was passed; it prints `curate` or `skip`. A triaged issue gets a pass even when it already carries approval or a `curator-done` checkpoint: a Curator deferral keeps both labels, and only a new pass reads the filer's reply. An issue past the build, or held by another Builder (`loom:building`), never gets one. Step 1a's own claim is not another Builder's: the daemon dispatch swaps `loom:issue` for `loom:building` even while `loom:triage` is on, so an owned claim that still carries `loom:triage` gets its pass. On `curate`, load `.claude/commands/loom/curator.md` for `N`. Await each Curator sequentially with bounded, non-blocking `TaskOutput` polls (#6168, #3822).
 
-Curator runs sequentially per-issue within wave setup — it is cheap and gains nothing from parallelism. **Await each Curator's completion explicitly** (a bounded, non-blocking `TaskOutput` poll, #6168): the harness may launch it async regardless of `run_in_background`, so sequencing depends on the await, never the flag (#3822).
+```bash
+curator_needed() {
+  local issue owned=false
+  if [[ "${CLAIM_OWNED:-}" = "$N" || "${LOOM_SWEEP_CLAIM_OWNED:-}" = "$N" ]]; then owned=true; fi
+  issue=$(gh issue view "$N" --json state,labels) || { echo skip; return; }
+  jq -er --arg phase "${CHECKPOINT_PHASE:-}" --argjson owned "$owned" '
+    [.labels[].name] as $labels |
+    (($labels | index("loom:triage")) != null) as $triage |
+    if .state != "OPEN"
+       or (["builder-done","judge-rejected","judge-done","doctor-done","merge-done"] | index($phase)) != null then "skip"
+    elif ($labels | index("loom:building")) != null and (($owned and $triage) | not) then "skip"
+    elif $triage then "curate"
+    elif $phase == "curator-done" or any($labels[]; . == "loom:curated" or . == "loom:issue") then "skip"
+    else "curate" end' <<< "$issue" || echo skip
+}
+curator_needed
+```
+
+- Set `CURATOR_OUTCOME` to the final outcome line returned by this invocation, or empty when skipped or unavailable. In one shell call for this issue, pass its checkpoint phase, run ID and optional `CURATOR_MODEL`, plus step 1a's `CLAIM_OWNED` when `--claim-owned` was passed. Re-read the live issue even on resume and use the printed route (#16379). Step 1a's ownership decides `loom:building`: the daemon's claim for this session routes `owned` (or `release` while `loom:triage` is still on), any other claim routes `building`.
+
+```bash
+curator_route() {
+  local issue route owned=false
+  if [[ "${CLAIM_OWNED:-}" = "$N" || "${LOOM_SWEEP_CLAIM_OWNED:-}" = "$N" ]]; then owned=true; fi
+  issue=$(gh issue view "$N" --json state,labels) || { echo unreadable; return; }
+  route=$(jq -er --arg phase "${CHECKPOINT_PHASE:-}" --argjson owned "$owned" '
+    [.labels[].name] as $labels |
+    (["builder-done","judge-rejected","judge-done","doctor-done"] | index($phase)) as $later |
+    (($labels | index("loom:building")) != null) as $building |
+    if .state == "CLOSED" then "closed"
+    elif .state != "OPEN" then "unreadable"
+    elif any($labels[]; . == "loom:blocked" or . == "loom:frozen" or startswith("loom:operator")) then "blocked"
+    elif $building and $later == null and ($owned | not) then "building"
+    elif ($labels | index("loom:triage")) != null then (if $building and $owned then "release" else "deferred" end)
+    elif $later != null then "resume"
+    elif $building then "owned"
+    elif any($labels[]; . == "loom:curated" or . == "loom:issue") then "ready"
+    else "deferred" end' <<< "$issue") || { echo unreadable; return; }
+  if [[ ( "$route" = ready || "$route" = owned || "$route" = resume ) && "${CURATOR_OUTCOME:-}" = "LOOM_STEP_OUTCOME role=curator target=$N class=noop reason=needs_reproduction" ]]; then
+    if [[ "$route" = owned ]]; then route=release; else route=deferred; fi
+  fi
+  echo "$route"
+}
+CURATOR_ROUTE=$(curator_route)
+if [[ ( "$CURATOR_ROUTE" = ready || "$CURATOR_ROUTE" = owned ) && -z "${CHECKPOINT_PHASE:-}" ]]; then
+  checkpoint_args=(write "$N" curator-done --task-id "$RUN_ID")
+  if [[ -n "${CURATOR_MODEL:-}" ]]; then checkpoint_args+=(--model "$CURATOR_MODEL"); fi
+  ./.loom/scripts/sweep-checkpoint.sh "${checkpoint_args[@]}" >&2 || CURATOR_ROUTE=unreadable
+elif [[ ( "$CURATOR_ROUTE" = deferred || "$CURATOR_ROUTE" = release ) && "${CHECKPOINT_PHASE:-}" = curator-done ]]; then
+  ./.loom/scripts/sweep-checkpoint.sh delete "$N" >&2 || CURATOR_ROUTE=unreadable
+fi
+if [[ "$CURATOR_ROUTE" = release ]]; then
+  # Hand the owned claim back. Restore loom:issue only if the dispatch flip removed it:
+  # that flip writes `unlabeled loom:issue` beside `labeled loom:building` in one call.
+  flip=$(gh api "repos/{owner}/{repo}/issues/$N/events" --paginate --jq '.[]
+    | select((.event == "labeled" or .event == "unlabeled") and (.label.name == "loom:issue" or .label.name == "loom:building"))
+    | [.event, .label.name, .created_at] | @tsv') || {
+    flip=
+    echo "#$N label history unreadable, skipped restoring loom:issue" >&2
+  }
+  restore=$(printf '%s\n' "$flip" | jq -Rrs '
+    [split("\n")[] | select(length > 0) | split("\t") | {event: .[0], label: .[1], at: (.[2] | fromdateiso8601)}] as $e |
+    ([$e[] | select(.label == "loom:issue")] | last) as $approval |
+    ([$e[] | select(.label == "loom:building" and .event == "labeled")] | last) as $claim |
+    if $approval == null or $claim == null or $approval.event != "unlabeled" then "no"
+    elif ($approval.at - $claim.at) <= 60 and ($claim.at - $approval.at) <= 60 then "yes"
+    else "no" end') || restore=no
+  if [[ "$restore" = yes ]]; then
+    gh issue edit "$N" --remove-label "loom:building" --add-label "loom:issue" || CURATOR_ROUTE=unreadable
+  else
+    gh issue edit "$N" --remove-label "loom:building" || CURATOR_ROUTE=unreadable
+  fi
+  if [[ "$CURATOR_ROUTE" = release ]]; then loom-daemon lease release "$N" >&2 || CURATOR_ROUTE=unreadable; fi
+fi
+printf '%s\n' "$CURATOR_ROUTE"
+```
+
+If the block reports unreadable label history on stderr, include that issue’s diagnostic in the run summary alongside its final route.
+
+- **closed** — delete the live checkpoint and end lease renewal. A Curator that just closed the issue contributes `closed (curator: <reason>)`; a closure discovered on resume is external. Skip steps 3–7.
+- **blocked** — record `blocked (curator parked: <reason>)` for a hold applied by this pass, end renewal and skip steps 3–7.
+- **building** — another Builder already holds the issue and has no completed build checkpoint yet. Leave its claim and checkpoint in place and skip promotion and dispatch for this candidate.
+- **owned** — step 1a's daemon claim for this session replaced `loom:issue` with `loom:building`. The dispatch already approved it, so skip step 3 and dispatch its Builder in step 4.
+- **deferred** or **unreadable** — end renewal and skip steps 3–7. Deferral clears a stale `curator-done`. Report a failed operation and any preceding changes: on hand-back, a successful checkpoint deletion still stands if the label edit or lease release fails.
+- **release** — the Curator deferred an issue step 1a's claim holds. The block cleared any stale `curator-done` before removing `loom:building`, restored `loom:issue` only when history confirmed the dispatch had removed it, then ran `loom-daemon lease release N` (#12103), which also ends renewal. The issue is back in Curator's queue (`loom:triage`; the Builder's `check-claim` refuses it). Record `deferred (curator: <reason>)` and skip steps 3–7.
+- **resume** — skip approval and use step 4’s checkpoint to locate the existing PR. The Builder may already have replaced `loom:issue` with `loom:building`.
+- **ready** — continue to step 3.
+
+Decomposition children a Curator files for an oversized candidate are **not** swept by this run: they were created during the run, and the candidate set is frozen ("Frozen candidate set" in [`sweep-arguments.md`](sweep-arguments.md)). Append each child it filed to `FILED_THIS_RUN` as `curator=#M`; a candidate it closed or parked files nothing.
 
 > **The `check-main-clean.sh` backstop (Builder phase, below) does NOT cover the Curator phase.** It runs after each Builder's `TaskOutput`, so a Curator working in the main checkout (e.g. reproducing a measurement while re-baselining an issue) gets no equivalent check — and a cron Curator outside `/loom:sweep` gets none at all. Curators self-enforce the worktree-or-restore rule in `curator.md` § "Running Measurement / Board-Pipeline Reproductions" (#4991).
 
 ### 3. Approval gate (per-issue)
 
 Each issue must reach `loom:issue` before the Builder can claim it. This promotion is authorized — see `.loom/roles/curator.md` § "Who promotes `loom:curated` → `loom:issue`" for the full rule. In short: the orchestrator only ever promotes an issue that is already a member of *this sweep's own resolved candidate set*, so the promotion executes an approval already given one step earlier in this same run (the operator named or confirmed the issue, or the daemon dispatch that started this sweep did) — it is not independent agent judgment, and it is not the Curator acting.
+
+Only an issue routed `ready` in step 2 reaches this gate; an `owned` issue goes straight to step 4. Promotion is also confined to the **frozen candidate set** — never an issue created during this run ("Frozen candidate set" in [`sweep-arguments.md`](sweep-arguments.md)), however relevant it looks.
 
 - If the issue already has `loom:issue`, proceed.
 - Otherwise, promote it (add-only — matches Champion promotion):
@@ -307,17 +404,22 @@ For issues without `builder-done`-or-later checkpoints, proceed with the normal 
 
 Dispatch up to `min(resolved-wave-size, surviving-candidates-in-wave-needing-builder)` `loom-builder` subagents **in a single tool-call block** from this orchestrator session, where `resolved-wave-size` is the explicit `--builders-per-wave` value or, when the flag was omitted, the Stage -1 auto wave size ("Resolve auto wave size"). Note this Wave Lifecycle is the **subagent** path, so the auto size here is core-scaled within `[3, 6]` (#3289-safe floor 3, ceiling 6, #3693) — the daemon path never runs this section (it dispatches detached processes and exits at Stage -1). **Do NOT invoke `/loom:sweep` as a subagent here** — see the "One level deep" rule in Execution Model above.
 
+**Tell each Builder the claim is the sweep's (#11863).** Every brief starts `/loom:builder N` and includes, verbatim: `This /loom:sweep pre-flighted #N and holds its claim and lease.` Include the exact successful preflight `RUN_ID` in the brief and have the Builder assign that literal to its local `RUN_ID`. A Task cannot inherit a per-issue process environment (#3719), so its helper invocation sets `LOOM_SWEEP_CLAIM_OWNED=N` and `LOOM_SWEEP_RUN_ID=<that RUN_ID>` on that command only. Never invent this proof after refused preflight. `worker run --role builder` sets the issue marker itself but must receive that same `LOOM_SWEEP_RUN_ID`. Otherwise its gate reads this sweep's Step 1b lease as `LEASE_ALREADY_HELD` and refuses.
+
+For each attended Builder Task, include the literal co-author line from “Commit attribution for attended Builder and Doctor Tasks” in the Execution Model.
+
 Each builder is responsible for:
 
 - Claiming its issue (`loom:issue` → `loom:building`).
-- Creating an issue worktree via `./.loom/scripts/worktree.sh N` (idempotent — re-entering after a kill reuses the existing worktree and branch).
+- Creating an issue worktree via `LOOM_SWEEP_CLAIM_OWNED=N LOOM_SWEEP_RUN_ID="$RUN_ID" ./.loom/scripts/worktree.sh N --require-ownership` (idempotent — re-entering after a kill reuses a managed, claimed worktree and branch).
+  A nonzero result ends this Builder attempt before entering the checkout. Do not retry without `--require-ownership` or add `--force-claim`; this also applies to the stacked `--base` path below.
 - Implementing the change, running tests, committing.
-- Filing a follow-up issue for any out-of-scope discovery via `./.loom/scripts/create-issue.sh` (per `builder-complexity.md`) — **never** a bare `gh issue create` (#5047). This is a single filing call, not the concurrent issue-creation-burst hazard the #3707 rule above guards against, so it is expected behavior inside a parallel wave.
+- Recording out-of-scope discoveries in the PR body, and filing an issue via `./.loom/scripts/create-issue.sh --label loom:triage` **only** for a reproduced defect with user-visible harm or a concrete blocking prerequisite (per `builder-complexity.md` → "Scope Management") — **never** a bare `gh issue create` (#5047). A single such filing is not the concurrent issue-creation-burst hazard the #3707 rule above guards against, so it is expected behavior inside a parallel wave. Do not lower or raise that bar in the brief — "file at most one follow-up" reads as a quota to fill (#16379). Ask each Builder to name every issue it filed (`Filed: #M`) in its final message so the `FILED_THIS_RUN` list can attribute it.
 - Pushing the branch and opening a PR labeled `loom:review-requested`.
-- Closing references: `Closes #N` in the PR body.
+- Closing references: `Closes #N` in the PR body for a complete increment; `Part of #N` plus the `Loom-Issue: owner/repo#N` trailer for a partial one, with the remaining items left unchecked on `#N`'s own body checklist — never a new "remainder of #N" issue (`builder-pr.md` → "Multi-PR landings", #16379).
 
-**Stacked-dependency gated path (`--depends-on`, #3729 v1; per-issue map generalization, `--auto-stack`, #3759).** This gate fires **only** when a parent is set for the issue being built — look it up in the per-issue map `DEPENDS_ON[N]` (which subsumes the historical single global `DEPENDS_ON`: for a single-issue `--depends-on <parent>` dispatch, `DEPENDS_ON[N]` is just that one entry; for an `--auto-stack` wave, it is one entry per detected child). When `DEPENDS_ON[N]` is unset for issue `N`, the two steps below are byte-for-byte the default behavior. When `DEPENDS_ON[N]=<parent>` is set, the builder for issue `N` must:
-  - Create its worktree branched off the parent's branch: `./.loom/scripts/worktree.sh N --base feature/issue-<parent>` (instead of the bare `./.loom/scripts/worktree.sh N`). `worktree.sh` resolves `feature/issue-<parent>` from `origin/feature/issue-<parent>` (or a local branch), so the parent sweep must have created/pushed its branch first; if the base cannot be resolved, `worktree.sh` hard-fails rather than silently branching off the default branch.
+**Stacked-dependency gated path (`--depends-on`, #3729 v1; per-issue map generalization, `--auto-stack`, #3759).** This gate fires **only** when a parent is set for the issue being built — look it up in the per-issue map `DEPENDS_ON[N]` (one entry per detected `--auto-stack` child; a single-issue `--depends-on <parent>` is one entry). When `DEPENDS_ON[N]` is unset for issue `N`, the two steps below are byte-for-byte the default behavior. When `DEPENDS_ON[N]=<parent>` is set, the builder for issue `N` must:
+  - Create its worktree branched off the parent's branch: `LOOM_SWEEP_CLAIM_OWNED=N LOOM_SWEEP_RUN_ID="$RUN_ID" ./.loom/scripts/worktree.sh N --require-ownership --base feature/issue-<parent>` (instead of the bare `LOOM_SWEEP_CLAIM_OWNED=N LOOM_SWEEP_RUN_ID="$RUN_ID" ./.loom/scripts/worktree.sh N --require-ownership`). `worktree.sh` resolves `feature/issue-<parent>` from `origin/feature/issue-<parent>` (or a local branch), so the parent sweep must have created/pushed its branch first; if the base cannot be resolved, `worktree.sh` hard-fails rather than silently branching off the default branch.
   - Open its PR against the parent branch: `gh pr create --base feature/issue-<parent> --label "loom:review-requested" --body "Closes #N ..."` (instead of the default base). The PR stays stacked on the parent until reconciliation, which now fires automatically when the parent merges (see "Stacked dependency (auto-reconciliation on parent merge)").
   The **only** thing `--auto-stack` changes here is how `DEPENDS_ON[N]` is *sourced* — the `worktree.sh --base` / `gh pr create --base` mechanics are untouched. Two sources feed the map: (a) an explicit single-issue `--depends-on <parent>` (unchanged, typically a daemon `dispatch_sweep` forwarding `depends_on` as `--depends-on`), and (b) an auto-stack-detected same-candidate-set edge (see "Auto-stack detection and wave ordering"). Absent both, the wave lifecycle does not auto-create stacks.
   **Same-wave parent/child.** When the topological ordering placed a parent and its child in the **same** wave, the child's Builder branches off `feature/issue-<parent>` even though the parent's Builder is running concurrently in that wave — `worktree.sh --base` resolves the parent branch as soon as the parent Builder has pushed it. The child does **not** branch off the shared pre-wave `main` snapshot its unstacked wave-mates use.
@@ -335,11 +437,14 @@ Each builder is responsible for:
 # exit 0 ⇒ clean · exit 4 ⇒ contamination found and QUARANTINED (continue) · exit 3 ⇒ dirty, NOT quarantined (hard-block)
 ```
 
-Why per builder rather than per wave: with a single post-wave check, N builders share one detection point, so any contamination is attributable only to "some builder in this wave" and the risk window is wave-sized. Checking after each `TaskOutput` narrows the window to one builder and makes attribution exact — the `--label` value names the culprit in the quarantine log entry. See the Backstop section below for the full semantics, and keep the per-wave check as a final belt-and-suspenders pass.
+Per builder, not per wave: one post-wave check would make the risk window wave-sized and the culprit unknown; per `TaskOutput`, the `--label` names it in the quarantine log. Keep the per-wave check as a final pass (Backstop, below).
 
 **Assert the Builder's cwd before it edits anything.** Before the Builder
-subagent prompt does any Write/Edit/Bash file mutation, it MUST capture
-`WORKTREE_ABS="$(cd .loom/worktrees/issue-N && pwd)"` and verify both: the
+subagent prompt does any Write/Edit/Bash file mutation, it MUST resolve the
+configured worktree root and capture `WORKTREE_ABS` in one shell invocation —
+`source ./.loom/scripts/lib/worktree-root.sh || exit 1`, then
+`WORKTREE_ROOT_DIR=$(loom_worktree_root "$(pwd -P)") || exit 1`, then
+`WORKTREE_ABS="$(cd "$WORKTREE_ROOT_DIR/issue-N" && pwd)"` — and verify both: the
 `.loom-managed` sentinel is present at `$WORKTREE_ABS`, and `git -C
 "$WORKTREE_ABS" rev-parse --show-toplevel` equals `$WORKTREE_ABS` — then use
 `$WORKTREE_ABS` (never a bare repo-relative path) for every subsequent
@@ -406,24 +511,29 @@ If the builder failed (no PR opened), do NOT write a checkpoint — leave the ch
 
 **Genuine no-op conclusion vs. builder failure (#6670, first in-repo caller #6740).** No PR opened is not automatically a failure — distinguish two cases before deciding what to do next:
 
-- **Builder failure** (build error, test failure, unrecoverable conflict, crash) — no PR, and no `.no-changes-needed` marker in the issue's worktree (`.loom/worktrees/issue-N/.no-changes-needed`). Leave the checkpoint as described above and fall through to "Per-builder failure isolation" below.
+- **Builder failure** (build error, test failure, unrecoverable conflict, crash) — no PR, and no `.no-changes-needed` marker in the issue's worktree (at `$WORKTREE_ROOT_DIR/issue-N/.no-changes-needed`, once the root is resolved as in step 1 below). Leave the checkpoint as described above and fall through to "Per-builder failure isolation" below.
 - **Genuine no-op** — the worktree carries an untracked `.no-changes-needed` marker (builder.md → "Signaling No Changes Needed"): the builder investigated and deliberately concluded no code changes are required this pass, rather than crashing or erroring out. This is a self-reported "no actionable delta this pass" conclusion — exactly the shape `autonomous.workFinder.noopCooldown` (#6670) exists to suppress immediate re-dispatch on (see `daemon-reference.md` → "No-op re-dispatch cooldown (#6670)"). Handle it as its own outcome, distinct from a failure:
-  1. **Before releasing the claim**, record the no-op so the work finder does not immediately re-offer the same candidate:
+  1. **Before releasing the claim**, record the no-op so the work finder does not immediately re-offer the same candidate. The marker lives under the root `worktree.sh` created the worktree at — not `.loom/worktrees` once `LOOM_WORKTREE_ROOT` / `worktree.root` is set (#15902) — so resolve it with the same `source` + `loom_worktree_root` idiom as `judge.md` / `doctor.md`, in the same shell as the call that reads it (step 2's block re-resolves for the same reason: an unset `WORKTREE_ROOT_DIR` reads `/issue-N/…` and posts an empty reason):
      ```bash
-     ./.loom/scripts/record-noop-release.sh N --reason "$(head -c 200 .loom/worktrees/issue-N/.no-changes-needed)"
+     source ./.loom/scripts/lib/worktree-root.sh || exit 1
+     WORKTREE_ROOT_DIR=$(loom_worktree_root "$(pwd -P)") || exit 1
+     ./.loom/scripts/record-noop-release.sh N --reason "$(head -c 200 "$WORKTREE_ROOT_DIR/issue-N/.no-changes-needed")"
      ```
      This call is best-effort and defensive, mirroring `build-gate.sh`'s `dispatch-backoff record` arm (#6192): a missing, unreachable, or older `loom-daemon` makes it a silent no-op and never fails the sweep.
-  2. **Release the claim** back to `loom:issue` — do NOT close the issue (the marker records "nothing to do this pass," not "this issue is resolved"):
+  2. **Release the claim** back to `loom:issue` — do NOT close the issue (the marker records "nothing to do this pass," not "this issue is resolved"). **Exception — split parent (#13635):** if `loom-daemon forge parent split-state --parent N` exits `0` (children exist and all are closed) or `2` (children unreadable, fail closed), do NOT add `loom:issue`: only `gh issue edit N --remove-label "loom:building"`, and say in the comment that the children carry the code, so Curator can close it as already covered. Returning it to `loom:issue` is what let the same tracker be re-dispatched.
      ```bash
+     source ./.loom/scripts/lib/worktree-root.sh || exit 1
+     WORKTREE_ROOT_DIR=$(loom_worktree_root "$(pwd -P)") || exit 1
      gh issue edit N --remove-label "loom:building" --add-label "loom:issue"
-     ./.loom/scripts/post-comment.sh N --body "Builder found no actionable changes this pass: $(head -c 200 .loom/worktrees/issue-N/.no-changes-needed). Releasing the claim; a self-reported no-op cooldown was recorded so this issue is not immediately re-offered (#6670)."
+     ./.loom/scripts/post-comment.sh N --body "Builder found no actionable changes this pass: $(head -c 200 "$WORKTREE_ROOT_DIR/issue-N/.no-changes-needed"). Releasing the claim; a self-reported no-op cooldown was recorded so this issue is not immediately re-offered (#6670)."
      ```
+     (A Builder run as a daemon *step* gets this comment from the daemon instead, once per step id: `targeted-role-invocation.md` → "Who posts the reason comment". Do not post it for a step-engine run.)
   3. **Do NOT write a `builder-done` checkpoint** — leave it at the previous phase, exactly like the failure path. The marker is untracked and never committed, so nothing about this outcome is durable on the branch itself; the checkpoint staying at `curator-done` is what lets a future sweep pass re-evaluate the issue fresh (the noop-cooldown window from step 1, not the checkpoint, is what actually suppresses the immediate re-dispatch).
   4. Record it as `no-op (no changes needed)` in the wave summary — distinct from `blocked (builder failed)` — so an operator does not mistake a deliberate conclusion for an error.
 
 **Per-builder failure isolation.** If builder for issue `#A` fails to open a PR (build error, test failure, unrecoverable conflict, etc.), log it and **continue** with the other builders' PRs in this wave. The failed issue is recorded as `blocked (builder failed)` in the summary. Do NOT abort the wave. Do NOT skip Judge for the other PRs.
 
-**Mid-builder kill semantics (#3373).** If sweep is killed during the Builder phase, the next invocation will see `CHECKPOINT_PHASE == "curator-done"` (no `builder-done` was written), so the Builder dispatches again from scratch. The worktree from the killed run is preserved by `worktree.sh`'s idempotency — `./.loom/scripts/worktree.sh N` is a no-op if `.loom/worktrees/issue-N` already exists. The builder re-enters the worktree, sees the partial diff, and decides whether to commit / amend / discard. **Sweep itself does not introspect the partial diff** — that's the builder's job.
+**Mid-builder kill semantics (#3373).** If sweep is killed during the Builder phase, the next invocation will see `CHECKPOINT_PHASE == "curator-done"` (no `builder-done` was written), so the Builder dispatches again from scratch. The worktree from the killed run is preserved by `worktree.sh`'s idempotency — `LOOM_SWEEP_CLAIM_OWNED=N LOOM_SWEEP_RUN_ID="$RUN_ID" ./.loom/scripts/worktree.sh N --require-ownership` reuses `.loom/worktrees/issue-N` only when it is managed and not marked unclaimed. The builder re-enters the worktree, sees the partial diff, and decides whether to commit / amend / discard. **Sweep itself does not introspect the partial diff** — that's the builder's job.
 
 **Task-liveness check before Builder re-dispatch (#5897).** The "Mid-builder kill semantics" above is written for the case where sweep's own process died — but "sweep was killed" is not the only way an orchestrator ends up back at `CHECKPOINT_PHASE == "curator-done"` staring at a partial diff. On a **session-roll resume path** — a session-limit kill resumed via `/login` + re-invocation, or a `/clear` + re-invoke — the **orchestrator's own process survives**, and a Builder Task dispatched before the roll can survive with it: dispatched `Task`-tool subagents are not children of the terminal session in the way a killed CLI process's child processes are, so the roll does not necessarily take the in-flight Builder down with it. The incident this rule is drawn from: a `/loom:sweep all` run hit a session limit and was resumed via `/login`; at resume the orchestrator inspected the issue's worktree (uncommitted partial diff, no branch pushed, no PR) and concluded the Builder had died mid-edit — but the original Builder Task was still running, and completed ~40 minutes later (its completion notification arrived in the resumed context), by which point a duplicate Builder had already been dispatched into the same worktree. For a window, two Builders were live against one worktree — a genuine race, not just wasted work, because either could have committed/pushed over the other's in-flight state.
 
@@ -469,11 +579,11 @@ The step is **best-effort** — a reconciliation failure never fails the parent 
 ```bash
 ./.loom/scripts/reconcile-stack.sh <child-pr> feature/issue-<parent>
 # = git rebase --onto <default-branch> feature/issue-<parent> <child-branch>
-#   git push --force-with-lease
+#   git push --force-with-lease=<child>:<pin>   (these two: rebase mode, #10771)
 #   gh pr edit <child-pr> --base <default-branch>
 ```
 
-**Rebase-on-parent-amend now ships too (v2 item 3, #3747).** Items 1 and 2 both handle the *parent-merge* moment; item 3 closes the far more common *pre-merge* case: while a stacked parent's PR (`feature/issue-<parent>`) is still open under review and Doctor amends the parent branch (interactive rewrite or additive commits + force-with-lease), any child that branched off the parent's *pre-amend* tip goes silently stale. The standalone `./.loom/scripts/rebase-stacked-children.sh feature/issue-<parent>` discovers open child PRs with the same live-forge query (`gh pr list --base feature/issue-<parent> --state open`), detects staleness per child via `git merge-base --is-ancestor origin/<parent> origin/<child>` (up-to-date children are skipped), and reuses item 1's safe/unsafe split on the child **issue's** `loom:building` label: safe stale children are rebased onto the parent's current tip (`git rebase origin/<parent> <child>` + `git push --force-with-lease`, **base NOT retargeted** — the child stays stacked on the parent), while unsafe children (issue still `loom:building`) get a deferred-rebase comment instead. It is manual-first (like v1's `reconcile-stack.sh`): **Doctor runs it as a documented workflow step 9a** after pushing to a `feature/issue-<N>` branch (see `doctor.md`), best-effort — a failure never fails the Doctor's own work. `--dry-run` previews the per-child outcome.
+**Rebase-on-parent-amend now ships too (v2 item 3, #3747).** Items 1 and 2 handle the *parent-merge* moment; item 3 the commoner *pre-merge* case: while a stacked parent's PR (`feature/issue-<parent>`) is still open under review and Doctor amends the parent branch (rewrite or additive commits), any child that branched off the parent's *pre-amend* tip goes silently stale. The standalone `./.loom/scripts/rebase-stacked-children.sh feature/issue-<parent>` discovers open child PRs with the same live-forge query (`gh pr list --base feature/issue-<parent> --state open`), detects staleness per child via `git merge-base --is-ancestor origin/<parent> origin/<child>` (up-to-date children are skipped), and reuses item 1's safe/unsafe split on the child **issue's** `loom:building` label: safe stale children are rebased (rebase mode only, #10771; merge mode reports them) onto the parent's current tip (`git rebase origin/<parent> <child>` + `git push --force-with-lease`, **base NOT retargeted**), while unsafe children (issue still `loom:building`) get a deferred-rebase comment instead. It is manual-first (like v1's `reconcile-stack.sh`): **Doctor runs it as a documented workflow step 9a** after pushing to a `feature/issue-<N>` branch (see `doctor.md`), best-effort — a failure never fails the Doctor's own work. `--dry-run` previews the per-child outcome.
 
 **Epic #3747 status (complete):** all four v2 items shipped — the **merge-ordering guard** (item 2), **rebase-on-parent-amend** (item 3, above), and **out-of-set dependency detect-and-warn** (item 4 — the *safe* half of broad dependency-awareness; see "Out-of-set dependency detect-and-warn" below). The two remaining v1-deferred ideas were **decided won't-do** (operator, 2026-07-23): **diamonds / multi-parent** (kept single-parent by design — `depends_on: Option<u32>`; reopen via a fresh issue if a real diamond need appears) and **auto-detach** (proving non-dependence is unreliable — an operator action, not automated). The unsafe **auto-expansion** form of dependency auto-detection is likewise rejected: item 4 ships *detection + advisory only*, never silently reaching out to external issues.
 
@@ -490,7 +600,14 @@ This section is the single home for the opt-in `--auto-stack` behavior. It is en
 # and EXCLUDES the `- [ ]` task-list form (not a stacking declaration).
 # Two-stage (#4508): select matching lines, tolerant of markdown emphasis/colon
 # before the first #N, then extract every #N on those lines.
-echo "$BODY" | grep -E '(Depends on|Requires)[*_:[:space:]]*#[0-9]+' | grep -oE '#[0-9]+' | tr -d '#' | sort -u
+# The sed stage between them is the #14732/#14750 parent-reference rule, identical
+# to champion-common.md's extract_blocker_refs: a reference introduced by
+# `Part of` (case-insensitive, optionally followed by the one bounded word `Epic`)
+# names the issue's PARENT, not a stacking edge, and is masked before extraction —
+# keys off the introducing phrase, never the number, and admits no wider word run.
+echo "$BODY" | grep -E '(Depends on|Requires)[*_:[:space:]]*#[0-9]+' \
+  | sed -E 's/[Pp][Aa][Rr][Tt] [Oo][Ff][*_:.[:space:]]*([Ee][Pp][Ii][Cc][*_:.[:space:]]*)?([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)?#[0-9]+/ /g' \
+  | grep -oE '#[0-9]+' | tr -d '#' | sort -u
 ```
 
 A matched `#A` becomes a **stacking edge only when `#A` is also a member of this sweep invocation's own deduplicated candidate list.** A `Depends on #A` naming an issue **outside** the candidate set is left completely untouched — it is not an edge, it does not stack, and it flows through the existing `loom:blocked` handling exactly as today (this feature never touches out-of-set references). This "same-candidate-set only" restriction is load-bearing: it is what keeps auto-stack scoped to one sweep's own resolved set and prevents it from silently reaching out to arbitrary external issues.
@@ -551,7 +668,7 @@ post_wave_integration_gate()                    # step 8 — buildGate-against-m
 `WAVE_MERGED_FILES` is the load-bearing state for the intra-wave collision guard (#3647): it accumulates the changed-file paths of every PR already merged **in this wave**, so the step 7 gate can tell whether the next PR overlaps a sibling that has already landed. Seed it empty at the start of each wave (it does **not** carry across waves — each wave rebases onto a settled `main`).
 
 **Checkpoint skip.** For each PR:
-- If `CHECKPOINT_PHASE == "judge-done"` for the corresponding issue, the Judge already approved the PR in a prior sweep run. Skip the Judge invocation and route the PR straight to Merge (step 7). The PR should already carry `loom:pr` (judge writes that label as part of the approve path); if it doesn't, the checkpoint and forge state have diverged — log a warning and re-run Judge.
+- If `CHECKPOINT_PHASE == "judge-done"`, Judge approved in a prior run, but a head pushed since is unreviewed (#11384). No `loom:pr` → checkpoint and forge diverged: log a warning, re-run Judge. Else skip Judge, run `./.loom/scripts/verdict-staleness-guard.sh <PR> --clear`, and route by exit as Mode C's C1c table: `0` (FRESH) → Merge (step 7); `12` (STALE, re-queued) → re-run Judge; `11` (UNVERIFIABLE) or other → do not merge, log, keep the checkpoint.
 - If `CHECKPOINT_PHASE == "doctor-done"`, Doctor has already run (a feedback fix, or a rebase pass). **Re-run the Judge phase** for this PR — Judge has not yet evaluated the post-doctor diff in the current sweep run.
 - If `CHECKPOINT_PHASE == "judge-rejected"`, an earlier sweep run's Judge already completed and requested changes on this PR — the sweep was killed before the inline Doctor cycle finished. **Do NOT re-run the initial Judge pass.** Route directly to the Doctor phase (step 6) for this PR. **Forge/checkpoint divergence guard:** before trusting this checkpoint, verify the PR still carries `loom:changes-requested`:
   ```bash
@@ -559,12 +676,13 @@ post_wave_integration_gate()                    # step 8 — buildGate-against-m
   # concurrent process moved the PR on, which a cached label set would hide.
   gh pr view <PR> --json labels --jq '[.labels[].name] | contains(["loom:changes-requested"])'
   ```
-  If it does not (e.g. a concurrent process already merged, re-judged, or otherwise moved the PR on), the checkpoint and forge state have diverged — log a warning and fall back to running Judge normally instead of trusting the stale checkpoint.
+  If it does not (a concurrent process merged, re-judged, or moved the PR on), the checkpoint and forge state have diverged — log a warning and run Judge normally.
 - Otherwise (`builder-done`, or no checkpoint yet because Builder just ran in this wave), run Judge normally.
 
 - Load and follow the instructions in `.claude/commands/loom/judge.md` for the PR.
+- **In-session Judge dispatch (#13222):** do not hand the Judge the orchestrator's run id as `LOOM_SWEEP_ID` — the gate reads the review start from a `step-judge-<pr>-<epoch>` id or the PR judge lease, and a run id that predates the Curator's body edit makes `post-verdict.sh` refuse every approval (exit 7). Brief the Judge to run `loom-daemon lease pr claim <pr> --role judge --watch-pid "${LOOM_AGENT_SESSION_PID:-${CLAUDE_PID:-$PPID}}"` (and `release`) with that same `--watch-pid` value on every call (#13264): without it the claim records `pr-lease-unknown` and `post-verdict.sh` refuses the approval as a peer's lease (exit 10).
 - The judge uses `gh pr comment` (NOT `gh pr review --approve`) because GitHub's self-review API restriction applies — see `judge.md` for the full explanation.
-- Like the Builder above, the Judge files its own follow-up issues for out-of-scope discoveries via `./.loom/scripts/create-issue.sh` — see `judge.md` § "Creating Follow-up Issues"; the sweep orchestrator does not suppress this.
+- Like the Builder above, the Judge **defaults to a verdict comment** for non-blocking findings, and files an issue via `./.loom/scripts/create-issue.sh --label loom:triage` only for a reproduced out-of-scope defect with user-visible harm — see `judge.md` § "Creating Follow-up Issues". The sweep orchestrator does not suppress that filing, and does not lower its bar in the brief either (no "file at least/at most one follow-up" quota, #16379). Ask the Judge to name every issue it filed (`Filed: #M`) in its final message so the `FILED_THIS_RUN` list can attribute it.
 - **If a previous Judge attempt for this PR died mid-flight without writing a fresh checkpoint** (rate limit, crash), re-verify forge state and complete only the missing steps before re-dispatching — see "Mid-phase-death recovery" above.
 - Expected exit states per PR:
   - **Approve** → PR labeled `loom:pr`. Write the `judge-done` checkpoint for this issue (carrying the PR number), then continue to Merge (step 7) for this PR, then advance to the next PR in the wave.
@@ -578,31 +696,34 @@ post_wave_integration_gate()                    # step 8 — buildGate-against-m
     ```
     Continue to Doctor (step 6) **inline for this PR**, then re-judge, then merge or block. Do **not** write a `judge-done` checkpoint here — the PR is not yet approved. (Re-rejections after a Doctor cycle also write `judge-rejected` — with an `--attempt` — under the multi-cycle rules in step 6; the terminal rejection that exhausts the cap does not get a `judge-rejected` write. See step 6's "Doctor-cycle cap" bullets.)
 
-**Why sequential?** Parallel Judges add coordination cost without clear benefit; revisit only if benchmarks justify it.
+**Why sequential?** Parallel Judges add coordination cost without clear benefit.
 
 ### 6. Doctor phase (inline per PR, only if Judge requested changes)
 
 If Judge requests changes on PR `#X` mid-wave, **or `CHECKPOINT_PHASE == "judge-rejected"` resumed a Judge rejection that already completed in a prior sweep run** (see step 5's checkpoint skip — do NOT dispatch another initial Judge for `#X` in this case), run inline Doctor→Judge cycles for `#X` — **up to `sweep.max_doctor_cycles`** (default 1; see "Doctor-cycle cap" in the Execution Model) — before moving to the next PR's Judge:
 
 - Load and follow the instructions in `.claude/commands/loom/doctor.md` for PR `#X`.
-- **If a previous Doctor attempt for `#X` died mid-flight without writing a fresh `doctor-done` checkpoint** (rate limit, crash — the #3676 shape), re-verify forge state (pushed commit? already re-labeled `loom:review-requested`?) and complete only the missing steps rather than dispatching a fresh Doctor that would duplicate the pushed fix — see "Mid-phase-death recovery" above.
-- **Model escalation (#3481)**: this Doctor is dispatched because of a Judge rejection, so resolve its model per "Model escalation on Judge rejection" in the Execution Model — pass `ladder[min(attempt - 1, len - 1)]` from `sweep.escalation` (cycle 1 → `ladder[1]`, default `opus`, resolved through `resolve-model.sh` to `claude-opus-5` — #3982) via the Task tool's `model` parameter, **unless** a tier-1/tier-2 pin applies (pins win) or escalation is disabled (`[]`/`false`). The pinned ID degrades to its alias on this Task-tool dispatch — run it through `resolve-model.sh --task-alias` (see "Pinned-ID degradation on Task-tool dispatch", #4282). **A Doctor dispatched from a resumed `judge-rejected` checkpoint resolves this identically** — read `attempt` from the checkpoint (`sweep-checkpoint.sh attempt N`); an absent `attempt` field means this is the first cycle, equivalent to attempt 2 (same convention as every other checkpoint reader in this doc).
+- **In-session sweep (#13222):** before the first Doctor dispatch for `#X`, release the closing issue's lease (`loom-daemon lease release N`) — the Builder has opened the PR, and a live `loom:lease` on the closing issue otherwise makes the Doctor stand down with `PEER_ACTIVE`. Dispatch the Doctor with `LOOM_DOCTOR_PUSH_WINDOW_MINUTES=0`: every role pushes as the operator's one GitHub login, so the Builder's own recent push would otherwise count as another actor (15-minute wait).
+- **If a previous Doctor attempt for `#X` died mid-flight without writing a fresh `doctor-done` checkpoint** (rate limit, crash), re-verify forge state (pushed commit? already re-labeled `loom:review-requested`?) and complete only the missing steps rather than dispatching a fresh Doctor that would duplicate the pushed fix — see "Mid-phase-death recovery" above.
+- **Model escalation (#3481)**: this Doctor is dispatched because of a Judge rejection, so resolve its model per "Model escalation on Judge rejection" in the Execution Model — pass `ladder[min(attempt - 1, len - 1)]` from `sweep.escalation` (cycle 1 → `ladder[1]`) via the Task tool's `model` parameter, **unless** a tier-1/tier-2 pin applies (pins win) or escalation is disabled (`[]`/`false`). Run a pinned ID through `resolve-model.sh --task-alias` (#4282). **A Doctor dispatched from a resumed `judge-rejected` checkpoint resolves this identically** — read `attempt` from the checkpoint (`sweep-checkpoint.sh attempt N`); an absent `attempt` field means this is the first cycle, equivalent to attempt 2 (same convention as every other checkpoint reader in this doc).
+- Include this attended Doctor Task's literal co-author line from “Commit attribution for attended Builder and Doctor Tasks” in the Execution Model.
+- **GLM Doctor rejections (#11359)**: when a GLM tap can serve Doctor, run the record/route steps of `sweep-doctor-glm-escalation.md` (`sweep-checkpoint.sh doctor-*`) around each Doctor; `route=claude` replaces the role preference for that dispatch only, and K never extends the cap.
 - Doctor addresses the judge's feedback, commits the fixes, and pushes.
 - **On successful Doctor completion**, write the `doctor-done` checkpoint for the issue (carrying the PR number, the attempt counter, and the model the Doctor actually ran on — escalated or pinned, #3482) **before** re-invoking Judge:
   ```bash
-  # <attempt> is the cycle index + 1: 2 for the first Doctor cycle, 3 for the second, etc.
+  # <attempt>: unchanged for a rebase pass (Execution Model); else cycle index + 1 (2, 3, ...).
   ./.loom/scripts/sweep-checkpoint.sh write N doctor-done --task-id "$RUN_ID" --pr-number <PR> --attempt <attempt> --model <doctor-model>
   ```
-  So a sweep killed between Doctor and the follow-up Judge resumes at the Judge phase (step 5), not the Doctor work.
+  So a kill between Doctor and the follow-up Judge resumes at Judge (step 5), not the Doctor work.
 - On completion, re-label the PR from `loom:changes-requested` back to `loom:review-requested` and **re-run the Judge phase** (step 5) for this PR.
-- **Cap: up to `sweep.max_doctor_cycles` Doctor→Judge cycles per PR (default 1).** If Judge still requests changes after the configured number of Doctor passes, mark this PR as blocked (`PR #X blocked: doctor cycle exhausted after <k> Doctor→Judge round(s); human attention required`), log the reason, and proceed to the next PR in the wave (do NOT block the wave on it). **Do NOT write a `judge-rejected` checkpoint for this terminal rejection** — the PR is leaving the sweep for this run, so leave the last checkpoint (`doctor-done`) as-is; the reaper honors that PR-side block and skips its #4256 resume dispatch (#8689), and stale-checkpoint cleanup handles it once the PR is closed or reconciled.
+- **Cap: up to `sweep.max_doctor_cycles` Doctor→Judge cycles per PR (default 1).** If Judge still requests changes after the configured number of Doctor passes, park it (`loom-daemon park-record apply --pr <P> --reason "doctor cycle exhausted" --by sweep`, and a comment opening `<!-- loom:doctor-cycle-cap -->`, #11861) (`PR #X blocked: doctor cycle exhausted after <k> Doctor→Judge round(s); human attention required`), log it, and move to the next PR (never block the wave on it). **Do NOT write a `judge-rejected` checkpoint for this terminal rejection** — leave the last checkpoint (`doctor-done`) as-is (the PR leaves this run); the reaper honors that PR-side block and skips its #4256 resume dispatch (#8689), and stale-checkpoint cleanup handles it once the PR is closed or reconciled.
 - **Re-rejection under the cap (multi-cycle, #4185).** If Judge requests changes again and the cap has **not** yet been reached (`sweep.max_doctor_cycles > 1`, or the distinct-defect grace cycle below is granted), write `judge-rejected` for this issue **before** dispatching the next Doctor cycle — same as the initial rejection in step 5, but this time carry `--attempt` matching the value the **next** `doctor-done` write will use, so a kill-and-resume re-enters the correct escalation cycle and the cap survives the kill:
   ```bash
   ./.loom/scripts/sweep-checkpoint.sh write N judge-rejected --task-id "$RUN_ID" --pr-number <PR> --attempt <next-attempt>
   ```
-- **Distinct-defect exception (default cap only).** When `max_doctor_cycles` is at its default of 1 and the second Judge rejection is a demonstrably distinct defect from the first (forward progress, not the same disagreement re-litigated), you MAY grant **exactly one** additional bounded Doctor→Judge cycle before blocking — single-use per PR, never composing with an operator-raised cap. Emit the required log line naming the distinction (`PR #X: granted one extra Doctor cycle — second rejection is a distinct defect (<short reason>)`). If granted, this is a "re-rejection under the cap" per the bullet above — write `judge-rejected` with the matching `--attempt` before the grace cycle. Same-defect or ambiguous rejections still block immediately (no grace, no `judge-rejected` write). See "Doctor-cycle cap" for the full rule.
+- **Distinct-defect exception (default cap only).** When `max_doctor_cycles` is at its default of 1 and the second Judge rejection is a demonstrably distinct defect from the first (forward progress, not the same disagreement re-litigated), you MAY grant **exactly one** additional bounded Doctor→Judge cycle before blocking — single-use per PR, never composing with an operator-raised cap. Emit the required log line naming the distinction (`PR #X: granted one extra Doctor cycle — second rejection is a distinct defect (<short reason>)`). If granted, this is a "re-rejection under the cap" per the bullet above — write `judge-rejected` with the matching `--attempt` before the grace cycle. Same-defect or ambiguous rejections block at once (no grace, no `judge-rejected` write); see "Doctor-cycle cap".
 
-The Doctor cycle for `#X` does **not** block other PRs in the wave — but because Judge runs sequentially per-PR within the wave, the next PR's Judge waits for `#X`'s Doctor→Judge cycle to settle before it starts. This is the intended sequencing. "Waits for … to settle" means **explicitly await the Doctor Task, then the re-run Judge** — the same bounded `TaskOutput` await as step 5 (#6168, #3822), never a dispatch flag.
+The Doctor cycle for `#X` does **not** block other PRs — but because Judge runs sequentially per-PR within the wave, the next PR's Judge waits for `#X`'s Doctor→Judge cycle to settle before it starts. "Waits for … to settle" means **explicitly await the Doctor Task, then the re-run Judge** — the same bounded `TaskOutput` await as step 5 (#6168, #3822), never a dispatch flag.
 
 ### 7. Merge (per PR)
 
@@ -641,12 +762,12 @@ Overlapping PRs in a wave are thus **serialized-with-revalidation**; disjoint PR
 Use the merge script (CLAUDE.md "Merging PRs" mandate — never `gh pr merge`):
 
 ```bash
-LOOM_AUTO_MERGE_TIMEOUT=420 ./.loom/scripts/merge-pr.sh <PR_NUMBER> --auto
+./.loom/scripts/merge-pr.sh <PR_NUMBER> --auto
 ```
 
-**Give that call a 600000 ms Bash-tool timeout (#9395)**: the 420s pin must stay strictly under its caller's, or the tool kills the script and no exit code reaches the branches below. Raise neither alone. Why the pin but no `CHAMPION-MERGE-OUTCOME` sentinel (#9096): [exit codes](../../../.loom/docs/merge-pr-exit-code-exceptions.md).
+That call waits on no checks (#12063), so the default Bash-tool timeout suffices. Why no `CHAMPION-MERGE-OUTCOME` sentinel (#9096): [exit codes](../../../.loom/docs/merge-pr-exit-code-exceptions.md).
 
-It merges via the forge API and cleans the worktree. `--auto` waits for the head's check-runs to settle, re-validates `loom:pr` and the head SHA, then merges **in this process** — never via the server-side queue, gated on REQUIRED checks alone and re-reading neither once armed (#8410). An already-settled head merges at once, so `--auto` is always safe to pass (#3820); CI outlasting the wait exits non-zero (retry next pass, not a failure).
+It merges via the forge API and cleans the worktree. `--auto` waits for the head's check-runs to settle, re-validates `loom:pr` and the head SHA, then merges **in this process** — never via the server-side queue, which re-reads neither once armed (#8410). An already-settled head merges at once, so `--auto` is always safe to pass (#3820).
 
 **If a previous Merge attempt for this PR died mid-flight without deleting the checkpoint** (rate limit, crash between `merge-pr.sh` success and the delete call), re-verify forge state first: if the PR is already **merged**, just delete the stale checkpoint — do **not** re-run the merge. See "Mid-phase-death recovery" above.
 
@@ -655,11 +776,13 @@ It merges via the forge API and cleans the worktree. `--auto` waits for the head
 ./.loom/scripts/sweep-checkpoint.sh delete N
 ```
 
-This is the terminal state. The checkpoint must go, so a later `/loom:sweep` referencing the same issue number cannot take a `merge-done` short-circuit on stale state. Step 1's stale-checkpoint cleanup is the backstop if this delete is missed (sweep killed between `merge-pr.sh` success and the delete call): the next sweep touching the issue detects the closed-issue + checkpoint mismatch and removes it.
+This is the terminal state. The checkpoint must go, so a later `/loom:sweep` of the same issue cannot take a stale `merge-done` short-circuit. Step 1's stale-checkpoint cleanup is the backstop if this delete is missed: the next sweep touching the issue detects the closed-issue + checkpoint mismatch and removes it.
 
 **Approved but conflicting (#9265).** If `merge-pr.sh` refuses an approved `#X` for merge conflicts and `gh pr view X --json mergeable` confirms `CONFLICTING` (`main` moved outside this wave), do not consult the Doctor-cycle cap: take the `DIRTY` route above — rebase pass → re-Judge → merge.
 
-If `merge-pr.sh` fails otherwise (e.g. a required check failed, or the bounded wait expired before CI settled), do **not** delete the checkpoint — leave it at `judge-done` so the next sweep retries the merge from a clean state. **Before logging why it failed, classify the failure text through "Forge write failure diagnosis (#6425)"** (Mode B, above) — a forge 5xx/outage signature or an unconfirmed permission-scope 403 must be logged as forge-transient / "will retry", never as a "needs operator attention" credential diagnosis without the positive-evidence check.
+**Exits 3-7 are re-queues, not failures** (nothing merged; 7 = `LOOM-SEQUENCED-HOLD`; table: "exit codes" above): keep the checkpoint, log "not merged this pass", no diagnosis. After 3/4 (head moved) step 5's `judge-done` guard re-Judges.
+
+If `merge-pr.sh` fails otherwise (e.g. a required check failed), do **not** delete the checkpoint — leave it at `judge-done` so the next sweep retries the merge from a clean state. **Before logging why it failed, classify the failure text through "Forge write failure diagnosis (#6425)"** (Mode B, above) — a forge 5xx/outage signature or an unconfirmed permission-scope 403 must be logged as forge-transient / "will retry", never as a "needs operator attention" credential diagnosis without the positive-evidence check.
 
 ### 8. Wave settled → post-wave integration gate → advance to next wave
 
@@ -667,12 +790,14 @@ Once every PR in the wave has reached a terminal state (merged, blocked, or buil
 
 **Post-wave integration gate (#3647).** The step 7 overlap probe is file-path-granular: it catches two PRs that edit the **same** file, but it **cannot** see cross-file semantic coupling. That is exactly the shape of the #3647 incident — PR A changed a `to_dict()` in a *source* file and PR B added an exact-dict assertion in a *test* file. Their changed-file sets are **disjoint**, so step 7 took the fast path for both, yet `main` went red once both landed. File-path overlap alone therefore cannot protect the original incident; this gate is the load-bearing backstop for it:
 
-- **If a build/test command is configured** (`buildGate.command`, honoring `buildGate.enabled`, in `.loom/config.json`), run it once against the post-wave `main` — pull/refresh `main` to its just-merged state and run the command there. On failure, **halt the sweep**: do not start the next wave, log the failing command and its output, and surface the red `main` (e.g. leave a clear error in the summary and/or open a recovery issue). A red `main` must stop the run rather than compound across subsequent waves.
+- **If a build/test command is configured** (`buildGate.command`, honoring `buildGate.enabled`, in `.loom/config.json`), run its fast tier (`buildGate.fastCommand`, else `LOOM_BUILD_GATE_TIER=fast <command>`; never the full suite, #11690) on the refreshed post-wave `main`. On failure, **halt the sweep**: do not start the next wave, log the failing command and its output, and surface the red `main` (e.g. leave a clear error in the summary and/or open a recovery issue — a red `main` is a real defect, so that issue clears the filing bar; if you open one, append `orchestrator=#M` to `FILED_THIS_RUN`, and do not sweep it in this run). A red `main` must stop the run rather than compound across subsequent waves.
 - **If no such command is configured**, the step 7 overlap revalidation is the only intra-wave protection — same-file collisions are caught, but cross-file semantic coupling (source-vs-test) is **not**. Log a one-line advisory recommending a `buildGate.command` for waves that cluster on one subsystem, and — per the issue's mitigation #3 — prefer placing issues likely to touch a shared serialization/schema surface in **separate size-1 waves** rather than parallelizing them.
 
 Under `--dry-run` the gate does not run (no checkout, no command execution); the plan may note that a post-wave integration check would run if `buildGate.command` is configured.
 
 Once the gate has passed (or is not configured), refresh this run's registry heartbeat (Step 0a's "Heartbeat refresh, at each wave boundary" — `./.loom/scripts/sweep-run-registry.sh heartbeat "$RUN_ID"`, best-effort, non-fatal) and advance to the next wave — or, when no candidates remain, to **step 8b**. Do not start the next wave's builders until the current wave's PRs are all settled and the integration gate (if configured) is green.
+
+**Advance only within the frozen candidate list (#16379).** The next wave is the next chunk of the list resolved at the confirmation gate — never re-run candidate discovery between waves (`gh issue list` / the REST fallback / the `all` query), and never append an issue this run created: a Judge or Builder follow-up, a Curator's decomposition child, a park record's blocker, or the recovery issue the integration gate just opened. Each of those waits for the next sweep; an operator who wants one swept now names it by number, interactively ("Frozen candidate set" in [`sweep-arguments.md`](sweep-arguments.md)). Step 8a below only ever *drops or reroutes* what is already in the plan, so it cannot pull one in either.
 
 ### 8a. Wave-boundary candidate re-verification (daemon/champion-active only, #4884)
 
@@ -683,7 +808,7 @@ The wave *plan* — which candidates land in which wave — is computed once, at
 **When triggered**, before computing/dispatching the next wave's partition, re-read live forge state for **every** remaining (not-yet-dispatched) candidate in this sweep's list — the whole tail of the plan, not just the next issue up — and apply the **existing** step 1 rules, unchanged, to each:
 
 - `gh issue view N --json state,labels,closedByPullRequestsReferences` per remaining candidate (uncached, same claim-arbitration rationale as step 1's per-issue read — a stale answer here is exactly the window a duplicate build or a stale Judge would slip through).
-- Route each candidate through step 1's existing rules verbatim: closed → drop from the remaining list; `loom:building` (and not this sweep's own claim, per Step 1a) → drop; `loom:blocked` / `loom:operator-only` / `loom:needs-capability` / `loom:epic` → drop; the existing-PR probe (closing-keyword + timeline cross-reference union, both sources) → route to Judge/Merge instead of Builder, exactly as step 1 already does — **including** step 1's draft / no-actionable-label row (#8160), which *drops* such a candidate here rather than routing it to Judge (the per-PR read is step 1's `--json state,labels,isDraft`, so the draft flag is available at this cadence too). When `SWEEP_ALL_AGGRESSIVE=true`, apply the aggressive-mode override / "Aggressive candidate taxonomy" table here too, not the conservative skips — same substitution rule step 1 already documents. **This step invents no new routing** — it is step 1's rules, re-run in a batch, at a different cadence.
+- Route each candidate through step 1's existing rules verbatim: closed → drop from the remaining list; `loom:building` (and not this sweep's own claim, per Step 1a) → drop; `loom:blocked` / `loom:operator` / `loom:frozen` / `loom:epic` → drop; the existing-PR probe (closing-keyword + timeline cross-reference union, both sources) → route to Judge/Merge instead of Builder, exactly as step 1 already does — **including** step 1's draft / no-actionable-label row (#8160), which *drops* such a candidate here rather than routing it to Judge (the per-PR read is step 1's `--json state,labels,isDraft`, so the draft flag is available at this cadence too). When `SWEEP_ALL_AGGRESSIVE=true`, apply the aggressive-mode override / "Aggressive candidate taxonomy" table here too, not the conservative skips — same substitution rule step 1 already documents. **This step invents no new routing** — it is step 1's rules, re-run in a batch, at a different cadence.
 - **New outcome class: "completed externally."** A remaining candidate found already **closed** here, whose close this sweep did not itself just perform (no `merge-done`/`judge-done` checkpoint written by *this run* for it), is classified `completed externally (daemon/champion)` rather than plain `skipped` — it did not fail pre-flight, it was finished by something else. Carry this classification into the Summary Output (see below) so a wave that looks "empty" is legible as external completion, not sweep failure.
 - **Checkpoint hygiene.** For any candidate dropped here, delete a live `.loom/sweep-checkpoint/issue-<N>.json` immediately (`sweep-checkpoint.sh delete N`) rather than leaving it to be discovered later — this is the same stale-checkpoint cleanup step 1 performs on a closed issue at pre-flight, just applied proactively at the wave boundary so a candidate dropped here (and therefore never reaching its own step 1) doesn't strand an orphaned checkpoint for a future sweep run to trip over.
 - **Scope.** Only touches the remaining, not-yet-processed tail of the candidate list — never re-touches a wave that has already settled (merged/blocked candidates from earlier waves are done, not re-opened by this step).
@@ -700,4 +825,6 @@ Step 8 has no next wave once the candidate list is exhausted — a mechanical fa
    ./.loom/scripts/archive-transcripts.sh
    ```
 
-2. Load [`sweep-summary-output.md`](sweep-summary-output.md) — outcome vocabulary, summary-table format, that hook's full contract — then print the summary.
+2. Load [`sweep-summary-output.md`](sweep-summary-output.md) — outcome vocabulary, summary-table format, that hook's full contract — and run its **"Backlog accounting"** step once (#16379): a live, uncached `OPEN_ISSUES_END` read, and `FILED_SINCE_START` reconciled against the `FILED_THIS_RUN` list you have kept since step 0. It is two REST reads and a join, and it is the only place the operator learns whether the run grew or shrank the backlog.
+
+3. Print the summary, including the two backlog lines (`Issues filed this run: …` / `Open issues: …`).

@@ -65,9 +65,9 @@
 #   --label LABEL            Claim label: loom:reviewing | loom:treating |
 #                            loom:curating (or any loom:* claim label).
 #   --stale-minutes M        Idle/age threshold. Default per label:
-#                            reviewing $LOOM_STALE_REVIEWING_MINUTES (30),
+#                            reviewing $LOOM_STALE_REVIEWING_MINUTES (45),
 #                            treating  $LOOM_STALE_TREATING_MINUTES  (60),
-#                            curating  $LOOM_STALE_CURATING_MINUTES  (30).
+#                            curating  $LOOM_STALE_CURATING_MINUTES  (45).
 #   --max-standdown-streak K Bounded-fallback cap. Default
 #                            $LOOM_MAX_STANDDOWN_STREAK (3).
 #   --role NAME              Role name used in the stand-down comment text
@@ -82,6 +82,10 @@
 #   stale                  Idle >= threshold with no claimant activity -> reclaim.
 #   stale-bounded-fallback Stand-down streak >= cap AND claim age >= threshold
 #                          -> force-reclaim (livelock breaker).
+#   (Either stale state becomes `fresh` while the role's PR lease is live: #11947.)
+#   (Either stale state is also downgraded when the timeline lags a reclaim
+#    (#15044): `fresh` if a trusted `loom:reclaim` marker names this CLAIMED_AT
+#    and the live item was updated recently, else `unknown`.)
 #   unknown                Timeline unavailable/unparseable -> FAIL SAFE, treat
 #                          exactly like `fresh`. Never stomp a claim on missing
 #                          data.
@@ -101,11 +105,12 @@ SCRIPT_NAME="$(basename "$0")"
 
 STANDDOWN_PREFIX="<!-- loom:standdown claim="
 ACTIVITY_PREFIX="<!-- loom:claim-activity claim="
+RECLAIM_PREFIX="<!-- loom:reclaim claim="
 
 _usage() {
     # Keep this range in sync with the header comment block above
-    # (currently lines 50-96: "Usage:" through the gh-cached caveat).
-    sed -n '50,96p' "$0" | sed 's/^# \{0,1\}//'
+    # (currently lines 50-100: "Usage:" through the gh-cached caveat).
+    sed -n '50,100p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 _die() {
@@ -184,9 +189,9 @@ command -v jq >/dev/null 2>&1 || _die "jq not found on PATH" 3
 
 if [[ -z "$STALE_MINUTES" ]]; then
     case "$LABEL" in
-        loom:reviewing) STALE_MINUTES="${LOOM_STALE_REVIEWING_MINUTES:-30}" ;;
+        loom:reviewing) STALE_MINUTES="${LOOM_STALE_REVIEWING_MINUTES:-45}" ;;
         loom:treating) STALE_MINUTES="${LOOM_STALE_TREATING_MINUTES:-60}" ;;
-        loom:curating) STALE_MINUTES="${LOOM_STALE_CURATING_MINUTES:-30}" ;;
+        loom:curating) STALE_MINUTES="${LOOM_STALE_CURATING_MINUTES:-45}" ;;
         *) STALE_MINUTES="${LOOM_STALE_CLAIM_MINUTES:-30}" ;;
     esac
 fi
@@ -301,8 +306,10 @@ if [[ -z "$CLAIM_STATE" ]]; then
     # Claimant activity: ONLY comments carrying this claim's activity marker.
     ACTIVITY_COUNT="$(jq --arg m "${ACTIVITY_PREFIX}${CLAIMED_AT} -->" \
         '[.[] | select(.body | contains($m))] | length' <<<"$AFTER_JSON")"
+    # requires-daemon: forge optional   Without `claim-liveness` (absent or older binary) only the marker counts: the daemon's Judge-progress / claimant force-push signals (#10235) are then not folded in.
     LAST_ACTIVITY_AT="$(jq -r --arg m "${ACTIVITY_PREFIX}${CLAIMED_AT} -->" --arg c "$CLAIMED_AT" \
-        '([.[] | select(.body | contains($m)) | .created_at] + [$c]) | max' <<<"$AFTER_JSON")"
+        --arg x "$("${LOOM_DAEMON_BIN:-loom-daemon}" forge claim-liveness --number "$NUMBER" --label "$LABEL" --claimed-at "$CLAIMED_AT" ${REPO_ARG:+--repo "$REPO_ARG"} 2>/dev/null || true)" \
+        '([.[] | select(.body | contains($m)) | .created_at] + [$c] + ([$x | select(test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"))])) | max' <<<"$AFTER_JSON")"
 
     # Stand-down comments for THIS claim (prefix match covers both the legacy
     # `claim=<ts> -->` form and the `claim=<ts> seq=N -->` form).
@@ -339,6 +346,59 @@ if [[ -z "$CLAIM_STATE" ]]; then
         CLAIM_STATE="stale"
     else
         CLAIM_STATE="fresh"
+    fi
+
+    # #11947: a live PR lease outranks the idle/streak clocks (a holder waiting on CI
+    # renews it without activity markers). Only held-self/held-peer downgrades.
+    case "$LABEL" in loom:reviewing) LEASE_ROLE=judge ;; loom:treating) LEASE_ROLE=doctor ;; loom:curating) LEASE_ROLE=curator ;; *) LEASE_ROLE="" ;; esac
+    if [[ "$CLAIM_STATE" == stale* && -n "$LEASE_ROLE" ]]; then
+        # requires-daemon: lease optional   Without `lease pr check` (absent or older binary) the output has no PR_LEASE_STATE and the computed state stands.
+        LEASE_OUT="$("${LOOM_DAEMON_BIN:-loom-daemon}" lease pr check "$NUMBER" --role "$LEASE_ROLE" 2>/dev/null || true)"
+        grep -Eq '^PR_LEASE_STATE=held-(self|peer)([[:space:]]|$)' <<<"$LEASE_OUT" && CLAIM_STATE="fresh"
+    fi
+
+    # #15044: timeline-lag reclaim guard (downgrade-only). CLAIMED_AT comes
+    # from the forge timeline, which can lag a reclaim's label remove + re-add:
+    # the next pass then judges the REPLACEMENT claimant's claim against the
+    # previous claim's timestamp, reads it stale, and stomps it again — and so
+    # does every later pass. Before a stale verdict stands, re-read the item
+    # live (labels + updated_at, independent of the timeline and of the label
+    # read at the top) and scan the already trust-filtered comments (#9548)
+    # for a reclaim marker naming THIS exact CLAIMED_AT:
+    #   no marker   -> the verdict stands (a claim's FIRST reclaim is unaffected)
+    #   marker + live item updated within STALE_MINUTES -> a replacement
+    #                claimant is active -> `fresh` (stand down, do not stomp)
+    #   marker + live item idle >= STALE_MINUTES -> who holds the claim is not
+    #                provable from the lagged timeline -> `unknown` (fail safe;
+    #                "changed since" is judged by this idle comparison, not by
+    #                bare ordering against the reclaim comment — a reclaim edits
+    #                labels after posting it, so updated_at is later right after
+    #                any reclaim)
+    # A failed read, an unparseable/missing updated_at, or the claim label
+    # absent from the live read also gives `unknown`: reclaiming is then not
+    # provably safe. The guard only ever moves stale* down to fresh/unknown; it
+    # never promotes and never touches `fresh`, `unknown`, `unclaimed` or the
+    # #11947 lease downgrade above. Once the timeline advances, CLAIMED_AT
+    # changes, the old marker stops matching, and normal evaluation resumes.
+    if [[ "$CLAIM_STATE" == stale* ]]; then
+        LIVE_JSON="$(gh api "$API_BASE/issues/$NUMBER" 2>/dev/null || true)"
+        LIVE_UPDATED_AT="$(jq -r '.updated_at // empty' <<<"$LIVE_JSON" 2>/dev/null || true)"
+        if [[ ! "$LIVE_UPDATED_AT" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] ||
+            ! jq -e --arg l "$LABEL" '(.labels // [] | map(.name) | index($l)) != null' \
+                <<<"$LIVE_JSON" >/dev/null 2>&1; then
+            CLAIM_STATE="unknown"
+        else
+            RECLAIM_COUNT="$(jq --arg m "${RECLAIM_PREFIX}${CLAIMED_AT} -->" \
+                '[.[] | select(.body | contains($m))] | length' <<<"$AFTER_JSON")"
+            if ((RECLAIM_COUNT > 0)); then
+                LIVE_IDLE_MINUTES="$(_minutes_since "$LIVE_UPDATED_AT" || true)"
+                if [[ "$LIVE_IDLE_MINUTES" =~ ^[0-9]+$ ]] && ((LIVE_IDLE_MINUTES < STALE_MINUTES)); then
+                    CLAIM_STATE="fresh"
+                else
+                    CLAIM_STATE="unknown"
+                fi
+            fi
+        fi
     fi
 fi
 
@@ -393,7 +453,14 @@ case "$SUBCOMMAND" in
         exit 0
         ;;
     marker)
-        [[ "$CLAIM_STATE" == "unclaimed" || -z "$CLAIMED_AT" ]] && exit 0
+        if [[ "$CLAIM_STATE" == "unclaimed" || -z "$CLAIMED_AT" ]]; then
+            # #13134: never print nothing for a live agent. A note with no
+            # `<!-- loom:` marker reads as a human comment to verdict-gate, so
+            # fall back to a lease-identified marker (it is not claimant
+            # activity: it carries no claim timestamp).
+            [[ -n "${LOOM_SWEEP_ID:-}" ]] && echo "<!-- loom:claim-activity sweep=${LOOM_SWEEP_ID} -->"
+            exit 0
+        fi
         echo "${ACTIVITY_PREFIX}${CLAIMED_AT} -->"
         exit 0
         ;;

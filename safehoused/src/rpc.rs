@@ -21,12 +21,14 @@ use matrix_sdk::{
     deserialized_responses::SyncOrStrippedState,
     room::{
         reply::{EnforceThread, Reply},
-        MessagesOptions, ParentSpace,
+        IncludeRelations, MessagesOptions, ParentSpace, RelationsOptions,
     },
     ruma::{
         api::client::room::create_room::v3::{CreationContent, Request as CreateRoomRequest},
+        api::Direction,
         events::reaction::ReactionEventContent,
-        events::relation::Annotation,
+        events::relation::{Annotation, RelationType},
+        events::room::member::MembershipState,
         events::room::message::{AddMentions, TextMessageEventContent},
         events::{
             space::{child::SpaceChildEventContent, parent::SpaceParentEventContent},
@@ -36,7 +38,7 @@ use matrix_sdk::{
         serde::Raw,
         OwnedEventId, OwnedServerName, OwnedUserId, RoomId, UInt, UserId,
     },
-    Client, Room, RoomState,
+    Client, Room, RoomMemberships, RoomState,
 };
 use serde_json::{json, Value};
 use tokio::{
@@ -67,11 +69,13 @@ const OPS: &[&str] = &[
     "fetch_media",
     "react",
     "redact",
+    "reactions",
     "create_room",
     "invite",
     "leave",
     "add_to_space",
     "list_rooms",
+    "members",
     "read",
     "check",
 ];
@@ -84,6 +88,19 @@ const OPS: &[&str] = &[
 /// (18 bytes) is over it.
 const MAX_REACTION_KEY_BYTES: usize = 16;
 
+/// How many reactions the `reactions` op returns when the request names no
+/// `limit`, and the most it ever returns (#252).
+const DEFAULT_REACTIONS_LIMIT: u64 = 50;
+const MAX_REACTIONS_LIMIT: u64 = 100;
+
+/// The relations API page size the `reactions` op asks for, and the most
+/// annotations it reads for one call before it stops and reports
+/// `truncated` (#252). The ceiling keeps one request from walking an unbounded
+/// pile of reactions; the page size is the largest a homeserver is likely to
+/// honour.
+const REACTIONS_PAGE: u32 = 100;
+const MAX_REACTIONS_SCANNED: usize = 1000;
+
 /// The `error` a `redact` gets for any target that is not one of this
 /// daemon's own reactions (#220), verbatim: the one error string of the op
 /// that clients are expected to match on.
@@ -92,6 +109,8 @@ const NOT_OWN_REACTION: &str = "not_own_reaction";
 use crate::{
     envelope::{self, Envelope},
     mailbox::{Mailbox, MailboxCheckResult},
+    transcribe,
+    transcripts::VoiceNotes,
 };
 
 pub struct Registry {
@@ -133,6 +152,10 @@ pub struct Registry {
     /// a sync cycle completes successfully, so `status`'s `connected` field
     /// reflects live reality, not a stale in-backoff snapshot.
     retry_state: std::sync::Mutex<Option<RetryState>>,
+    /// Stored voice-note transcripts and the backfill queue (#231), set once
+    /// at boot when `[transcribe]` is configured. Unset, `read` returns an
+    /// `m.audio` row's file name exactly as before.
+    voice: std::sync::OnceLock<Arc<VoiceNotes>>,
 }
 
 /// A snapshot of an in-progress sync retry/backoff cycle (#85). See
@@ -150,10 +173,17 @@ pub struct RetryState {
 /// the source of truth; this is a local index over it, not a second copy).
 #[derive(Default)]
 pub struct ThreadState {
-    /// `task_id` -> the event id of that task's thread root (§2). Recorded
-    /// the first time a `task_id` is seen; never overwritten, so every
-    /// message sharing a `task_id` threads under the same root.
-    task_roots: Mutex<HashMap<String, String>>,
+    /// `(room_id, task_id)` -> the event id of that task's thread root in
+    /// that room (§2). Recorded the first time a `task_id` is seen *in that
+    /// room*; never overwritten, so every message sharing a `task_id` in a
+    /// room threads under the same root.
+    ///
+    /// Keyed by room because a thread root is an event in one room: the same
+    /// `task_id` used in two rooms is two threads, and a send must never carry
+    /// an `m.thread` relation to an event that doesn't exist in its own room
+    /// (clients render that as an orphaned or top-level message). The other
+    /// two maps are keyed by event id, which is already globally unique.
+    task_roots: Mutex<HashMap<(String, String), String>>,
     /// thread root event id -> the most recent event id observed in that
     /// thread, for the `m.in_reply_to` rich-reply fallback (§2).
     latest_in_thread: Mutex<HashMap<String, String>>,
@@ -164,9 +194,14 @@ pub struct ThreadState {
 }
 
 impl ThreadState {
-    /// The thread root already recorded for `task_id`, if any.
-    pub async fn root_for_task(&self, task_id: &str) -> Option<String> {
-        self.task_roots.lock().await.get(task_id).cloned()
+    /// The thread root already recorded for `task_id` in `room_id`, if any.
+    /// A root seen for the same `task_id` in another room is never returned.
+    pub async fn root_for_task(&self, room_id: &str, task_id: &str) -> Option<String> {
+        self.task_roots
+            .lock()
+            .await
+            .get(&(room_id.to_owned(), task_id.to_owned()))
+            .cloned()
     }
 
     /// The most recent event id observed in the thread rooted at
@@ -185,11 +220,11 @@ impl ThreadState {
         self.thread_target.lock().await.get(root_event_id).cloned()
     }
 
-    /// Record that `event_id` (belonging to the thread rooted at
+    /// Record that `event_id` in `room_id` (belonging to the thread rooted at
     /// `thread_root`) carried `env`. Called for every dispatched envelope —
     /// own, remote, or human-synthesized — so thread state always reflects
     /// what actually round-tripped through the room (D6).
-    pub async fn observe(&self, thread_root: &str, event_id: &str, env: &Envelope) {
+    pub async fn observe(&self, room_id: &str, thread_root: &str, event_id: &str, env: &Envelope) {
         self.latest_in_thread
             .lock()
             .await
@@ -198,7 +233,7 @@ impl ThreadState {
             self.task_roots
                 .lock()
                 .await
-                .entry(task_id.clone())
+                .entry((room_id.to_owned(), task_id.clone()))
                 .or_insert_with(|| thread_root.to_owned());
         }
         // Only a persona-shaped `to` (never "*", never a Matrix user id) is
@@ -229,7 +264,13 @@ impl Registry {
             last_event_received_at: std::sync::Mutex::new(None),
             last_sync_completed_at: std::sync::Mutex::new(None),
             retry_state: std::sync::Mutex::new(None),
+            voice: std::sync::OnceLock::new(),
         })
+    }
+
+    /// Hand the `read` op the transcript store (#231). Called once at boot.
+    pub fn set_voice_notes(&self, voice: Arc<VoiceNotes>) {
+        let _ = self.voice.set(voice);
     }
 
     /// Record that a room event (message, invite, redaction, or
@@ -384,6 +425,48 @@ impl Registry {
                 .map(String::as_str)
                 .filter(|p| *p == env.to)
                 .collect()
+        }
+    }
+
+    /// #229: fan a redaction notification out to **every** locally-registered
+    /// persona's durable mailbox, so `check` (not live push) delivers the
+    /// deletion signal to archive-keeping clients.
+    ///
+    /// A dedicated delivery method on purpose — it deliberately bypasses
+    /// [`Self::mailbox_recipients`]: the §7 recipient-selection rules (direct
+    /// address, own-author loop-back suppression) are meaningless for a
+    /// redaction, because after the target event is stripped its routing can
+    /// no longer be reconstructed — every local persona may hold an archived
+    /// copy, so every local persona is told, including for redactions sent by
+    /// this daemon's own Matrix account.
+    ///
+    /// Every persona is attempted even when an earlier one fails (one
+    /// persona's broken mailbox must not starve the rest); the first failure
+    /// is returned so the caller can log it. Re-observed redactions are
+    /// deduplicated per persona by [`Mailbox::deliver_redaction`].
+    pub async fn mailbox_deliver_redaction(
+        &self,
+        room_id: &str,
+        event_id: &str,
+        sender: &str,
+        redacts: &str,
+    ) -> anyhow::Result<()> {
+        let env = crate::mailbox::redaction_envelope(sender, room_id, redacts);
+        let mut first_err: Option<anyhow::Error> = None;
+        for persona in &self.personas {
+            if let Err(err) = self
+                .mailbox
+                .deliver_redaction(persona, room_id, event_id, sender, redacts, &env)
+                .await
+            {
+                first_err.get_or_insert(anyhow::anyhow!(
+                    "delivering redaction {event_id} to persona {persona:?}: {err:#}"
+                ));
+            }
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
         }
     }
 
@@ -563,7 +646,8 @@ async fn handle_op(
             // `matrix.thread_root` from a `check` entry) takes precedence
             // and threads the send under that event regardless of `task_id`,
             // so an agent can answer inside a human-started thread.
-            let (known_root, relates_to) = resolve_send_thread(registry, req, &env).await;
+            let (known_root, relates_to) =
+                resolve_send_thread(registry, room.room_id().as_str(), req, &env).await;
 
             let content = envelope::to_event_content(&env, relates_to);
             let response = room
@@ -578,7 +662,10 @@ async fn handle_op(
             // `task_id` would each miss the other's root (§2).
             if env.task_id.is_some() {
                 let root = known_root.unwrap_or_else(|| event_id.clone());
-                registry.threads.observe(&root, &event_id, &env).await;
+                registry
+                    .threads
+                    .observe(room.room_id().as_str(), &root, &event_id, &env)
+                    .await;
             }
 
             Ok(send_reply(
@@ -731,6 +818,66 @@ async fn handle_op(
                 "ok": true,
                 "event_id": target.event_id.as_str(),
                 "room_id": room.room_id().as_str(),
+            }))
+        }
+        "reactions" => {
+            // #252: the reactions on one event, read back so a client that
+            // claims a message by reacting to it can see who else did. Read
+            // live from the homeserver's relations API (`/relations/{event}/
+            // m.annotation`), not the sync cache, and gated like `read` and
+            // `members` (`hello` first, any allowlisted persona). Validated
+            // before the room is resolved, as `react` is. Rows carry only
+            // the annotation (sender, key, time), never a message body.
+            //
+            // In an encrypted room a reaction is an `m.room.encrypted` event
+            // with its `m.relates_to` in the clear, which is how the
+            // homeserver files it under the target. `Room::relations`
+            // decrypts each one; one that stays encrypted is counted in
+            // `undecryptable`, never dropped silently (`reaction_rows`).
+            let target = parse_reactions(req)?;
+            let room = resolve_room(client, Some(required_room("reactions", req)?))?;
+            let mut events: Vec<Value> = Vec::new();
+            let mut from: Option<String> = None;
+            let mut unscanned = true;
+            while events.len() < MAX_REACTIONS_SCANNED {
+                let options = RelationsOptions {
+                    from: from.take(),
+                    dir: Direction::Forward,
+                    limit: Some(UInt::from(REACTIONS_PAGE)),
+                    include_relations: IncludeRelations::RelationsOfType(RelationType::Annotation),
+                    recurse: false,
+                };
+                let page = room
+                    .relations(target.event_id.clone(), options)
+                    .await
+                    .context("reading the event's reactions")?;
+                let fetched = page.chunk.len();
+                events.extend(page.chunk.iter().filter_map(|event| {
+                    serde_json::from_str::<Value>(event.raw().json().get()).ok()
+                }));
+                match page.next_batch_token {
+                    // An empty page with a token would loop; treat it as the end.
+                    Some(token) if fetched > 0 => from = Some(token),
+                    _ => {
+                        unscanned = false;
+                        break;
+                    }
+                }
+            }
+            let found = reaction_rows(
+                &events,
+                target.event_id.as_str(),
+                target.key.as_deref(),
+                target.limit,
+                unscanned,
+            );
+            Ok(json!({
+                "ok": true,
+                "room_id": room.room_id().as_str(),
+                "event_id": target.event_id.as_str(),
+                "reactions": found.rows,
+                "undecryptable": found.undecryptable,
+                "truncated": found.truncated,
             }))
         }
         "create_room" => {
@@ -908,6 +1055,35 @@ async fn handle_op(
             }
             Ok(json!({"ok": true, "rooms": rooms}))
         }
+        "members" => {
+            // Who is in a room (#250): the joined and the invited, which are
+            // the two states that can act in or enter it. A caller that treats
+            // room membership as its trust boundary (claude-bot's operator-room
+            // guard) compares this list against an allowlist before it acts;
+            // `list_rooms` carries only a count and `read` only recent senders,
+            // neither of which is membership. Read-only, so the sole-joined-room
+            // shorthand `resolve_room` offers is fine here (contrast `leave`).
+            // Served from the state the sync already holds: no extra CS-API
+            // round trip.
+            let room = resolve_room(client, req.get("room").and_then(Value::as_str))
+                .context("resolving `room`")?;
+            let present = room
+                .members(RoomMemberships::JOIN | RoomMemberships::INVITE)
+                .await
+                .with_context(|| format!("reading members of {}", room.room_id()))?;
+            let rows = present.iter().map(|m| {
+                (
+                    m.user_id().to_string(),
+                    m.membership().clone(),
+                    m.display_name().map(str::to_owned),
+                )
+            });
+            Ok(json!({
+                "ok": true,
+                "room_id": room.room_id(),
+                "members": members_rows(rows),
+            }))
+        }
         "read" => {
             let room = resolve_room(client, req.get("room").and_then(Value::as_str))?;
             let limit = req
@@ -919,60 +1095,23 @@ async fn handle_op(
             options.limit = (limit as u32).into();
             let batch = room.messages(options).await?;
             let own = client.user_id().map(|u| u.to_string()).unwrap_or_default();
-            let mut messages = Vec::new();
-            for event in batch.chunk.iter().rev() {
-                let Ok(parsed) = serde_json::from_str::<Value>(event.raw().json().get()) else {
-                    continue;
-                };
-                if parsed.get("type").and_then(Value::as_str) != Some("m.room.message") {
-                    continue;
-                }
-                let sender = parsed
-                    .get("sender")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
-                let content = parsed.get("content").cloned().unwrap_or(Value::Null);
-                let mut message = json!({
-                    "event_id": parsed.get("event_id"),
-                    "sender": sender,
-                    "own": sender == own,
-                    "ts": parsed.get("origin_server_ts"),
-                });
-                let obj = message.as_object_mut().expect("json object literal");
-                // Described, never fetched: an agent asks for the bytes with
-                // `fetch_media` when it needs them.
-                if let Some(a) = envelope::attachment_from_content(&content) {
-                    obj.insert("attachment".into(), a);
-                }
-                // §5.2: resolve the thread agent the same way the live
-                // dispatch path does, so a replayed thread reply synthesizes
-                // the same envelope it would have gotten in real time.
-                let event_id = parsed.get("event_id").and_then(Value::as_str);
-                let thread_root = envelope::thread_root_from_content(&content)
-                    .or_else(|| event_id.map(str::to_owned));
-                let thread_agent = match &thread_root {
-                    Some(root) => registry.threads.target_for_thread(root).await,
-                    None => None,
-                };
-                // §7.2: never hand an agent a guessed envelope for a version we
-                // don't support — mark it so the agent can surface, not act.
-                match envelope::from_event_json(
-                    &content,
-                    &sender,
-                    &registry.personas,
-                    thread_agent.as_deref(),
-                ) {
-                    envelope::Inbound::Envelope(env, _unknown_persona) => {
-                        obj.insert("envelope".into(), serde_json::to_value(env)?);
-                    }
-                    envelope::Inbound::UnsupportedVersion(v) => {
-                        obj.insert("unsupported_version".into(), json!(v));
-                    }
-                }
-                messages.push(message);
-            }
-            Ok(json!({"ok": true, "room_id": room.room_id(), "messages": messages}))
+            // `chunk` is newest first; rows are returned oldest first.
+            let events: Vec<Value> = batch
+                .chunk
+                .iter()
+                .rev()
+                .filter_map(|event| serde_json::from_str::<Value>(event.raw().json().get()).ok())
+                .collect();
+            let messages = read_messages(&events, &own, registry).await?;
+            // #252: events that stayed encrypted produce no row; say how
+            // many, so a caller that counts rows can tell "nothing was
+            // said" from "something was said I can't see".
+            Ok(json!({
+                "ok": true,
+                "room_id": room.room_id(),
+                "messages": messages,
+                "undecryptable": read_undecryptable(&events),
+            }))
         }
         "check" => {
             // Peek mode (no-advance) and `limit`, per the issue spec. Default
@@ -1007,6 +1146,14 @@ async fn handle_op(
                     if let Some(matrix) = e.matrix.filter(|m| !m.is_empty()) {
                         entry["matrix"] = json!(matrix);
                     }
+                    // #229: explicit deletion metadata for redaction
+                    // notifications — control data the client acts on
+                    // (remove its archived copy of `(room_id,
+                    // redaction.redacts)`), absent entirely on ordinary
+                    // mail. Documented in envelope-v1 §7b.
+                    if let Some(redaction) = e.redaction {
+                        entry["redaction"] = json!(redaction);
+                    }
                     entry
                 })
                 .collect();
@@ -1026,18 +1173,136 @@ async fn handle_op(
     }
 }
 
-/// Resolve the thread a `send` belongs to: `(root, m.relates_to)`. An
-/// explicit `thread_root` wins over `task_id`-based resolution (#194); the
-/// `latest` event of the reply chain is whatever the registry has seen for
-/// that root, else the root itself.
+/// The `read` op's rows, from timeline events in chronological order. Split
+/// out of `handle_op` so it is testable without a joined room.
+///
+/// #231: an `m.audio` row's envelope gets the body the live path delivered
+/// (the stored transcript, or the file name plus the failure note) instead of
+/// the bare file name. A voice note with nothing stored is queued for a
+/// bounded background backfill and keeps its file name for this read.
+async fn read_messages(events: &[Value], own: &str, registry: &Registry) -> Result<Vec<Value>> {
+    let parsed_messages: Vec<&Value> = events
+        .iter()
+        .filter(|parsed| parsed.get("type").and_then(Value::as_str) == Some("m.room.message"))
+        .collect();
+    let transcripts = match registry.voice.get() {
+        Some(voice) => {
+            let rows: Vec<(String, Value)> = parsed_messages
+                .iter()
+                .rev()
+                .filter_map(|parsed| {
+                    let event_id = parsed.get("event_id").and_then(Value::as_str)?;
+                    let content = parsed.get("content")?;
+                    Some((event_id.to_owned(), content.clone()))
+                })
+                .collect();
+            voice.bodies_for_read(&rows).await
+        }
+        None => HashMap::new(),
+    };
+    let mut messages = Vec::new();
+    for parsed in parsed_messages {
+        let sender = parsed
+            .get("sender")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let mut content = parsed.get("content").cloned().unwrap_or(Value::Null);
+        let mut message = json!({
+            "event_id": parsed.get("event_id"),
+            "sender": sender,
+            "own": sender == own,
+            "ts": parsed.get("origin_server_ts"),
+        });
+        let obj = message.as_object_mut().expect("json object literal");
+        // Described, never fetched: an agent asks for the bytes with
+        // `fetch_media` when it needs them.
+        if let Some(a) = envelope::attachment_from_content(&content) {
+            obj.insert("attachment".into(), a);
+        }
+        let event_id = parsed.get("event_id").and_then(Value::as_str);
+        // #231: fold in the stored voice-note body after the attachment is
+        // described (from the original content) and before synthesis.
+        if let Some(body) = event_id.and_then(|id| transcripts.get(id)) {
+            transcribe::apply_body(&mut content, body);
+        }
+        // §5.2: resolve the thread agent the same way the live
+        // dispatch path does, so a replayed thread reply synthesizes
+        // the same envelope it would have gotten in real time.
+        //
+        // #224: a top-level `thread_root` is emitted only when the event
+        // carries an `m.thread` relation with a string root id; the event-id
+        // fallback below is for thread-agent lookup only and is never
+        // exposed, so a thread root / main-timeline event never looks
+        // threaded.
+        let relation_root = envelope::thread_root_from_content(&content);
+        if let Some(root) = &relation_root {
+            obj.insert("thread_root".into(), json!(root));
+        }
+        let routing_root = relation_root.or_else(|| event_id.map(str::to_owned));
+        let thread_agent = match &routing_root {
+            Some(root) => registry.threads.target_for_thread(root).await,
+            None => None,
+        };
+        // §7.2: never hand an agent a guessed envelope for a version we
+        // don't support — mark it so the agent can surface, not act.
+        match envelope::from_event_json(
+            &content,
+            &sender,
+            &registry.personas,
+            thread_agent.as_deref(),
+        ) {
+            envelope::Inbound::Envelope(env, _unknown_persona) => {
+                obj.insert("envelope".into(), serde_json::to_value(env)?);
+            }
+            envelope::Inbound::UnsupportedVersion(v) => {
+                obj.insert("unsupported_version".into(), json!(v));
+            }
+        }
+        messages.push(message);
+    }
+    Ok(messages)
+}
+
+/// How many of `read`'s timeline events stayed encrypted (#252). The
+/// SDK tries to decrypt every `m.room.encrypted` event in the batch; one it
+/// could not is still `m.room.encrypted`, matches no `m.room.message` filter,
+/// and would otherwise vanish from the reply without a trace. Two kinds are
+/// not counted, because neither could ever have been a row: a redacted event
+/// (`unsigned.redacted_because`; deleted, not hidden) and a reaction, whose
+/// `m.annotation` relation an encrypted room keeps in the clear.
+fn read_undecryptable(events: &[Value]) -> u64 {
+    let counted = events.iter().filter(|event| {
+        let encrypted = event.get("type").and_then(Value::as_str) == Some("m.room.encrypted");
+        let redacted = event
+            .get("unsigned")
+            .and_then(|u| u.get("redacted_because"))
+            .is_some();
+        let annotation = event
+            .get("content")
+            .and_then(|c| c.get("m.relates_to"))
+            .and_then(|r| r.get("rel_type"))
+            .and_then(Value::as_str)
+            == Some("m.annotation");
+        encrypted && !redacted && !annotation
+    });
+    counted.count() as u64
+}
+
+/// Resolve the thread a `send` to `room_id` belongs to: `(root,
+/// m.relates_to)`. An explicit `thread_root` wins over `task_id`-based
+/// resolution (#194); a `task_id` only resolves to a root recorded in the same
+/// room. The `latest` event of the reply chain is whatever the registry has
+/// seen for that root, else the root itself.
 async fn resolve_send_thread(
     registry: &Registry,
+    room_id: &str,
     req: &Value,
     env: &Envelope,
 ) -> (Option<String>, Option<Value>) {
     let known_root = match (send_thread_root(req), &env.task_id) {
         (Some(root), _) => Some(root),
-        (None, Some(task_id)) => registry.threads.root_for_task(task_id).await,
+        (None, Some(task_id)) => registry.threads.root_for_task(room_id, task_id).await,
         (None, None) => None,
     };
     let relates_to = match &known_root {
@@ -1338,7 +1603,135 @@ fn parse_redact(req: &Value) -> Result<RedactRequest> {
     Ok(RedactRequest { event_id, reason })
 }
 
-/// The `event_id` of a `react`/`redact` request, parsed as a Matrix event id.
+/// A validated `reactions` request (#252).
+#[derive(Debug, PartialEq)]
+struct ReactionsRequest {
+    event_id: OwnedEventId,
+    /// Only reactions with exactly this key, when set.
+    key: Option<String>,
+    /// The most rows to return, already clamped to [`MAX_REACTIONS_LIMIT`].
+    limit: usize,
+}
+
+fn parse_reactions(req: &Value) -> Result<ReactionsRequest> {
+    let event_id = parse_event_id("reactions", req)?;
+    let key = match req.get("key") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(key)) => {
+            // The same rule `react` applies: a key no `react` could send is
+            // one no row can carry (`reaction_rows`), so refuse it up front.
+            validate_reaction_key(key)?;
+            Some(key.clone())
+        }
+        Some(_) => anyhow::bail!("reactions `key` must be a string"),
+    };
+    let limit = match req.get("limit") {
+        None | Some(Value::Null) => DEFAULT_REACTIONS_LIMIT,
+        Some(limit) => limit
+            .as_u64()
+            .context("reactions `limit` must be a non-negative integer")?
+            .min(MAX_REACTIONS_LIMIT),
+    };
+    Ok(ReactionsRequest {
+        event_id,
+        key,
+        limit: limit as usize,
+    })
+}
+
+/// What `reaction_rows` makes of a relations-API result.
+#[derive(Debug)]
+struct FoundReactions {
+    rows: Vec<Value>,
+    undecryptable: u64,
+    truncated: bool,
+}
+
+/// The `reactions` op's rows (#252), from the annotation events the relations
+/// API returned for `target` (decrypted where the daemon could). Split out of
+/// `handle_op` so it is testable without a homeserver.
+///
+/// - A redacted reaction (`unsigned.redacted_because`) is no reaction and is
+///   skipped, counted nowhere.
+/// - An event still `m.room.encrypted` after the decryption attempt is
+///   counted in `undecryptable`. Its key is unknown, so it is counted whether
+///   or not the request filtered on a `key`.
+/// - Otherwise a row needs an `m.reaction` whose `m.relates_to` is an
+///   `m.annotation` of `target` with a key `react` would accept (1–16 bytes,
+///   no control characters): this op is no side door for long text. A
+///   decrypted relation pointing anywhere else is not a reaction on `target`.
+/// - Rows are deduplicated by event id, sorted by `ts` then event id, and cut
+///   to `limit`. `truncated` says more rows exist than were returned, or that
+///   the scan stopped (`unscanned`) before the relations ran out.
+fn reaction_rows(
+    events: &[Value],
+    target: &str,
+    key: Option<&str>,
+    limit: usize,
+    unscanned: bool,
+) -> FoundReactions {
+    let mut seen = HashSet::new();
+    let mut rows: Vec<(u64, String, Value)> = Vec::new();
+    let mut undecryptable = 0u64;
+    for event in events {
+        let redacted = event
+            .get("unsigned")
+            .and_then(|u| u.get("redacted_because"))
+            .is_some();
+        if redacted {
+            continue;
+        }
+        let Some(event_id) = event.get("event_id").and_then(Value::as_str) else {
+            continue;
+        };
+        if !seen.insert(event_id) {
+            continue;
+        }
+        match event.get("type").and_then(Value::as_str) {
+            Some("m.room.encrypted") => {
+                undecryptable += 1;
+                continue;
+            }
+            Some("m.reaction") => {}
+            _ => continue,
+        }
+        let Some(relation) = event.get("content").and_then(|c| c.get("m.relates_to")) else {
+            continue;
+        };
+        let field = |name: &str| relation.get(name).and_then(Value::as_str);
+        if field("rel_type") != Some("m.annotation") || field("event_id") != Some(target) {
+            continue;
+        }
+        let Some(found_key) = field("key") else {
+            continue;
+        };
+        if validate_reaction_key(found_key).is_err() || key.is_some_and(|k| k != found_key) {
+            continue;
+        }
+        let (Some(sender), Some(ts)) = (
+            event.get("sender").and_then(Value::as_str),
+            event.get("origin_server_ts").and_then(Value::as_u64),
+        ) else {
+            continue;
+        };
+        rows.push((
+            ts,
+            event_id.to_owned(),
+            json!({"event_id": event_id, "sender": sender, "key": found_key, "ts": ts}),
+        ));
+    }
+    rows.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    let truncated = unscanned || rows.len() > limit;
+    rows.truncate(limit);
+    FoundReactions {
+        rows: rows.into_iter().map(|(_, _, row)| row).collect(),
+        undecryptable,
+        truncated,
+    }
+}
+
+/// The `event_id` of a `react`/`redact`/`reactions` request, parsed as a
+/// Matrix event id.
 fn parse_event_id(op: &str, req: &Value) -> Result<OwnedEventId> {
     let event_id = req
         .get("event_id")
@@ -1348,7 +1741,7 @@ fn parse_event_id(op: &str, req: &Value) -> Result<OwnedEventId> {
         .map_err(|_| anyhow::anyhow!("event_id {event_id:?} is not an event id"))
 }
 
-/// The `room` of a `react`/`redact` request. Mandatory, unlike `send`'s: an
+/// The `room` of a `react`/`redact`/`reactions` request. Mandatory, unlike `send`'s: an
 /// event id only means something inside its room, so `resolve_room`'s "the
 /// sole joined room" shorthand could only ever guess — and for `redact`, as
 /// for `leave`, a guess is a hazard.
@@ -1522,6 +1915,39 @@ async fn await_room_name_visible(client: &Client, room_id: &RoomId, name: &str) 
     }
 }
 
+/// The `members` reply rows (#250): `join` and `invite` members only, each as
+/// `{user_id, membership, display_name}`, sorted by `user_id` so two readings
+/// of the same room compare equal. Any other membership state (left, banned,
+/// knocked) is dropped here even if the caller handed it in, so the op's
+/// contract does not depend on which states the SDK query was asked for.
+/// Pure, so it is tested without a live room.
+fn members_rows<I>(rows: I) -> Vec<Value>
+where
+    I: IntoIterator<Item = (String, MembershipState, Option<String>)>,
+{
+    let mut kept: Vec<(String, &'static str, Option<String>)> = rows
+        .into_iter()
+        .filter_map(|(user_id, membership, display_name)| {
+            let state = match membership {
+                MembershipState::Join => "join",
+                MembershipState::Invite => "invite",
+                _ => return None,
+            };
+            Some((user_id, state, display_name))
+        })
+        .collect();
+    kept.sort_by(|a, b| a.0.cmp(&b.0));
+    kept.into_iter()
+        .map(|(user_id, membership, display_name)| {
+            json!({
+                "user_id": user_id,
+                "membership": membership,
+                "display_name": display_name,
+            })
+        })
+        .collect()
+}
+
 /// Room by id, name, or alias, or the sole joined room when unambiguous.
 /// Ambiguous specs (more than one match) error rather than guessing.
 fn resolve_room(client: &Client, spec: Option<&str>) -> Result<Room> {
@@ -1623,6 +2049,9 @@ async fn reciprocal_parent_space(room: &Room) -> Option<String> {
 /// (`build_send_envelope` below, and `envelope::from_event_json`'s tests).
 #[cfg(test)]
 mod tests {
+    /// Room the thread-state tests observe in; `OTHER_ROOM` is a second one.
+    const TEST_ROOM: &str = "!room:x";
+    const OTHER_ROOM: &str = "!other:x";
     use std::time::Duration;
 
     use serde_json::json;
@@ -2071,6 +2500,61 @@ mod tests {
         );
     }
 
+    // --- #250: `members` --------------------------------------------------
+
+    #[test]
+    fn members_rows_keeps_join_and_invite_sorted_and_drops_the_rest() {
+        let rows = members_rows(vec![
+            (
+                "@zed:x".to_owned(),
+                MembershipState::Join,
+                Some("Zed".to_owned()),
+            ),
+            ("@gone:x".to_owned(), MembershipState::Leave, None),
+            ("@banned:x".to_owned(), MembershipState::Ban, None),
+            ("@knock:x".to_owned(), MembershipState::Knock, None),
+            ("@amy:x".to_owned(), MembershipState::Invite, None),
+        ]);
+        assert_eq!(
+            rows,
+            vec![
+                json!({"user_id": "@amy:x", "membership": "invite", "display_name": null}),
+                json!({"user_id": "@zed:x", "membership": "join", "display_name": "Zed"}),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn members_reports_unknown_room() {
+        let (mut write, mut read, _registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
+        send(
+            &mut write,
+            json!({"op": "hello", "persona": "writer_agent"}),
+        )
+        .await;
+        recv(&mut read).await;
+
+        send(&mut write, json!({"op": "members", "room": "!nope:x"})).await;
+        let reply = recv(&mut read).await;
+        assert_eq!(reply["ok"], false);
+        assert!(
+            reply["error"]
+                .as_str()
+                .unwrap()
+                .contains("no joined room matching"),
+            "{reply}"
+        );
+    }
+
+    #[tokio::test]
+    async fn members_requires_hello_first() {
+        let (mut write, mut read, _registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
+        send(&mut write, json!({"op": "members", "room": "!x:y"})).await;
+        let reply = recv(&mut read).await;
+        assert_eq!(reply["ok"], false);
+        assert_eq!(reply["error"], "hello first");
+    }
+
     #[tokio::test]
     async fn leave_requires_hello_first() {
         // The gate the issue means by "gated like `invite`": the single
@@ -2462,17 +2946,24 @@ mod tests {
     #[tokio::test]
     async fn thread_state_records_root_the_first_time_a_task_id_is_seen() {
         let threads = ThreadState::default();
-        assert!(threads.root_for_task("source_check").await.is_none());
+        assert!(threads
+            .root_for_task(TEST_ROOM, "source_check")
+            .await
+            .is_none());
 
         threads
             .observe(
+                TEST_ROOM,
                 "$root",
                 "$root",
                 &thread_env("research_agent", Some("source_check")),
             )
             .await;
         assert_eq!(
-            threads.root_for_task("source_check").await.as_deref(),
+            threads
+                .root_for_task(TEST_ROOM, "source_check")
+                .await
+                .as_deref(),
             Some("$root")
         );
     }
@@ -2536,6 +3027,65 @@ mod tests {
         );
     }
 
+    /// A `task_id` is per room: the same id seen in two rooms gets two roots,
+    /// each first-seen-wins within its own room, and a lookup in a third room
+    /// finds neither.
+    #[tokio::test]
+    async fn thread_state_same_task_id_in_two_rooms_has_two_roots() {
+        let threads = ThreadState::default();
+        let env = thread_env("research_agent", Some("source_check"));
+        threads.observe(TEST_ROOM, "$rootA", "$rootA", &env).await;
+        assert!(
+            threads
+                .root_for_task(OTHER_ROOM, "source_check")
+                .await
+                .is_none(),
+            "a root in one room must not resolve for another"
+        );
+        threads.observe(OTHER_ROOM, "$rootB", "$rootB", &env).await;
+        // A later event in room A does not displace room A's first root.
+        threads.observe(TEST_ROOM, "$later", "$later", &env).await;
+        assert_eq!(
+            threads
+                .root_for_task(TEST_ROOM, "source_check")
+                .await
+                .as_deref(),
+            Some("$rootA")
+        );
+        assert_eq!(
+            threads
+                .root_for_task(OTHER_ROOM, "source_check")
+                .await
+                .as_deref(),
+            Some("$rootB")
+        );
+        assert!(threads
+            .root_for_task("!third:x", "source_check")
+            .await
+            .is_none());
+    }
+
+    /// The send path: a `task_id` known only in room A must not thread a send
+    /// to room B (that root doesn't exist there — the message would render
+    /// orphaned); the send becomes room B's root instead.
+    #[tokio::test]
+    async fn send_task_id_threads_only_under_a_root_in_the_same_room() {
+        let (_w, _r, registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
+        let req = json!({"to": "research_agent", "body": "hi", "task_id": "t"});
+        let env = build_send_envelope("writer_agent", &req).unwrap().env;
+        registry
+            .threads
+            .observe(TEST_ROOM, "$rootA", "$rootA", &env)
+            .await;
+
+        let (root, relates) = resolve_send_thread(&registry, TEST_ROOM, &req, &env).await;
+        assert_eq!(root.as_deref(), Some("$rootA"));
+        assert_eq!(relates.unwrap()["event_id"], "$rootA");
+
+        let (root, relates) = resolve_send_thread(&registry, OTHER_ROOM, &req, &env).await;
+        assert!(root.is_none() && relates.is_none(), "no cross-room thread");
+    }
+
     #[tokio::test]
     async fn thread_state_never_overwrites_an_established_root() {
         // Every subsequent event for the same task_id must thread under the
@@ -2544,6 +3094,7 @@ mod tests {
         let threads = ThreadState::default();
         threads
             .observe(
+                TEST_ROOM,
                 "$root",
                 "$root",
                 &thread_env("research_agent", Some("source_check")),
@@ -2551,13 +3102,17 @@ mod tests {
             .await;
         threads
             .observe(
+                TEST_ROOM,
                 "$root",
                 "$reply1",
                 &thread_env("writer_agent", Some("source_check")),
             )
             .await;
         assert_eq!(
-            threads.root_for_task("source_check").await.as_deref(),
+            threads
+                .root_for_task(TEST_ROOM, "source_check")
+                .await
+                .as_deref(),
             Some("$root")
         );
     }
@@ -2566,7 +3121,12 @@ mod tests {
     async fn thread_state_tracks_latest_event_in_thread() {
         let threads = ThreadState::default();
         threads
-            .observe("$root", "$root", &thread_env("research_agent", Some("t")))
+            .observe(
+                TEST_ROOM,
+                "$root",
+                "$root",
+                &thread_env("research_agent", Some("t")),
+            )
             .await;
         assert_eq!(
             threads.latest_in_thread("$root").await.as_deref(),
@@ -2574,7 +3134,12 @@ mod tests {
         );
 
         threads
-            .observe("$root", "$reply1", &thread_env("writer_agent", Some("t")))
+            .observe(
+                TEST_ROOM,
+                "$root",
+                "$reply1",
+                &thread_env("writer_agent", Some("t")),
+            )
             .await;
         assert_eq!(
             threads.latest_in_thread("$root").await.as_deref(),
@@ -2588,7 +3153,12 @@ mod tests {
         // un-tokened human reply should route to.
         let threads = ThreadState::default();
         threads
-            .observe("$root", "$root", &thread_env("research_agent", Some("t")))
+            .observe(
+                TEST_ROOM,
+                "$root",
+                "$root",
+                &thread_env("research_agent", Some("t")),
+            )
             .await;
         assert_eq!(
             threads.target_for_thread("$root").await.as_deref(),
@@ -2596,7 +3166,12 @@ mod tests {
         );
 
         threads
-            .observe("$root", "$reply1", &thread_env("writer_agent", Some("t")))
+            .observe(
+                TEST_ROOM,
+                "$root",
+                "$reply1",
+                &thread_env("writer_agent", Some("t")),
+            )
             .await;
         assert_eq!(
             threads.target_for_thread("$root").await.as_deref(),
@@ -2610,12 +3185,17 @@ mod tests {
         // a §5.2 routing target.
         let threads = ThreadState::default();
         threads
-            .observe("$root", "$root", &thread_env("*", None))
+            .observe(TEST_ROOM, "$root", "$root", &thread_env("*", None))
             .await;
         assert!(threads.target_for_thread("$root").await.is_none());
 
         threads
-            .observe("$root", "$root", &thread_env("@robb:safehouse.local", None))
+            .observe(
+                TEST_ROOM,
+                "$root",
+                "$root",
+                &thread_env("@robb:safehouse.local", None),
+            )
             .await;
         assert!(threads.target_for_thread("$root").await.is_none());
     }
@@ -2680,15 +3260,132 @@ mod tests {
         let req = json!({"to": "*", "body": "hi", "thread_root": "$humanroot"});
         let env = build_send_envelope("writer_agent", &req).unwrap().env;
         assert!(env.task_id.is_none());
-        let (root, relates) = resolve_send_thread(&registry, &req, &env).await;
+        let (root, relates) = resolve_send_thread(&registry, TEST_ROOM, &req, &env).await;
         assert_eq!(root.as_deref(), Some("$humanroot"));
         let relates = relates.unwrap();
         assert_eq!(relates["rel_type"], "m.thread");
         assert_eq!(relates["event_id"], "$humanroot");
         // No thread_root and no task_id: no relation.
         let req = json!({"to": "*", "body": "hi"});
-        let (root, relates) = resolve_send_thread(&registry, &req, &env).await;
+        let (root, relates) = resolve_send_thread(&registry, TEST_ROOM, &req, &env).await;
         assert!(root.is_none() && relates.is_none());
+    }
+
+    /// The single `read` row for one raw event, or `None` if it is skipped.
+    async fn read_row(registry: &Registry, ev: &Value, own: &str) -> Option<Value> {
+        read_messages(std::slice::from_ref(ev), own, registry)
+            .await
+            .unwrap()
+            .into_iter()
+            .next()
+    }
+
+    #[tokio::test]
+    async fn read_row_thread_root_only_for_thread_relations() {
+        let (_w, _r, registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
+        let own = "@bot:x";
+        let row = |ev: Value| {
+            let registry = &registry;
+            async move { read_row(registry, &ev, own).await.unwrap() }
+        };
+        let ev = |id: &str, content: Value| {
+            json!({"type": "m.room.message", "event_id": id, "sender": "@h:x",
+                   "origin_server_ts": 5, "content": content})
+        };
+        let thread = |root: Value, fallback: bool| {
+            json!({"rel_type": "m.thread", "event_id": root, "is_falling_back": fallback,
+                   "m.in_reply_to": {"event_id": "$prev"}})
+        };
+
+        // Threaded human message (fallback reply pointer included).
+        let r = row(ev(
+            "$h1",
+            json!({"msgtype": "m.text", "body": "yes",
+                   "m.relates_to": thread(json!("$root"), true)}),
+        ))
+        .await;
+        assert_eq!(r["thread_root"], "$root");
+        assert_eq!(r["event_id"], "$h1");
+        assert_eq!(r["sender"], "@h:x");
+        assert_eq!(r["own"], false);
+        assert_eq!(r["ts"], 5);
+        assert_eq!(r["envelope"]["body"], "yes");
+
+        // Threaded native envelope.
+        let r = row(ev(
+            "$n1",
+            json!({"msgtype": "m.text", "body": "x",
+                   "m.relates_to": thread(json!("$root2"), false),
+                   envelope::ENVELOPE_KEY: {"v": 1, "from": "writer_agent", "to": "*",
+                                            "type": "chat", "body": "hello"}}),
+        ))
+        .await;
+        assert_eq!(r["thread_root"], "$root2");
+        assert_eq!(r["envelope"]["body"], "hello");
+
+        // Threaded attachment and unsupported envelope version keep the key.
+        let r = row(ev(
+            "$a1",
+            json!({"msgtype": "m.file", "body": "f.txt",
+                   "m.relates_to": thread(json!("$root"), false)}),
+        ))
+        .await;
+        assert_eq!(r["thread_root"], "$root");
+        assert_eq!(r["attachment"]["name"], "f.txt");
+        let r = row(ev(
+            "$u1",
+            json!({"msgtype": "m.text", "body": "x",
+                   "m.relates_to": thread(json!("$root"), false),
+                   envelope::ENVELOPE_KEY: {"v": 99}}),
+        ))
+        .await;
+        assert_eq!(r["thread_root"], "$root");
+        assert_eq!(r["unsupported_version"], 99);
+
+        // Negatives: key absent entirely.
+        let plain = json!({"msgtype": "m.text", "body": "hi"});
+        let reply = json!({"msgtype": "m.text", "body": "hi",
+            "m.relates_to": {"m.in_reply_to": {"event_id": "$p"}}});
+        let other_rel = json!({"msgtype": "m.text", "body": "hi",
+            "m.relates_to": {"rel_type": "m.annotation", "event_id": "$p"}});
+        let no_id = json!({"msgtype": "m.text", "body": "hi",
+            "m.relates_to": {"rel_type": "m.thread"}});
+        let bad_id = json!({"msgtype": "m.text", "body": "hi",
+            "m.relates_to": thread(json!(42), false)});
+        for (i, c) in [plain, reply, other_rel, no_id, bad_id]
+            .into_iter()
+            .enumerate()
+        {
+            let r = row(ev(&format!("$neg{i}"), c)).await;
+            assert!(r.get("thread_root").is_none(), "case {i}: {r}");
+        }
+    }
+
+    #[tokio::test]
+    async fn read_row_routing_fallback_independent_of_exposed_root() {
+        let (_w, _r, registry) =
+            spawn_conn(vec!["writer_agent".to_owned(), "research_agent".to_owned()]).await;
+        let env = thread_env("research_agent", None);
+        registry
+            .threads
+            .observe(TEST_ROOM, "$root", "$root", &env)
+            .await;
+        // The root event itself: routed via its own id, but no thread_root key.
+        let ev = json!({"type": "m.room.message", "event_id": "$root", "sender": "@h:x",
+            "content": {"msgtype": "m.text", "body": "start"}});
+        let r = read_row(&registry, &ev, "@bot:x").await.unwrap();
+        assert!(r.get("thread_root").is_none());
+        assert_eq!(r["envelope"]["to"], "research_agent");
+        // A thread reply routes to the same agent and exposes the root.
+        let ev = json!({"type": "m.room.message", "event_id": "$r1", "sender": "@h:x",
+            "content": {"msgtype": "m.text", "body": "yes",
+                "m.relates_to": {"rel_type": "m.thread", "event_id": "$root"}}});
+        let r = read_row(&registry, &ev, "@bot:x").await.unwrap();
+        assert_eq!(r["thread_root"], "$root");
+        assert_eq!(r["envelope"]["to"], "research_agent");
+        // Non-message events are skipped.
+        let ev = json!({"type": "m.reaction", "event_id": "$z", "content": {}});
+        assert!(read_row(&registry, &ev, "@bot:x").await.is_none());
     }
 
     #[tokio::test]
@@ -2730,6 +3427,93 @@ mod tests {
             json!({"mentions": ["@bot:x"], "thread_root": "$root", "joined_members": 2})
         );
         assert!(msgs[1].as_object().unwrap().get("matrix").is_none());
+    }
+
+    // ---- #229: redaction notifications through check ------------------------
+
+    #[tokio::test]
+    async fn redaction_notification_reaches_every_local_persona() {
+        // Including when the redactor is this daemon's own Matrix account —
+        // the dedicated delivery path has no own-author suppression to skip.
+        let registry = Registry::new(
+            vec!["writer_agent".to_owned(), "research_agent".to_owned()],
+            Mailbox::open_in_memory().unwrap(),
+        );
+        registry
+            .mailbox_deliver_redaction("!room:x", "$redaction1", "@safehoused:x", "$target1")
+            .await
+            .unwrap();
+        for persona in ["writer_agent", "research_agent"] {
+            let got = registry.check(persona, true, None).await.unwrap();
+            assert_eq!(got.len(), 1, "{persona} must be notified");
+            assert_eq!(got[0].event_id, "$redaction1");
+            assert_eq!(got[0].sender, "@safehoused:x");
+            assert_eq!(got[0].redaction.as_ref().unwrap().redacts, "$target1");
+        }
+    }
+
+    #[tokio::test]
+    async fn repeated_redaction_delivery_through_the_registry_deduplicates() {
+        let registry = Registry::new(
+            vec!["writer_agent".to_owned()],
+            Mailbox::open_in_memory().unwrap(),
+        );
+        for _ in 0..2 {
+            registry
+                .mailbox_deliver_redaction("!room:x", "$redaction1", "@robb:x", "$target1")
+                .await
+                .unwrap();
+        }
+        let got = registry.check("writer_agent", true, None).await.unwrap();
+        assert_eq!(got.len(), 1);
+    }
+
+    /// The exact JSON a `check` consumer sees (envelope-v1 §7b): an ordinary
+    /// entry keeps its prior shape, the redaction entry adds `redaction`.
+    #[tokio::test]
+    async fn check_entries_expose_the_documented_redaction_shape() {
+        let (mut write, mut read, registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
+        registry
+            .mailbox_deliver(
+                false,
+                "!room:x",
+                "$msg1",
+                "@robb:x",
+                &env_to("@robb:x", "*"),
+            )
+            .await
+            .unwrap();
+        registry
+            .mailbox_deliver_redaction("!room:x", "$redaction1", "@robb:x", "$msg1")
+            .await
+            .unwrap();
+        send(
+            &mut write,
+            json!({"op": "hello", "persona": "writer_agent"}),
+        )
+        .await;
+        recv(&mut read).await;
+
+        send(&mut write, json!({"op": "check"})).await;
+        let reply = recv(&mut read).await;
+        assert_eq!(reply["ok"], true);
+        let msgs = reply["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 2, "oldest first: message, then its redaction");
+        // Ordinary entry: byte-for-byte the pre-#229 shape — no redaction key.
+        assert_eq!(msgs[0]["event_id"], json!("$msg1"));
+        assert!(msgs[0].as_object().unwrap().get("redaction").is_none());
+        // Redaction entry: the redaction event's own facts plus the explicit
+        // target, exactly as documented.
+        assert_eq!(msgs[1]["room_id"], json!("!room:x"));
+        assert_eq!(msgs[1]["event_id"], json!("$redaction1"));
+        assert_eq!(msgs[1]["sender"], json!("@robb:x"));
+        assert_eq!(msgs[1]["redaction"], json!({"redacts": "$msg1"}));
+        assert_eq!(msgs[1]["envelope"]["from"], json!("safehouse"));
+        assert_eq!(msgs[1]["envelope"]["type"], json!("chat"));
+        assert_eq!(
+            msgs[1]["envelope"]["body"],
+            json!("redaction: @robb:x redacted $msg1 in !room:x")
+        );
     }
 
     // ---- `check` op end-to-end over the socket (acceptance criteria) ------
@@ -2894,6 +3678,149 @@ mod tests {
         assert_eq!(reply["messages"].as_array().unwrap().len(), 10);
         assert_eq!(reply["more_available"], false);
         assert_eq!(reply["remaining"], 0);
+    }
+
+    #[test]
+    fn read_undecryptable_counts_only_hidden_messages() {
+        let sealed = |id: &str| {
+            json!({"type": "m.room.encrypted", "event_id": id, "sender": "@a:example.org",
+                   "content": {"algorithm": "m.megolm.v1.aes-sha2", "ciphertext": "x"}})
+        };
+        let mut sealed_reply = sealed("$reply");
+        sealed_reply["content"]["m.relates_to"] =
+            json!({"rel_type": "m.thread", "event_id": "$root"});
+        let mut sealed_reaction = sealed("$reaction");
+        sealed_reaction["content"]["m.relates_to"] =
+            json!({"rel_type": "m.annotation", "event_id": "$root"});
+        let mut redacted = sealed("$gone");
+        redacted["content"] = json!({});
+        redacted["unsigned"] = json!({"redacted_because": {"type": "m.room.redaction"}});
+        let events = [
+            message_event("$plain", json!({"msgtype": "m.text", "body": "hi"})),
+            sealed("$hidden"),
+            sealed_reply,
+            sealed_reaction,
+            redacted,
+            json!({"type": "m.room.member", "event_id": "$join", "state_key": "@a:example.org",
+                   "content": {"membership": "join"}}),
+        ];
+        assert_eq!(read_undecryptable(&events), 2);
+        assert_eq!(read_undecryptable(&events[..1]), 0);
+    }
+
+    // ---- reactions (#252) ----
+
+    #[test]
+    fn parse_reactions_defaults_and_clamps() {
+        let req =
+            parse_reactions(&json!({"op": "reactions", "room": "!r:x", "event_id": "$e"})).unwrap();
+        assert_eq!(req.event_id.as_str(), "$e");
+        assert_eq!((req.key, req.limit), (None, 50));
+        let req =
+            parse_reactions(&json!({"room": "!r:x", "event_id": "$e", "key": "🤖", "limit": 1000}))
+                .unwrap();
+        assert_eq!((req.key.as_deref(), req.limit), (Some("🤖"), 100));
+        let req = parse_reactions(&json!({"event_id": "$e", "key": null, "limit": 0})).unwrap();
+        assert_eq!((req.key, req.limit), (None, 0));
+    }
+
+    #[test]
+    fn parse_reactions_refuses_bad_fields() {
+        for (req, expected) in [
+            (json!({}), "reactions requires `event_id`"),
+            (json!({"event_id": "nope"}), "is not an event id"),
+            (
+                json!({"event_id": "$e", "limit": -1}),
+                "non-negative integer",
+            ),
+            (
+                json!({"event_id": "$e", "limit": 2.5}),
+                "non-negative integer",
+            ),
+            (json!({"event_id": "$e", "key": ["🤖"]}), "must be a string"),
+            (
+                json!({"event_id": "$e", "key": "a\n"}),
+                "control characters",
+            ),
+        ] {
+            let err = format!("{:#}", parse_reactions(&req).unwrap_err());
+            assert!(err.contains(expected), "{req}: {err}");
+        }
+    }
+
+    fn reaction(event_id: &str, target: &str, key: &str, ts: u64) -> Value {
+        json!({
+            "type": "m.reaction", "sender": "@a:example.org", "event_id": event_id,
+            "origin_server_ts": ts,
+            "content": {"m.relates_to": {"rel_type": "m.annotation", "event_id": target, "key": key}},
+        })
+    }
+
+    #[test]
+    fn reaction_rows_keeps_only_live_annotations_of_the_target() {
+        let mut redacted = reaction("$redacted", "$t", "🤖", 1);
+        redacted["unsigned"] = json!({"redacted_because": {}});
+        let mut not_annotation = reaction("$ref", "$t", "🤖", 1);
+        not_annotation["content"]["m.relates_to"]["rel_type"] = json!("m.reference");
+        let mut message = reaction("$msg", "$t", "🤖", 1);
+        message["type"] = json!("m.room.message");
+        message["content"]["body"] = json!("a message body");
+        let mut no_ts = reaction("$no-ts", "$t", "🤖", 1);
+        no_ts.as_object_mut().unwrap().remove("origin_server_ts");
+        let events = [
+            reaction("$late", "$t", "🤖", 30),
+            reaction("$b", "$t", "👍", 10),
+            reaction("$a", "$t", "🤖", 10),
+            reaction("$a", "$t", "🤖", 10),
+            reaction("$elsewhere", "$other", "🤖", 1),
+            reaction("$long", "$t", "a key far longer than sixteen bytes", 1),
+            redacted,
+            not_annotation,
+            message,
+            no_ts,
+            json!({"type": "m.room.encrypted", "event_id": "$sealed1", "content": {}}),
+            json!({"type": "m.room.encrypted", "event_id": "$sealed2", "content": {}}),
+            json!({"type": "m.room.encrypted", "event_id": "$sealed2", "content": {}}),
+        ];
+        let found = reaction_rows(&events, "$t", None, 50, false);
+        let ids: Vec<&str> = found
+            .rows
+            .iter()
+            .map(|r| r["event_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["$a", "$b", "$late"]);
+        assert_eq!(
+            found.rows[0],
+            json!({"event_id": "$a", "sender": "@a:example.org", "key": "🤖", "ts": 10})
+        );
+        assert_eq!(found.undecryptable, 2);
+        assert!(!found.truncated);
+        assert!(!serde_json::to_string(&found.rows).unwrap().contains("body"));
+    }
+
+    #[test]
+    fn reaction_rows_filters_by_key_and_truncates() {
+        let events = [
+            reaction("$c", "$t", "🤖", 3),
+            reaction("$x", "$t", "👍", 1),
+            reaction("$b", "$t", "🤖", 2),
+            reaction("$a", "$t", "🤖", 2),
+        ];
+        let found = reaction_rows(&events, "$t", Some("🤖"), 2, false);
+        let ids: Vec<&str> = found
+            .rows
+            .iter()
+            .map(|r| r["event_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["$a", "$b"]);
+        assert!(found.truncated);
+        let all = reaction_rows(&events, "$t", Some("🤖"), 3, false);
+        assert_eq!((all.rows.len(), all.truncated), (3, false));
+        // A scan that stopped before the relations ran out is truncated even
+        // when every row it found fits.
+        assert!(reaction_rows(&events, "$t", Some("🤖"), 3, true).truncated);
+        let none = reaction_rows(&events, "$t", Some("🤖"), 0, false);
+        assert!(none.rows.is_empty() && none.truncated);
     }
 
     // ---- send_image payload parsing ----
@@ -3203,6 +4130,7 @@ mod tests {
                 .map(|v| v.as_str().unwrap())
                 .collect();
             assert!(ops.contains(&"react") && ops.contains(&"redact"), "{ops:?}");
+            assert!(ops.contains(&"reactions"), "{ops:?}");
             assert!(ops.contains(&"send"), "{ops:?}");
         }
     }
@@ -3285,6 +4213,64 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn reactions_requires_hello_first() {
+        let (mut write, mut read, _registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
+        send(
+            &mut write,
+            json!({"op": "reactions", "room": "!r:x", "event_id": "$e"}),
+        )
+        .await;
+        let reply = recv(&mut read).await;
+        assert_eq!(reply["ok"], false);
+        assert_eq!(reply["error"], "hello first");
+    }
+
+    #[tokio::test]
+    async fn reactions_validates_before_resolving_the_room() {
+        let (mut write, mut read, _registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
+        send(
+            &mut write,
+            json!({"op": "hello", "persona": "writer_agent"}),
+        )
+        .await;
+        recv(&mut read).await;
+        for (req, expected) in [
+            (
+                json!({"op": "reactions", "room": "!nope:x"}),
+                "reactions requires `event_id`",
+            ),
+            (
+                json!({"op": "reactions", "event_id": "$e"}),
+                "`room` required for `reactions`",
+            ),
+            (
+                json!({"op": "reactions", "room": "!nope:x", "event_id": "$e", "limit": "5"}),
+                "`limit` must be a non-negative integer",
+            ),
+            (
+                json!({"op": "reactions", "room": "!nope:x", "event_id": "$e", "key": 1}),
+                "`key` must be a string",
+            ),
+            (
+                json!({"op": "reactions", "room": "!nope:x", "event_id": "$e", "key": ""}),
+                "must not be empty",
+            ),
+            (
+                json!({"op": "reactions", "room": "!nope:x", "event_id": "$e"}),
+                "no joined room matching",
+            ),
+        ] {
+            send(&mut write, req.clone()).await;
+            let reply = recv(&mut read).await;
+            assert_eq!(reply["ok"], false, "{req}");
+            assert!(
+                reply["error"].as_str().unwrap().contains(expected),
+                "{req}: {reply}"
+            );
+        }
+    }
+
     /// A minimal stand-in for a homeserver: plain HTTP/1.1 on a loopback
     /// port (this is the daemon's *outbound* Matrix client talking to its
     /// homeserver — the agent socket stays AF_UNIX, D8), one request per
@@ -3301,6 +4287,8 @@ mod tests {
         method: String,
         /// Percent-decoded, without the query string.
         path: String,
+        /// The raw query string, without the `?`.
+        query: String,
         body: Value,
     }
 
@@ -3339,6 +4327,78 @@ mod tests {
     }
     const FAKE_REACTION_ID: &str = "$new-reaction";
 
+    /// The room's recent history as `/messages` returns it, newest first
+    /// (#252): one readable message, and one nobody shared the key for.
+    fn fake_messages() -> Value {
+        json!({
+            "start": "t2", "end": "t0",
+            "chunk": [
+                {
+                    "type": "m.room.encrypted", "room_id": FAKE_ROOM,
+                    "sender": "@frank:example.org", "event_id": "$sealed-message",
+                    "origin_server_ts": 6,
+                    "content": {
+                        "algorithm": "m.megolm.v1.aes-sha2", "ciphertext": "AwgAEhAAAAAAAAAAAA",
+                        "session_id": "unknown-session", "sender_key": "unknown-key",
+                        "device_id": "FRANKDEVICE",
+                    },
+                },
+                {
+                    "type": "m.room.message", "room_id": FAKE_ROOM,
+                    "sender": "@alice:example.org", "event_id": FAKE_OTHER_EVENT,
+                    "origin_server_ts": 5, "content": {"msgtype": "m.text", "body": "hi"},
+                },
+            ],
+        })
+    }
+
+    /// An annotation of `FAKE_OTHER_EVENT` as the relations API returns it.
+    fn annotation(event_id: &str, sender: &str, key: &str, ts: u64) -> Value {
+        json!({
+            "type": "m.reaction", "room_id": FAKE_ROOM, "sender": sender,
+            "event_id": event_id, "origin_server_ts": ts,
+            "content": {"m.relates_to": {
+                "rel_type": "m.annotation", "event_id": FAKE_OTHER_EVENT, "key": key,
+            }},
+        })
+    }
+
+    /// The relations API's two pages of annotations on `FAKE_OTHER_EVENT`
+    /// (#252): the first holds plain reactions, a redacted one and an encrypted
+    /// one nobody shared the key for; the second, behind `from=page2`, holds
+    /// one more reaction and a repeat of one from the first page.
+    fn fake_annotations(query: &str) -> Value {
+        if query.split('&').any(|kv| kv == "from=page2") {
+            return json!({"chunk": [
+                annotation("$dave-claim", "@dave:example.org", "🤖", 10),
+                annotation("$alice-claim", "@alice:example.org", "🤖", 20),
+            ]});
+        }
+        let mut redacted = annotation("$gone", "@erin:example.org", "🤖", 5);
+        redacted["content"] = json!({});
+        redacted["unsigned"] = json!({"redacted_because": {"type": "m.room.redaction"}});
+        let encrypted = json!({
+            "type": "m.room.encrypted", "room_id": FAKE_ROOM, "sender": "@frank:example.org",
+            "event_id": "$sealed", "origin_server_ts": 1,
+            "content": {
+                "algorithm": "m.megolm.v1.aes-sha2", "ciphertext": "AwgAEhAAAAAAAAAAAA",
+                "session_id": "unknown-session", "sender_key": "unknown-key",
+                "device_id": "FRANKDEVICE",
+                "m.relates_to": {"rel_type": "m.annotation", "event_id": FAKE_OTHER_EVENT},
+            },
+        });
+        json!({
+            "chunk": [
+                annotation("$alice-claim", "@alice:example.org", "🤖", 20),
+                annotation("$bob-claim", "@bob:example.org", "🤖", 10),
+                annotation("$carol-ack", "@carol:example.org", "👍", 15),
+                redacted,
+                encrypted,
+            ],
+            "next_batch": "page2",
+        })
+    }
+
     fn percent_decode(s: &str) -> String {
         let bytes = s.as_bytes();
         let mut out = Vec::with_capacity(bytes.len());
@@ -3357,10 +4417,14 @@ mod tests {
         String::from_utf8(out).expect("utf-8 path")
     }
 
-    fn fake_route(method: &str, path: &str) -> (u16, Value) {
+    fn fake_route(method: &str, path: &str, query: &str) -> (u16, Value) {
         let not_found = json!({"errcode": "M_NOT_FOUND", "error": "not found"});
         let room_prefix = format!("/_matrix/client/v3/rooms/{FAKE_ROOM}/");
+        let relations = format!(
+            "/_matrix/client/v1/rooms/{FAKE_ROOM}/relations/{FAKE_OTHER_EVENT}/m.annotation"
+        );
         match (method, path) {
+            ("GET", p) if p == relations => (200, fake_annotations(query)),
             ("GET", "/_matrix/client/versions") => (
                 200,
                 json!({"versions": ["v1.1", "v1.11"], "unstable_features": {}}),
@@ -3399,6 +4463,8 @@ mod tests {
                     (200, json!({"event_id": FAKE_REACTION_ID}))
                 } else if m == "PUT" && rest.starts_with("redact/") {
                     (200, json!({"event_id": "$redaction"}))
+                } else if m == "GET" && rest == "messages" {
+                    (200, fake_messages())
                 } else if m == "GET" && rest.starts_with("event/") {
                     match fake_event(&rest["event/".len()..]) {
                         Some(event) => (200, event),
@@ -3448,7 +4514,9 @@ mod tests {
             let mut parts = request_line.split_whitespace();
             let method = parts.next().unwrap_or("").to_owned();
             let target = parts.next().unwrap_or("");
-            let path = percent_decode(target.split('?').next().unwrap_or(""));
+            let (path, query) = target.split_once('?').unwrap_or((target, ""));
+            let path = percent_decode(path);
+            let query = query.to_owned();
             let mut content_length = 0usize;
             loop {
                 let mut header = String::new();
@@ -3466,8 +4534,13 @@ mod tests {
             let mut body = vec![0; content_length];
             stream.read_exact(&mut body).await?;
             let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
-            let (status, reply) = fake_route(&method, &path);
-            log.lock().unwrap().push(FakeRequest { method, path, body });
+            let (status, reply) = fake_route(&method, &path, &query);
+            log.lock().unwrap().push(FakeRequest {
+                method,
+                path,
+                query,
+                body,
+            });
             let reply = reply.to_string();
             let response = format!(
                 "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n\
@@ -3696,6 +4769,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reactions_reads_every_page_of_the_relations_api() {
+        let hs = FakeHomeserver::start().await;
+        let (mut write, mut read) = spawn_live_conn(&hs).await;
+        send(
+            &mut write,
+            json!({"op": "reactions", "id": 9, "room": FAKE_ROOM, "event_id": FAKE_OTHER_EVENT}),
+        )
+        .await;
+        let reply = recv(&mut read).await;
+        assert_eq!(
+            reply,
+            json!({
+                "ok": true, "id": 9, "room_id": FAKE_ROOM, "event_id": FAKE_OTHER_EVENT,
+                "reactions": [
+                    {"event_id": "$bob-claim", "sender": "@bob:example.org", "key": "🤖", "ts": 10},
+                    {"event_id": "$dave-claim", "sender": "@dave:example.org", "key": "🤖", "ts": 10},
+                    {"event_id": "$carol-ack", "sender": "@carol:example.org", "key": "👍", "ts": 15},
+                    {"event_id": "$alice-claim", "sender": "@alice:example.org", "key": "🤖", "ts": 20},
+                ],
+                "undecryptable": 1,
+                "truncated": false,
+            })
+        );
+        // Live from the relations API, annotations only, oldest first, both
+        // pages; and the target event itself is never fetched.
+        let pages = hs.requests_matching("GET", "/relations/");
+        assert_eq!(pages.len(), 2, "{pages:?}");
+        for page in &pages {
+            assert!(page.path.ends_with("/m.annotation"), "{page:?}");
+            assert!(page.query.split('&').any(|kv| kv == "dir=f"), "{page:?}");
+        }
+        assert!(pages[1].query.split('&').any(|kv| kv == "from=page2"));
+        assert!(hs.requests_matching("GET", "/event/").is_empty());
+    }
+
+    #[tokio::test]
+    async fn reactions_filters_by_key_and_reports_truncation() {
+        let hs = FakeHomeserver::start().await;
+        let (mut write, mut read) = spawn_live_conn(&hs).await;
+        send(
+            &mut write,
+            json!({"op": "reactions", "room": FAKE_ROOM, "event_id": FAKE_OTHER_EVENT, "key": "🤖", "limit": 2}),
+        )
+        .await;
+        let reply = recv(&mut read).await;
+        assert_eq!(reply["ok"], true, "{reply}");
+        let ids: Vec<&str> = reply["reactions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["event_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["$bob-claim", "$dave-claim"]);
+        assert_eq!(reply["truncated"], true);
+        // The sealed annotation's key is unknown, so it counts under a filter too.
+        assert_eq!(reply["undecryptable"], 1);
+    }
+
+    #[tokio::test]
+    async fn read_reports_the_messages_it_could_not_decrypt() {
+        let hs = FakeHomeserver::start().await;
+        let (mut write, mut read) = spawn_live_conn(&hs).await;
+        send(&mut write, json!({"op": "read", "room": FAKE_ROOM})).await;
+        let reply = recv(&mut read).await;
+        assert_eq!(reply["ok"], true, "{reply}");
+        let rows = reply["messages"].as_array().unwrap();
+        assert_eq!(rows.len(), 1, "{reply}");
+        assert_eq!(rows[0]["event_id"], FAKE_OTHER_EVENT);
+        assert_eq!(reply["undecryptable"], 1, "{reply}");
+    }
+
+    #[tokio::test]
     async fn advertised_ops_are_all_dispatched() {
         // Every op in `OPS` reaches a real handler: none falls through to
         // `handle_op`'s `unknown op` arm. Run against the fake homeserver
@@ -3709,5 +4854,247 @@ mod tests {
             let error = reply["error"].as_str().unwrap_or("");
             assert!(!error.contains("unknown op"), "{op}: {reply}");
         }
+    }
+
+    // --- #231: voice-note transcripts in `read` ----------------------------
+
+    /// A registry whose `read` sees a transcript store and a transcriber that
+    /// logs each model run to `runs` (one line per run) and echoes stdin.
+    async fn voice_registry(
+        runs: &std::path::Path,
+        backfill_per_read: usize,
+    ) -> (
+        Arc<Registry>,
+        Arc<VoiceNotes>,
+        tokio::sync::mpsc::Receiver<crate::transcripts::BackfillJob>,
+    ) {
+        let script = format!("echo run >>{}; cat", runs.display());
+        let transcriber =
+            crate::transcribe::Transcriber::open(crate::transcribe::TranscribeConfig {
+                command: vec!["/bin/sh".into(), "-c".into(), script],
+                max_seconds: 600,
+                timeout_seconds: 10,
+                max_bytes: crate::transcribe::DEFAULT_MAX_BYTES,
+                post_transcript: false,
+                backfill_per_read,
+            })
+            .unwrap();
+        let store = crate::transcripts::TranscriptStore::with_cipher(
+            offline_client().await,
+            matrix_sdk_store_encryption::StoreCipher::new().unwrap(),
+        );
+        let (voice, rx) = VoiceNotes::new(transcriber, store);
+        let registry = Registry::new(vec!["writer".into()], Mailbox::open_in_memory().unwrap());
+        registry.set_voice_notes(voice.clone());
+        (registry, voice, rx)
+    }
+
+    fn message_event(event_id: &str, content: Value) -> Value {
+        json!({
+            "type": "m.room.message",
+            "event_id": event_id,
+            "sender": "@alice:example.org",
+            "origin_server_ts": 1,
+            "content": content,
+        })
+    }
+
+    fn voice_event(event_id: &str) -> Value {
+        message_event(
+            event_id,
+            json!({
+                "msgtype": "m.audio",
+                "body": "voice-message-recording.ogg",
+                "url": "mxc://example.org/abc",
+                "info": { "duration": 41_500, "mimetype": "audio/ogg" },
+                "org.matrix.msc3245.voice": {},
+            }),
+        )
+    }
+
+    fn body_of(row: &Value) -> &str {
+        row["envelope"]["body"]
+            .as_str()
+            .expect("row has an envelope body")
+    }
+
+    fn model_runs(runs: &std::path::Path) -> usize {
+        std::fs::read_to_string(runs)
+            .map(|s| s.lines().count())
+            .unwrap_or(0)
+    }
+
+    #[tokio::test]
+    async fn read_returns_the_live_transcript_for_an_audio_row() {
+        let dir = crate::test_support::tempdir("safehoused-read-voice");
+        let (registry, voice, mut rx) = voice_registry(&dir.join("runs"), 2).await;
+        // What `on_message` stores after a live transcription.
+        voice
+            .persist(
+                "$live",
+                &crate::transcribe::Transcription::Transcribed {
+                    body: "🎙 (voice note, 0:42) ship it".into(),
+                    transcript: "ship it".into(),
+                },
+            )
+            .await;
+        let rows = read_messages(&[voice_event("$live")], "@bot:example.org", &registry)
+            .await
+            .unwrap();
+        assert_eq!(body_of(&rows[0]), "🎙 (voice note, 0:42) ship it");
+        // The attachment is still described from the original event.
+        assert!(rows[0].get("attachment").is_some(), "{}", rows[0]);
+        assert!(rx.try_recv().is_err(), "a stored note is not queued");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn read_threaded_voice_note_gets_transcript_and_thread_root() {
+        let dir = crate::test_support::tempdir("safehoused-read-voice-thread");
+        let (registry, voice, _rx) = voice_registry(&dir.join("runs"), 2).await;
+        voice
+            .persist(
+                "$tv",
+                &crate::transcribe::Transcription::Transcribed {
+                    body: "🎙 (voice note, 0:42) ship it".into(),
+                    transcript: "ship it".into(),
+                },
+            )
+            .await;
+        let mut ev = voice_event("$tv");
+        ev["content"]["m.relates_to"] = json!({"rel_type": "m.thread", "event_id": "$root",
+            "is_falling_back": true, "m.in_reply_to": {"event_id": "$prev"}});
+        let rows = read_messages(&[ev, voice_event("$plain")], "", &registry)
+            .await
+            .unwrap();
+        // #232 transcript and #224 thread_root on the same threaded row.
+        assert_eq!(body_of(&rows[0]), "🎙 (voice note, 0:42) ship it");
+        assert_eq!(rows[0]["thread_root"], "$root");
+        assert!(rows[0].get("attachment").is_some(), "{}", rows[0]);
+        // A main-timeline voice note has no thread_root key at all.
+        assert!(rows[1].get("thread_root").is_none(), "{}", rows[1]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn read_returns_the_stored_final_failure_note() {
+        let dir = crate::test_support::tempdir("safehoused-read-voice");
+        let (registry, voice, _rx) = voice_registry(&dir.join("runs"), 2).await;
+        let body = "🎙 (voice note, 0:42 — transcription failed: x) voice-message-recording.ogg";
+        voice
+            .persist(
+                "$failed",
+                &crate::transcribe::Transcription::Fallback {
+                    body: body.into(),
+                    reason: "transcription failed: x".into(),
+                    kind: crate::transcribe::FailureKind::Undecodable,
+                },
+            )
+            .await;
+        let rows = read_messages(&[voice_event("$failed")], "", &registry)
+            .await
+            .unwrap();
+        assert_eq!(body_of(&rows[0]), body);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn read_backfills_old_notes_bounded_then_never_again() {
+        let dir = crate::test_support::tempdir("safehoused-read-voice");
+        let runs = dir.join("runs");
+        let (registry, voice, mut rx) = voice_registry(&runs, 2).await;
+        let events: Vec<Value> = (0..5).map(|i| voice_event(&format!("$old{i}"))).collect();
+
+        // First read: every row keeps its file name, and only the two newest
+        // are queued. Nothing ran inline.
+        let rows = read_messages(&events, "", &registry).await.unwrap();
+        assert!(rows
+            .iter()
+            .all(|r| body_of(r) == "voice-message-recording.ogg"));
+        assert_eq!(model_runs(&runs), 0);
+        let queued: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert_eq!(
+            queued
+                .iter()
+                .map(|j| j.event_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["$old4", "$old3"]
+        );
+
+        // The worker transcribes them one at a time.
+        for job in queued {
+            voice
+                .backfill_one(job, |_| async { Ok(b"from the archive".to_vec()) })
+                .await;
+        }
+        assert_eq!(model_runs(&runs), 2);
+
+        // Re-read: the two have transcripts, the next two are queued.
+        let rows = read_messages(&events, "", &registry).await.unwrap();
+        assert_eq!(body_of(&rows[4]), "🎙 (voice note, 0:42) from the archive");
+        assert_eq!(body_of(&rows[3]), "🎙 (voice note, 0:42) from the archive");
+        assert_eq!(body_of(&rows[2]), "voice-message-recording.ogg");
+        let queued: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert_eq!(
+            queued
+                .iter()
+                .map(|j| j.event_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["$old2", "$old1"]
+        );
+        for job in queued {
+            voice
+                .backfill_one(job, |_| async { Ok(b"later".to_vec()) })
+                .await;
+        }
+        assert_eq!(model_runs(&runs), 4);
+
+        // Re-reading transcribed notes runs no model a second time.
+        let _ = read_messages(&events, "", &registry).await.unwrap();
+        let queued: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert_eq!(
+            queued
+                .iter()
+                .map(|j| j.event_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["$old0"]
+        );
+        for job in queued {
+            voice
+                .backfill_one(job, |_| async { Ok(b"last".to_vec()) })
+                .await;
+        }
+        let rows = read_messages(&events, "", &registry).await.unwrap();
+        assert!(rows
+            .iter()
+            .all(|r| body_of(r).starts_with("🎙 (voice note, 0:42) ")));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(model_runs(&runs), 5, "each note transcribed exactly once");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn read_leaves_non_audio_rows_unchanged() {
+        let dir = crate::test_support::tempdir("safehoused-read-voice");
+        let (registry, _voice, mut rx) = voice_registry(&dir.join("runs"), 2).await;
+        let text = message_event("$t", json!({ "msgtype": "m.text", "body": "hello" }));
+        let with_voice = read_messages(std::slice::from_ref(&text), "", &registry)
+            .await
+            .unwrap();
+        let plain = Registry::new(vec!["writer".into()], Mailbox::open_in_memory().unwrap());
+        let without_voice = read_messages(&[text], "", &plain).await.unwrap();
+        assert_eq!(with_voice, without_voice);
+        assert_eq!(body_of(&with_voice[0]), "hello");
+        assert!(rx.try_recv().is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn read_without_transcription_returns_the_filename() {
+        let plain = Registry::new(vec!["writer".into()], Mailbox::open_in_memory().unwrap());
+        let rows = read_messages(&[voice_event("$v")], "", &plain)
+            .await
+            .unwrap();
+        assert_eq!(body_of(&rows[0]), "voice-message-recording.ogg");
     }
 }

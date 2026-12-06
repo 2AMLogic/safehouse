@@ -1,31 +1,27 @@
 #!/usr/bin/env bash
-# test-champion-promotion-throughput.sh - Regression test for issue #10753,
-# items 1 and 2: merges must not starve promotion, and the tier caps are
-# configurable.
+# test-champion-promotion-throughput.sh - Regression test for issue #10753
+# (merges must not starve promotion; NEEDS REVISION goes to Curator). The
+# per-pass tier caps and promotion slices it once covered were retired by step
+# dispatch (#11894) and deleted (#13272).
 #
 # THE FAILURE MODES THIS GUARDS AGAINST
 #
 #   pass order    champion.md ran promotion only "if no PRs remain". A repo
-#                 with a held PR queue never reached it (rjwalters/loom on
+#                 with a held PR queue never reached it (2AMLogic/loom on
 #                 2026-10-07: 30 of 38 `loom:pr` PRs held by loom:operator).
-#   fixed caps    The tier caps were literals (2 / 1 / 5) repeated in five
-#                 files, so a fleet could not tune them.
-#   self-pinning  The Tier 3 backlog gate counted every open tier:maintenance
-#                 issue, including proposals still waiting for promotion, so
-#                 waiting Tier 3 proposals blocked each other (19 counted vs
-#                 2 promoted in rjwalters/loom; 19 curated issues held in
-#                 2AMLogic/2am).
+#   self-pinning  The informational Backlog Balance Check once counted issues
+#                 that cannot free a slot (waiting proposals, held issues: 19
+#                 counted vs 2 promoted in 2AMLogic/loom).
 #
 # WHAT THIS SUITE DOES
 #
 #   1. BEHAVIOUR -- the Backlog Balance Check block is EXTRACTED from the
 #      shipped champion-issue-promo.md and EXECUTED against a stubbed `gh`:
-#      defaults, env overrides, malformed values, and the promoted-only
-#      occupant count. A copy with the old occupant filter is run as a
-#      negative control, so the occupant assertions cannot pass vacuously.
-#   2. WIRING -- the rate-limit prose names the env vars, no shipped file
-#      still hardcodes the old literals, and champion.md runs promotion every
-#      pass with the two slice knobs.
+#      the per-level occupant counts. A copy without the held-issue filter is
+#      run as a negative control, so the assertions cannot pass vacuously.
+#   2. WIRING -- Promotion Order ranks the levels, no Champion file reads a
+#      retired tier label, and the deleted cap/slice text stays deleted.
+#   3. champion.md runs promotion every pass.
 #
 # Hermetic: file reads plus a mktemp -d fixture dir with a local `gh` stub.
 # No forge, no network. Requires jq. No `set -o pipefail` on purpose (#7790).
@@ -51,29 +47,7 @@ PR_MERGE_MD="$ROLE_DIR/champion-pr-merge.md"
 AGENT_MD="$AGENT_DIR/loom-champion.md"
 THROUGHPUT_DOC="$DOCS_DIR/promotion-throughput.md"
 
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-NC='\033[0m'
-
-TESTS_RUN=0
-TESTS_PASSED=0
-TESTS_FAILED=0
-
-pass() { TESTS_RUN=$((TESTS_RUN + 1)); TESTS_PASSED=$((TESTS_PASSED + 1)); echo -e "  ${GREEN}PASS${NC}: $1"; }
-fail() { TESTS_RUN=$((TESTS_RUN + 1)); TESTS_FAILED=$((TESTS_FAILED + 1)); echo -e "  ${RED}FAIL${NC}: $1"; }
-
-assert_contains() {
-    if [[ "$1" == *"$2"* ]]; then pass "$3"; else fail "$3"; echo "    Expected to contain: '$2'"; echo "    Actual: '$1'"; fi
-}
-assert_not_contains() {
-    if [[ "$1" != *"$2"* ]]; then pass "$3"; else fail "$3"; echo "    Expected NOT to contain: '$2'"; fi
-}
-assert_doc_contains() {
-    if grep -qF -- "$2" "$1"; then pass "$3"; else fail "$3 (missing literal in $1: $2)"; fi
-}
-assert_doc_lacks() {
-    if grep -qF -- "$2" "$1"; then fail "$3 (found literal in $1: $2)"; else pass "$3"; fi
-}
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/assert.sh"
 
 # Print one section, from a heading containing $2 up to the next heading of
 # the same or shallower level. Fenced code is skipped when looking for
@@ -119,30 +93,29 @@ FIXTURE_DIR="$(mktemp -d)"
 trap 'rm -rf "$FIXTURE_DIR"' EXIT
 mkdir -p "$FIXTURE_DIR/bin"
 
-# Open issues the stub serves. Tier 3: #101-#103 are promoted and unheld (the
-# only real occupants); #104/#109 are curated proposals, #105/#110 Hermit
-# proposals and #106 a triage issue, all still waiting for promotion; #107
-# and #108 are promoted but held (#7613).
-cat >"$FIXTURE_DIR/issues.json" <<'EOF'
+# Open issues the stub serves. No priority level: #101-#103 are promoted and
+# unheld (the only real default-level occupants); #104 (curated) and #105
+# (Hermit) still wait for promotion; #107/#108 are promoted but held (#7613);
+# #109 is held by a retired name `labels migrate` has not moved yet (#11795).
+# #201 is very important; #301/#302 are important.
+cat >"$FIXTURE_DIR/issues.json" <<'JSON'
 [
- {"number":101,"labels":[{"name":"tier:maintenance"},{"name":"loom:issue"}]},
- {"number":102,"labels":[{"name":"tier:maintenance"},{"name":"loom:building"}]},
- {"number":103,"labels":[{"name":"tier:maintenance"},{"name":"loom:issue"},{"name":"loom:curated"}]},
- {"number":104,"labels":[{"name":"tier:maintenance"},{"name":"loom:curated"}]},
- {"number":105,"labels":[{"name":"tier:maintenance"},{"name":"loom:hermit"}]},
- {"number":106,"labels":[{"name":"tier:maintenance"},{"name":"loom:triage"}]},
- {"number":107,"labels":[{"name":"tier:maintenance"},{"name":"loom:issue"},{"name":"loom:operator-only"}]},
- {"number":108,"labels":[{"name":"tier:maintenance"},{"name":"loom:building"},{"name":"loom:blocked"}]},
- {"number":109,"labels":[{"name":"tier:maintenance"},{"name":"loom:curated"}]},
- {"number":110,"labels":[{"name":"tier:maintenance"},{"name":"loom:hermit"}]},
- {"number":201,"labels":[{"name":"tier:goal-advancing"},{"name":"loom:issue"}]},
- {"number":301,"labels":[{"name":"tier:goal-supporting"},{"name":"loom:issue"}]},
- {"number":401,"labels":[{"name":"loom:issue"}]}
+ {"number":101,"labels":[{"name":"loom:issue"}]},
+ {"number":102,"labels":[{"name":"loom:building"}]},
+ {"number":103,"labels":[{"name":"loom:issue"},{"name":"loom:curated"}]},
+ {"number":104,"labels":[{"name":"loom:curated"}]},
+ {"number":105,"labels":[{"name":"loom:hermit"}]},
+ {"number":107,"labels":[{"name":"loom:issue"},{"name":"loom:operator"}]},
+ {"number":108,"labels":[{"name":"loom:building"},{"name":"loom:blocked"}]},
+ {"number":109,"labels":[{"name":"loom:issue"},{"name":"loom:operator-only"}]},
+ {"number":201,"labels":[{"name":"loom:issue"},{"name":"loom:very-important"}]},
+ {"number":301,"labels":[{"name":"loom:issue"},{"name":"loom:important"}]},
+ {"number":302,"labels":[{"name":"loom:building"},{"name":"loom:important"}]}
 ]
-EOF
+JSON
 
-# `gh issue list --label X ... --jq EXPR`: filter the fixture by label, then
-# apply the caller's OWN --jq expression, so the shipped filter is exercised.
+# `gh issue list --label X ... [--jq EXPR]`: filter the fixture by label, then
+# apply the caller's OWN --jq expression (if any), so the shipped filter runs.
 cat >"$FIXTURE_DIR/bin/gh" <<'STUB'
 #!/usr/bin/env bash
 label=""; expr="."
@@ -158,14 +131,27 @@ jq --arg l "$label" '[.[] | select([.labels[].name] | index($l))]' "$LOOM_TEST_I
 STUB
 chmod +x "$FIXTURE_DIR/bin/gh"
 
+# `loom-daemon labels list --property hold --with-retired`: the registry's hold
+# set, retired names included (#11795) -- the real daemon's answer when one is
+# built, else that set spelled out.
+REAL_DAEMON="${LOOM_TEST_REAL_DAEMON:-${LOOM_DAEMON_BIN:-}}"
+if [[ -n "$REAL_DAEMON" && -x "$REAL_DAEMON" ]]; then
+    "$REAL_DAEMON" labels list --property hold --with-retired >"$FIXTURE_DIR/hold-labels"
+else
+    printf '%s\n' loom:blocked loom:operator loom:frozen loom:operator-only loom:operator-decision \
+        loom:operator-mechanical loom:operator-blocked loom:needs-capability >"$FIXTURE_DIR/hold-labels"
+fi
+printf '#!/usr/bin/env bash\n[ "$*" = "labels list --property hold --with-retired" ] || exit 2\ncat "%s"\n' \
+    "$FIXTURE_DIR/hold-labels" >"$FIXTURE_DIR/bin/loom-daemon"
+chmod +x "$FIXTURE_DIR/bin/loom-daemon"
+
 BLOCK="$(first_bash_block "$PROMO_MD" "Backlog Balance Check")"
 printf '%s\n' "$BLOCK" >"$FIXTURE_DIR/balance.sh"
 
 # Run a balance-check script with the given env assignments ("VAR=value" ...).
 run_balance() {
     local script="$1"; shift
-    ( cd "$FIXTURE_DIR" && env -u LOOM_CHAMPION_TIER2_CAP -u LOOM_CHAMPION_TIER3_CAP \
-        -u LOOM_CHAMPION_TIER3_BACKLOG_CAP "$@" PATH="$FIXTURE_DIR/bin:$PATH" \
+    ( cd "$FIXTURE_DIR" && env "$@" PATH="$FIXTURE_DIR/bin:$PATH" \
         LOOM_TEST_ISSUES="$FIXTURE_DIR/issues.json" bash "$script" 2>&1 )
 }
 
@@ -176,64 +162,57 @@ if [[ "$BLOCK" != *"check_backlog_balance"* ]]; then
     fail "could not extract the Backlog Balance Check bash block from $PROMO_MD"
 else
     OUT="$(run_balance balance.sh)"
-    assert_contains "$OUT" "Caps this pass: TIER2_CAP=2 TIER3_CAP=1 TIER3_BACKLOG_CAP=5" \
-        "unset env vars give the defaults 2 / 1 / 5"
-    assert_contains "$OUT" "3 promoted (occupants: #101,#102,#103)" \
-        "Tier 3 counts promoted, unheld issues only (#101-#103), not waiting proposals or held issues"
-    assert_not_contains "$OUT" "TIER3_BACKLOG_FULL" \
-        "3 promoted occupants are below the default backlog cap of 5"
+    assert_contains "$OUT" "default (no level):  3 promoted (occupants: #101,#102,#103)" \
+        "the default level counts promoted, unheld, unlevelled issues only (#101-#103)"
+    assert_contains "$OUT" "loom:important:      2 promoted (occupants: #301,#302)" \
+        "loom:important issues are counted under their own level"
+    assert_contains "$OUT" "loom:very-important: 1 promoted" \
+        "loom:very-important issues are counted under their own level"
+    assert_not_contains "$OUT" "Caps this pass" "the balance check prints no cap line"
 
-    OUT="$(run_balance balance.sh LOOM_CHAMPION_TIER2_CAP=4 LOOM_CHAMPION_TIER3_CAP=0 LOOM_CHAMPION_TIER3_BACKLOG_CAP=12)"
-    assert_contains "$OUT" "Caps this pass: TIER2_CAP=4 TIER3_CAP=0 TIER3_BACKLOG_CAP=12" \
-        "each env var overrides its default, and 0 is honoured"
-
-    OUT="$(run_balance balance.sh LOOM_CHAMPION_TIER3_BACKLOG_CAP=3)"
-    assert_contains "$OUT" "TIER3_BACKLOG_FULL: 3 >= 3" \
-        "a backlog cap at the promoted count blocks Tier 3 this pass"
-
-    OUT="$(run_balance balance.sh LOOM_CHAMPION_TIER2_CAP=abc LOOM_CHAMPION_TIER3_CAP=-1 LOOM_CHAMPION_TIER3_BACKLOG_CAP=2.5)"
-    assert_contains "$OUT" "Caps this pass: TIER2_CAP=2 TIER3_CAP=1 TIER3_BACKLOG_CAP=5" \
-        "non-integer values fall back to the defaults instead of breaking the comparison"
-    assert_not_contains "$OUT" "integer expression expected" \
-        "a malformed cap never reaches a numeric test"
-
-    OUT="$(run_balance balance.sh LOOM_CHAMPION_TIER2_CAP= LOOM_CHAMPION_TIER3_BACKLOG_CAP=)"
-    assert_contains "$OUT" "TIER2_CAP=2 TIER3_CAP=1 TIER3_BACKLOG_CAP=5" \
-        "an empty value falls back to the default"
-
-    # Negative control: the pre-#10753 occupant filter (every unheld
-    # tier:maintenance issue). The same fixture must read as pinned, or the
-    # occupant assertions above prove nothing.
-    sed 's/select(\[\.labels\[\]\.name\] | any(IN("loom:issue","loom:building"))) |//' \
+    # Negative control: drop the held-issue exclusion (#7613). The same
+    # fixture must then count the two held issues, or the occupant
+    # assertions above prove nothing.
+    sed 's/select(\[\.labels\[\]\.name\] | any(IN(\$h\[\])) | not) |//' \
         "$FIXTURE_DIR/balance.sh" >"$FIXTURE_DIR/balance-old.sh"
     if cmp -s "$FIXTURE_DIR/balance.sh" "$FIXTURE_DIR/balance-old.sh"; then
-        fail "negative control: could not strip the promoted-only filter (has the block changed shape?)"
+        fail "negative control: could not strip the held-issue filter (has the block changed shape?)"
     else
         OUT="$(run_balance balance-old.sh)"
-        assert_contains "$OUT" "8 promoted (occupants: #101,#102,#103,#104,#105,#106,#109,#110)" \
-            "negative control: the old filter counts the 5 waiting proposals as occupants"
-        assert_contains "$OUT" "TIER3_BACKLOG_FULL: 8 >= 5" \
-            "negative control: the old filter pins the default cap on this fixture"
+        assert_contains "$OUT" "default (no level):  6 promoted (occupants: #101,#102,#103,#107,#108,#109)" \
+            "negative control: without the filter the held issues count as occupants"
     fi
 fi
 
 # ---------------------------------------------------------------------------
 echo ""
-echo "Test 2: the rate-limit prose names the env vars; no shipped file hardcodes the old caps"
-RATE="$(section_body "$PROMO_MD" "Tier-Aware Promotion Priority")"
-for v in LOOM_CHAMPION_TIER2_CAP LOOM_CHAMPION_TIER3_CAP LOOM_CHAMPION_TIER3_BACKLOG_CAP; do
-    assert_contains "$RATE" "$v" "Rate Limiting by Tier names $v"
-done
+echo "Test 2: promotion order is wired; no Champion file reads a retired tier label"
+RATE="$(section_body "$PROMO_MD" "Promotion Order")"
+assert_contains "$RATE" "\`loom:very-important\`, then \`loom:important\`" \
+    "Promotion Order ranks very-important, then important"
+assert_contains "$RATE" "oldest first within a level" "Promotion Order breaks ties oldest first"
+assert_not_contains "$(section_body "$PROMO_MD" "Backlog Balance Check")" "LOOM_CHAMPION_TIER2_CAP" \
+    "the Backlog Balance Check no longer reads a tier cap"
+assert_contains "$(section_body "$PROMO_MD" "Setting Priority")" "label the blocker too" \
+    "Champion labels a priority proposal's blocker itself (no daemon inheritance)"
+assert_contains "$(section_body "$PROMO_MD" "Setting Priority")" "never set a level just to get past a capacity cap" \
+    "a priority level is never set to dodge a cap"
+STEP3="$(section_body "$PROMO_MD" "Promote (All Criteria Pass)")"
+assert_not_contains "$STEP3" "Step 3c: Capacity Deferral" "the Step 3c capacity deferral is gone: a verdict is terminal (#11860)"
 for f in "$PROMO_MD" "$COMMON_MD" "$REF_MD" "$AGENT_MD"; do
     for lit in "fewer than 5" "up to 2 per iteration" "≤2 per iteration" "gated at 5"; do
-        assert_doc_lacks "$f" "$lit" "$(basename "$f") no longer hardcodes '$lit'"
+        assert_doc_lacks "$f" "$lit" "$(basename "$f") does not hardcode '$lit'"
     done
 done
-STEP3C="$(section_body "$PROMO_MD" "Promote (All Criteria Pass)")"
-assert_not_contains "$STEP3C" "below 5" "Step 3c's deferral template no longer hardcodes the backlog cap"
-for v in LOOM_CHAMPION_PR_SLICE LOOM_CHAMPION_PROMOTION_SLICE LOOM_CHAMPION_TIER2_CAP \
-         LOOM_CHAMPION_TIER3_CAP LOOM_CHAMPION_TIER3_BACKLOG_CAP; do
-    assert_doc_contains "$THROUGHPUT_DOC" "\`$v\`" "promotion-throughput.md documents $v"
+for f in "$CHAMPION_MD" "$PROMO_MD" "$COMMON_MD" "$REF_MD" "$AGENT_MD"; do
+    for lit in "tier:goal" "tier:maintenance" "Rate Limiting by Tier"; do
+        assert_doc_lacks "$f" "$lit" "$(basename "$f") no longer names '$lit'"
+    done
+done
+for f in "$CHAMPION_MD" "$PROMO_MD" "$COMMON_MD" "$PR_MERGE_MD" "$AGENT_MD" "$THROUGHPUT_DOC"; do
+    for lit in LOOM_CHAMPION_PR_SLICE LOOM_CHAMPION_PROMOTION_SLICE LOOM_CHAMPION_TIER2_CAP; do
+        assert_doc_lacks "$f" "$lit" "$(basename "$f") no longer names $lit (#13272)"
+    done
 done
 assert_doc_contains "$THROUGHPUT_DOC" "loom-daemon-start.sh" \
     "promotion-throughput.md says where a fleet sets the knobs"
@@ -245,14 +224,9 @@ assert_doc_lacks "$CHAMPION_MD" "If no PRs need merging" "champion.md Priority 2
 assert_doc_lacks "$CHAMPION_MD" "If no PRs remain" "champion.md's autonomous steps no longer wait for an empty PR queue"
 assert_doc_lacks "$COMMON_MD" "If no PRs, check" "champion-common.md no longer waits for an empty PR queue"
 AUTO="$(section_body "$CHAMPION_MD" "Autonomous Operation")"
-# shellcheck disable=SC2016  # the literal, unexpanded text is what the prompt must carry
-assert_contains "$AUTO" '${LOOM_CHAMPION_PR_SLICE:-10}' "the PR pass pauses after LOOM_CHAMPION_PR_SLICE rows (default 10)"
-# shellcheck disable=SC2016  # literal, as above
-assert_contains "$AUTO" '${LOOM_CHAMPION_PROMOTION_SLICE:-3}' "promotion is bounded by LOOM_CHAMPION_PROMOTION_SLICE (default 3) while rows wait"
 assert_contains "$AUTO" "whether or not PRs remain" "the promotion step does not depend on the PR queue emptying"
-assert_contains "$AUTO" "Resume Priority 1 until every row is visited" "the PR pass still visits every row (no merge cap)"
+assert_contains "$AUTO" "until every row is visited (drain the full queue)" "the PR pass still visits every row (no merge cap)"
 BATCH="$(section_body "$PR_MERGE_MD" "PR Auto-Merge Batch Processing")"
-assert_contains "$BATCH" "LOOM_CHAMPION_PR_SLICE" "champion-pr-merge.md's batch loop names the promotion pause"
 assert_contains "$BATCH" "drain the full queue" "champion-pr-merge.md still drains the full queue"
 
 # ---------------------------------------------------------------------------

@@ -40,6 +40,18 @@
 # The wrapper and the permission cache (LOOM_WRITE_SCOPE_CACHE_DIR) live in the
 # fixture's git dir, so its working tree stays clean,
 # and GH_REPO / LOOM_REPO are unset, since either would retarget gh.
+# LOOM_INSTALLATION_SNAPSHOT=0 makes the probe ask the wrapper, not a host's
+# cached GitHub App installation snapshot (which never lists a fixture repo, so
+# on an App-credentialed host every fixture would be refused). The gate itself
+# still runs; only that host-wide cache is bypassed.
+#
+# An explicit --repo naming another repository is admitted only when that
+# repository is the origin of a REGISTERED WORKSPACE (the daemon's registry;
+# the shell fallback never admits it). write_scope_workspaces writes an
+# isolated registry naming registered checkouts, never the host's:
+#
+#   write_scope_register "$OTHER" example/other
+#   write_scope_workspaces "$TMP/workspaces.json" "$OTHER"
 
 write_scope_register() {
   local dir="${1:?write_scope_register: checkout dir required}"
@@ -47,8 +59,9 @@ write_scope_register() {
   local permission="${3:-${WRITE_SCOPE_FIXTURE_PERMISSION:-push}}"
   local inner="${WRITE_SCOPE_INNER_GH:-${LOOM_GH_BIN:-}}"
   mkdir -p "$dir/.loom"
-  if ! git -C "$dir" rev-parse --git-dir >/dev/null 2>&1; then
-    git -C "$dir" init -q
+  # Inspect the fixture's own .git directory or gitfile, even inside another checkout.
+  if ! git -C "$dir" rev-parse --resolve-git-dir .git >/dev/null 2>&1; then
+    git -C "$dir" init -q || return 1
   fi
   # Kept in the git dir, so the fixture's working tree stays clean.
   local aux
@@ -81,9 +94,25 @@ exec "\$inner" "\$@"
 EOF
   chmod +x "$aux/gh"
   export LOOM_GH_BIN="$aux/gh"
-  export LOOM_GH_NO_POLICY_LAUNCHER=1  # no host egress-policy launcher over the fixture gh (#9995)
   export LOOM_WRITE_SCOPE_CACHE_DIR="$aux/cache"
+  export LOOM_INSTALLATION_SNAPSHOT=0
   unset GH_REPO LOOM_REPO
+}
+
+# write_scope_workspaces <registry.json> <checkout>...: an isolated workspace
+# registry (LOOM_WORKSPACES_PATH) whose workspaces are the given checkouts.
+write_scope_workspaces() {
+  local file="${1:?write_scope_workspaces: registry file required}" sep="" d
+  shift
+  {
+    printf '{"version":1,"workspaces":['
+    for d in "$@"; do
+      printf '%s{"root":"%s"}' "$sep" "$(cd "$d" && pwd -P)"
+      sep=","
+    done
+    printf ']}\n'
+  } > "$file"
+  export LOOM_WORKSPACES_PATH="$file"
 }
 
 # write_scope_stub_verb_snippet: the `forge may-write` arm for a stub

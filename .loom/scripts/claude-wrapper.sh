@@ -138,7 +138,9 @@ _WRAPPER_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # defaults/scripts source. If absent (older install), every classifier below
 # takes its DEGRADED path — the same hand-rolled fallback regexes, which since
 # #8037 live in `loom-daemon retry-classify` alongside the library path rather
-# than inline here.
+# than inline here. Since #11208 the library itself delegates to
+# `loom-daemon classify-error` when a binary resolves, so these predicates
+# consume native classifications without any change to this file.
 if [[ -f "${_WRAPPER_DIR}/lib/classify-error.sh" ]]; then
     # shellcheck source=lib/classify-error.sh
     # shellcheck disable=SC1091
@@ -487,8 +489,12 @@ resolve_mcp_workspace() {
 # Reads MCP_SERVER_ENV (set by _check_mcp_candidate): the server's declared
 # `.mcp.json` `env` as K=V words, merged over the inherited env via `env` the
 # way Claude Code launches it (#10870). Values are never logged.
+# The handshake bound is LOOM_MCP_PREFLIGHT_TIMEOUT seconds (default 15; a
+# non-numeric or non-positive value falls back to the default) — a healthy
+# server can take ~4 s on a loaded host, so a 5 s cap failed it spuriously.
 # Sets (for the caller to log on failure): MCP_SMOKE_TEST_STDOUT,
-# MCP_SMOKE_TEST_STDERR.
+# MCP_SMOKE_TEST_STDERR, MCP_SMOKE_TEST_TIMED_OUT (1 if `timeout` fired, else 0),
+# MCP_SMOKE_TEST_TIMEOUT_SECS (the bound that was applied).
 # Returns: 0 if a valid JSON-RPC initialize response was observed, 1 otherwise.
 _mcp_smoke_test() {
     local mcp_entry="$1"
@@ -496,12 +502,25 @@ _mcp_smoke_test() {
 
     local init_request='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"loom-mcp-preflight","version":"1.0.0"}}}'
 
+    local smoke_timeout="${LOOM_MCP_PREFLIGHT_TIMEOUT:-15}"
+    if ! [[ "${smoke_timeout}" =~ ^[0-9]+$ ]] || [[ "${smoke_timeout}" -le 0 ]]; then
+        smoke_timeout=15
+    fi
+    MCP_SMOKE_TEST_TIMEOUT_SECS="${smoke_timeout}"
+    MCP_SMOKE_TEST_TIMED_OUT=0
+
     local tmp_stdout tmp_stderr
     tmp_stdout=$(mktemp)
     tmp_stderr=$(mktemp)
 
-    printf '%s\n' "${init_request}" | timeout 5 env ${MCP_SERVER_ENV[@]+"${MCP_SERVER_ENV[@]}"} \
-        "${node_bin}" "${mcp_entry}" >"${tmp_stdout}" 2>"${tmp_stderr}" || true
+    # PIPESTATUS[1] is `timeout`'s exit status (124 = the bound fired). Capture
+    # it instead of discarding it with `|| true`.
+    local smoke_rc=0
+    printf '%s\n' "${init_request}" | timeout "${smoke_timeout}" env ${MCP_SERVER_ENV[@]+"${MCP_SERVER_ENV[@]}"} \
+        "${node_bin}" "${mcp_entry}" >"${tmp_stdout}" 2>"${tmp_stderr}" || smoke_rc=${PIPESTATUS[1]}
+    if [[ "${smoke_rc}" -eq 124 ]]; then
+        MCP_SMOKE_TEST_TIMED_OUT=1
+    fi
 
     MCP_SMOKE_TEST_STDOUT=$(cat "${tmp_stdout}")
     MCP_SMOKE_TEST_STDERR=$(cat "${tmp_stderr}")
@@ -627,6 +646,14 @@ for name, srv in json.load(open(sys.argv[1])).get('mcpServers', {}).items():
     fi
     if [[ -n "${MCP_SMOKE_TEST_STDOUT}" ]]; then
         log_warn "MCP stdout: ${MCP_SMOKE_TEST_STDOUT}"
+    fi
+
+    # A pure handshake timeout on an entry point that exists and is not stale
+    # is a slow start, not a broken bundle: a rebuild cannot fix it, and its
+    # "cannot rebuild" error would hide the real cause.
+    if [[ "${MCP_SMOKE_TEST_TIMED_OUT}" -eq 1 ]]; then
+        log_error "MCP smoke test timed out after ${MCP_SMOKE_TEST_TIMEOUT_SECS}s (${mcp_config}) - skipping rebuild; raise LOOM_MCP_PREFLIGHT_TIMEOUT if the host is loaded"
+        return 1
     fi
 
     # Attempt rebuild and retry
@@ -1531,13 +1558,16 @@ check_api_reachable() {
 # defaults/scripts/tests/test-claude-wrapper-retry.sh (#8032), whose assertions
 # were written against the pre-port shell and run unchanged against the port.
 #
-# What deliberately did NOT move: `classify_error` and
+# What deliberately did NOT move INTO THIS FILE'S LOGIC: `classify_error` and
 # `classification_is_transient`. Those belong to lib/classify-error.sh, which
 # every runtime adapter sources and which is, per #4501, the fleet's single
 # source of truth for whether a category is retryable. A second copy of that
-# deny-list in Rust would recreate the exact defect #4501 fixed — two
+# deny-list here would recreate the exact defect #4501 fixed — two
 # independent verdict systems printing contradictory conclusions about one
-# failure. So the shell still answers WHAT this failure is; the port owns WHAT
+# failure. So the classifier still answers WHAT this failure is (and, since
+# #11208, does so natively via `loom-daemon classify-error` whenever a daemon
+# binary resolves — the library delegates and falls back to its in-file
+# tables; from this file's point of view nothing changed); the port owns WHAT
 # THE WRAPPER DOES about it.
 #
 # #8138 moved a seventh across the same boundary, for the same reason: the
@@ -1792,8 +1822,8 @@ _auth_dead_phrase() {
     # JSON-enveloped 401 of #6614 yields a clean phrase for the `.bad_tokens`
     # reason string instead of falling through to the generic default — grep
     # returns the LEFTMOST match, so the quoted `"type":"` wrapper is never
-    # captured with it.
-    m="$(echo "${output}" | grep -ioE "401[^a-z]*authentication_error|(OAuth )?(access )?token (has been |was )?revoked|authentication_error|invalid bearer token|OAuth token has expired|token has expired" | head -1)"
+    # captured with it. #11205's Claude Code phrasings name themselves too.
+    m="$(echo "${output}" | grep -ioE "401[^a-z]*authentication_error|(OAuth )?(access )?token (has been |was )?revoked|authentication_error|invalid bearer token|OAuth token has expired|token has expired|OAuth access token is invalid|OAuth session expired|401 Invalid API key" | head -1)"
     echo "${m:-401/invalid credential}"
 }
 
@@ -2050,6 +2080,33 @@ rotate_auth_dead_account() {
 
     _select_rotation_account "${ws}" "${daemon_bin}" || return 1
     log_info "Rotated OAuth account → '${ACTIVE_TOKEN_NAME}' (token tail=…${CLAUDE_CODE_OAUTH_TOKEN: -4})"
+    return 0
+}
+
+# Persistent-seat dispatch (#14371): the host selected this account and owns
+# the pool. Mark a dead/exhausted account bad so the next host selection picks
+# a healthy one. On the host this calls `tokens mark-bad` directly; inside a
+# seat the pool is unreachable, so leave a one-line record in the seat's
+# mounted home for the host adapter to apply after the step exits.
+record_host_account_failure() {
+    local kind="$1" phrase="${2//[$'\n\r\t']/ }"
+    [[ "${kind}" == "session-limit" ]] && return 0
+    if [[ -n "${LOOM_CLAUDE_SEAT_ACTIVE:-}" ]]; then
+        # The seat's mounted home is its Claude config dir ($CLAUDE_CONFIG_DIR),
+        # not $HOME (the image user's home, outside the mount).
+        printf '%s\t%s\n' "${kind}" "${phrase}" > "${CLAUDE_CONFIG_DIR:-${HOME:-/nonexistent}/.claude}/.loom-account-failure" 2>/dev/null || true
+        return 0
+    fi
+    local ws daemon_bin name="${ACTIVE_TOKEN_NAME:-${LOOM_TOKEN_NAME:-}}"
+    ws="$(_resolve_token_workspace)"
+    daemon_bin="$(declare -F loom_locate_daemon_bin >/dev/null 2>&1 && loom_locate_daemon_bin "${ws}" || true)"
+    if [[ -z "${name}" || -z "${daemon_bin}" ]]; then
+        log_warn "Cannot record ${kind} failure: account or loom-daemon unknown"
+        return 0
+    fi
+    "${daemon_bin}" tokens mark-bad "${name}" --reason "${kind}: ${phrase}" --workspace "${ws}" >/dev/null 2>&1 \
+        && log_info "Marked account '${name}' ${kind} in .bad_tokens (${phrase})" \
+        || log_warn "Could not record '${name}' in .bad_tokens"
     return 0
 }
 
@@ -2714,6 +2771,27 @@ run_with_retry() {
         fi
 
         log_warn "Claude CLI exited with code ${exit_code}"
+
+        # A persistent seat owns one login. Let the dispatcher classify the
+        # original failure and choose the next seat; its pool is host-only.
+        # The host still must record the failure (bad-account mark) so its
+        # next selection skips this account; a session-limit is capacity, not
+        # account health, so it is not marked.
+        if [[ -n "${LOOM_CLAUDE_HOST_SELECTS_ACCOUNT:-}" ]]; then
+            local _host_kind="" _host_phrase=""
+            if is_account_session_limit "${output}" "${exit_code}"; then
+                _host_kind=session-limit
+            elif is_account_exhaustion "${output}" "${exit_code}"; then
+                _host_kind=exhausted _host_phrase="$(_exhaustion_phrase "${output}")"
+            elif is_account_auth_dead "${output}" "${exit_code}"; then
+                _host_kind=auth-dead _host_phrase="$(_auth_dead_phrase "${output}")"
+            fi
+            if [[ -n "${_host_kind}" ]]; then
+                record_host_account_failure "${_host_kind}" "${_host_phrase}"
+                clear_retry_state
+                return "${exit_code}"
+            fi
+        fi
 
         # Concurrent-session-limit fault (#3947) → the active account is healthy
         # but cannot start another simultaneous session. Re-select a DIFFERENT

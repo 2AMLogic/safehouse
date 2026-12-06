@@ -1,7 +1,7 @@
 # safehouse
 
 FOSS, E2E, bot-first messaging substrate on Matrix. **Start with `docs/next-agent.md`** — it is the
-canonical handoff and points everywhere else (design, decisions D1–D17, open questions, protocol).
+canonical handoff and points everywhere else (design, decisions D1–D19, open questions, protocol).
 
 - Rust workspace: `safehoused/` (the daemon — key custody, sync v2, unix-socket RPC),
   `safehouse-mcp/` (keyless stdio MCP shim). `cargo build` / `cargo build -p safehoused`.
@@ -13,7 +13,7 @@ canonical handoff and points everywhere else (design, decisions D1–D17, open q
   config; see "things that will bite you" in `docs/next-agent.md` before touching boot code.
 
 <!-- BEGIN REPO-SKILLS -->
-This repository has [Repo Skills](https://github.com/rjwalters/repo) v0.19.5 installed —
+This repository has [Repo Skills](https://github.com/rjwalters/repo) v0.26.1 installed —
 general repository hygiene and environment commands invoked as `/repo:<command>`. Run
 `/repo:help` for the command list, or see `.claude/skills/repo/SKILL.md` for the full
 guide. Hygiene commands apply safe, reversible fixes by default and report each

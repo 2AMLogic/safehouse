@@ -2,8 +2,7 @@
 # test-resync-installed-local-fix-guard.sh - local-divergence protection in
 # resync-installed.sh's sync_one() (#7864)
 #
-# Split out of test-resync-installed.sh (which is frozen by the file-size
-# ratchet, .loom/docs/file-size-policy.md) rather than grown in place -- see
+# Split out of test-resync-installed.sh rather than grown in place -- see
 # that file's own header for the full fixture-based test catalog this one
 # does not duplicate, and its make_fixture() for why the fixture commit
 # message there deliberately matches the "routine resync" lineage pattern
@@ -26,25 +25,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HELPERS_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 SCRIPT="$HELPERS_DIR/resync-installed.sh"
 
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-NC='\033[0m'
-
-TESTS_RUN=0
-TESTS_PASSED=0
-TESTS_FAILED=0
-
-pass() {
-    TESTS_RUN=$((TESTS_RUN + 1))
-    TESTS_PASSED=$((TESTS_PASSED + 1))
-    echo -e "  ${GREEN}PASS${NC}: $1"
-}
-
-fail() {
-    TESTS_RUN=$((TESTS_RUN + 1))
-    TESTS_FAILED=$((TESTS_FAILED + 1))
-    echo -e "  ${RED}FAIL${NC}: $1"
-}
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/assert.sh"
 
 WORKDIR="$(mktemp -d "${TMPDIR:-/tmp}/test-resync-localfix.XXXXXX")"
 # shellcheck disable=SC2329  # invoked indirectly via the EXIT trap below
@@ -103,10 +84,10 @@ git -C "$REPO" add .loom/hooks/guard.sh >/dev/null 2>&1
 git -C "$REPO" commit -qm "fix(guard): resolve_var() now substitutes a mid-token embedded \$VAR reference" >/dev/null 2>&1
 OUT="$(cd "$REPO" && bash "$SCRIPT" 2>&1)"
 RC=$?
-if [[ $RC -eq 1 ]]; then
-    pass "(#7864) a resync that would revert a direct fix exits 1"
+if [[ $RC -eq 3 ]]; then
+    pass "(#7864, #14434) a resync that would revert a direct fix exits 3 (held back)"
 else
-    fail "(#7864) expected exit 1 when a direct fix would be reverted (got $RC)"
+    fail "(#7864, #14434) expected exit 3 when a direct fix would be reverted (got $RC)"
 fi
 if grep -q "BLOCKED" <<<"$OUT" && grep -q "hooks/guard.sh" <<<"$OUT"; then
     pass "(#7864) the blocked file is named in the summary"
@@ -314,7 +295,7 @@ for INSTALL_CASE in normal skip-ci custom-fix; do
     OUT="$(cd "$REPO8" && bash "$SCRIPT" 2>&1)"
     RC=$?
     if [[ "$INSTALL_CASE" == custom-fix ]]; then
-        if [[ $RC -eq 1 ]] && [[ "$(cat "$REPO8/.loom/hooks/guard.sh")" == $'OLD\nINSTALLER-CONTENT' ]]; then
+        if [[ $RC -eq 3 ]] && [[ "$(cat "$REPO8/.loom/hooks/guard.sh")" == $'OLD\nINSTALLER-CONTENT' ]]; then
             pass "custom installer fix message remains protected"
         else
             fail "custom installer fix was not protected: $OUT"
@@ -342,7 +323,7 @@ for SUBJECT in \
     RC=$?
     if [[ "$SUBJECT" == *'with a local fix'* || "$SUBJECT" == *'and also revert'* \
         || "$SUBJECT" == *'plus my hand fix'* ]]; then
-        if [[ $RC -eq 1 ]] && [[ "$(cat "$REPO9/.loom/hooks/guard.sh")" == OLD ]]; then
+        if [[ $RC -eq 3 ]] && [[ "$(cat "$REPO9/.loom/hooks/guard.sh")" == OLD ]]; then
             pass "non-routine suffixed subject retains its local content: $SUBJECT"
         else
             fail "non-routine suffixed subject lost protection: $SUBJECT: $OUT"
@@ -390,7 +371,7 @@ git -C "$REPO10" commit -qm "fix(guard): a direct local fix" >/dev/null 2>&1
 printf 'a\nB\n' > "$REPO10/defaults/hooks/guard.sh"
 OUT="$(cd "$REPO10" && PATH="$WORKDIR/comm-bin:$PATH" LC_ALL=en_US.UTF-8 bash "$SCRIPT" 2>&1)"
 RC=$?
-if [[ $RC -eq 1 ]] && grep -q "BLOCKED" <<<"$OUT" && ! grep -q "TEST_COMM_BAD_LOCALE" <<<"$OUT"; then
+if [[ $RC -eq 3 ]] && grep -q "BLOCKED" <<<"$OUT" && ! grep -q "TEST_COMM_BAD_LOCALE" <<<"$OUT"; then
     pass "(#8165) comm runs under LC_ALL=C even when the caller's LC_ALL is not C"
 else
     fail "(#8165) comm did not run under LC_ALL=C with a non-C ambient locale (rc=$RC); out=$OUT"
@@ -439,7 +420,7 @@ else
         printf 'a\nB\n' > "$REPO10B/defaults/hooks/guard.sh"
         OUT="$(cd "$REPO10B" && LC_ALL="$LOC" bash "$SCRIPT" 2>&1)"
         RC=$?
-        if [[ $RC -eq 1 ]] && grep -q "BLOCKED" <<<"$OUT" \
+        if [[ $RC -eq 3 ]] && grep -q "BLOCKED" <<<"$OUT" \
             && [[ "$(cat "$REPO10B/.loom/hooks/guard.sh")" == $'a\nB\nLOCAL-FIX' ]]; then
             pass "(#8165) LC_ALL=$LOC: a real removal is still blocked"
         else
@@ -457,7 +438,7 @@ fi
 #
 #     tooling: install Repo Skills and Loom into the map repo
 #     Upgrade Loom to 0.18.0 (resync installed surfaces + role prompts)
-#     Install Loom orchestration (quick install from rjwalters/loom@cd4ab46e)
+#     Install Loom orchestration (quick install from 2AMLogic/loom@cd4ab46e)
 #
 # So the moment upstream EDITED such a file, the old upstream text being
 # replaced was read as "lines unique to the installed copy" and the update was
@@ -530,7 +511,7 @@ LINEAGE_N=0
 for INSTALL_SUBJECT in \
     'tooling: install Repo Skills and Loom into the map repo' \
     'Upgrade Loom to 0.18.0 (resync installed surfaces + role prompts)' \
-    'Install Loom orchestration (quick install from rjwalters/loom@cd4ab46e)'; do
+    'Install Loom orchestration (quick install from 2AMLogic/loom@cd4ab46e)'; do
     LINEAGE_N=$((LINEAGE_N + 1))
     REPO11="$(make_lineage_fixture "repo-lineage-$LINEAGE_N" "$INSTALL_SUBJECT")"
     bump_upstream "$REPO11"
@@ -589,7 +570,7 @@ git -C "$REPO11H" commit -qm "fix(guard): hand-applied hotfix that upstream has 
 bump_upstream "$REPO11H"
 OUT="$(cd "$REPO11H" && bash "$SCRIPT" 2>&1)"
 RC=$?
-if [[ $RC -eq 1 ]] && grep -q "BLOCKED" <<<"$OUT" \
+if [[ $RC -eq 3 ]] && grep -q "BLOCKED" <<<"$OUT" \
     && [[ "$(cat "$REPO11H/.loom/hooks/guard.sh")" == $'line-one\nline-two\nline-three\nLOCAL-HOTFIX' ]]; then
     pass "(#8676) a hand-edited installed file is still protected"
 else
@@ -660,7 +641,7 @@ git -C "$REPO11F2" commit -qm "fix(guard): hand-applied hotfix upstream never to
 bump_upstream "$REPO11F2"
 OUT="$(cd "$REPO11F2" && bash "$SCRIPT" 2>&1)"
 RC=$?
-if [[ $RC -eq 1 ]] && grep -q "BLOCKED" <<<"$OUT" \
+if [[ $RC -eq 3 ]] && grep -q "BLOCKED" <<<"$OUT" \
     && [[ "$(cat "$REPO11F2/.loom/hooks/guard.sh")" == $'line-one\nline-two\nline-three\nLOCAL-HOTFIX' ]]; then
     pass "(#9178) a post-install hand edit is still protected when no content proof is available"
 else
@@ -690,7 +671,7 @@ else
 fi
 OUT="$(cd "$REPO11F3" && bash "$SCRIPT" 2>&1)"
 RC=$?
-if [[ $RC -eq 1 ]] && grep -q "BLOCKED" <<<"$OUT" \
+if [[ $RC -eq 3 ]] && grep -q "BLOCKED" <<<"$OUT" \
     && [[ "$(cat "$REPO11F3/.loom/hooks/guard.sh")" == "OLD" ]]; then
     pass "(#9178) an extended routine subject on the install commit keeps #8098's protection"
 else
@@ -706,7 +687,7 @@ fi
 # metadata past the upstream commit that caused it. An exact-version-only
 # content check would leave every one of them blocked forever.
 echo "Test group 11f: a recorded version that drifted PAST the installed bytes still resolves (#8676)"
-REPO11G="$(make_lineage_fixture repo-lineage-drift 'Install Loom orchestration (quick install from rjwalters/loom@cd4ab46e)')"
+REPO11G="$(make_lineage_fixture repo-lineage-drift 'Install Loom orchestration (quick install from 2AMLogic/loom@cd4ab46e)')"
 bump_upstream "$REPO11G"
 # Re-stamp loom_commit to the bumped HEAD, exactly as a blocked non-dry run
 # would have. The stamp lands in its own commit so .loom/hooks/guard.sh keeps
@@ -738,7 +719,7 @@ fi
 # was never any revision of this path stays protected even though the recorded
 # version has drifted.
 echo "Test group 11g: drift does not excuse content upstream never had (#8676)"
-REPO11H2="$(make_lineage_fixture repo-lineage-drift-handedit 'Install Loom orchestration (quick install from rjwalters/loom@cd4ab46e)')"
+REPO11H2="$(make_lineage_fixture repo-lineage-drift-handedit 'Install Loom orchestration (quick install from 2AMLogic/loom@cd4ab46e)')"
 printf 'line-one\nline-two\nline-three\nLOCAL-HOTFIX\n' > "$REPO11H2/.loom/hooks/guard.sh"
 git -C "$REPO11H2" add .loom/hooks/guard.sh >/dev/null 2>&1
 git -C "$REPO11H2" commit -qm "fix(guard): hand-applied hotfix upstream never took" >/dev/null 2>&1
@@ -749,7 +730,7 @@ git -C "$REPO11H2" add .loom/install-metadata.json >/dev/null 2>&1
 git -C "$REPO11H2" commit -qm "chore: re-stamp install metadata" >/dev/null 2>&1
 OUT="$(cd "$REPO11H2" && bash "$SCRIPT" 2>&1)"
 RC=$?
-if [[ $RC -eq 1 ]] && grep -q "BLOCKED" <<<"$OUT" \
+if [[ $RC -eq 3 ]] && grep -q "BLOCKED" <<<"$OUT" \
     && [[ "$(cat "$REPO11H2/.loom/hooks/guard.sh")" == $'line-one\nline-two\nline-three\nLOCAL-HOTFIX' ]]; then
     pass "(#8676) a hand edit stays protected even when the recorded version drifted"
 else
@@ -772,7 +753,7 @@ rm -rf "$REPO11P"
 mkdir -p "$REPO11P/defaults/hooks" "$REPO11P/defaults/scripts" \
          "$REPO11P/.loom/hooks" "$REPO11P/.loom/scripts"
 git -C "$REPO11P" init -q
-LONG_SUBJECT='Install Loom orchestration (quick install from rjwalters/loom@cd4ab46e)'
+LONG_SUBJECT='Install Loom orchestration (quick install from 2AMLogic/loom@cd4ab46e)'
 printf 'line-one\nline-two\nline-three\nrev-0\n' > "$REPO11P/defaults/hooks/guard.sh"
 printf 'line-one\nline-two\nline-three\nrev-0\n' > "$REPO11P/.loom/hooks/guard.sh"
 chmod +x "$REPO11P/defaults/hooks/guard.sh"
@@ -823,6 +804,129 @@ if [[ $RC -eq 2 ]] && grep -q "would update hooks/guard.sh" <<<"$OUT" \
     pass "(#8676) a match late in a long id list is not lost to pipefail+SIGPIPE"
 else
     fail "(#8676) long-history lineage proof was lost -- phantom block (rc=$RC); out=$OUT"
+fi
+
+# --- /repo:update-tools subject and symlinked sources (#12618) ----------------
+#
+# Repo Skills' /repo:update-tools commits Loom updates as
+# `chore(tooling): update loom <old>→<new>`, which matches none of
+# RESYNC_COMMIT_SUBJECT_RE's alternatives (widening it was deliberately
+# declined, #8098/#8676). The content rung is what keeps such files from being
+# read as local fixes; these groups pin that for the two shapes the original
+# report named: that subject, and a symlinked source (defaults/roles/*.md link
+# into .claude/commands/loom/, #5222).
+UPDATE_TOOLS_SUBJECT='chore(tooling): update loom 0.19.1→0.19.2'
+
+echo "Test group 13: a pristine file last committed by /repo:update-tools is not a local fix (#12618)"
+REPO13="$(make_lineage_fixture repo-update-tools "$UPDATE_TOOLS_SUBJECT")"
+bump_upstream "$REPO13"
+if [[ "$(git -C "$REPO13" log -1 --format='%s' -- .loom/hooks/guard.sh)" == "$UPDATE_TOOLS_SUBJECT" ]]; then
+    pass "(#12618) fixture precondition: guard.sh's last subject is the /repo:update-tools subject"
+else
+    fail "(#12618) fixture precondition unmet: last subject is not the /repo:update-tools subject"
+fi
+OUT="$(cd "$REPO13" && bash "$SCRIPT" --dry-run 2>&1)"
+RC=$?
+if [[ $RC -eq 2 ]] && grep -q "would update hooks/guard.sh" <<<"$OUT" \
+    && ! grep -qE 'blocked[[:space:]]+hooks/guard\.sh' <<<"$OUT"; then
+    pass "(#12618) --dry-run previews 'would update', not 'blocked', for the update-tools subject"
+else
+    fail "(#12618) --dry-run blocked a pristine file with the update-tools subject (rc=$RC); out=$OUT"
+fi
+OUT="$(cd "$REPO13" && bash "$SCRIPT" 2>&1)"
+RC=$?
+if [[ $RC -eq 0 ]] && ! grep -q "BLOCKED" <<<"$OUT" \
+    && [[ "$(cat "$REPO13/.loom/hooks/guard.sh")" == $'line-one\nline-three' ]]; then
+    pass "(#12618) the upstream removal applies without --force for the update-tools subject"
+else
+    fail "(#12618) a pristine update-tools file was blocked (rc=$RC); out=$OUT"
+fi
+
+echo "Test group 13b: the same subject on a hand-edited file is still blocked (#12618, #7864)"
+REPO13H="$(make_lineage_fixture repo-update-tools-handedit 'tooling: install Repo Skills and Loom into the map repo')"
+printf 'line-one\nline-two\nline-three\nLOCAL-HOTFIX\n' > "$REPO13H/.loom/hooks/guard.sh"
+git -C "$REPO13H" add .loom/hooks/guard.sh >/dev/null 2>&1
+git -C "$REPO13H" commit -qm "$UPDATE_TOOLS_SUBJECT" >/dev/null 2>&1
+bump_upstream "$REPO13H"
+OUT="$(cd "$REPO13H" && bash "$SCRIPT" 2>&1)"
+RC=$?
+if [[ $RC -eq 3 ]] && grep -q "BLOCKED" <<<"$OUT" \
+    && [[ "$(cat "$REPO13H/.loom/hooks/guard.sh")" == $'line-one\nline-two\nline-three\nLOCAL-HOTFIX' ]]; then
+    pass "(#12618) a hand-edited file under the update-tools subject keeps its protection"
+else
+    fail "(#12618) a hand-edited file under the update-tools subject was overwritten (rc=$RC); out=$OUT"
+fi
+
+# make_symlink_source_fixture <dirname> [handedit]
+#   Like make_lineage_fixture, but the SOURCE file is a symlink, as every
+#   defaults/roles/*.md is: defaults/roles/guard.md -> ../.claude/commands/loom/guard.md.
+#   The installed .loom/roles/guard.md is a real file, pristine at the recorded
+#   loom_commit, last committed under the /repo:update-tools subject (or, with
+#   "handedit", carrying an extra local line committed under that subject).
+make_symlink_source_fixture() {
+    local repo="$WORKDIR/$1" edit="${2:-}"
+    rm -rf "$repo"
+    mkdir -p "$repo/defaults/roles" "$repo/defaults/scripts" "$repo/.claude/commands/loom" \
+             "$repo/.loom/roles" "$repo/.loom/scripts"
+    git -C "$repo" init -q
+    printf 'line-one\nline-two\nline-three\n' > "$repo/.claude/commands/loom/guard.md"
+    ln -s ../../.claude/commands/loom/guard.md "$repo/defaults/roles/guard.md"
+    printf 'line-one\nline-two\nline-three\n' > "$repo/.loom/roles/guard.md"
+    printf '{\n  "version": "9.9.9"\n}\n' > "$repo/package.json"
+    printf '{\n  "loom_version": "0.0.0",\n  "loom_commit": "unknown",\n  "install_date": "2020-01-01",\n  "loom_source": "%s",\n  "installed_files": []\n}\n' \
+        "$repo" > "$repo/.loom/install-metadata.json"
+    git -C "$repo" add -A >/dev/null 2>&1
+    git -C "$repo" commit -qm "$UPDATE_TOOLS_SUBJECT" >/dev/null 2>&1
+    printf '{\n  "loom_version": "0.0.0",\n  "loom_commit": "%s",\n  "install_date": "2020-01-01",\n  "loom_source": "%s",\n  "installed_files": []\n}\n' \
+        "$(git -C "$repo" rev-parse --short HEAD)" "$repo" > "$repo/.loom/install-metadata.json"
+    git -C "$repo" add .loom/install-metadata.json >/dev/null 2>&1
+    git -C "$repo" commit -qm "chore: record install metadata" >/dev/null 2>&1
+    if [[ -n "$edit" ]]; then
+        printf 'line-one\nline-two\nline-three\nLOCAL-HOTFIX\n' > "$repo/.loom/roles/guard.md"
+        git -C "$repo" add .loom/roles/guard.md >/dev/null 2>&1
+        git -C "$repo" commit -qm "$UPDATE_TOOLS_SUBJECT" >/dev/null 2>&1
+    fi
+    # Upstream drops a line from the symlink's TARGET.
+    printf 'line-one\nline-three\n' > "$repo/.claude/commands/loom/guard.md"
+    git -C "$repo" add .claude/commands/loom/guard.md >/dev/null 2>&1
+    git -C "$repo" commit -qm "fix(guard): drop line-two" >/dev/null 2>&1
+    echo "$repo"
+}
+
+echo "Test group 13c: a pristine installed copy of a symlinked source is not a local fix (#12618)"
+REPO13S="$(make_symlink_source_fixture repo-symlink-source)"
+if [[ -L "$REPO13S/defaults/roles/guard.md" ]] \
+    && [[ "$(git -C "$REPO13S" log -1 --format='%s' -- .loom/roles/guard.md)" == "$UPDATE_TOOLS_SUBJECT" ]]; then
+    pass "(#12618) fixture precondition: source is a symlink and the installed copy carries the update-tools subject"
+else
+    fail "(#12618) symlink fixture precondition unmet"
+fi
+OUT="$(cd "$REPO13S" && bash "$SCRIPT" --dry-run 2>&1)"
+RC=$?
+if [[ $RC -eq 2 ]] && grep -q "would update roles/guard.md" <<<"$OUT" \
+    && ! grep -qE 'blocked[[:space:]]+roles/guard\.md' <<<"$OUT"; then
+    pass "(#12618) --dry-run previews 'would update' for a symlinked source"
+else
+    fail "(#12618) --dry-run blocked a pristine symlinked-source file (rc=$RC); out=$OUT"
+fi
+OUT="$(cd "$REPO13S" && bash "$SCRIPT" 2>&1)"
+RC=$?
+if [[ $RC -eq 0 ]] && ! grep -q "BLOCKED" <<<"$OUT" \
+    && [[ "$(cat "$REPO13S/.loom/roles/guard.md")" == $'line-one\nline-three' ]]; then
+    pass "(#12618) the upstream removal applies without --force for a symlinked source"
+else
+    fail "(#12618) a pristine symlinked-source file was blocked (rc=$RC); out=$OUT"
+fi
+
+echo "Test group 13d: a hand-edited installed copy of a symlinked source is still blocked (#12618)"
+REPO13SH="$(make_symlink_source_fixture repo-symlink-source-handedit handedit)"
+OUT="$(cd "$REPO13SH" && bash "$SCRIPT" 2>&1)"
+RC=$?
+if [[ $RC -eq 3 ]] && grep -q "BLOCKED" <<<"$OUT" \
+    && grep -q "LOCAL-HOTFIX" "$REPO13SH/.loom/roles/guard.md"; then
+    pass "(#12618) a hand-edited symlinked-source file keeps its protection"
+else
+    fail "(#12618) a hand-edited symlinked-source file was overwritten (rc=$RC); out=$OUT"
 fi
 
 # --- the daemon's own resync commit is routine lineage (#8920) ---------------
@@ -889,7 +993,7 @@ for SUBJECT12 in 'chore(loom): resync installed Loom to v1 and also revert the g
     bump_upstream "$REPO12"
     OUT="$(cd "$REPO12" && bash "$SCRIPT" 2>&1)"
     RC=$?
-    if [[ $RC -eq 1 ]] && grep -q "BLOCKED" <<<"$OUT" \
+    if [[ $RC -eq 3 ]] && grep -q "BLOCKED" <<<"$OUT" \
         && [[ "$(cat "$REPO12/.loom/hooks/guard.sh")" == $'line-one\nline-two\nline-three\nline-four' ]]; then
         pass "(#8920) '$SUBJECT12' is not routine lineage -- still blocked"
     else
@@ -903,7 +1007,7 @@ REPO12B="$(make_fixture)"
 git -C "$REPO12B" commit --amend -qm 'chore(loom): resync installed Loom to v1.2.3 and also revert the guard fix' >/dev/null 2>&1
 OUT="$(cd "$REPO12B" && bash "$SCRIPT" 2>&1)"
 RC=$?
-if [[ $RC -eq 1 ]] && grep -q "BLOCKED" <<<"$OUT" && [[ "$(cat "$REPO12B/.loom/hooks/guard.sh")" == "OLD" ]]; then
+if [[ $RC -eq 3 ]] && grep -q "BLOCKED" <<<"$OUT" && [[ "$(cat "$REPO12B/.loom/hooks/guard.sh")" == "OLD" ]]; then
     pass "(#8920) an extended daemon subject on the install commit is not cleared by the install-baseline rung"
 else
     fail "(#8920) the install-baseline rung cleared an extended daemon subject (rc=$RC); out=$OUT"
@@ -919,7 +1023,7 @@ git -C "$REPO12C" commit -qm "fix(guard): hand-applied hotfix upstream never too
 bump_upstream "$REPO12C"
 OUT="$(cd "$REPO12C" && bash "$SCRIPT" 2>&1)"
 RC=$?
-if [[ $RC -eq 1 ]] && grep -q "BLOCKED" <<<"$OUT" && grep -q "hand-applied hotfix upstream never took" <<<"$OUT" \
+if [[ $RC -eq 3 ]] && grep -q "BLOCKED" <<<"$OUT" && grep -q "hand-applied hotfix upstream never took" <<<"$OUT" \
     && grep -q "LOCAL-HOTFIX" "$REPO12C/.loom/hooks/guard.sh"; then
     pass "(#8920) a hand edit after a daemon resync is protected, and the block names its commit"
 else

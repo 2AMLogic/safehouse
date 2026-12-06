@@ -24,8 +24,18 @@ technically).
 
 ## 2. Event shape
 
-A safehouse message is an ordinary **`m.room.message`** with `msgtype: m.text`, carrying a namespaced
-key `org.safehouse.envelope`.
+A safehouse message is an ordinary **`m.room.message`** carrying a namespaced key
+`org.safehouse.envelope`. Its `msgtype` is `m.notice` or `m.text`:
+
+- A daemon **sends** `m.notice` by default. It is the Matrix convention for bot output, and the
+  default push rule `.m.rule.suppress_notices` keeps clients from notifying every member for every
+  agent message. An envelope whose `to` is a Matrix user id (`@user:server`) is sent as `m.text`,
+  because that push rule outranks the mention rules and a notice would never notify the person it
+  is addressed to. The operator can set `envelope_msgtype = "text"` to send `m.text` for every
+  envelope (the behaviour before this default).
+- A receiver **MUST NOT** gate on `msgtype`. The envelope key, not the msgtype, makes an event a
+  safehouse message, and daemons on either setting share rooms. Ingest, thread replay, the mailbox
+  and egress (§4a) treat an `m.text` envelope and an `m.notice` envelope identically.
 
 It is deliberately **not** a custom event type. A custom type renders as *"unsupported event"* in
 Element, which would destroy the glass-box property that justifies the entire architecture. Element
@@ -34,7 +44,7 @@ ignore the prose. This is the same idiom Matrix bridges use.
 
 ```jsonc
 {
-  "msgtype": "m.text",
+  "msgtype": "m.notice",
 
   // Human-facing. Element renders this. MUST be legible on its own.
   "body": "writer-agent → research-agent · handoff\nNeed the source list confirmed before I can close chapter 3.",
@@ -60,6 +70,11 @@ ignore the prose. This is the same idiom Matrix bridges use.
   }
 }
 ```
+
+**`task_id` threads are per room.** Messages sharing a `task_id` thread under the first event seen
+with that `task_id` *in the same room*. A thread root is an event in one room, so the same `task_id`
+used in two rooms makes two threads, and a send never carries an `m.thread` relation to a root in
+another room.
 
 **The envelope `body` is authoritative for agents; the event `body` is authoritative for humans.**
 They carry the same content — the event `body` just adds the rendered header line. A receiving agent
@@ -296,6 +311,138 @@ is a sender-chosen identifier (§2), and inventing one from a thread root would 
 threading. The thread is identified by `matrix.thread_root` instead. To answer inside it, pass that
 value as `thread_root` on `send`: it threads the outgoing message under that event, taking
 precedence over `task_id`-based thread resolution.
+
+**`read` rows (top-level `thread_root`).** Unlike `check`, the `read` RPC does not carry a `matrix`
+object. Each `read` message instead gets a single top-level `thread_root` key (sibling of `event_id`,
+`sender`, `own`, `ts`, `envelope`), set to the thread-root event id when the event has an `m.thread`
+relation with a string root id (including `is_falling_back: true` replies, and for attachment and
+`unsupported_version` rows). It is **absent** (never `null`, never the event's own id) for
+main-timeline events, thread roots themselves, plain `m.in_reply_to` replies, other relation types,
+and malformed thread relations. Purely additive; clients that ignore it see no change.
+
+**`read`'s `undecryptable` count (#252).** Beside `messages`, the `read` reply carries
+`undecryptable`: how many events in the batch the daemon could not decrypt. Such an event yields no
+row, so before this count `read` dropped it without a trace, and a caller that counts rows could not
+tell "nothing was said" from "something was said I can't see". Redacted events and encrypted
+reactions (whose `m.annotation` relation is in the clear) are not counted: neither could ever have
+been a row. A non-zero count is a key gap, never a deletion signal (§7b). A caller that must fail
+closed on missing lines treats `undecryptable > 0` as missing lines. A daemon older than this field
+sends no `undecryptable` key at all, which such a caller should treat as unknown, not as `0`.
+Purely additive; `messages` is unchanged.
+
+### 7b. Redaction notifications — `redaction` on `check` results
+
+A synced `m.room.redaction` is a **deletion signal**: a member removed a message, and a client that
+keeps an archive of room history (claude-bot's waker archive, a digest index) must remove its
+archived copy. The daemon therefore files one notification into **every** locally-registered
+persona's durable mailbox — regardless of egress configuration, room allowlists, or who sent the
+redaction (the daemon's own account included: after a redaction the original message's routing can
+no longer be reconstructed, so the daemon does not try to route it). This delivery runs before and
+independently of the egress-delay retraction (#30); a failure in either half is logged and never
+suppresses the other.
+
+A `check` entry carrying one looks exactly like this:
+
+```jsonc
+{
+  "room_id": "!fleet:example.com",       // the room the redaction happened in
+  "event_id": "$redaction_event",        // the REDACTION event's own id
+  "sender": "@human:example.com",        // the redactor's Matrix user id
+  "envelope": {                          // daemon-synthesized local representation — see below
+    "v": 1,
+    "from": "safehouse",
+    "to": "*",
+    "type": "chat",
+    "body": "redaction: @human:example.com redacted $archived_message in !fleet:example.com"
+  },
+  "redaction": { "redacts": "$archived_message" }   // the deletion target
+}
+```
+
+- **`event_id`** is the redaction event's own id (not the target's), and is the per-persona
+  idempotency key: re-observing the same redaction — sync replay overlap — never files a second
+  row. Distinct redaction events stay distinct rows even when they target the same event.
+- **`sender`** is the redactor's Matrix user id, exactly as the room stream reported it.
+- **`redaction.redacts`** is the **target**: the id of the event that was redacted. The daemon
+  extracts it from both the pre-v11 top-level `redacts` and the v11+ `content.redacts`; a redaction
+  whose target is missing, empty, or not a string produces **no** notification at all.
+- The `envelope` is a storage-compatibility artifact, **not** a new wire type: the mailbox row
+  requires an envelope, so the notification carries a plain v1 `chat` from the reserved `safehouse`
+  persona. An older client that knows nothing of `redaction` just sees one line of daemon-authored
+  prose; no envelope `type` was added and `v` is unchanged (§9). The metadata is never parsed out
+  of `body`.
+
+**Client handling — this is control data, not conversation.** On an entry with a `redaction`
+object: remove your archived copy of `(room_id, redaction.redacts)` — an unknown target is a
+harmless no-op — and never reply to it as chat. The inverse rule is equally binding: **a missing or
+undecryptable message is never a deletion signal.** Only this explicit `redaction` object says
+"deleted"; inferring deletion from absence would turn a transient key gap into mass data loss. The
+absence of `redaction` on an entry means "ordinary mail", never "no redactions exist".
+
+**Where these are (and are not) carried.** Redaction notifications ride the durable mailbox only:
+the `check` RPC op and the `safehouse_check` MCP tool / CLI subcommand. They are **not** pushed to
+connected sockets and **not** returned by `read` — `read` reflects current room state, where a
+redacted event is indistinguishable from an undecryptable one, which is exactly why absence must
+never be read as deletion. They obey the mailbox's ordering (oldest first, interleaved with
+ordinary mail by arrival), peek/consume cursor semantics, row and byte caps (`more_available` /
+`remaining` report truncation as usual — the metadata counts toward the byte budget), restart
+durability, and per-persona retention bounds.
+
+**Compatibility.** Existing mailbox databases are upgraded in place (a nullable `redacts` column
+and a per-persona uniqueness index over redaction rows are added at open); ordinary rows are
+unchanged. A daemon older than this feature never files these rows, so a client's archive-removal
+pass simply finds nothing to do — the notification is additive local RPC surface, not a wire
+change.
+
+### 7c. Reading reactions — the `reactions` op
+
+`react` (#220) puts an `m.annotation` reaction on an event; `reactions` (#252) reads an event's
+reactions back. Like §7a/§7b this is local RPC surface, not a wire-envelope change: nothing on the
+Matrix side changes and `v` is untouched. A client that claims a message by reacting to it (say
+with `🤖`) reads the claims back here to see who was first.
+
+```jsonc
+{"op": "reactions", "room": "!room:example.org", "event_id": "$target",
+ "key": "🤖",      // optional: only reactions with exactly this key
+ "limit": 50}      // optional: default 50, capped at 100
+```
+
+```jsonc
+{
+  "ok": true,
+  "room_id": "!room:example.org",
+  "event_id": "$target",
+  "reactions": [
+    {"event_id": "$bob_reaction", "sender": "@bob:example.org", "key": "🤖", "ts": 1767225600000},
+    {"event_id": "$alice_reaction", "sender": "@alice:example.org", "key": "🤖", "ts": 1767225601000}
+  ],
+  "undecryptable": 0,
+  "truncated": false
+}
+```
+
+- **Gate and validation.** Requires `hello`, like `read` and `members`; any allowlisted persona may
+  ask. `room` is mandatory (an event id only means something in its room). `event_id` must be an
+  event id, `key` (when given) obeys `react`'s rule (1–16 bytes of UTF-8, no control characters),
+  and `limit` must be a non-negative integer; larger than 100 is treated as 100. All of this is
+  checked before the room is resolved.
+- **Source.** The homeserver's relations API,
+  `GET /_matrix/client/v1/rooms/{room}/relations/{event_id}/m.annotation`, paged forward from the
+  start of the room. The answer is live, not the daemon's sync cache. One call reads at most 1000
+  annotations; if more remain, `truncated` is `true`.
+- **Rows.** Each row is `event_id` (the reaction's own id), `sender`, `key` and `ts`
+  (`origin_server_ts` in ms). Rows are sorted by `ts`, then `event_id`, and cut to `limit`. No row
+  ever carries a message body, and the target event itself is never fetched.
+- **What is left out.** A redacted reaction (`unsigned.redacted_because`) is no reaction and is not
+  returned or counted. Nor is an event whose decrypted `m.relates_to` is not an `m.annotation` of
+  this `event_id`, or whose key `react` would refuse (so the op cannot carry long text).
+- **Encrypted rooms.** A reaction there is an `m.room.encrypted` event whose `m.relates_to` is in
+  the clear, which is how the homeserver files it under the target. The daemon decrypts each one
+  and takes `key` from the decrypted content. One it cannot decrypt is counted in `undecryptable`
+  instead. Its key is unknown, so it is counted even when the request names a `key`. A client that
+  must not miss a claim treats `undecryptable > 0` as "there may be one I can't see".
+- **`truncated`** is `true` when more matching reactions exist than `limit` allowed, or when the
+  1000-annotation scan stopped before the relations ran out.
 
 ## 8. Rendering rules
 

@@ -36,57 +36,8 @@ else
 fi
 CHAMPION_MD="$PROMPT_DIR/champion-issue-promo.md"
 
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-NC='\033[0m'
-
-TESTS_RUN=0
-TESTS_PASSED=0
-TESTS_FAILED=0
-
-assert_eq() {
-    local expected="$1" actual="$2" msg="$3"
-    TESTS_RUN=$((TESTS_RUN + 1))
-    if [[ "$expected" == "$actual" ]]; then
-        TESTS_PASSED=$((TESTS_PASSED + 1))
-        echo -e "  ${GREEN}PASS${NC}: $msg"
-    else
-        TESTS_FAILED=$((TESTS_FAILED + 1))
-        echo -e "  ${RED}FAIL${NC}: $msg"
-        echo "    Expected: '$expected'"
-        echo "    Actual:   '$actual'"
-    fi
-}
-
-# assert_contains/assert_not_contains use a pure-bash substring match (no
-# forked printf|grep pipeline) so a transient fork/exec failure under
-# run-ci-suites.sh's parallel suite pool can never masquerade as a genuine
-# content mismatch (#7819, #7874).
-assert_contains() {
-    local haystack="$1" needle="$2" msg="$3"
-    TESTS_RUN=$((TESTS_RUN + 1))
-    if [[ "$haystack" == *"$needle"* ]]; then
-        TESTS_PASSED=$((TESTS_PASSED + 1))
-        echo -e "  ${GREEN}PASS${NC}: $msg"
-    else
-        TESTS_FAILED=$((TESTS_FAILED + 1))
-        echo -e "  ${RED}FAIL${NC}: $msg"
-        echo "    Expected substring: '$needle'"
-        echo "    In: '$haystack'"
-    fi
-}
-
-assert_doc_contains() {
-    local file="$1" needle="$2" msg="$3"
-    TESTS_RUN=$((TESTS_RUN + 1))
-    if grep -qF -- "$needle" "$file"; then
-        TESTS_PASSED=$((TESTS_PASSED + 1))
-        echo -e "  ${GREEN}PASS${NC}: $msg"
-    else
-        TESTS_FAILED=$((TESTS_FAILED + 1))
-        echo -e "  ${RED}FAIL${NC}: $msg (missing literal in $file: $needle)"
-    fi
-}
+# shellcheck source=lib/assert.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/assert.sh"
 
 if [[ ! -x "$SUT" ]]; then
     echo -e "${RED}FATAL${NC}: $SUT not found or not executable" >&2
@@ -228,6 +179,25 @@ chmod +x "$STUB_DIR/gh"
 cat > "$STUB_DIR/loom-daemon" <<'STUB'
 #!/usr/bin/env bash
 STUB_DIR_FROM_ENV="${LOOM_TEST_STUB_DIR:?stub loom-daemon: LOOM_TEST_STUB_DIR not set}"
+# $STUB_DIR/hold-labels: the registry's answer to `labels list --property hold
+# --with-retired` (#11795); absent, the query fails like an older binary.
+if [[ "$*" == "labels list --property hold --with-retired" && -f "$STUB_DIR_FROM_ENV/hold-labels" ]]; then
+  exec cat "$STUB_DIR_FROM_ENV/hold-labels"
+fi
+# $STUB_DIR/author-gate holds the promotion-author answer (#10827); absent: TRUSTED.
+if [[ "$1" == "forge" && "$2" == "promotion-author" ]]; then
+  if [[ -f "$STUB_DIR_FROM_ENV/author-gate-fail" ]]; then exit 1; fi
+  if [[ -f "$STUB_DIR_FROM_ENV/author-gate" ]]; then cat "$STUB_DIR_FROM_ENV/author-gate"; else echo TRUSTED; fi
+  exit 0
+fi
+if [[ "$1" == "forge" && "$2" == "trusted-comments" && -f "$STUB_DIR_FROM_ENV/trust-corrupt" ]]; then
+  # #15253: the read "succeeds" (exit 0) but the payload is truncated JSON --
+  # exactly the shape the old `|| true` on the APPROVED_COMMENT lookup turned
+  # into a false "no verdict found" (DECISION=OK).
+  cat >/dev/null
+  printf '%s' '[{"user":{"login":"loom-fleet-dispatch[bot]","type":"Bot"},"author_association":"NONE","created_at":"2026-08-18T00:00:00Z","body":"**Champion Review: APPROVED**'
+  exit 0
+fi
 if [[ "$1" == "forge" && "$2" == "trusted-comments" && ! -f "$STUB_DIR_FROM_ENV/trust-verb-missing" ]]; then
   exec jq -c '[.[] | select(
       ((.author_association // "") | ascii_upcase | IN("OWNER","MEMBER","COLLABORATOR"))
@@ -240,6 +210,8 @@ chmod +x "$STUB_DIR/loom-daemon"
 
 export LOOM_TEST_STUB_DIR="$STUB_DIR"
 export PATH="$STUB_DIR:$PATH"
+# A real daemon from the caller (CI exports LOOM_DAEMON_BIN) supplies (h3)'s registry answer.
+LOOM_TEST_REAL_DAEMON="${LOOM_TEST_REAL_DAEMON:-${LOOM_DAEMON_BIN:-}}"
 unset LOOM_DAEMON_BIN
 
 labels_json() {
@@ -305,13 +277,33 @@ reset_state() {
     rm -f "$STUB_DIR"/issue-fail-* "$STUB_DIR"/verify-fail-* "$STUB_DIR"/timeline-fail-*
     rm -f "$STUB_DIR"/comment-fail-* "$STUB_DIR"/edit-fail-*
     rm -f "$STUB_DIR"/comment-writes.log "$STUB_DIR"/edit-writes.log
-    rm -f "$STUB_DIR"/comments-fail-* "$STUB_DIR"/trust-verb-missing
+    rm -f "$STUB_DIR"/comments-fail-* "$STUB_DIR"/trust-verb-missing "$STUB_DIR"/author-gate "$STUB_DIR"/author-gate-fail
+    rm -f "$STUB_DIR"/trust-corrupt
 }
 
 run_sut() {
     OUT="$("$SUT" "$@" 2>"$STUB_DIR/stderr.log")"
     RC=$?
     ERR="$(cat "$STUB_DIR/stderr.log" 2>/dev/null || true)"
+    EDITS="$(cat "$STUB_DIR/edit-writes.log" 2>/dev/null || true)"
+    COMMENTS_POSTED="$(cat "$STUB_DIR/comment-writes.log" 2>/dev/null || true)"
+}
+
+# run_sut_ulimit0 <args...> -- run_sut under `ulimit -f 0` with SIGXFSZ
+# ignored (#15253): no process may write past byte 0 of any regular file,
+# which is what makes Bash fail the here-document temp-file materialization
+# it uses for >=64 KiB here-strings (the observed "cannot create temp file
+# for here-document: No space left on device", reproduced without root).
+# `ulimit` needs a subshell and a subshell loses run_sut's globals, so the
+# SUT's stdout and exit code are smuggled out through the subshell's own
+# stdout (any local file write would itself hit the limit); stderr goes to
+# /dev/null (a character device, immune to -f 0). ERR is set empty.
+run_sut_ulimit0() {
+    local captured
+    captured="$( ( trap '' XFSZ; ulimit -f 0; "$SUT" "$@" 2>/dev/null; printf '\n__RC=%s' "$?" ) )"
+    RC="${captured##*$'\n'__RC=}"
+    OUT="${captured%$'\n'__RC=*}"
+    ERR=""
     EDITS="$(cat "$STUB_DIR/edit-writes.log" 2>/dev/null || true)"
     COMMENTS_POSTED="$(cat "$STUB_DIR/comment-writes.log" 2>/dev/null || true)"
 }
@@ -333,7 +325,7 @@ assert_eq "" "$COMMENTS_POSTED" "(a) no comment posted"
 
 # (b) APPROVED comment present AND loom:issue already present -> OK, exit 0.
 reset_state
-issue_json "OPEN" "$(labels_json "loom:issue" "tier:maintenance")" \
+issue_json "OPEN" "$(labels_json "loom:issue" "loom:important")" \
   "[$(approved_comment "2026-08-18T00:00:00Z" "**Goal Alignment**: Tier 3 (maintenance) - cleanup")]" \
   > "$STUB_DIR/issue-201.json"
 run_sut --issue 201
@@ -362,73 +354,106 @@ assert_eq "" "$EDITS" "(d) report-only: no label edit issued"
 assert_eq "" "$COMMENTS_POSTED" "(d) report-only: no comment posted"
 
 # (e) Same shape, WITH --apply, and the completing edit's read-back confirms
-#     loom:issue landed -> COMPLETED, exit 12, tier recovered from the verdict
-#     comment's Goal Alignment line, comment posted.
+#     loom:issue landed -> COMPLETED, exit 12, comment posted. Since #11512
+#     the completing edit adds loom:issue only: an old verdict's "Goal
+#     Alignment: Tier N" line no longer maps to a (retired) tier label.
 reset_state
 issue_json "OPEN" "$(labels_json "loom:auditor")" \
   "[$(approved_comment "2026-08-18T00:00:00Z" "**Goal Alignment**: Tier 3 (maintenance) - cleanup")]" \
   > "$STUB_DIR/issue-6464.json"
-stage_verify 6464 "$(labels_json "loom:issue" "tier:maintenance")"
+stage_verify 6464 "$(labels_json "loom:issue")"
 run_sut --issue 6464 --apply
 assert_eq "12" "$RC" "(e) --apply completes when the read-back confirms the label landed -> exit 12"
 assert_eq "COMPLETED" "$(get_field "$OUT" DECISION)" "(e) DECISION=COMPLETED"
-assert_eq "tier:maintenance" "$(get_field "$OUT" TIER)" "(e) TIER recovered as tier:maintenance from 'Tier 3'"
 assert_contains "$EDITS" "loom:issue" "(e) the completing edit adds loom:issue"
-assert_contains "$EDITS" "tier:maintenance" "(e) the completing edit adds the recovered tier label"
+assert_not_contains "$EDITS" "tier:" "(e) the completing edit adds no retired tier label (#11512)"
 assert_contains "$COMMENTS_POSTED" "6464" "(e) a reconciliation comment is posted on the issue"
 
-# (f) Tier 1 -> tier:goal-advancing.
-reset_state
-issue_json "OPEN" "$(labels_json "loom:architect")" \
-  "[$(approved_comment "2026-08-18T00:00:00Z" "**Goal Alignment**: Tier 1 - directly implements the milestone")]" \
-  > "$STUB_DIR/issue-300.json"
-stage_verify 300 "$(labels_json "loom:issue" "tier:goal-advancing")"
-run_sut --issue 300 --apply
-assert_eq "COMPLETED" "$(get_field "$OUT" DECISION)" "(f) DECISION=COMPLETED"
-assert_eq "tier:goal-advancing" "$(get_field "$OUT" TIER)" "(f) TIER recovered as tier:goal-advancing from 'Tier 1'"
+# (e2) Author gate (#10827): an untrusted or unverifiable author is never
+#     completed by the backstop - no label edit, no comment. Fail closed.
+for mode in untrusted unknown failed; do
+  reset_state
+  issue_json "OPEN" "$(labels_json "loom:curated")" \
+    "[$(approved_comment "2026-08-18T00:00:00Z" "**Goal Alignment**: fine")]" \
+    > "$STUB_DIR/issue-6465.json"
+  stage_verify 6465 "$(labels_json "loom:issue")"
+  case "$mode" in
+    untrusted) echo "UNTRUSTED drive-by" > "$STUB_DIR/author-gate" ;;
+    unknown) echo "UNKNOWN the issue could not be read" > "$STUB_DIR/author-gate" ;;
+    failed) : > "$STUB_DIR/author-gate-fail" ;;
+  esac
+  run_sut --issue 6465 --apply
+  assert_eq "0" "$RC" "(e2/$mode) held by the author gate -> exit 0"
+  assert_eq "ALREADY_ESCALATED" "$(get_field "$OUT" DECISION)" "(e2/$mode) DECISION=ALREADY_ESCALATED"
+  assert_not_contains "$EDITS" "loom:issue" "(e2/$mode) no loom:issue is applied"
+  assert_eq "" "$COMMENTS_POSTED" "(e2/$mode) no comment is posted"
+done
 
-# (g) Tier 2 -> tier:goal-supporting.
-reset_state
-issue_json "OPEN" "$(labels_json "loom:hermit")" \
-  "[$(approved_comment "2026-08-18T00:00:00Z" "**Goal Alignment**: Tier 2 - supports milestone infra")]" \
-  > "$STUB_DIR/issue-301.json"
-stage_verify 301 "$(labels_json "loom:issue" "tier:goal-supporting")"
-run_sut --issue 301 --apply
-assert_eq "COMPLETED" "$(get_field "$OUT" DECISION)" "(g) DECISION=COMPLETED"
-assert_eq "tier:goal-supporting" "$(get_field "$OUT" TIER)" "(g) TIER recovered as tier:goal-supporting from 'Tier 2'"
-
-# (h) --apply but the tier cannot be recovered from the comment text (no
-#     "Goal Alignment" line at all) -> ESCALATED, exit 13, operator labels added.
+# (f) A current verdict names no tier at all -> still COMPLETED, never an
+#     escalation (before #11512 an unrecoverable tier escalated to an operator).
 reset_state
 issue_json "OPEN" "$(labels_json "loom:curated")" \
-  "[$(approved_comment "2026-08-18T00:00:00Z" "no tier info here")]" \
+  "[$(approved_comment "2026-08-18T00:00:00Z" "**Goal Alignment**: advances the current milestone")]" \
   > "$STUB_DIR/issue-302.json"
+stage_verify 302 "$(labels_json "loom:issue" "loom:curated")"
 run_sut --issue 302 --apply
-assert_eq "13" "$RC" "(h) tier unrecoverable -> exit 13"
-assert_eq "ESCALATED" "$(get_field "$OUT" DECISION)" "(h) DECISION=ESCALATED"
-assert_eq "" "$(get_field "$OUT" TIER)" "(h) TIER is empty when unrecoverable"
-assert_contains "$EDITS" "loom:operator-only" "(h) escalates to loom:operator-only"
-assert_contains "$EDITS" "loom:operator-mechanical" "(h) escalates with loom:operator-mechanical sub-kind"
-assert_contains "$COMMENTS_POSTED" "302" "(h) an escalation comment is posted on the issue"
+assert_eq "12" "$RC" "(f) a verdict with no tier completes -> exit 12"
+assert_eq "COMPLETED" "$(get_field "$OUT" DECISION)" "(f) DECISION=COMPLETED"
+assert_not_contains "$EDITS" "loom:operator" "(f) no operator escalation"
 
-# (h2) #6942: re-invoking --apply against the SAME issue after case (h) already
-#     escalated it (loom:operator-only is now present) must NOT post a second
-#     escalation comment or re-run the label edit -- DECISION=ALREADY_ESCALATED,
-#     exit 0, distinguishable from a fresh ESCALATED (exit 13).
+# (h2) #6942: an issue already carrying loom:operator (a pre-#11512 run
+#     escalated it, or an operator holds it) gets no label edit and no comment
+#     -- DECISION=ALREADY_ESCALATED, exit 0, distinguishable from ESCALATED (13).
 reset_state
-issue_json "OPEN" "$(labels_json "loom:curated" "loom:operator-only" "loom:operator-mechanical")" \
+issue_json "OPEN" "$(labels_json "loom:curated" "loom:operator")" \
   "[$(approved_comment "2026-08-18T00:00:00Z" "no tier info here")]" \
   > "$STUB_DIR/issue-302.json"
 run_sut --issue 302 --apply
-assert_eq "0" "$RC" "(h2) already loom:operator-only -> exit 0, not 13"
+assert_eq "0" "$RC" "(h2) already loom:operator -> exit 0, not 13"
 assert_eq "ALREADY_ESCALATED" "$(get_field "$OUT" DECISION)" "(h2) DECISION=ALREADY_ESCALATED, distinguishable from fresh ESCALATED"
-assert_eq "" "$EDITS" "(h2) no duplicate label edit is issued"
-assert_eq "" "$COMMENTS_POSTED" "(h2) no duplicate escalation comment is posted"
+assert_eq "" "$EDITS" "(h2) no label edit is issued"
+assert_eq "" "$COMMENTS_POSTED" "(h2) no comment is posted"
 
-# (i) --apply, tier recoverable, but the completing edit's OWN read-back still
-#     shows loom:issue missing (the exact #6464 failure mode recurring on the
-#     reconciliation attempt itself) -> ESCALATED, exit 13, never silently
-#     reports success it cannot verify.
+# (h3) #11795 transition: an issue carrying ONLY a retired hold name (not yet
+#     moved by `labels migrate`) is still held -- never promoted over, through
+#     the registry (--with-retired) and through the older-daemon fallback.
+REAL_DAEMON="${LOOM_TEST_REAL_DAEMON:-}"
+for retired in loom:operator-only loom:operator-blocked; do
+  for source in fallback registry; do
+    reset_state
+    rm -f "$STUB_DIR/hold-labels"
+    if [[ "$source" == "registry" ]]; then
+      if [[ -n "$REAL_DAEMON" && -x "$REAL_DAEMON" ]]; then
+        "$REAL_DAEMON" labels list --property hold --with-retired > "$STUB_DIR/hold-labels"
+      else
+        printf '%s\n' loom:blocked loom:operator loom:frozen loom:operator-only loom:operator-decision \
+          loom:operator-mechanical loom:operator-blocked loom:needs-capability > "$STUB_DIR/hold-labels"
+      fi
+    fi
+    issue_json "OPEN" "$(labels_json "loom:curated" "$retired")" \
+      "[$(approved_comment "2026-08-18T00:00:00Z" "no tier info here")]" \
+      > "$STUB_DIR/issue-302.json"
+    run_sut --issue 302 --apply
+    assert_eq "ALREADY_ESCALATED" "$(get_field "$OUT" DECISION)" "(h3) only $retired ($source) -> still held, ALREADY_ESCALATED"
+    assert_eq "" "$EDITS" "(h3) only $retired ($source) -> no loom:issue added"
+  done
+done
+rm -f "$STUB_DIR/hold-labels"
+
+# (h4) any hold, not only the operator's: an issue under loom:frozen is never
+#     promoted over either.
+reset_state
+issue_json "OPEN" "$(labels_json "loom:curated" "loom:frozen")" \
+  "[$(approved_comment "2026-08-18T00:00:00Z" "no tier info here")]" \
+  > "$STUB_DIR/issue-302.json"
+run_sut --issue 302 --apply
+assert_eq "ALREADY_ESCALATED" "$(get_field "$OUT" DECISION)" "(h4) loom:frozen -> held, ALREADY_ESCALATED"
+assert_eq "" "$EDITS" "(h4) loom:frozen -> no label edit"
+
+# (i) --apply, but the completing edit's OWN read-back still shows loom:issue
+#     missing (the exact #6464 failure mode recurring on the reconciliation
+#     attempt itself) -> ESCALATED, exit 13, never silently reports success it
+#     cannot verify.
 reset_state
 issue_json "OPEN" "$(labels_json "loom:auditor")" \
   "[$(approved_comment "2026-08-18T00:00:00Z" "**Goal Alignment**: Tier 3 (maintenance)")]" \
@@ -437,7 +462,6 @@ stage_verify 303 "$(labels_json "loom:auditor")"   # loom:issue still absent pos
 run_sut --issue 303 --apply
 assert_eq "13" "$RC" "(i) read-back still shows loom:issue missing after the completing edit -> exit 13"
 assert_eq "ESCALATED" "$(get_field "$OUT" DECISION)" "(i) DECISION=ESCALATED"
-assert_eq "tier:maintenance" "$(get_field "$OUT" TIER)" "(i) TIER is still reported even though the write did not verify"
 
 # (j) gh issue view (initial read) failure -> exit 1, usage/environment error.
 reset_state
@@ -610,15 +634,15 @@ assert_eq "OK" "$(get_field "$OUT" DECISION)" "(u) DECISION=OK"
 #     timeline event of its own (confirmed against a real multi-label edit on
 #     this repo, #7299) -- so the Step 2 timeline match must not require the
 #     event to be the ONLY `labeled` event at that timestamp. Two `labeled`
-#     events share the same created_at (loom:issue and the tier label from
+#     events share the same created_at (loom:issue and loom:important from
 #     one multi-label call); the loom:issue-specific one must still be found.
 reset_state
 issue_json "OPEN" "$(labels_json "loom:building")" \
   "[$(approved_comment "2026-08-18T00:00:00Z" "**Goal Alignment**: Tier 2 (goal-supporting)")]" \
   > "$STUB_DIR/issue-408.json"
-stage_timeline 408 "[$(labeled_event "2026-08-18T00:05:00Z"), {\"event\":\"labeled\",\"created_at\":\"2026-08-18T00:05:00Z\",\"label\":{\"name\":\"tier:goal-supporting\"}}]"
+stage_timeline 408 "[$(labeled_event "2026-08-18T00:05:00Z"), {\"event\":\"labeled\",\"created_at\":\"2026-08-18T00:05:00Z\",\"label\":{\"name\":\"loom:important\"}}]"
 run_sut --issue 408
-assert_eq "0" "$RC" "(v) multi-label edit's loom:issue timeline event is found alongside a same-timestamp tier event -> exit 0"
+assert_eq "0" "$RC" "(v) multi-label edit's loom:issue timeline event is found alongside a same-timestamp loom:important event -> exit 0"
 assert_eq "OK" "$(get_field "$OUT" DECISION)" "(v) DECISION=OK"
 
 echo
@@ -659,6 +683,85 @@ run_sut --issue 503
 assert_eq "1" "$RC" "(t4) comment fetch failure -> exit 1"
 
 echo
+echo "--- #15253: a failed read is an environment error, never a false verdict ---"
+
+# (w1) The trusted-comment payload arrives TRUNCATED (the read itself exits 0,
+#      the JSON is unparseable) while a trusted APPROVED comment is present and
+#      loom:issue is absent: the APPROVED_COMMENT lookup's jq failure must exit
+#      1 with an ERROR diagnostic, never emit DECISION=OK, and under --apply
+#      issue no label edit and post no comment. Pre-#15253 the `|| true` on
+#      that lookup turned the failed parse into an empty result -> a false
+#      "no verdict found" (DECISION=OK, exit 0).
+reset_state
+issue_json "OPEN" "$(labels_json "loom:curated")" \
+  "[$(approved_comment "2026-08-18T00:00:00Z" "**Goal Alignment**: Tier 3 (maintenance)")]" \
+  > "$STUB_DIR/issue-600.json"
+: > "$STUB_DIR/trust-corrupt"
+run_sut --issue 600 --apply
+assert_eq "1" "$RC" "(w1) truncated trusted-comments payload -> exit 1, not 0"
+assert_eq "" "$(get_field "$OUT" DECISION)" "(w1) no DECISION is emitted (never a false OK)"
+assert_contains "$ERR" "ERROR" "(w1) stderr carries the environment diagnostic"
+assert_eq "" "$EDITS" "(w1) --apply issues no label edit on a failed read"
+assert_eq "" "$COMMENTS_POSTED" "(w1) --apply posts no comment on a failed read"
+
+# (w2) Step 2's timeline payload arrives truncated while a trusted APPROVED
+#      comment is present and loom:issue is absent: the LATEST_LABELED_AT
+#      parse failure must exit 1, never fall through to a false MISMATCH (the
+#      unread timeline may well contain the `labeled loom:issue` event that
+#      would have proven the promotion landed) nor write anything.
+reset_state
+issue_json "OPEN" "$(labels_json "loom:curated")" \
+  "[$(approved_comment "2026-08-18T00:00:00Z" "**Goal Alignment**: Tier 3 (maintenance)")]" \
+  > "$STUB_DIR/issue-601.json"
+printf '%s' '[{"event":"labeled","created_at":"2026-08-18T00:05:00Z","label":{"name":"loom:issue"' > "$STUB_DIR/timeline-601.json"
+run_sut --issue 601 --apply
+assert_eq "1" "$RC" "(w2) truncated timeline payload -> exit 1, not 11"
+assert_eq "" "$(get_field "$OUT" DECISION)" "(w2) no DECISION is emitted (never a false MISMATCH)"
+assert_contains "$ERR" "ERROR" "(w2) stderr carries the environment diagnostic"
+assert_eq "" "$EDITS" "(w2) --apply issues no label edit on a failed timeline read"
+assert_eq "" "$COMMENTS_POSTED" "(w2) --apply posts no comment on a failed timeline read"
+
+# (w3) Temp-file write exhaustion with a >64 KiB trusted APPROVED comment
+#      present (#15253's live failure mode, reproduced without root): under
+#      `ulimit -f 0` with SIGXFSZ ignored, Bash cannot materialize a
+#      here-string >=64 KiB into its $TMPDIR temp file -- on the pre-#15253
+#      script that emptied APPROVED_COMMENT and reported DECISION=OK (exit 0)
+#      despite the trusted approval. Feeding jq over stdin pipes instead, the
+#      verdict is found and the ordinary MISMATCH (exit 11) is reported.
+reset_state
+BIG_PADDING="$(printf '%*s' 70000 '' )"; BIG_PADDING="${BIG_PADDING// /x}"
+issue_json "OPEN" "$(labels_json "loom:curated")" \
+  "[$(approved_comment "2026-08-18T00:00:00Z" "context: $BIG_PADDING")]" \
+  > "$STUB_DIR/issue-602.json"
+run_sut_ulimit0 --issue 602
+assert_eq "11" "$RC" "(w3) >64 KiB trusted APPROVED comment under ulimit -f 0 -> exit 11, never 0"
+assert_eq "MISMATCH" "$(get_field "$OUT" DECISION)" "(w3) DECISION=MISMATCH -- the approval is found, not falsely absent"
+assert_eq "" "$EDITS" "(w3) no label edit issued"
+assert_eq "" "$COMMENTS_POSTED" "(w3) no comment posted"
+
+# (w4) The healthy >64 KiB counterpart: a large comment thread with NO trusted
+#      APPROVED verdict still reports DECISION=OK / exit 0 -- the fail-closed
+#      guards must not turn a legitimate absence into an error.
+reset_state
+issue_json "OPEN" "$(labels_json "loom:curated")" \
+  "[$(plain_comment "2026-08-18T00:00:00Z" "context: $BIG_PADDING")]" \
+  > "$STUB_DIR/issue-603.json"
+run_sut --issue 603
+assert_eq "0" "$RC" "(w4) >64 KiB comments with no APPROVED verdict -> exit 0"
+assert_eq "OK" "$(get_field "$OUT" DECISION)" "(w4) DECISION=OK unchanged for the healthy no-match case"
+
+# (w5) Force the scratch-file allocation to fail regardless of how the host's
+#      mktemp handles TMPDIR. Only this invocation sees the failing stub.
+reset_state
+mkdir "$STUB_DIR/w5-bin"
+printf '%s\n' '#!/bin/sh' 'exit 1' > "$STUB_DIR/w5-bin/mktemp"
+chmod +x "$STUB_DIR/w5-bin/mktemp"
+PATH="$STUB_DIR/w5-bin:$PATH" run_sut --issue 604
+assert_eq "1" "$RC" "(w5) mktemp failure -> exit 1"
+assert_contains "$ERR" "ERROR: mktemp failed" "(w5) stderr names the mktemp failure"
+assert_eq "" "$OUT" "(w5) no DECISION is emitted"
+
+echo
 echo "--- Doc pins: champion-issue-promo.md ships the reordered write-then-verify Step 3b and the Pass 0c reconciliation loop (#6862) ---"
 
 assert_doc_contains "$CHAMPION_MD" \
@@ -676,6 +779,22 @@ assert_doc_contains "$CHAMPION_MD" \
 assert_doc_contains "$CHAMPION_MD" \
     'in:comments "Champion Review: APPROVED" -label:loom:issue' \
     "Pass 0c's candidate search shortlists APPROVED-comment-without-loom:issue issues"
+
+assert_doc_contains "$CHAMPION_MD" \
+    'HOLDS=$(loom-daemon labels list --property hold --with-retired 2>/dev/null || printf '\''loom:blocked\nloom:operator\nloom:frozen'\''); export HOLDS  # Pass 0c' \
+    "Pass 0c resolves its hold list from the registry with Pass 0's HOLDS idiom and fallback (#13913)"
+
+assert_doc_contains "$CHAMPION_MD" \
+    'any(IN($h[])) or index("loom:building")' \
+    "Pass 0c's jq filter drops held and loom:building candidates before the rescan bound (#13913)"
+
+assert_doc_contains "$CHAMPION_MD" \
+    '--limit 200 --json number,labels' \
+    "Pass 0c fetches labels so the jq filter can exclude permanent no-ops (#13913)"
+
+assert_doc_contains "$CHAMPION_MD" \
+    'The shortlist filter is a cost optimisation, not a guard' \
+    "Pass 0c states the filter is a cost optimisation and check-promotion-landed.sh keeps its checks (#13913)"
 
 assert_doc_contains "$CHAMPION_MD" \
     "#6862" \

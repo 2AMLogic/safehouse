@@ -8,7 +8,7 @@
 - [Stuck Agent Detection](#stuck-agent-detection)
 - [Sweep Dispatch Troubleshooting](#sweep-dispatch-troubleshooting)
 - [Overnight / long-running orchestration](#overnight--long-running-orchestration)
-- [Worker disk full: dispatch halted `disk_full` (#10973)](#worker-disk-full-dispatch-halted-disk_full-10973)
+- [Worker disk full (#10973)](#worker-disk-full-10973)
 <!-- toc:end -->
 
 ## Common Issues
@@ -18,7 +18,7 @@
 `loom-daemon-stop.sh` is "stopped for now"; the watchdog, a supervised relaunch, the
 auto-update roll or `loom update` can bring a daemon back. For a durable opt-out run
 `loom-daemon host disable --reason "<why>"` (writes `~/.loom/autonomy-disabled`, stops
-the daemon and removes its jobs). Every start/re-provision path then refuses with the
+the daemon; the watchdog job stays loaded and refuses on the marker). Every start/re-provision path then refuses with the
 reason, who and when; `loom-daemon status` shows `disabled by operator: <reason>
 (<when>)`. Undo with `loom-daemon host enable` (it does not start anything). Agents must
 not start or repair a daemon on such a host. See `daemon-reference.md`.
@@ -172,10 +172,109 @@ git branch feature/issue-N origin/feature/issue-N && ./.loom/scripts/worktree.sh
 ```
 
 This arm has no shell implementation of its own — `lib/worktree-forge-pr-check.sh`
-is `contract`-category (see [`shell-language-policy.md`](https://github.com/rjwalters/loom/blob/main/.loom/docs/shell-language-policy.md)),
+is `contract`-category (see [`shell-language-policy.md`](https://github.com/2AMLogic/loom/blob/main/.loom/docs/shell-language-policy.md)),
 so the decision lives once, in `loom-daemon worktree-closed-pr-branch`. A
 daemon predating the subcommand degrades to the pre-#9083 reuse behavior
 rather than surfacing a clap usage error.
+
+### Builder worktree ownership is not ready — recovering a refused Builder checkout (#14438)
+
+**Symptom**: every Builder on this host refuses issue N before touching
+anything, from either entry point. The shell helper
+(`./.loom/scripts/worktree.sh N --require-ownership`) prints `Builder worktree
+ownership is not ready: <path> …; refusing reuse`; the daemon's native Builder
+prelaunch (`loom-daemon/src/worker_spawn/phase_run.rs`) fails with the same
+sentence and the same path. Nothing was removed and no lease was taken, and
+re-running refuses again: the issue is unbuildable on this host until an
+operator frees the checkout. `worktree.sh remove N` is not that path — on this
+checkout it exits 1 with `lacks .loom-managed sentinel`, by design.
+
+**Cause**: `.loom/worktrees/issue-N` exists but is not a checkout a Builder may
+be handed. The refusal names which of two shapes it found, and they mean
+different things:
+
+- **`has no .loom-managed sentinel`.** `git worktree add` materialises the
+  directory before `worktree.sh` writes the sentinel, so a *competing creator*
+  can simply still be mid-setup — a sentinel-less directory on its own is not
+  evidence of abandonment. The same shape is a user-provisioned checkout
+  somebody made by hand.
+- **`carries a .loom-unclaimed marker`.** `worktree.sh` writes that marker in
+  exactly one case: it had just created the checkout for a Builder claim that
+  was then refused (a peer published the issue's lease first, #14376) **and**
+  `git worktree remove --force` failed, so the directory and its branch stayed
+  behind. That is a failed handoff, not an ownership record. No cleanup path
+  reads the marker, and it authorizes nothing.
+
+Neither fact says who owns the directory *now*, so nothing removes it for you:
+`loom-clean` and the daemon's reaper leave sentinel-less directories alone as
+user-owned, and the marker alone never widens that. Recovery is an operator
+action, and an unconditional `rm -rf` is the wrong one — a refused checkout can
+carry work (a prior cycle's branch, an in-progress creator's files), and
+deletion is irreversible.
+
+**Recovery**, from the main checkout:
+
+1. **Establish that the checkout is abandoned.** Hold new dispatches for the
+   issue while you check. Read the issue's `loom:lease` comments for a live
+   record, and look for local worker activity around the path (a tmux session,
+   an editor, a process with the directory open). Three outcomes, only one of
+   which proceeds:
+   - a live peer, or a creator still establishing ownership — *wait* for its
+     handoff and do nothing here;
+   - a user-owned checkout, or ownership you cannot settle — leave the
+     directory in place and ask its owner;
+   - confirmed abandoned — continue.
+2. **Inspect before moving anything.** Take `$wt` from the path the refusal
+   printed:
+
+   ```bash
+   wt=/abs/path/.loom/worktrees/issue-N        # as the refusal printed it
+   git worktree list --porcelain
+   git -C "$wt" status --short --branch
+   git worktree list --porcelain | grep -Fx "worktree $(cd "$wt" && pwd -P)"
+   ```
+
+   Confirm it is a registered linked worktree (the `grep` above matches) on
+   the expected branch (`branch refs/heads/feature/issue-N`). The `pwd -P`
+   matters: `git worktree list` prints each checkout's physical path with
+   symlinks resolved, while the refusal echoes the path as this host spells
+   it — on macOS a checkout under `/tmp` or `/var` is listed under
+   `/private/tmp` or `/private/var` — so a literal `worktree $wt` matches
+   nothing there. Then choose `$saved`, an unused path **outside** Loom's
+   worktree root, and a new, unused `$recovery_branch`.
+3. **Move it aside, work intact — no force flags.** `git worktree move` is a
+   rename(2): it fails on a missing parent or across filesystems, so create
+   the parent first and keep it on the main checkout's filesystem.
+
+   ```bash
+   saved=../loom-recovered/issue-N              # unused, outside the worktree root
+   recovery_branch=recovery/issue-N-unclaimed   # unused
+   mkdir -p "$(dirname "$saved")"
+   git worktree move "$wt" "$saved"
+   git -C "$saved" switch -c "$recovery_branch"
+   ```
+
+   The move frees the original path; the switch frees `feature/issue-N`, which
+   stays at its prior tip. Index and working files travel with the checkout.
+   If either git command refuses, stop and inspect the checkout wherever it
+   currently sits — do not add `--force`.
+4. **Verify, then retry the normal claim.**
+
+   ```bash
+   git -C "$saved" status --short --branch
+   git rev-parse feature/issue-N                 # the prior tip, unchanged
+   ./.loom/scripts/worktree.sh N --require-ownership
+   ```
+
+   Once the claim is eligible, the ownership-checked retry opens a managed
+   checkout on the original path and branch. `$saved` keeps the staged,
+   unstaged and untracked work for its owner; delete it only once that work
+   has been collected.
+
+`defaults/scripts/tests/test-worktree-unclaimed-recovery.sh` runs this
+procedure against a real Git worktree carrying staged, unstaged and untracked
+work: the retry reopens the original path and branch at the prior tip, and the
+saved checkout retains all three.
 
 ### An existing worktree still aliases `node_modules` on a pnpm workspace (#9152)
 
@@ -427,7 +526,7 @@ of:
 
 1. Its mtime is older than the retention window (below).
 2. Its issue has no live sweep right now (no `.loom/locks/issue-<N>/` claim
-   lock, no `.loom/spawn-loop-state.json` entry).
+   lock).
 3. Its issue has no `.loom/sweep-checkpoint/issue-<N>.json` — a resumable
    sweep (even one not currently running) keeps its log regardless of age.
 
@@ -445,6 +544,17 @@ LOOM_LOGS_RETENTION_DAYS=14 loom-clean --dry-run
 A non-positive or unparseable value at either tier is treated as absent (falls
 through to the next tier), never as "disable retention" — a config typo can
 never silently turn this pass into a no-op.
+
+**Step logs are excluded by default (#14177).** Per-step logs
+`step-<role>-<item>.log` (the durable `LOOM_STEP_OUTCOME` history) carry no
+`issue-` in their name and are never removed by this pass unless
+`LOOM_STEP_LOG_REQUIRE_ARCHIVE=1` is set. With the gate on, a step log is
+deleted — together with its `<log>.archived` sidecar, written by the off-host
+preserver only after a checksum-confirmed store put — only when it is past the
+retention window, its item has no live sweep and no sweep checkpoint, and its
+last dispatch attempt wrote a terminal outcome line. See
+*Daily-rolling `daemon.log`* → "Step-log archive gate" in
+[`daemon-reference.md`](daemon-reference.md).
 
 **Backlog of pre-existing `[gone]` local branches (#4100)**: `merge-pr.sh` deletes
 the local feature branch for every PR it merges as of #4100, but repos that ran
@@ -502,14 +612,22 @@ config hierarchy) and reclaims it afterwards — but only when the redirect is
 attributable to that one worktree, which means a `.cargo/config.toml` inside it
 (see the never-delete list and the limitation below):
 
-- `worktree.sh remove <N>` — bash side, via
-  `defaults/scripts/lib/cargo-target-dir.sh`.
-- `merge-pr.sh`'s post-merge worktree cleanup — same bash library. This is the
-  removal path most worktrees actually take, so it is where the leak was
-  largest.
-- `loom-daemon clean` and the daemon's periodic worktree reaper — Rust side,
-  via `loom-daemon/src/worktree_ops/cargo_target.rs` (both `issue-<N>` and
-  `pr-<N>` worktrees).
+- `worktree.sh remove <N>` — via `loom-daemon worktree-remove`.
+- `merge-pr.sh`'s post-merge worktree cleanup — via `loom-daemon merge-pr
+  post-merge-cleanup`. This is the removal path most worktrees actually take,
+  so it is where the leak was largest.
+- the daemon's merge-observation pass (#14904) — directly: when the
+  reconciliation tick observes a merge made on the forge side (GitHub's own
+  merge button, a queue-merged PR), it replays `merge-pr.sh`'s whole
+  post-merge worktree-cleanup block in-process, so those worktrees are
+  reclaimed without waiting for the periodic reaper.
+- `loom-daemon clean` and the daemon's periodic worktree reaper — directly.
+
+All of them run the same Rust reclaim in
+`loom-daemon/src/worktree_ops/cargo_target.rs` (both `issue-<N>` and `pr-<N>`
+worktrees); the parallel bash reclaim stack that once lived in
+`defaults/scripts/lib/cargo-target-dir.sh` was deleted (#15075) once every
+removal surface had migrated.
 
 Preview what a removal would reclaim, with sizes, without touching anything:
 
@@ -639,9 +757,7 @@ failed, cancelled or watchdog-cancelled); a manual spawn's, or one kept at run
 end, is collected by the orphan sweep about 10 minutes after its owner
 exits. Agents must use it (or
 their worktree's `target/`) and never create one under `/tmp`, `~`, `~/.cache`
-or `.loom/target-*`; see `cargo-target-isolation.md`. The disk-headroom
-estimate per worktree (`LOOM_PER_WORKTREE_GB`) defaults to 8 GB, measured
-from full builds of this workspace.
+or `.loom/target-*`; see `cargo-target-isolation.md`.
 
 ### Building into a private target dir you can actually delete afterwards (#8460)
 
@@ -783,9 +899,12 @@ or `LOOM_PER_WORKTREE_TARGET_DIR=1` in the daemon's environment. Then:
   every rule in the scheme is stated once, in the daemon; the shell scripts hold
   only the call sites.
 - Every removal path reclaims it: `worktree.sh remove`, `merge-pr.sh`'s
-  post-merge cleanup, `loom-daemon clean`, and the daemon's periodic reaper (so a
-  worktree whose PR merged on another host is cleaned up here too). All four now
-  run the **same** Rust decision (`worktree_ops::cargo_target::plan_reclaim`):
+  post-merge cleanup, `loom-daemon clean`, the daemon's periodic reaper (so a
+  worktree whose PR merged on another host is cleaned up here too), and the
+  daemon's merge-observation pass (#14904), which replays the script's whole
+  post-merge worktree cleanup once it observes a forge-side merge. All five
+  now run the **same** Rust decision
+  (`worktree_ops::cargo_target::plan_reclaim`):
   `merge-pr.sh` removes worktrees with its own `git worktree remove --force`
   rather than through `worktree.sh remove`, so it could not inherit that reclaim
   by delegation and carried the last bash copy of the resolve/reclaim call
@@ -814,6 +933,9 @@ the **destination** (the marker / `LOOM_WORKTREE_CARGO_TARGET_DIR`) by different
 rules. A genuinely session-global `CARGO_TARGET_DIR` — an operator redirecting
 *all* builds — is still honored for the main workspace, unchanged. Both are
 pinned by `tests/hooks/test-post-worktree-target-dir.sh`.
+
+When no main-workspace binary exists the hook prints a skip line and exits; it
+never runs `cargo build` (#11329), so a new worktree creates no release build.
 
 **Two attribution rules are relaxed for these directories, and only for these.**
 `<root>/wt/<the worktree's own directory name>` is checked *structurally*, so
@@ -908,6 +1030,38 @@ no-op rather than an error. The full config surface —
 and their `LOOM_TMPFS_SCRATCH_GC*` env overrides — is tabulated in
 [`daemon-reference.md`](daemon-reference.md) → "tmpfs scratch reclaim (#8512)".
 
+### The daemon's RSS climbs into gigabytes on Linux (#16591)
+
+**Symptom**: `loom-daemon` on a Linux worker grows by hundreds of MB an hour
+for as long as it dispatches (one host reached 11.86 GB of anonymous memory),
+and a restart only resets the clock.
+
+**Read the in-process and `/proc` counters.** The Linux daemon binary runs on
+jemalloc (#16587, #16645) with `--enable-stats` (#16591); glibc's `MALLOC_*` /
+`mallopt` knobs do not govern its Rust heap. Every ten minutes (and at startup;
+`LOOM_DAEMON_ALLOCATOR_MONITOR_SECS=0` disables it) the daemon logs `/proc/self`
+figures next to refreshed jemalloc byte counters:
+
+```bash
+grep '\] allocator: ' ~/.loom/daemon.log | tail -2
+```
+
+For a continuous 5-second series on one PID, run:
+
+```bash
+loom-daemon allocator-probe --duration-secs 1800 --out /tmp/alloc-probe.tsv
+```
+
+It writes RSS, PSS, anonymous memory, thread count and a per-region breakdown,
+pairs fresh `jemalloc_allocated_bytes`, `jemalloc_active_bytes`,
+`jemalloc_resident_bytes` and `jemalloc_retained_bytes` over the daemon socket
+when the target PID matches (`NA` on daemons predating `--enable-stats` or
+non-daemon PIDs), and exits `4` if the PID changes mid-window. Compare
+`allocated_bytes` (live Rust heap) against `resident_bytes` and `anon_kb`;
+`retained_bytes` is decommitted virtual address space (`MADV_DONTNEED`), not
+resident RAM. The measurements and remaining live verification are in
+[`docs/notes/linux-daemon-memory-attribution-16591.md`](https://github.com/2AMLogic/loom/blob/main/docs/notes/linux-daemon-memory-attribution-16591.md).
+
 ### A worktree vanished mid-session — who removed it? (#5950)
 
 **Symptom**: a Builder's worktree and/or its `feature/issue-N` branch disappears
@@ -929,9 +1083,15 @@ jq -r 'select(.ts > "2026-08-10T20:00:00") | "\(.ts) \(.mechanism) \(.reason) \(
 ```
 
 `mechanism` is one of `clean`, `clean --aggressive`, `worktree_reaper`,
-`terminal_destroy`, `loom-recover-orphans`, `merge-pr.sh`, `worktree.sh remove`,
-`agent-destroy.sh` — all eight of Loom's removal paths; `reason` is the exact
-decision that authorized it (e.g. `force_override_unreachable`, `pr_merged`).
+`loom-recover-orphans`, `merge-pr.sh`, `worktree.sh remove`,
+`agent-destroy.sh`, `merge_observation` — all eight of Loom's removal paths
+(`merge_observation`, #14904, is the daemon's merge-observation pass: the same
+post-merge cleanup `merge-pr.sh` runs, triggered from the reconciliation tick
+when a forge-side merge is observed — a removal by it is the daemon's, not the
+script's); `reason` is the exact decision that authorized it (e.g.
+`force_override_unreachable`, `pr_merged`; `agent-destroy.sh` writes
+`terminal_destroy` here, and ledger lines older than #13867 may carry it as a
+`mechanism`).
 **An absent entry is evidence too**: no Loom code path removed it, so look at
 host-level/manual action — a bare `rm -rf`, a hand-run `git worktree remove`, a
 `git worktree prune` against a directory that was moved, or another checkout of
@@ -997,7 +1157,7 @@ user-provisioned paths) have no issue state to consult and are unaffected.
 
 **What the #5919 post-mortem could and could not establish.** The ledger exists
 because this incident was *not* attributable from the evidence that existed at
-the time. Against `~/.loom/daemon.log` (+ rotations `.1`–`.5`, covering
+the time. Against `~/.loom/daemon.log` (+ day files `daemon.log.YYYY-MM-DD`, covering
 2026-08-01 → 2026-08-11) for the incident window — issue #5919 filed
 `2026-08-10T21:01:18Z`, PR #5942 opened `23:31:21Z`:
 
@@ -1136,68 +1296,6 @@ they find one — scoped to a symlink whose target resolves through a
 `loom-tools` path segment and no longer exists, so a same-named script you
 authored yourself is never touched. No manual action needed on either path.
 
-### Every merge re-stales every open PR in a consumer repo (#9589)
-
-**Symptom**: in a repo other than loom itself, each merge makes every other
-open PR's green required check (a lint job, a ratchet) stale:
-`Merge blocked: … this required check has no entry in the input-scope table
-and no declaration in .loom/stale-check-inputs.json`. Each PR then needs a
-re-date push and a fresh CI run before it can merge.
-
-**Cause**: loom's freshness guard only knows its own checks' inputs, and an
-unknown check is stale on any base move. **Fix**: commit
-`.loom/stale-check-inputs.json` on the default branch, declaring what each
-required check reads. See [stale-check-inputs](stale-check-inputs.md). If the
-refusal persists, look for a `Warning: … ignoring .loom/stale-check-inputs.json`
-line, which means the declaration was rejected and names why.
-
-### Every merge blocked by the freshness guard on a private free-plan repo (#8844)
-
-**Symptom**: on a **private** repository owned by a GitHub Free account or
-org, every `merge-pr.sh` run stops at the #8248 required-check freshness
-guard, whatever the PR looks like:
-
-```
-Error: Merge blocked: PR #N's required-check freshness guard (#8248) could not run —
-'loom-daemon merge-pr stale-checks' exited 2 without the LOOM-STALE-CHECKS-CLEAN signal.
-[...]
-
-What it reported: Merge blocked: PR #N's required-check freshness guard (#8248) could not
-determine whether the green required checks predate the base tip — ruleset lookup failed:
-gh: Upgrade to GitHub Pro or make this repository public to enable this feature. (HTTP 403)
-```
-
-`merge-pr.sh` wraps the subcommand's own refusal under `What it reported:`
-(#8873); a host whose script predates that fix prints only the outer "could
-not run" paragraph, and you have to re-run the `gh api` call below to see
-which failure it was.
-
-No flag helps: `--allow-unapproved` overrides a missing review and
-`--redate-stale-checks` re-dates a stale check; neither is this condition.
-
-**Root cause**: rulesets and branch protection are paid features for private
-repositories. `GET /repos/{owner}/{repo}/rules/branches/{branch}` answers 403
-with that message, and the guard — correctly fail-closed on any lookup it
-cannot complete — refused every merge.
-
-**Fixed in `loom-daemon merge-pr stale-checks`**: that ONE message is now read
-as "this repository's plan has no rulesets, so nothing can be a *required*
-check", the lookup yields no required contexts, and the guard returns its
-`LOOM-STALE-CHECKS-CLEAN` sentinel while printing a `Warning:` on stderr
-naming the gated source. The match is on the message, never on the status
-code — a token missing a scope, SSO enforcement and a rate-limit refusal are
-all 403s too, and there required checks may genuinely exist. Every one of
-those still exits 2 and still refuses the merge.
-
-**If you still see a block here**, read the forge error quoted under `What it
-reported:`: it is a different failure (network, auth scope, rate limit, 404,
-5xx), and the refusal names it rather than telling you to rebuild a binary
-that ran fine (#8873 — the build/install remedy is offered only when the
-subcommand printed nothing at all, i.e. it is missing or too old). Fix the
-lookup — `gh api "repos/{owner}/{repo}/rules/branches/main"` reproduces it in
-one call — rather than reaching for a `LOOM_DAEMON_BIN` shim. And if the host's
-binary predates the fix, roll it (next section).
-
 ### `merge-pr.sh` refuses after a `git pull` — roll the daemon (#8285)
 
 **Symptom**: merges on ONE host stop dead, immediately after pulling `main`,
@@ -1246,8 +1344,8 @@ loom-daemon --version
 ./.loom/scripts/merge-pr.sh <PR> --dry-run
 ```
 
-**If no artifact carries the floor yet** — releases are cut at fleet-rollable
-boundaries, not on every `VERSION` bump (see
+**If no artifact carries the floor yet** — only a green `main` commit is released and
+not every `VERSION` bump gets a tag (see
 [`release-cadence.md`](release-cadence.md)), so `main` routinely runs ahead of
 the newest published release — you have two options, both of which keep the
 fail-closed guarantee:
@@ -1265,20 +1363,17 @@ Do **not** work around it by reverting the pull or by hand-editing the refusal
 out. The guard is the only thing standing between a stale binary and a silently
 mis-closed issue.
 
-**Preventing the next one**: `scripts/check-daemon-subcommand-versions.sh`
-fails CI when a shell script gains a NEW `loom-daemon <subcommand>` dependency
-without declaring its floor:
+**Preventing the next one**: declare the floor when a shell script gains a NEW
+`loom-daemon <subcommand>` dependency:
 
 ```
 # requires-daemon: <subcommand> >= <version>   <which PR added it>
 # requires-daemon: <subcommand> optional       <how it degrades>
 ```
 
-It is a one-way ratchet over `scripts/daemon-subcommand-baseline.txt` — every
-dependency that predates the convention is grandfathered, so the gate fires
-only at the moment someone moves the floor. Run
-`scripts/check-daemon-subcommand-versions.sh --help` for the full convention,
-and `--list` to see every daemon dependency in the tree.
+In the Loom source tree, `scripts/check-daemon-subcommand-versions.sh --help`
+documents the convention and `--list` shows every daemon dependency (the
+`install-compat check` CI step reads that list).
 
 #### The same refusal, from any stub (#8385)
 
@@ -1298,9 +1393,8 @@ found, exactly like the `tokens select --model` capability probe next to it.
 The behaviour is identical whether the stub delegates its exec to
 `loom_exec_script_helper` (`lib/script-helper.sh`, which execs through
 `loom_daemon_exec_checked`) or calls `loom_daemon_version_preflight <sub>
-"$BIN"` itself one line above its own `exec` (which is what a Shape-A `stub`
-in `scripts/shell-allowlist.txt` must do to keep that category — the cap
-requires the last code line to *be* the `exec`).
+"$BIN"` itself one line above its own `exec` (the Shape-A stub pattern, whose
+last code line *is* the `exec`).
 
 Two properties are worth knowing when you meet one:
 
@@ -1354,9 +1448,7 @@ Out-of-band rolling is also where this already belongs: the daemon's own
 auto-update loop and `loom-daemon-watchdog.sh` converge the host from *outside*
 any merge. A version-floor refusal is a **symptom** of that loop being behind
 (on 2026-09-18 it was deferring behind the build-stampede guard, #8252) — fix
-it there, not by restarting the daemon from inside its own child. The secondary
-argument, that `merge-pr.sh` is frozen at its file-size-ratchet ceiling, only
-reinforces a conclusion the process model already forces.
+it there, not by restarting the daemon from inside its own child.
 
 ### `rm` of the installed `loom-daemon` binary is denied in an agent session (#5675)
 
@@ -1469,49 +1561,37 @@ with `git commit --allow-empty -m test && git log -1 --format='%an <%ae>'`
 ```
 
 Label sync is a manual/install-time step, not something CI re-applies when
-`.github/labels.yml` changes. (In an installed repo the script is
-`.loom/scripts/sync-labels.sh`, as above; `./scripts/install/sync-labels.sh` is
-the installer-side copy and exists only in a Loom source checkout.) If a label is
+`.github/labels.yml` changes. (The installer's Step 4 calls the same
+`.loom/scripts/sync-labels.sh`.) If a label is
 defined in `labels.yml` but missing from the live repo, applying it fails with
 `failed to update 1 issue` (the standard `gh` error for "label does not exist").
 Run the sync script — or create the one label directly — to reconcile:
 
 ```bash
 gh label list --search operator                      # empty => not provisioned
-gh label create "loom:operator-only" --color F97316 \
-  --description "Requires human action or ruling outside automation (creds, infra, hardware); sweep skips"
+gh label create "loom:operator" --color EA580C \
+  --description "A human must act or decide; the body says which"
 ```
 
 **GitHub caps label descriptions at 100 characters.** A `labels.yml` entry with a
 longer description fails to sync (HTTP 422 "description is too long") and the label
 silently never gets created. Keep descriptions at or under 100 chars.
 
-#### `loom:blocked` vs `loom:operator-only` vs `loom:needs-capability`
+#### `loom:blocked` vs `loom:operator` vs `loom:frozen`
 
-These status labels look similar but mean different things to the automation:
+The three holds (`.loom/docs/label-state-machine.md` → "The three holds"):
 
-- **`loom:blocked`** — work is *automatable* but currently waiting on a dependency
-  (another issue, an unmerged PR, missing context). The intent is "unblock it, then
-  a Builder can proceed."
-- **`loom:operator-only`** — work requires a *human to act or rule outside
-  automation entirely* (rotating credentials, infra changes, hardware access,
-  manual deploys — or an owner-gated decision: an issue the code owner filed as a
-  TODO on owner-tracked code, where the design direction is the owner's call).
-  Sweep skips these in pre-flight rather than attempting them; a human must
-  do the work off-automation before the issue can proceed.
-- **`loom:needs-capability`** (#5817) — a narrower claim than `loom:operator-only`:
-  blocked on a missing tool/agent capability, not an operator-by-right decision.
-  Sweep skips these identically to `loom:operator-only` in pre-flight today; the
-  filed capability-request issue should be linked (`Depends on #N` / `Requires
-  #N`). See `.loom/docs/label-state-machine.md` § "`loom:needs-capability` — a
-  narrower claim than `loom:operator-only`" for the full split rationale.
+- **`loom:blocked`** — waiting on something automation resolves (another
+  issue, an unmerged PR, a missing capability with its capability marker). It
+  self-releases once the blocker resolves.
+- **`loom:operator`** — a human must act or decide: credentials, infra,
+  hardware, a ruling. The body says which (a `decision` block, a capability
+  marker, a `Blocked by #N` line). Sweep skips these issues in pre-flight.
+- **`loom:frozen`** — not now; only a human removes it.
 
-Reaching for `loom:blocked` when you mean `loom:operator-only` (or
-`loom:needs-capability`) conflates "waiting on a dependency" with "needs a human
-action outside automation," which muddies the daemon/sweep skip semantics. Use
-`loom:operator-only` for the human-must-act-off-automation case, and
-`loom:needs-capability` specifically when the blocker is missing tooling rather
-than a human ruling.
+The retired `loom:operator-only` / `-decision` / `-mechanical` /
+`-blocked` and `loom:needs-capability` labels map onto these (#11795; table in
+`label-state-machine.md`).
 
 ### An operator edit to `.loom/config.json` disappeared (#4641)
 
@@ -1960,9 +2040,13 @@ carries `assessment_failed` / `assessment_errors` for automation.
 
 The above covers a stuck OPEN issue. A different, purely cosmetic case: a
 **closed** issue that still carries `loom:building` — `gh issue list --label
-loom:building` without `--state open` returns these as noise. `merge-pr.sh`
-strips the label from any issue its own merge closes (`Closes #N` / `Fixes
-#N` / `Resolves #N`), but issues closed by other means (manually, as a
+loom:building` without `--state open` returns these as noise. The daemon's
+merge-observation pass (since #14905) strips the label
+from any issue a merge closes (`Closes #N` / `Fixes #N` / `Resolves #N`) —
+whoever made the merge, within one reconciliation tick, provided the host's
+`loom-daemon` is >= 0.20.29. On a host with no live daemon, `merge-pr.sh`
+itself strips it (and resets a `Part of #N` issue) inline after its own
+merge (#15714) — but issues closed by other means (manually, as a
 duplicate, or `--reason "not planned"`) are not covered automatically —
 run `./.loom/scripts/clean-stale-building-labels.sh [--repo OWNER/NAME]
 [--dry-run]` to sweep those (idempotent, safe to re-run).
@@ -2084,13 +2168,12 @@ as "which branch happened to be checked out at quarantine time," not as
 
 ### Finding outstanding quarantine stashes (#5185)
 
-**Symptom**: none — that is the problem. A quarantine is loud at the moment it
-happens (a `main-clean.quarantine` line on stderr and in
-`.loom/logs/main-quarantine.log`) and silent forever afterwards. Nothing drops
-the rescue stash, nothing reminds anyone it exists, so entries pile up: 29 on
-one host, oldest 7 days; five in a consumer repo inside 24 hours, none
-reconciled. They were noticed only because an unrelated hygiene command
-happened to count stashes.
+**Symptom**: a quarantine is loud at the moment it happens (a
+`main-clean.quarantine` line on stderr and in `.loom/logs/main-quarantine.log`).
+Its `loom-quarantine:` stash then waits for operator reconciliation. Entries
+piled up before this report existed: 29 on one host, oldest 7 days, and five
+in a consumer repo inside 24 hours with none reconciled. An unrelated hygiene
+command happened to count them.
 
 **List them**:
 
@@ -2105,10 +2188,15 @@ discoverable without knowing one happened. The report is read-only — it never
 pops, drops, or reorders anything — and exits 0 whether or not anything is
 outstanding.
 
-It covers every Loom producer that pushes to the stash stack, not just
-`check-main-clean.sh --quarantine`'s `loom-quarantine:` entries (the Auditor's
-`auditor-tmp-drift-stash-<epoch>` shelf is the other one), and flags any entry
+The report lists `loom-quarantine:` entries from `check-main-clean.sh --quarantine`
+and the Auditor's `auditor-tmp-drift-stash-<epoch>` entries. It flags entries
 that captured **nothing** — those are pure noise and safe to drop.
+
+Fleet checkout self-heal also creates `loom-rescue-<ts>` stashes. These are
+outside `--list-quarantined` and the `Quarantined work` section of `loom status`.
+The daemon automatically prunes them once they are older than the
+`LOOM_RESCUE_REF_RETAIN_DAYS` window (14 days by default). See the
+[Rescue refs note under Self-heal](daemon-reference.md#self-heal-of-a-loom-only-blockage-11425).
 
 **Reconciling an entry**:
 
@@ -2126,9 +2214,10 @@ that captured **nothing** — those are pure noise and safe to drop.
 4. **Replay, don't pop.** To recover the work, apply the diff **inside the
    owning issue worktree** rather than `git stash pop`-ing it back into the
    primary clone — a pop in a shared stack can restore someone else's entry
-   (see "Never use bare `git stash` for ad-hoc WIP" in `builder.md`), and it
-   puts the contamination straight back where the backstop will quarantine it
-   again.
+   (see
+   [`builder-worktree.md` → "Replay quarantined edits"](https://github.com/2AMLogic/loom/blob/main/defaults/.claude/commands/loom/builder-worktree.md#replay-quarantined-edits)),
+   and it puts the contamination straight back where the backstop will
+   quarantine it again.
 
 **Empty entries**: an entry flagged `[EMPTY]` recorded nothing. These came from
 a race between the contamination snapshot and the stash push; the push is now
@@ -2189,9 +2278,34 @@ precisely the shape of the one stash in 148 that mattered.
 - It only ever considers `loom-quarantine:`-labelled entries. An Auditor drift
   shelf, a Judge park stash, or an ad-hoc `git stash` is never a candidate.
 
-**A blind run is an error, not "0 retirable" (#8876).** `stashes` is a
-standalone process, not the daemon: its `gh issue view` lookups run on the
-invoking shell's ambient `gh` auth. When at least one issue was looked up and
+**Which credential reads the issue state (#8876).** `stashes` is a standalone
+process, so it cannot see the credentials the daemon holds in memory. It never
+looks for them on disk either: no token is published into, copied to, or
+discovered from a checkout, `.loom/gh-config`, or a sidecar. Instead the route
+is chosen **once per run**, and the run prints `issue-state route: ...` on
+stderr naming the one that was used:
+
+1. **Daemon-assisted (`daemon-gh/<launcher>`).** If the machine-level daemon
+   socket (`$LOOM_SOCKET_PATH`, else `~/.loom/loom-daemon.sock`) is a socket
+   owned by you in a directory only you can write, and not inside the
+   checkout, `stashes` sends it one read-only `ReadIssueState` request: the
+   repo root, its `owner/repo`, and an issue number. The daemon accepts it only
+   for a root in `~/.loom/workspaces.json`, re-derives the slug from that
+   root's `origin` itself (a mismatch is *unknown*), and runs the single
+   `gh issue view` through its own `GhInvocation` routing (per-owner App
+   credential). Only `OPEN`/`CLOSED`/unknown and a non-secret route label
+   come back; the daemon
+   may live anywhere, including outside every managed root. Once the daemon
+   has answered, its answer is final for the run: an *unknown* from it is
+   never retried under ambient credentials.
+2. **Standalone (`standalone-gh/<launcher>`).** With no daemon (absent, down,
+   an untrusted socket, a daemon too old to know the request) or a repo the
+   daemon does not manage, the read runs in the CLI process through the same
+   `GhInvocation` facade, with the ambient `gh` login.
+
+A read that fails is *unknown*, and unknown never retires a stash.
+
+**A blind run is an error, not "0 retirable" (#8876).** When at least one issue was looked up and
 *every* lookup failed, the run prints one line ahead of the per-stash verdicts
 and exits **1**:
 
@@ -2219,7 +2333,10 @@ issue #N` line and exits 0, and stashes with no `issue=` token are never looked
 up, so they neither cause nor hide a blind run. Note that `--issue N` scoped to
 a single unreadable issue *is* a blind run: the only lookup failed.
 
-To fix a blind run, check what the shell's `gh` login can see: `gh issue view
+To fix a blind run, read the `issue-state route:` line first. On
+`daemon-gh/...` the daemon's own credential cannot read the repo (see
+`loom-daemon status` credential preflight). On `standalone-gh/...` check what
+the shell's `gh` login can see: `gh issue view
 <N> --json state` from the repo. A 404 on an issue you know exists means that
 account has no access to the repo; `gh auth login` as one that can read it.
 
@@ -2351,7 +2468,7 @@ exec-latency artifacts rather than contention. The narrative and its consequence
 for gate niceness live in [`build-gate.md`](build-gate.md) (the #4044 / #4046
 falsification passage). ADR-0011 also records this as a macOS-specific defect that
 is invisible to Linux CI by construction — see
-[`docs/adr/0011-ci-runner-platform.md`](https://github.com/rjwalters/loom/blob/main/docs/adr/0011-ci-runner-platform.md)
+[`docs/adr/0011-ci-runner-platform.md`](https://github.com/2AMLogic/loom/blob/main/docs/adr/0011-ci-runner-platform.md)
 (upstream Loom repo — not shipped to consumer installs).
 
 > **Historical note on timeouts.** Contemporaneous incident writeups mention a
@@ -2389,7 +2506,7 @@ loom-daemon status --json  # machine-readable
 | `dead_pid` | (instant) | PID in the daemon sweep registry is no longer alive |
 | `error_spike` | 5 errors | Multiple errors in `.loom/logs/sweep-issue-N.log` |
 
-The pre-v0.10.0 indicators `missing_milestone:worktree_created` and `extended_work` were retired when the Python daemon brain (`daemon_v2/`) was removed — see [the migration guide § Per-CLI breaking changes](https://github.com/rjwalters/loom/blob/main/docs/migration/v0.10.0-shepherd-deprecation.md#per-cli-breaking-changes) (upstream Loom repo — not shipped to consumer installs) for the field-level diff. The shell-level `./.loom/scripts/daemon.sh` launcher was removed in #3432, and the Rust daemon does not write progress files, so milestone-based heuristics no longer apply.
+The pre-v0.10.0 indicators `missing_milestone:worktree_created` and `extended_work` were retired when the Python daemon brain (`daemon_v2/`) was removed — see [the migration guide § Per-CLI breaking changes](https://github.com/2AMLogic/loom/blob/main/docs/migration/v0.10.0-shepherd-deprecation.md#per-cli-breaking-changes) (upstream Loom repo — not shipped to consumer installs) for the field-level diff. The shell-level `./.loom/scripts/daemon.sh` launcher was removed in #3432, and the Rust daemon does not write progress files, so milestone-based heuristics no longer apply.
 
 ### A killed Task/Agent-tool subagent leaves no teardown signal for external resources it held
 
@@ -2437,22 +2554,19 @@ kill notification:
 **Loom's own internal precedent for this pattern** (worked examples, not a
 reusable shared primitive external callers can import — they solve Loom's own
 coordination problems, not a general-purpose external-mutex library):
-- `heartbeat_claim` (`loom-daemon/src/activity/claims.rs`, wired into the IPC
-  layer at `loom-daemon/src/ipc.rs:2712-2741`) keeps the `issue_claims` table's
-  `last_heartbeat` column current for a live claim holder; `claim_issue` in the
-  same file breaks a claim as stale only when `age_secs > stale_threshold` at
-  the moment of the **next acquire attempt** — the "on next acquire, not
-  scheduled" half of the pattern above, which is exactly why a resource nobody
-  else ever tries to (re-)claim can stay stale-held indefinitely under this
-  model alone.
-- `PeerClaimView` (`loom-daemon/src/peer_claims.rs`) is the scheduled-reaper
-  half: it expires a peer's soft claim once local receipt time exceeds a fixed
-  TTL since the *last* observed heartbeat ad (`is_claimed_at` /
-  `claimed_issues_at`), and a periodic re-advertisement
-  (`sweep_registry::readvertise_peer_claims`) refreshes that clock well inside
-  the TTL for a still-live holder — see the module doc comment's "TTL is
-  measured against LOCAL receipt, never the advertiser's clock" section for why
-  wall-clock skew across hosts rules out comparing timestamps directly.
+- `claim_issue` (`loom-daemon/src/script_helpers/claim.rs:157`, the writer
+  behind `loom-daemon claim`) breaks an existing claim as stale — an expired
+  `expires_at` or a heartbeat gone stale, via `claim_is_expired` /
+  `claim_is_abandoned` (`loom-daemon/src/worktree_ops/claim_file.rs`) — only
+  when the **next acquire attempt** finds the lock directory already present:
+  the "on next acquire, not scheduled" half of the pattern above, which is
+  exactly why a resource nobody else ever tries to (re-)claim can stay
+  stale-held indefinitely under this model alone. (The SQLite `issue_claims`
+  registry once cited here was retired in #15410.)
+- The scheduled-reaper half is now the forge lease record
+  ([`lease-record.md`](lease-record.md)): a lease expires by its own
+  forge-assigned `updated_at`, and a still-live holder renews it. (The safehouse
+  peer-claim soft claim that once played this role was retired in #13945.)
 
 **Prior art establishing this as Loom's actual mitigation pattern** (both
 resolved without a kill-time hook, because none is available):
@@ -2641,7 +2755,7 @@ cd mcp-loom && npm install && npm run build
 grep -c dispatch_sweep dist/index.js   # should now be > 0
 ```
 
-`scripts/setup-mcp.sh` now auto-rebuilds when `dist/index.js` is missing **or** older than any file under `mcp-loom/src/` (#3803), so `./scripts/setup-mcp.sh` is the safe one-shot path. Rebuilding the bundle does **not** refresh an already-running session — an MCP client caches its tool list at connect time, so you must **restart the Claude Code session** (or respawn the `loom` MCP subprocess) for the new tools to appear. See [`mcp-loom/README.md`](https://github.com/rjwalters/loom/blob/main/mcp-loom/README.md#rebuilding-after-source-changes-reconnect-required) (upstream Loom repo — not shipped to consumer installs) for the full rebuild + reconnect procedure and a raw `tools/list` verification snippet.
+`scripts/setup-mcp.sh` now auto-rebuilds when `dist/index.js` is missing **or** older than any file under `mcp-loom/src/` (#3803), so `./scripts/setup-mcp.sh` is the safe one-shot path. Rebuilding the bundle does **not** refresh an already-running session — an MCP client caches its tool list at connect time, so you must **restart the Claude Code session** (or respawn the `loom` MCP subprocess) for the new tools to appear. See [`mcp-loom/README.md`](https://github.com/2AMLogic/loom/blob/main/mcp-loom/README.md#rebuilding-after-source-changes-reconnect-required) (upstream Loom repo — not shipped to consumer installs) for the full rebuild + reconnect procedure and a raw `tools/list` verification snippet.
 
 ### MCP tools hang with no response (~1800s), then abort
 
@@ -3057,7 +3171,10 @@ This is a **detect → fix** pair:
   those are reported `skipped`, never overwritten). Loom-internal files declared in
   `defaults/.loom-internal.list` are skipped (never resurrected into a consumer).
   On a successful non-dry-run it also re-stamps `loom_version`, `loom_commit`, and
-  a new `last_resync` date into `.loom/install-metadata.json`. Since that file is a
+  a new `last_resync` date into `.loom/install-metadata.json`, but only when the
+  run changed a surface or the version; a run that changed nothing leaves the file
+  byte-identical, and `loom_source_remote` is stamped in canonical
+  `https://host/owner/repo.git` form whatever the source clone's remote (#11680). Since that file is a
   machine-local stamp every host's resync rewrites, resync also ensures (every
   run, self-healing existing installs) a `merge=ours` attribute for it in a
   Loom-managed `.gitattributes` block plus the required local (never committed)
@@ -3110,6 +3227,22 @@ the primary. Because nothing is written to the primary checkout either way, the
 be run from anywhere (the main checkout or any linked worktree) at any time,
 including mid-sweep, with zero risk to the live checkout.
 
+**Staging mode skips Loom's user-scope provisioning steps too (#15518).** The
+two host-level steps a **real** non-staging run ends with — the #10238
+(re)provisioning of `~/.local/bin/loom` and of the `~/.claude/commands/loom` +
+`~/.claude/agents/loom-*.md` links from the source checkout, and the #12121
+strip of the retired `presence-beat.sh` wiring from `~/.claude/settings.json` —
+are both skipped under `--output`: a staged resync has no user-scope surface to
+refresh, and those paths serve every session on the host. Before #15518 a real
+`--output --source <checkout>` run still ran the first of them, so it
+re-installed `~/.local/bin/loom` from whatever checkout `--source` named while
+`--dry-run` (which skips the step) showed nothing. This guarantee covers only
+those Loom steps (the dispatcher, the skill/agent links and the Claude settings
+strip); it is not a promise that `$HOME` is byte-identical, because other tools
+the run invokes (e.g. `gh`, `rustup`) may still create their own state under it.
+A bare run (or `--allow-worktree`) still does both Loom steps;
+`LOOM_RESYNC_SKIP_USER_SCOPE=1` opts a bare run out of the first.
+
 **`<base>` is the HEAD of the checkout you invoked it from (#9550)** — not the
 primary checkout's — so a commit you make in the staging worktree fast-forwards
 onto the branch you were standing on. That matters because the documented place
@@ -3139,6 +3272,24 @@ git commit -m 'chore: resync installed Loom surfaces'
 git push -u origin HEAD   # open a PR from here
 cd - && git worktree remove /tmp/loom-resync-staging   # from the primary checkout when done
 ```
+
+**Which file to trust while a resync PR is open (#13592).** The re-stamp of
+`.loom/install-metadata.json` (`loom_version`, `loom_commit`, `last_resync`)
+lands wherever the files land, so `--output` stamps only the staging worktree and
+the PR branch: the primary checkout's metadata keeps naming the version whose
+files it actually carries until the PR merges and you pull. A *bare* run from the
+primary checkout (or `--allow-worktree`) writes the files **and** the stamp into
+that checkout's working tree; if you then move the changes onto a PR branch and
+reset the primary, a **gitignored** metadata file (some consumers ignore it) is
+not reset and keeps reporting the target version while the tracked `.loom/` files
+on the default branch are still the old ones. So while a resync PR is open:
+treat the **default branch's tracked `.loom/` files** (e.g. `git show
+origin/<default>:.loom/install-metadata.json`, or a vendored script's content) as
+the source of truth for "which Loom is installed", not a working-tree
+`install-metadata.json`, and prefer `--output` over a bare run so the primary's
+metadata is never touched. A daemon resync (`fleet_sync/workspace_resync.rs`)
+already works in a throwaway worktree. A mid-resync interruption is recorded by
+`resync_pending` in the metadata, never by bumping `loom_version`.
 
 Or skip the hand-rolled add entirely and let
 `./.loom/scripts/land-resync-commit.sh` stage and commit for you — it stages an
@@ -3221,6 +3372,16 @@ git merge --ff-only origin/main                 # bring defaults/ current
 ./.loom/scripts/land-resync-commit.sh           # commit + land it (never rebases/bypass-pushes, #6646)
 ```
 
+**Exit codes (#14434):** `0` synced / in sync; `1` error (or a file failed to sync);
+`2` `--dry-run` found drift; `3` synced, but the local-divergence protection (#7864)
+**held back** one or more files that look like a local fix. On exit `3` everything
+else is applied and `.loom/install-metadata.json` records the withheld paths under
+`held_back` (the version stamp still advances; the daemon's install classifier treats
+a non-empty `held_back` as a resync owed, never as current, and so does the
+installer's same-version check, which lists the held paths and the resync dry run
+instead of offering a reinstall). Review each file, then re-run with `--force`; the
+next run that holds nothing back clears `held_back`.
+
 The last step is what actually commits and pushes the refreshed surfaces onto
 the primary clone's default branch — see "Landing a resync commit on the
 primary clone (#6646)" below for exactly what it will and will not do on its
@@ -3236,22 +3397,29 @@ reinstall keeps the copies current too.
 
 **Where the files come from: a `defaults/` source tree, else the daemon's
 embedded payload (#6202, #8961).** `resync-installed.sh` resolves its source in
-priority order: (1) this checkout IS the Loom source repo (`defaults/hooks` or
-`defaults/scripts` present), (2) the gitignored `.loom/loom-source-path`
-sidecar (written only by a local `install.sh` / `install-loom.sh` run) points
-at a local clone of it, or (3) a legacy `install-metadata.json` `"loom_source"`
-field (dead for any post-#5624 install). **None of these exist on a checkout
-that never ran the Loom installer locally** (a fresh clone, a re-clone, a CI
-checkout). There the script hands off to `loom-daemon resync-payload`, which
-resyncs from the payload embedded in the installed daemon: same pins and
-symlink rules, exit `2` on `--dry-run` drift, never a downgrade, and only a
-verified official release build applies. It skips the script-only steps and
-names them in its output. A refusal prints its reason and exits `1`. Only with
-no source tree AND no `loom-daemon` that has that subcommand does the script
-fail with `Could not locate a defaults/ source tree to sync from`
+priority order: (0) an explicit `--source <dir>` flag (#14677) — first and
+EXCLUSIVE when given (an unusable `<dir>` is a hard error naming the path, no
+fallthrough), and the form to use from a managed worktree in a consumer repo,
+where the gitignored sidecar below lives only in the primary checkout and
+cannot be written from the worktree, (1) this checkout IS the Loom source repo
+(`defaults/hooks` or `defaults/scripts` present), (2) the gitignored
+`.loom/loom-source-path` sidecar (written only by a local `install.sh` /
+`install-loom.sh` run) points at a local clone of it, or (3) a legacy
+`install-metadata.json` `"loom_source"` field (dead for any post-#5624
+install). **None of these exist on a checkout that never ran the Loom
+installer locally** (a fresh clone, a re-clone, a CI checkout). There the
+script hands off to `loom-daemon resync-payload`, which resyncs from the
+payload embedded in the installed daemon: same pins and symlink rules, exit
+`2` on `--dry-run` drift, never a downgrade, and only a verified official
+release build applies. It skips the script-only steps and names them in its
+output. A refusal prints its reason and exits `1`. Only with no source tree
+AND no `loom-daemon` that has that subcommand does the script fail with
+`Could not locate a defaults/ source tree to sync from`
 (`check-main-freshness.sh` says which path is next). Fix for that case: install
-or update `loom-daemon`, or clone <https://github.com/rjwalters/loom> and run
-`echo /path/to/local/loom-clone > .loom/loom-source-path`.
+or update `loom-daemon`, or clone <https://github.com/2AMLogic/loom> and run
+`echo /path/to/local/loom-clone > .loom/loom-source-path` — or name the clone
+for one invocation only with `--source /path/to/local/loom-clone`, which never
+reads or writes the sidecar and combines with `--output` staging (#14677).
 
 **`.loom/loom-source-path` is a DURABLE pointer — never point it into scratch
 space (#6780).** Every future `resync-installed.sh` / `check-main-freshness.sh`
@@ -3271,6 +3439,15 @@ resolved path to actually contain a populated `defaults/hooks` or
 `defaults/scripts` — a sidecar pointing at a directory that still exists but
 is stale/empty (rather than fully vanished) is treated as unresolvable too,
 not silently reported as "in sync" against nothing.
+
+**`--source <dir>` is the per-invocation alternative (#14677).** It names the
+source checkout for exactly one run — no sidecar is read or written, so it is
+the right form from a linked worktree (where the worktree-isolation guard
+denies writing the primary checkout's sidecar) or for a one-off sync against a
+scratch clone. It is checked before and instead of every automatic rung: a
+`--source` that does not carry a populated `defaults/hooks` or
+`defaults/scripts` is a hard error naming the path, never a fallthrough to the
+sidecar, the metadata field, or the daemon payload.
 
 The same list also declares a file **repo-owned**, so the installer's reinstall
 clean sweep never deletes it — see
@@ -3402,10 +3579,11 @@ git reflog show <default-branch>   # every ref update this local checkout has se
 The script leaves exactly two signatures on the default branch's reflog, and
 nothing else:
 
-- **Direct push**: a single `commit: chore: resync installed Loom surfaces`
+- **Direct push**: a single `loom:resync: chore: resync installed Loom surfaces`
   entry (a fresh commit; the branch then matches `origin`).
-- **Branch + PR fallback**: `commit: chore: resync installed Loom surfaces`
-  immediately followed by `reset: moving to origin/<default>` — the reset is
+- **Branch + PR fallback**: `loom:resync: chore: resync installed Loom surfaces`
+  immediately followed by `loom:resync: updating HEAD` (a reset to
+  `origin/<default>`; git omits the target when the entry is tagged) — the reset is
   the script putting the default branch back on `origin`'s tip after pushing
   the commit to the side branch. The commit it moved away from is on
   `origin/chore/resync-installed` (with an open PR for it) — `git log
@@ -3413,8 +3591,12 @@ nothing else:
 
 Anything else is not this script. An entry reading `pull --ff-only` /
 `merge <sha>: Fast-forward` is an ordinary fast-forward picking up someone
-else's merged PR (also benign). A `rebase (finish):` entry — or a `reset:`
-that is *not* immediately preceded by that `commit:` entry, or one moving to
+else's merged PR (also benign). The `loom:resync:` prefix is the script's
+`GIT_REFLOG_ACTION` tag (#11566) — it is what keeps the daemon's out-of-band
+checkout detector from reporting the landing as a `checkout.external_change`;
+copies installed before #11566 wrote the same two entries untagged (`commit:` /
+`reset: moving to origin/<default>`). A `rebase (finish):` entry — or a reset
+that is *not* immediately preceded by that commit entry, or one moving to
 anything other than `origin/<default>` — is the signature this script is
 specifically designed never to produce: if you see one, it did **not** come
 from `land-resync-commit.sh`; track down what did. If a commit's SHA
@@ -3422,23 +3604,20 @@ legitimately changed for some other reason, `git diff <old-sha> <new-sha>`
 being empty confirms the content is identical (the #6646 incident's actual
 outcome) even though the identity changed.
 
-## Worker disk full: dispatch halted `disk_full` (#10973)
+## Worker disk full (#10973)
 
-**Symptom.** `host.health` shows `dispatch_halted: true` with a `halt_reason`
-starting `disk_full: <n> GB free`, `loom-daemon status` reports the host
-breaker `open` with the same reason, and `dispatch_sweep` is refused. On the
-2026-10-08 incident a worker's worktree volume reached 0 GB and, because that
-host was the ETA authority, fleet ETAs went `stale_inputs` for hours (ETA has since been removed from Loom, #11098).
+**Symptom.** A worker's worktree volume runs out of space. Builds and clones
+fail, and sweeps on that host error out. On the 2026-10-08 incident a worker's
+worktree volume reached 0 GB.
 
-**What the daemon does by itself.** Each work-finder tick samples free GB on
-the worktree-root volume. Two consecutive readings below the floor
-(`LOOM_DISK_FULL_HALT_GB`, default 3; `0` disables) halt new dispatch. The
-eager reclaim pass (#7512) gets the first low tick to free space, so a pass
-that frees space never halts. The halt clears only at `LOOM_DISK_FULL_RESUME_GB`
-(default twice the floor). An unmeasurable probe (`df` failure) never halts and
-clears an existing halt. Running sweeps drain; nothing is killed. Grep the
-daemon log for `disk_full_halt:` (edges) and `eager_reclaim:` (what each
-reclaim step freed).
+**What the daemon does by itself.** The daemon does not halt dispatch on low
+disk; the old disk-full halt and the host-distress breaker were removed by
+#12406. Admission is capped only by `autonomous.workFinder.maxConcurrent`.
+When free space on the worktree-root volume falls below the floor
+(`autonomous.worktreeReaper.diskWarnFreeGb`), the eager reclaim pass (#7512)
+runs and frees Loom-managed space. Grep the daemon log for `eager_reclaim:`
+(what each reclaim step freed). If a host keeps filling, lower its
+`maxConcurrent` in fleet config.
 
 **Alerts.** SigNoz pages before this point (`signoz/alerts/`): `host-disk-low`
 (warning: under 30 GB or 10%, or full within 6 h at the last hour's rate) and
@@ -3455,4 +3634,12 @@ heartbeats but its work finder has not ticked for 2x its own interval.
    manual run is the way past it.
 4. Reclaim only touches Loom-managed paths. Space held by anything else (logs,
    caches, another tenant) must be freed by hand.
-5. The halt lifts within a tick or two of free space reaching the resume level.
+   **The uv cache** (`~/.cache/uv`, 28 GB on one busy host, #12460) is such a
+   path: the daemon never prunes it, because uv is a host tool provisioned from
+   the worker spec (`infra/aws/loom-worker/` in 2AMLogic/2am), not by Loom.
+   uv has no size cap, so the bound is a periodic `uv cache prune --ci` (drops
+   pre-built wheels, keeps source-built ones; add it to the worker spec's
+   housekeeping, not to a sweep) or `UV_CACHE_DIR` pointed at a volume that can
+   fill harmlessly. `uv cache prune` alone removes only unreferenced entries.
+5. If the host keeps filling, lower its `autonomous.workFinder.maxConcurrent`
+   in fleet config.

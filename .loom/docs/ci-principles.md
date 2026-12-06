@@ -66,10 +66,10 @@ the next person to add one will have an equally good argument.
    "must NOT be path-filtered — the corruption can land in any file, including
    one whose path group the PR did not otherwise touch."
 
-   A push to `main` runs every job with no path filter, with **one
-   operator-approved exception** (#10825, 2026-10-07): the image jobs
+   A push to `main` runs every job with no path filter, with an
+   operator-approved image exception (#10825, 2026-10-07): the image jobs
    (`worker-base-image` and the three `*-image-smoke` jobs). On push they run
-   only when `changes-push` finds an image input in the diff, as defined by
+   only when `Detect Changes` finds an image input in the diff, as defined by
    `scripts/ci-image-inputs.sh`, the one definition the PR filter shares.
    Image inputs are every path `.dockerignore` re-includes, `.dockerignore`
    itself, `ci.yml`, the run-job seam and the script. The diff base is the
@@ -78,12 +78,22 @@ the next person to add one will have an equally good argument.
    superseded (rule 2), and after a red smoke the next clean diff would go
    green over it (rule 6). The filter fails **closed**: no green base, a base
    that is not an ancestor, a failed or truncated file list, or a failed or
-   cancelled `changes-push` all run the image jobs, and the last two also
+   cancelled `Detect Changes` all run the image jobs, and the last two also
    turn `CI Result` red. The loom-daemon **source** is deliberately not an
    image input, though the images ship it. That observation is owed to
    `ci-daily.yml`'s `docker-smokes`, which builds the daemon from the commit
-   and runs every smoke unfiltered (rule 10). Adding a second push-time
-   filter needs its own operator approval.
+   and runs every smoke unfiltered (rule 10).
+
+   The second operator-approved exception (#14823, 2026-11-20) lets a
+   successful shared docs-only classifier skip designated heavy steps inside
+   required jobs. It compares the exact tested Git trees against a proven
+   green base. Required job contexts, conflict marker checks, applicable
+   Markdown and link checks, and existing repo-wide guards keep running.
+   A false or missing decision runs the full suites. A failed or cancelled
+   classifier also turns `CI Result` red while the workflow is active.
+   Keep the policy shared and require operator approval for another
+   exception. See [Docs-only CI](merge-queue-ci.md#docs-only-ci) for adoption
+   and verification.
 
 4. **One mechanism per behaviour.** If two mechanisms implement cancellation,
    skipping, or retry, their interaction is owned by nobody and will surprise
@@ -116,54 +126,28 @@ the next person to add one will have an equally good argument.
    a PR (a cancelled / never-acquired runner otherwise skips every filtered
    job while the always-run required checks stay green, as on #10403), when
    any job failed or was cancelled, or when a job was skipped only because its
-   upstream did not succeed. A skip the path filter decided still passes. The
-   rule lives in `scripts/ci-result-gate.sh`; `merge-pr.sh` independently
-   refuses a head whose latest `CI` run is not `success` and names the
-   cancelled jobs. Remedy: `gh run rerun --failed <run>` (in place, never a
-   cancel). `CI Result` becomes a required context only after it has reported
-   on `main`; that ruleset change is an operator step.
+   upstream did not succeed. A skip the path filter decided still passes. A
+   transient GitHub diff-API outage inside the filter step itself is retried
+   once and then falls **open**: the path-group outputs resolve to `true` and
+   every filtered job runs under a `::warning::`, so an outage costs CI
+   minutes instead of a red run that verifies nothing (#13969). The
+   rule lives in `scripts/ci-result-gate.sh`. `merge-pr.sh` no longer
+   re-checks the `CI` run itself (#12063): `CI Result` as the required
+   context is what GitHub gates the merge on. Remedy: `gh run rerun --failed
+   <run>` (in place, never a cancel). The ruleset change is an operator step.
 
 8. **Group required gates by component, and judge each component on its own
    inputs.** Many tiny required jobs compete for the concurrent-job cap, so
    #9065 folded 19 of them into `Structural Checks`, `Daemon Checks` and the
    macOS `Shell Syntax` leg. Each gate keeps a `# component: <name>` marker
-   and its own input spec. The freshness guard calls a composite stale when
-   *any* component is stale, never on the union of their inputs, so grouping
-   does not make merges go stale more often. Every step runs under
+   and its own input spec. Every step runs under
    `!cancelled()`, so one red gate cannot hide another.
 
-9. **Narrowing what a *result* covers is not path-filtering what a *check*
-   runs.** Rule 3 forbids deciding whether to RUN a check from a path set.
-   The freshness guard asks a different question — "can merging this PR turn
-   a check that already ran and passed red?" — and answering it needs the
-   input set the check actually read (`merge_pr/stale_checks/inputs.rs`).
-   Three narrowings live there, and both must obey the same three constraints:
-   **derive the scope from the repo's own text, never a hand-maintained
-   second copy**; **keep it per-file, never per-commit**; and **fail closed
-   to the broader answer on any doubt**.
-   - *Machine restamps* (#8919, #9065): the release version bump and the
-     `chore: resync installed Loom surfaces` metadata stamp are discounted
-     from the base-move diff, per FILE and only for lines matching each
-     field's pinned value shape. A resync that also rewrote an installed
-     surface leaves that surface in the diff.
-   - *`ci.yml` block attribution* (#9065): one path covers ~25 jobs of which
-     three are required, so a change set's `ci.yml` hunks are attributed to
-     the job and `# component:` block they edit, read from the workflow's own
-     text. **Both sides** are attributed, each against the tree its patch
-     diffs *to* — the base tip for the base move, the PR head for the PR's
-     own delta — and each independently, so one side's doubt never narrows
-     the other. A preamble edit, a structural deletion, an unparseable hunk,
-     a touched line past the file's end, or markers that disagree with the
-     guard's component table all restore the whole-file meaning on that side.
-     Nothing is skipped and no check's coverage narrows — every gate still
-     runs on every PR.
-   - *Per-repo declarations* (#9589): a consumer repo's required contexts are
-     absent from loom's table, so each is stale on any base move unless the
-     repo declares its inputs in `.loom/stale-check-inputs.json`
-     ([stale-check-inputs](stale-check-inputs.md)). The declaration is the
-     repo's own text, read from the base tip, and is itself a global input of
-     every check it declares. An unlisted context gets no guessed default, and
-     any malformed or unreadable file is ignored with a warning.
+9. *(Retired by #12063.)* This rule governed the input scoping of the
+   `merge-pr.sh` required-check freshness guard (#8248/#8919/#9065/#9589),
+   which was deleted: a PR whose required checks are green at its head is
+   not re-tested because the base moved. Rule 3 still forbids path-filtering
+   what a check runs.
 
 10. **Every speed trade-off on the merge gate is owed a slow run somewhere
     else.** Rules 7 and 8 make a fast gate legitimate; they do not make it
@@ -180,12 +164,18 @@ the next person to add one will have an equally good argument.
     Its run is never cancelled once started (rule 2). Its concurrency group is
     keyed on its own head SHA, so no other run can supersede it while it is
     still pending. Without that key the queue would wait on a check that never
-    reports. A suite that is skipped on `merge_group` is not coverage
-    (rule 6), and path filters do not apply there (rule 3). `merge_group` runs
-    the full suite: everything `push` runs, plus the image jobs that `push`
-    path-filters under rule 3's one exception. `loom-daemon merge-group-ci audit` checks all of
-    this statically, and it counts any suite it cannot prove runs as
-    uncovered. See [merge-queue-ci](merge-queue-ci.md).
+    reports. A suite that is skipped on `merge_group` is not coverage (rule 6).
+    Merge groups run the full image suites. The second exception
+    (#14823, 2026-11-20) allows the same designated docs-only steps to skip
+    on a proven `ALLGREEN` merge-queue first parent, including a recognized
+    speculative predecessor whose required checks must pass before landing.
+    Missing policy, an unrecognized predecessor, or a failed classifier
+    runs the full suites. Required contexts and merge authorization still
+    apply. `loom-daemon merge-group-ci audit` checks static job eligibility
+    and reports any supported docs-only guards as conditional coverage. Equal unknown
+    step conditions can pass that comparison even when runtime outputs differ.
+    Verify full-suite execution from the actual job and step results on the
+    merge-group SHA. See the [step comparison example](merge-queue-ci.md#reproduce-the-step-comparison).
 
 ## The daily backstop and its tracking issues
 
@@ -198,7 +188,15 @@ undoes each of `ci.yml`'s speed trade-offs: an unpartitioned full run with no
 first build, the whole release target matrix minus signing, every
 `package-lock.json`, `cargo deny` against `deny.toml`, the shell suites at
 parallelism 1 and 8 and on macOS/bash 3.2, `nextest` three times over for
-flakes, Rust beta, and the Docker smokes without their path filter.
+flakes, Rust beta, the Docker smokes without their path filter, the Docker-backed
+session-exec / private-workspace fixtures, and the `--ignored` real-service
+suites (pinned Collector / ClickHouse running the committed SigNoz SQL
+verbatim) that the PR gate no longer runs since #11967 — a PR that breaks one
+of those artifacts is caught here within a day, not pre-merge.
+Since #11966 `Release Build Check` runs on a PR only when image inputs
+changed, so a non-image PR's release-profile observation is owed by the
+`push` run of its merge commit and the daily `release-matrix` (and
+`merge_group` where a queue is enabled; dormant on `2AMLogic/loom`).
 
 One job is not a speed trade-off paid back but a proof `ci.yml` cannot make
 (#10868): `Compatibility Floor (SUPPORTS_INSTALLED)` runs the compatibility
@@ -206,11 +204,11 @@ contract's direction A against the release `SUPPORTS_INSTALLED` names, where
 `ci.yml` tests only the release just before the change
 ([`release-cadence.md`](release-cadence.md), "Compatibility contract").
 
-The full **default-feature** suite runs only here (#10823): `ci.yml`'s
-`Rust Unit Tests` legs run the whole workspace with `--features
-loom-daemon/otlp` (the shipped configuration), and the PR gate adds only a
-targeted `--lib` step for the `#[cfg(not(feature = "otlp"))]` tests, whose
-names it derives from source.
+Since #10700 the OTLP exporter is compiled unconditionally, so there is one
+build configuration: `ci.yml`'s `Rust Unit Tests` legs and the nightly
+unpartitioned run test the same code (`--features loom-daemon/otlp` is a no-op
+alias where it still appears), and the former PR-gate step for
+`#[cfg(not(feature = "otlp"))]` tests is gone with the tests themselves.
 
 **A red daily run nobody reads is worse than none**, because it trains people
 to ignore red. So the `report` job is part of the mechanism, not a nicety:
@@ -298,7 +296,7 @@ a cancellation rate.
 - #7745 / #7761 — the same "a skipped check must not read as a pass" rule,
   learned in the resync and guard layers
 - #8248 / #8919 / #9065 — the required-check freshness guard, its input-scoped
-  predicate, and rule 9's two narrowings
+  predicate, and rule 9's narrowings (all retired by #12063)
 - #9065 / #9069 — the wall-time work rule 10 exists to balance, and #9085 —
   `ci-daily.yml`, the slow run that balances it
 - #10826 — releases only from a green `main` `CI` run, at its `head_sha`

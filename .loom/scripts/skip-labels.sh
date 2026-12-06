@@ -41,9 +41,8 @@
 # one source, not two copies.
 #
 # WHY THE PREFLIGHT CALL, not `loom_exec_script_helper`: this file is a
-# Shape-A `stub` in scripts/shell-allowlist.txt, a category machine-checked on
-# the requirement that its LAST code line IS the `exec`. Delegating the exec to
-# the helper would forfeit that category; calling the standalone preflight one
+# Shape-A stub whose LAST code line IS the `exec`. Delegating the exec to
+# the helper would break that shape; calling the standalone preflight one
 # line above the exec keeps both — and needs no second `source`, because the
 # preflight lives in the resolver library this stub already sources.
 #
@@ -55,8 +54,10 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib/locate-daemon-bin.sh
 source "$SCRIPT_DIR/lib/locate-daemon-bin.sh"
+# shellcheck source=lib/repo-root.sh
+source "$SCRIPT_DIR/lib/repo-root.sh"
 
-REPO_ROOT="$(git -C "$SCRIPT_DIR" rev-parse --show-toplevel 2>/dev/null || pwd)"
+REPO_ROOT="$(_find_repo_root 2>/dev/null || echo "$PWD")"
 # $LOOM_DAEMON_SELF_BIN ("the binary that IMPLEMENTS this stub") first, then the
 # ordinary chain — the same precedence lib/script-helper.sh and premise-check.sh
 # apply (#8134), and the seam an operator pins to test against an old build.

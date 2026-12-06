@@ -65,7 +65,8 @@ flowchart LR
 
 See [`docs/design.md`](docs/design.md) for the full design, [`docs/decisions.md`](docs/decisions.md)
 for the choices and why, and [`docs/open-questions.md`](docs/open-questions.md) for the question log
-(all answered and live-verified as of 2026-07-26).
+(all answered and live-verified as of 2026-07-26). What comes next is in
+[`docs/ROADMAP.md`](docs/ROADMAP.md).
 
 ## Status
 
@@ -251,6 +252,15 @@ same class of invisible-until-it-bites-you problem, just for the binary instead 
    "the only joined room" shorthand for a destructive op. `reason`, when given, lands on the
    membership event the room's remaining members see.
 
+   **Seeing who is in a room** is the read-only companion (#250): send a `members` op —
+   `{"op": "members", "room": "<id|name|alias>"}`, or from a shell
+   `safehouse-mcp members --room <id|name|alias>` — and the reply lists the room's **joined and
+   invited** members, each as `{"user_id", "membership": "join"|"invite", "display_name"}`, sorted
+   by `user_id`. Left, banned and knocked members are not listed. It is served from the state the
+   sync already holds (no extra homeserver call), resolves `room` like `read` does (the sole joined
+   room when `room` is omitted), and is gated by the same persona `hello`. A bot that treats room
+   membership as its trust boundary compares this list against its allowlist before it acts.
+
    **Leaving automatically when nobody else is left** is opt-in: `leave_when_alone = true`
    (default `false`). The daemon watches `m.room.member` changes, and a room that has been down to
    just this daemon for 10 minutes — measured from the event that emptied it, so a quick
@@ -400,6 +410,7 @@ safehouse-mcp check --consume                  # advances the operator persona's
 safehouse-mcp list-rooms
 safehouse-mcp status                           # liveness one-liner — see below
 safehouse-mcp leave --room fleet-ops           # leave AND forget a room (#201)
+safehouse-mcp members --room fleet-ops         # joined + invited members (#250)
 ```
 
 **Diagnosing "healthy and idle" vs. "cut off" (#85):** `safehouse-mcp status` reports
@@ -468,11 +479,37 @@ room. And every persona shares that one account, so the daemon's "own" messages 
 personas' messages. A target the daemon can't decrypt is refused too, because its real type can't be
 checked.
 
+**Reading reactions back: `reactions` (#252).** The read-only companion to `react`: who has reacted
+to an event, and with what. A client that claims a message by reacting to it uses this to see
+whether someone else claimed it first. Gated like `read` and `members` (`hello` first), with the
+same mandatory `room` as `react`. Probe `"reactions" in ops` before relying on it.
+
+```jsonc
+// `key` (optional) keeps only reactions with that key; `limit` (optional)
+// defaults to 50 and is capped at 100.
+{"op": "reactions", "room": "!room:example.org", "event_id": "$target", "key": "🤖", "limit": 50}
+{"ok": true, "room_id": "!room:example.org", "event_id": "$target",
+ "reactions": [{"event_id": "$a-reaction", "sender": "@alice:example.org", "key": "🤖", "ts": 1767225600000}],
+ "undecryptable": 0, "truncated": false}
+```
+
+It reads live from the homeserver's relations API, not the sync cache. Rows are sorted by `ts`
+(`origin_server_ts`, ms) then `event_id`, and carry no message body. Redacted reactions are left
+out. In an encrypted room each reaction is decrypted; one the daemon can't decrypt is counted in
+`undecryptable` (whatever its key, since the key is encrypted too) rather than dropped. `truncated`
+is `true` when more matching reactions exist than were returned. The full rules are in
+[envelope-v1 §7c](docs/protocol/envelope-v1.md#7c-reading-reactions--the-reactions-op).
+
 As with every op, a request `id` is echoed back on the reply, and any failure (bad key, unknown
 room, unknown event) is `{"ok": false, "error": "<reason>"}`.
 
 Run `safehouse-mcp --help` for the full flag list. With no subcommand (or on a bare TTY), the
 binary keeps its original behavior unchanged: a stdio MCP server for an MCP client to launch.
+
+**Messages `read` can't decrypt (#252):** the `read` reply carries `undecryptable`, a count of
+events in the batch the daemon could not decrypt and so returned no row for (redacted events and
+reactions aside). A daemon older than the field omits it; treat that as unknown, not zero. See
+[envelope-v1 §7a](docs/protocol/envelope-v1.md#7a-matrix--daemon-observed-matrix-metadata-on-check-results).
 
 **The read-vs-check cursor trap:** `read` is *stateless* — it replays recent room history and
 never touches any persona's mailbox. `check` is *stateful* — it's a specific persona's durable,
@@ -553,7 +590,7 @@ it appears in the repo's `.git/config`.
 |---|---|---|
 | Homeserver | **tuwunel ≥ v1.8.2** — lightweight Rust | static musl binary, federation off. Chosen over continuwuity on *current, machine-verified* E2E conformance: tuwunel is the only one of the two running complement-crypto against real matrix-rust-sdk clients, while continuwuity's baseline is 5 months stale and fails every local-user device-list test. conduwuit is archived; Conduit/Dendrite are life-support |
 | Daemon sync | **classic `/sync` (v2)**, not sliding sync | the one open E2E bug on both servers is in the sliding-sync to-device extension; sync v2 is spec-frozen and dodges the Aug–Oct 2026 MSC4186 churn |
-| Daemon crypto | **matrix-rust-sdk ≥ 0.18.0** (vodozemac) | production-ready, bot-oriented, libolm is deprecated; **pantalaimon is archived — do not use**. Floor is not stylistic: CVE-2026-45056 (to-device sender-binding, fixed 0.16.1) is directly in our threat model |
+| Daemon crypto | **matrix-rust-sdk ≥ 0.19** (vodozemac) | production-ready, bot-oriented, libolm is deprecated; **pantalaimon is archived — do not use**. Floor is not stylistic: CVE-2026-45056 (to-device sender-binding, fixed 0.16.1) is directly in our threat model |
 | Wake | **persistent daemon, local dispatch** | the daemon is always-online by design, so we avoid the encrypted-appservice path entirely — and there is still no Rust appservice SDK. `safehouse-mcp` gives polling agents tools today; Claude Code Channels push-wake is the v1 upgrade |
 | Human client | **Element X** (key-backup on) | glass-box view + @-mention remote control; no interactive verification needed — the daemon's self-signed device is trusted as-is |
 

@@ -42,7 +42,7 @@ To edit a role definition:
 > removed in v0.10.0. Use `/loom:sweep <issue>` for the same single-issue
 > lifecycle, or `mcp__loom__dispatch_sweep` against the Rust `loom-daemon` for
 > multi-account dispatch — see
-> [the migration guide](https://github.com/rjwalters/loom/blob/main/docs/migration/v0.10.0-shepherd-deprecation.md)
+> [the migration guide](https://github.com/2AMLogic/loom/blob/main/docs/migration/v0.10.0-shepherd-deprecation.md)
 > (upstream Loom repo — `docs/migration/` is not shipped to consumer installs).
 
 ## Metadata Files (*.json)
@@ -53,9 +53,6 @@ Each role can have an optional JSON metadata file with default settings:
 {
   "name": "Builder",
   "description": "Implements features and fixes",
-  "defaultInterval": 0,
-  "defaultIntervalPrompt": "",
-  "autonomousRecommended": false,
   "suggestedWorkerType": "claude"
 }
 ```
@@ -65,9 +62,6 @@ Each role can have an optional JSON metadata file with default settings:
 - **`name`** (string): Display name for this role
 - **`description`** (string): Brief description
 - **`suggestedModel`** (string): Default model alias for this role (`haiku`, `sonnet`, `opus`) or a pinned model ID; the role-default tier of the model-selection precedence chain
-- **`defaultInterval`** (number): Default interval in milliseconds (0 = disabled)
-- **`defaultIntervalPrompt`** (string): Default prompt sent at each interval
-- **`autonomousRecommended`** (boolean): Whether autonomous mode is recommended
 - **`suggestedWorkerType`** (string): "claude" or "codex"
 - **`stuckThresholds`** (object): Per-role stuck-detection limits (e.g. `maxNoOutput`, `maxNeedsInput`, in milliseconds)
 - **`toolPolicy`** (object): Per-role sensitive-capability allowlist — see below
@@ -75,18 +69,18 @@ Each role can have an optional JSON metadata file with default settings:
 ### `toolPolicy.allowedCapabilities` — the sensitive-capability allowlist
 
 Optional. Declares which **sensitive capabilities** a role may reach; every
-capability it does not name is to be denied at session spawn (issue #8256).
+capability it does not name is denied (issue #8256): by the guard hooks on
+every tool call, and at session spawn as defense in depth.
 
 `loom-daemon role-tool-policy` is the **only** implementation of the rules below —
-`deny-specs` gives the Claude path its `--disallowedTools` list, `restricted`
-gives the Codex path its predicate — so the spawn scripts call out to it rather
-than re-deriving the answer, and the two runtimes cannot disagree about the same
-role file. No role shipped in `defaults/roles/` declares a `toolPolicy` yet; the
-spawn-side wiring that enforces one lands with #8256.
-
-`deny-specs` also appends the forge-egress bypass specs (#9989) for **every**
-role, whatever its allowlist, when a resolved forge egress policy enforces the
-API route — see `defaults/docs/forge-egress.md`. With no policy it adds nothing.
+`check` gives the guard hooks their verdict, `deny-specs` gives the Claude path
+its `--disallowedTools` list, `restricted` gives the Codex path its predicate —
+so the hooks and spawn scripts call out to it rather than re-deriving the
+answer, and the two runtimes cannot disagree about the same role file. The
+shipped read-only roles (architect, auditor, champion, curator,
+guide, hermit, judge) declare `[]`; builder, doctor, driver and loom declare
+`["*"]`. What `check` matches, and its fail-closed rule, are in
+`defaults/docs/guard-hooks.md` ("Per-role tool restriction").
 
 ```json
 { "toolPolicy": { "allowedCapabilities": [] } }               // reaches none
