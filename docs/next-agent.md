@@ -41,8 +41,8 @@ See `decisions.md` for all nineteen (D1–D19) with rationale. The load-bearing 
 
 1. **`EncryptionSettings` defaults are all wrong for us.** `auto_enable_cross_signing: true`,
    `auto_enable_backups: true`, `backup_download_strategy: OneShot` must be set explicitly. A daemon
-   missing these works today and **silently stops working ~Oct 2026** when Element's "exclude
-   insecure devices" rollout lands.
+   missing these would have **silently stopped working** when Element's "exclude insecure devices"
+   rollout landed (~Oct 2026; now cleared — see `open-questions.md`).
 2. **The recovery passphrase is required config, not `Option`.** It is the only headless path back
    after a crypto-store loss — bootstrap no-ops once a server-side identity exists. Default
    `recovery_reset_allowed: false`; the reset path orphans every room key in backup.
@@ -229,6 +229,28 @@ change: over a cap, undecodable audio) is also stored, encrypted, per event id
 failures are not stored and are retried by a later `read`. Old notes are backfilled in the
 background, at most `backfill_per_read` (default 2) per `read`, at lower priority than live notes: a
 live note cancels a running backfill, so the backfill never stalls the sync loop.
+
+### 9. ~~Text replies become voice (#277)~~ ✅ DONE
+`safehoused/src/tts.rs` — an **opt-in** `[tts]` config block, the reverse of #200: an agent's text
+reply is synthesized by a **local subprocess** (`command[0]` an absolute path; plain spoken text —
+Markdown stripped, cut at `max_chars` — on stdin) and posted as an MSC3245 voice message, encrypted
+like any attachment. **Text first, always:** `send` posts the text envelope *before* synthesis
+starts, so a missing engine, crash, timeout, or upload failure can only ever cost the audio — the
+reply stays `ok: true` with the text `event_id` plus `audio_error` (or `audio_event_id` on success).
+**When to speak** is `"speak": true|false` on `send` (an override, honoured for any type), else
+`tts.when`: `"voice_reply"` (default — only when the message being answered was a voice note, tracked
+in `ThreadState` per thread and per Matrix user on the main timeline from non-own events),
+`"explicit"`, or `"always"` (every `chat`). No separate `send_audio` op — agents hold no engines.
+Bounded by `max_chars`, `timeout_seconds` (three sequential stages: slot wait, subprocess, upload —
+so a speaking send answers within ~3x it), `max_bytes` (enforced while reading), and the same
+single-flight, kill-the-whole-process-group discipline as the transcriber (`transcribe::Running`).
+Every voice reply carries `org.safehouse.tts`, and `on_message` returns early for it and `read`
+never backfills it — on this host and on peer daemons — so the bot's own speech is never
+"delivered" as a message or transcribed back. Design rationale: `design.md` §4.1.4; config:
+`safehoused/example-config.toml` (piper + ffmpeg wrapper). **Not benchmarked on a small host** —
+measure `piper` on your own hardware before trusting `timeout_seconds = 30`; the live
+playback check in [#278](https://github.com/2AMLogic/safehouse/issues/278) should also record
+whether Element X displays a nonzero duration for a playable Opus reply. Schema bump 6 → 7.
 
 ## Deferred, with a deadline
 - ~~**D11 — CLA vs. DCO.**~~ ✅ Decided 2026-07-26: **DCO** (`CONTRIBUTING.md`, D11).

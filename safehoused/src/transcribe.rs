@@ -795,11 +795,7 @@ impl Transcriber {
         // From here on, however this function ends — timeout, an early
         // return, or a backfill run dropped mid-await — the whole group is
         // stopped unless the transcriber was seen to exit by itself.
-        let mut running = Running {
-            child: Some(child),
-            pgid,
-            slot: Some(slot),
-        };
+        let mut running = Running::new(child, pgid, Some(slot));
         let (Some(mut stdin), Some(stdout), Some(stderr)) = (stdin, stdout, stderr) else {
             return Err((FailureKind::Spawn, format!("{program} has no stdio pipes")));
         };
@@ -817,7 +813,7 @@ impl Transcriber {
         let _writer = AbortOnDrop(writer);
 
         let collect = async {
-            let child = running.child.as_mut().expect("set above");
+            let child = running.child_mut();
             let (status, out, err) = tokio::join!(child.wait(), read_all(stdout), read_all(stderr));
             Ok::<_, std::io::Error>((status?, out?, err?))
         };
@@ -871,7 +867,7 @@ async fn read_all(mut pipe: impl AsyncRead + Unpin) -> std::io::Result<Vec<u8>> 
 
 /// Send `signal` to every process in group `pgid`. A group that is already
 /// gone (`ESRCH`) is the outcome we want, so the result is ignored.
-fn signal_group(pgid: libc::pid_t, signal: libc::c_int) {
+pub(crate) fn signal_group(pgid: libc::pid_t, signal: libc::c_int) {
     // SAFETY: `killpg` takes plain integers and has no memory-safety
     // preconditions.
     unsafe {
@@ -896,15 +892,34 @@ fn signal_group(pgid: libc::pid_t, signal: libc::c_int) {
 /// The leader stays unreaped (a zombie at worst) until the SIGKILL unless it
 /// exits on its own first, and then the SIGKILL follows immediately, so the
 /// group id cannot have been reused by an unrelated process.
-struct Running {
+///
+/// Shared with the text-to-speech synthesizer (#277, `tts.rs`), whose
+/// `piper | ffmpeg` wrapper pipeline has the same orphaned-children hazard.
+pub(crate) struct Running {
     child: Option<Child>,
     pgid: libc::pid_t,
     slot: Option<OwnedMutexGuard<()>>,
 }
 
 impl Running {
+    /// A just-spawned leader (`child`, leading group `pgid`) holding `slot`.
+    pub(crate) fn new(child: Child, pgid: libc::pid_t, slot: Option<OwnedMutexGuard<()>>) -> Self {
+        Self {
+            child: Some(child),
+            pgid,
+            slot,
+        }
+    }
+
+    /// The still-running child, to wait on.
+    pub(crate) fn child_mut(&mut self) -> &mut Child {
+        self.child
+            .as_mut()
+            .expect("set in Running::new until exited()")
+    }
+
     /// The transcriber exited by itself and was reaped: nothing to stop.
-    fn exited(&mut self) {
+    pub(crate) fn exited(&mut self) {
         self.child = None;
     }
 }
@@ -934,7 +949,7 @@ impl Drop for Running {
 }
 
 /// Aborts a spawned task when dropped.
-struct AbortOnDrop(tokio::task::JoinHandle<()>);
+pub(crate) struct AbortOnDrop(pub(crate) tokio::task::JoinHandle<()>);
 
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {

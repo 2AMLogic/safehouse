@@ -11268,8 +11268,13 @@ rm_scope_literal_same_command_resolve() {
 # (the LAST non-flag token), producing a bogus relative "target" that joined
 # against cwd and false-denied as a worktree-confinement bypass even though
 # the command never wrote inside the main checkout. A bare `>`/`>>` with NO
-# leading digit is deliberately left OUTSIDE this exclusion (unchanged
-# behavior) — see the inline comment at the scan.
+# leading digit is deliberately left OUTSIDE this exclusion for the tee /
+# sed -i / mkdir scans (unchanged behavior there) — see the inline comment at
+# the scan. The cp/mv scan skips it separately (#16830) -- bare or attached,
+# `>`, `>>`, `&>`, `&>>` and the fd-prefixed forms alike, taking the ONE
+# operand a bare operator consumes with it: that scan alone takes the LAST
+# operand as the destination, so a trailing `cp src <main>/f > /dev/null` had
+# `/dev/null` judged in place of the real destination and the copy was ALLOWED.
 #
 # $2 seeds the starting cwd. A `cd <path>` segment updates cwd for LATER
 # segments of the SAME command (so `cd <worktree> && echo x > f` resolves the
@@ -11893,8 +11898,11 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
             # Deliberately requires AT LEAST ONE leading digit (`[0-9]+`, not
             # `[0-9]*`): a bare `>`/`>>` with NO leading digit is intentionally
             # left OUTSIDE this exclusion and keeps flowing into the tee/sed/
-            # cp-mv loops exactly as before this fix -- narrowing an
-            # over-broad match must never also widen an unrelated one.
+            # mkdir loops exactly as before this fix -- narrowing an
+            # over-broad match must never also widen an unrelated one. Only
+            # the cp/mv branch skips it on its own (#16830, the
+            # OUTPUT-REDIRECT EXCLUSION there): that branch takes the LAST
+            # operand as the destination, so the token displaced it.
             #
             # The genuine write-target text such a token carries is still
             # captured separately by the dedicated `>`/`>>` scan below (which
@@ -12057,6 +12065,60 @@ function emit_redirs(cwd,   j, k, mt, op, closed) {
                     if (j in numfd_redir) continue
                     if (toks[j] ~ /^-/) continue
                     if (toks[j] == "") continue
+                    # OUTPUT-REDIRECT EXCLUSION (#16830) -- an OUTPUT redirection
+                    # attached to the command is a REDIRECTION OPERATOR (plus, in
+                    # the spaced form, its own operand), never a cp/mv operand:
+                    # the rule emit_rm() already applies for `rm`. The cp/mv twin
+                    # of the stdin_redir / numfd_redir exclusions above, covering
+                    # what those two leave out -- no leading fd digit (`>`, `>>`;
+                    # #6326 requires one on purpose), the `&` of `&>`/`&>>`, and
+                    # the `{varname}` fd form bash allows in place of digits. The
+                    # numbered spellings are matched again on purpose, so the
+                    # rule holds in this branch on its own.
+                    #
+                    # WHY ONLY THIS BRANCH (#6326 left a bare `>` flowing into
+                    # the idiom loops on purpose): tee / sed -i / mkdir emit
+                    # EVERY operand, so a `>` token and the target after it
+                    # still reach the confinement check there as extra targets,
+                    # and emit_redirs() judges that target anyway. cp/mv alone
+                    # takes the LAST operand as the destination, so a trailing
+                    # operator -- spaced form: the operator AND its operand --
+                    # DISPLACED the real destination instead: from a managed
+                    # worktree, `cp src <main>/defaults/hooks/x.sh > /dev/null`
+                    # judged `/dev/null` as the copy destination and ALLOWED a
+                    # copy over a guard hook in the main checkout -- the #4178
+                    # incident shape, reached with one trailing redirect.
+                    #
+                    # ATTACHED form (`>/dev/null`, `>>log`, `&>log`): the one
+                    # token carries the operator and its target; skip it. BARE
+                    # form (`>`, `>>`, `&>`): skip it AND the ONE following
+                    # word, its operand. An operand starting with `&` is taken
+                    # too (numfd_redir / emit_redirs() leave it: a dup-to-fd
+                    # operand is no write TARGET) -- it is no cp/mv operand
+                    # either. A bare operator that ends its segment consumes
+                    # nothing: qsplit() cuts at the `&` of `>&2` and the `|` of
+                    # `>|`, so each reaches here as a lone `>`.
+                    #
+                    # The bare test runs FIRST and the attached one refuses a
+                    # second `>`, for the same reason emit_redirs() does: `>>?`
+                    # takes one optional byte, so a lone `>>` would else read as
+                    # `>` with an attached `>` and leave its real operand in the
+                    # destination slot.
+                    #
+                    # `>(` is NOT matched: a process substitution is a WORD (for
+                    # cp/mv, the destination /dev/fd/N pipe), not an operator --
+                    # the carve-out emit_redirs() makes (#13814).
+                    #
+                    # The MATCH test reads mtoks[] (quote-masked, #4245), so a `>`
+                    # that is only quoted DATA is never taken for the operator.
+                    # Skipping only REMOVES tokens from the operand list, so the
+                    # real destination is what gets judged, and the redirect
+                    # target itself is still emitted by emit_redirs().
+                    if (mtoks[j] ~ /^([0-9]+|\{[a-zA-Z_][a-zA-Z0-9_]*\}|&)?>>?$/) {
+                        if (j + 1 <= m && toks[j+1] != "") j++
+                        continue
+                    }
+                    if (mtoks[j] ~ /^([0-9]+|\{[a-zA-Z_][a-zA-Z0-9_]*\}|&)?>>?[^ \t&(>]/) continue
                     # Same heredoc/herestring exclusion as the `tee` branch
                     # above (#5232) -- without it a trailing `<<EOF` (or
                     # `<<< word`) after the real cp/mv operands was misread as
