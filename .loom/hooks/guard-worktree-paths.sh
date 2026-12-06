@@ -128,6 +128,15 @@ if [[ -f "$SCRIPT_DIR/../scripts/lib/installed-file-guard.sh" ]]; then
     source "$SCRIPT_DIR/../scripts/lib/installed-file-guard.sh" 2>/dev/null || true
 fi
 
+# Project-root resolver (#16397): $LOOM_PROJECT_ROOT, else the cwd's git root —
+# never SCRIPT_DIR/../.., which in a linked install is the Loom payload. Read by
+# the role-tool-policy check below for `--workspace`. Best-effort like the libs
+# above: with the lib absent the cwd stands in for the workspace.
+if [[ -f "$SCRIPT_DIR/../scripts/lib/repo-root.sh" ]]; then
+    # shellcheck source=/dev/null
+    source "$SCRIPT_DIR/../scripts/lib/repo-root.sh" 2>/dev/null || true
+fi
+
 log_hook_error() {
     mkdir -p "$(dirname "$HOOK_ERROR_LOG")" 2>/dev/null || true
     echo "[$(date -u '+%Y-%m-%dT%H:%M:%SZ')] [guard-worktree-paths] $1" >> "$HOOK_ERROR_LOG" 2>/dev/null || true
@@ -559,9 +568,13 @@ if [[ -n "${LOOM_ROLE:-}" ]]; then
     # when the two spellings agree; deny if either answers BLOCKED.
     RTP_PATHS=("$NORM_PATH")
     [[ "$FILE_PATH" == "$NORM_PATH" ]] || RTP_PATHS+=("$FILE_PATH")
+    # --roles-dir stays THIS install's roles; --workspace is the consuming
+    # project (lib/repo-root.sh, #16397), whose `.loom/roles/<role>.json` is
+    # the first candidate.
+    RTP_WORKSPACE="$(_find_guard_root 2>/dev/null || echo "${LOOM_PROJECT_ROOT:-$PWD}")"
     for RTP_PATH in "${RTP_PATHS[@]}"; do
         RTP_RC=0
-        RTP_OUT=$("${LOOM_DAEMON_SELF_BIN:-loom-daemon}" role-tool-policy check --roles-dir "$SCRIPT_DIR/../roles" --workspace "$SCRIPT_DIR/../.." --path "$RTP_PATH" 2>/dev/null) || RTP_RC=$?
+        RTP_OUT=$("${LOOM_DAEMON_SELF_BIN:-loom-daemon}" role-tool-policy check --roles-dir "$SCRIPT_DIR/../roles" --workspace "$RTP_WORKSPACE" --path "$RTP_PATH" 2>/dev/null) || RTP_RC=$?
         if [[ "$RTP_RC" -eq 1 && "$RTP_OUT" == "BLOCKED [role-tool-policy]"* ]]; then
             emit_deny "$RTP_OUT"
         elif [[ "$RTP_RC" -ne 0 && " architect auditor champion curator guide hermit judge " == *" $(printf '%s' "$LOOM_ROLE" | tr '[:upper:]_' '[:lower:]-') "* ]]; then
@@ -606,7 +619,7 @@ if [[ -n "$WORKTREE_PATH" ]]; then
         exit 0
     fi
 
-    emit_deny "BLOCKED: Edit/Write path '${NORM_PATH}' is outside worktree '${WORKTREE_PATH}'. Use paths within the worktree directory."
+    emit_deny "BLOCKED: Edit/Write path '${NORM_PATH}' is outside worktree '${WORKTREE_PATH}'. Use paths within the worktree directory. Gitignored status does not exempt a path: Edit/Write and Bash writes are confined by the same rule. For repo-local scratch/notes/journal files, write under your issue worktree or under /tmp (session scratch) instead."
 fi
 
 # --------------------------------------------------------------------------
@@ -616,4 +629,4 @@ if path_derived_allow "$NORM_PATH"; then
     exit 0
 fi
 
-emit_deny "BLOCKED: Edit/Write path '${NORM_PATH}' resolves to the main repository checkout ('${MAIN_ROOT}'), but a Loom-managed worktree exists elsewhere in this repository (this check cannot verify it belongs to the acting session — see #4245). Builders must write inside their issue worktree ($(worktree_hint)), never the main checkout. Do NOT retry this write via Bash redirection/tee/sed -i/cp/mv -- that is also confined (guard-destructive-generic.sh, #4178) and denied for the same reason. cd into your issue worktree and write there instead. Not a Builder and need to write here directly? Set guards.worktreeIsolation:false in .loom/config.json for the session -- an inline 'LOOM_GUARD_WORKTREE_ISOLATION=0 <command>' prefix does NOT work (this hook runs as a separate process). (#4007)"
+emit_deny "BLOCKED: Edit/Write path '${NORM_PATH}' resolves to the main repository checkout ('${MAIN_ROOT}'), but a Loom-managed worktree exists elsewhere in this repository (this check cannot verify it belongs to the acting session — see #4245). Builders must write inside their issue worktree ($(worktree_hint)), never the main checkout. Do NOT retry this write via Bash redirection/tee/sed -i/cp/mv -- that is also confined (guard-destructive-generic.sh, #4178) and denied for the same reason. cd into your issue worktree and write there instead. Gitignored status does not exempt a path: Edit/Write and Bash writes are confined by the same rule. For repo-local scratch/notes/journal files, write under your issue worktree or under /tmp (session scratch) instead. Not a Builder and need to write here directly? Set guards.worktreeIsolation:false in .loom/config.json for the session -- an inline 'LOOM_GUARD_WORKTREE_ISOLATION=0 <command>' prefix does NOT work (this hook runs as a separate process). (#4007)"
