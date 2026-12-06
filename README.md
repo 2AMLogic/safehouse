@@ -534,26 +534,25 @@ Every op the daemon answers, one row per entry in `OPS` (`safehoused/src/rpc.rs`
 (`readme_lists_every_advertised_op`) fails if this table and `OPS` disagree, naming the op. Fields are
 taken from the request parsers in `rpc.rs`. Every op takes an optional `id`, echoed on the reply.
 **`hello`** column: `yes` means the connection must have sent `hello` first (otherwise the reply is
-`hello first`); `status` alone does not need it. `room` is an id, name or alias of a joined room;
-where it is optional, omitting it picks the sole joined room, and where it is marked required that
-shorthand is refused.
+`hello first`); `status` alone does not need it. `room` is an id, name or alias of a joined room.
+Where the table allows `room` to be omitted, the daemon selects its sole joined room.
 
 | Op | Required fields | Optional fields | `hello` | CLI | Documented in |
 |----|-----------------|-----------------|---------|-----|---------------|
 | `hello` | `persona` | | n/a (it is the handshake) | | [Scripting the socket](#scripting-the-socket), [which ops a daemon answers](#scripting-the-socket) (#220) |
 | `status` | | | no | `status` | [Diagnosing "healthy and idle"](#scripting-the-socket) (#85), `rooms` (#222) |
-| `send` | `to`, `body` | `room`, `type`, `task_id`, `wake`, `speak`, `meta` (only for `completion`), `thread_root` | yes | `send` | [envelope-v1 §7](docs/protocol/envelope-v1.md), `speak` (#277) |
+| `send` | `to`, `body`, and valid `completion-v1` `meta` when `type` is `completion` (omit `meta` or use `null` for other types) | `room`, `type`, `task_id`, `wake`, `speak`, `thread_root` | yes | `send` | [envelope-v1 §7](docs/protocol/envelope-v1.md), `speak` (#277) |
 | `send_image` | `image_base64`, `content_type` | `room`, `filename`, `caption`, `to`, `width`, `height`, `reply_to` | yes | | [Status](#status) |
 | `fetch_media` | `event_id` | `room` | yes | | [Status](#status) |
-| `react` | `room` (required), `event_id`, `key` | | yes | | Reactions: `react` and `redact` (#220) |
-| `redact` | `room` (required), `event_id` | `reason` | yes | | Reactions: `react` and `redact` (#220) |
+| `react` | `room` (required), `event_id`, `key` | | yes | | [Reactions (#220)](https://github.com/2AMLogic/safehouse/issues/220) |
+| `redact` | `room` (required), `event_id` | `reason` | yes | | [Reactions (#220)](https://github.com/2AMLogic/safehouse/issues/220) |
 | `reactions` | `room` (required), `event_id` | `key`, `limit` | yes | | [envelope-v1 §7c](docs/protocol/envelope-v1.md#7c-reading-reactions--the-reactions-op) (#252) |
 | `create_room` | `name` | `space`, `parent`, `invite` | yes | | [Status](#status) |
 | `invite` | `user` | `room` | yes | `invite` | [Unattended host onboarding](#unattended-host-onboarding-issue-94) (#39) |
-| `leave` | `room` (required) | `reason` | yes | `leave` | #201 |
-| `add_to_space` | `space`, `room` | | yes | | [Status](#status) |
+| `leave` | `room` (required) | `reason` | yes | `leave` | [Leaving a room (#201)](https://github.com/2AMLogic/safehouse/issues/201) |
+| `add_to_space` | `space` and `room` when multiple rooms are joined | With one joined room, each omitted field selects that room. In all cases `space` must resolve to a Matrix Space. | yes | | [Status](#status) |
 | `list_rooms` | | | yes | `list-rooms` | [Scripting the socket](#scripting-the-socket) |
-| `members` | | `room` | yes | `members` | #250 |
+| `members` | | `room` | yes | `members` | [Listing room members (#250)](https://github.com/2AMLogic/safehouse/issues/250) |
 | `read` | | `room`, `limit` | yes | `read` | [The read-vs-check cursor trap](#scripting-the-socket), #252 |
 | `check` | | `peek`, `limit` | yes | `check` | [The read-vs-check cursor trap](#scripting-the-socket) |
 

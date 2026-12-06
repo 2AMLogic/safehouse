@@ -5058,23 +5058,31 @@ mod tests {
     /// others (#255). A row's first cell is the backticked op name.
     #[test]
     fn readme_lists_every_advertised_op() {
+        fn first_cell(line: &str) -> &str {
+            let line = line.trim_start();
+            let row = line.strip_prefix('|').unwrap_or(line);
+            row.split('|').next().unwrap().trim()
+        }
+
         let readme = include_str!("../../README.md");
-        let mut in_section = false;
+        let table = readme
+            .lines()
+            .skip_while(|line| line.trim_end() != "### Socket ops")
+            .skip(1)
+            .take_while(|line| !line.starts_with('#'))
+            .skip_while(|line| first_cell(line) != "Op")
+            .skip(2) // header and delimiter
+            .take_while(|line| !line.trim().is_empty());
         let mut rows: Vec<&str> = Vec::new();
-        for line in readme.lines() {
-            if line.starts_with('#') {
-                in_section = line.trim_end() == "### Socket ops";
-                continue;
-            }
-            if !in_section {
-                continue;
-            }
-            let Some(rest) = line.strip_prefix("| `") else {
-                continue;
-            };
-            if let Some((op, _)) = rest.split_once("` |") {
-                rows.push(op);
-            }
+        for line in table {
+            let cell = first_cell(line);
+            let op = cell
+                .strip_prefix('`')
+                .and_then(|name| name.strip_suffix('`'))
+                .unwrap_or_else(|| {
+                    panic!("expected a backticked socket op in first cell of {line:?}")
+                });
+            rows.push(op);
         }
         let missing: Vec<&str> = OPS.iter().copied().filter(|o| !rows.contains(o)).collect();
         let extra: Vec<&str> = rows.iter().copied().filter(|r| !OPS.contains(r)).collect();
