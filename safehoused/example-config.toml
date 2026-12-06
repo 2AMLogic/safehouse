@@ -405,9 +405,9 @@ recovery_passphrase = "change-me-as-well"
 # A wrapper to start from (verify piper's flags and the model's sample rate
 # against your build):
 #
-#   #!/bin/sh
+#   #!/bin/bash
 #   # /usr/local/bin/piper-wrapper — text on stdin, Opus-in-Ogg on stdout.
-#   set -eu
+#   set -eu -o pipefail
 #   piper -m /opt/piper/en_US-lessac-medium.onnx --output-raw | \
 #     ffmpeg -loglevel quiet -f s16le -ar 22050 -ac 1 -i pipe:0 \
 #       -c:a libopus -b:a 24k -application voip -f ogg pipe:1

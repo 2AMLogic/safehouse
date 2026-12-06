@@ -897,19 +897,12 @@ async fn replay_thread_history(client: &Client, registry: &Registry) {
             Ok(events) => {
                 if !events.is_empty() {
                     replay_thread_events(
-                        &registry.threads,
+                        &mut *registry.threads.lock().await,
                         &registry.personas,
-                        room.room_id().as_str(),
-                        &events,
-                    )
-                    .await;
-                    replay_inbound_media(
-                        &registry.threads,
                         client.user_id().map(|id| id.as_str()),
                         room.room_id().as_str(),
                         &events,
-                    )
-                    .await;
+                    );
                     println!(
                         "safehoused: replayed {} event(s) of {} history to rebuild thread state",
                         events.len(),
@@ -968,43 +961,9 @@ async fn collect_recent_events(room: &Room, max: usize) -> Result<Vec<Value>> {
 /// against it, so a `task_id` replayed from one room never supplies the root
 /// for a send to another. Non-`m.room.message` events are ignored. Factored out of the boot
 /// path so it can be unit-tested without a live homeserver.
-async fn replay_thread_events(
-    threads: &rpc::ThreadState,
+fn replay_thread_events(
+    threads: &mut rpc::ThreadState,
     personas: &[String],
-    room_id: &str,
-    events: &[Value],
-) {
-    for parsed in events {
-        if parsed.get("type").and_then(Value::as_str) != Some("m.room.message") {
-            continue;
-        }
-        let Some(event_id) = parsed.get("event_id").and_then(Value::as_str) else {
-            continue;
-        };
-        let content = parsed.get("content").cloned().unwrap_or(Value::Null);
-        let sender = parsed.get("sender").and_then(Value::as_str).unwrap_or("");
-        let thread_root =
-            envelope::thread_root_from_content(&content).unwrap_or_else(|| event_id.to_owned());
-        let thread_agent = threads.target_for_thread(&thread_root).await;
-        let env =
-            match envelope::from_event_json(&content, sender, personas, thread_agent.as_deref()) {
-                envelope::Inbound::Envelope(env, _unknown) => env,
-                // §7.2: never let an unsupported-version envelope into the index —
-                // the live path drops it, so replay must too.
-                envelope::Inbound::UnsupportedVersion(_) => continue,
-            };
-        threads.observe(room_id, &thread_root, event_id, &env).await;
-    }
-}
-
-/// #277: replay a chronological slice of room-event JSON through
-/// [`rpc::ThreadState::observe_inbound_media`], the same per-event logic
-/// `on_message` applies to live non-own messages, so a reply to a voice note
-/// sent before a restart is still spoken (D6: thread state is rebuilt from
-/// the room, never persisted). Own events and TTS voice replies are skipped
-/// for the same reasons the live path skips them.
-async fn replay_inbound_media(
-    threads: &rpc::ThreadState,
     own: Option<&str>,
     room_id: &str,
     events: &[Value],
@@ -1016,21 +975,31 @@ async fn replay_inbound_media(
         let Some(event_id) = parsed.get("event_id").and_then(Value::as_str) else {
             continue;
         };
+        let content = &parsed["content"];
+        if tts::is_tts_event(content) {
+            continue;
+        }
         let sender = parsed.get("sender").and_then(Value::as_str).unwrap_or("");
-        if own == Some(sender) {
-            continue;
+        let relation_root = envelope::thread_root_from_content(content);
+        let thread_root = relation_root.as_deref().unwrap_or(event_id);
+        let thread_agent = threads.target_for_thread(thread_root);
+        let env =
+            match envelope::from_event_json(content, sender, personas, thread_agent.as_deref()) {
+                envelope::Inbound::Envelope(env, _unknown) => env,
+                // §7.2: never let an unsupported-version envelope into the index —
+                // the live path drops it, so replay must too.
+                envelope::Inbound::UnsupportedVersion(_) => continue,
+            };
+        threads.observe(room_id, thread_root, event_id, &env);
+        if own != Some(sender) {
+            threads.observe_inbound_media(
+                room_id,
+                thread_root,
+                relation_root.is_some(),
+                sender,
+                content["msgtype"] == "m.audio",
+            );
         }
-        let content = parsed.get("content").cloned().unwrap_or(Value::Null);
-        if tts::is_tts_event(&content) {
-            continue;
-        }
-        let relation_root = envelope::thread_root_from_content(&content);
-        let threaded = relation_root.is_some();
-        let thread_root = relation_root.unwrap_or_else(|| event_id.to_owned());
-        let is_audio = content.get("msgtype").and_then(Value::as_str) == Some("m.audio");
-        threads
-            .observe_inbound_media(room_id, &thread_root, threaded, sender, is_audio)
-            .await;
     }
 }
 
@@ -1332,9 +1301,9 @@ async fn on_message(
     // for human-message synthesis below, ignored for events that already
     // carry an envelope.
     let event_id = event.event_id.to_string();
-    let thread_root =
-        envelope::thread_root_from_content(&content).unwrap_or_else(|| event_id.clone());
-    let thread_agent = registry.threads.target_for_thread(&thread_root).await;
+    let relation_root = envelope::thread_root_from_content(&content);
+    let thread_root = relation_root.as_deref().unwrap_or(&event_id);
+    let thread_agent = registry.threads.lock().await.target_for_thread(thread_root);
 
     // §7.2/§9: gate on envelope version. An unsupported `v` is never dispatched
     // or guess-parsed — it is logged and surfaced to the human once per sender.
@@ -1365,28 +1334,18 @@ async fn on_message(
     // Record this event's contribution to thread state (§2 task_id -> root,
     // §5.2 root -> current agent) before dispatching, so a same-tick reply
     // (e.g. this daemon's own subsequent `send`) already sees it.
-    registry
-        .threads
-        .observe(room.room_id().as_str(), &thread_root, &event_id, &env)
-        .await;
-
-    // #277: whether the latest inbound turn here was spoken, for
-    // `tts.when = "voice_reply"`. Only non-own messages count: an agent's
-    // own reply in the thread is not what its next reply answers. Recorded
-    // before dispatch, like the observe above, so a same-tick reply sees it.
-    if !own_event {
-        let threaded = envelope::thread_root_from_content(&content).is_some();
-        let is_audio = content.get("msgtype").and_then(Value::as_str) == Some("m.audio");
-        registry
-            .threads
-            .observe_inbound_media(
+    {
+        let mut threads = registry.threads.lock().await;
+        threads.observe(room.room_id().as_str(), thread_root, &event_id, &env);
+        if !own_event {
+            threads.observe_inbound_media(
                 room.room_id().as_str(),
-                &thread_root,
-                threaded,
+                thread_root,
+                relation_root.is_some(),
                 event.sender.as_str(),
-                is_audio,
-            )
-            .await;
+                content["msgtype"] == "m.audio",
+            );
+        }
     }
 
     let push = json!({
@@ -1486,7 +1445,7 @@ async fn on_message(
         post_transcript_notice(
             &room,
             event.sender.as_str(),
-            &thread_root,
+            thread_root,
             &event_id,
             &transcript,
         )
@@ -2562,30 +2521,24 @@ mod replay_tests {
         })
     }
 
-    #[tokio::test]
-    async fn replay_rebuilds_task_root_and_thread_target() {
+    #[test]
+    fn replay_rebuilds_task_root_and_thread_target() {
         // A single agent task event establishes the whole index for its
         // thread: the task's root, the latest event, and who's addressed.
-        let threads = rpc::ThreadState::default();
+        let mut threads = rpc::ThreadState::default();
         let events = vec![agent_event("$root", None, "research_agent", Some("t"))];
-        replay_thread_events(&threads, &personas(), ROOM, &events).await;
+        replay_thread_events(&mut threads, &personas(), None, ROOM, &events);
 
+        assert_eq!(threads.root_for_task(ROOM, "t").as_deref(), Some("$root"));
         assert_eq!(
-            threads.root_for_task(ROOM, "t").await.as_deref(),
-            Some("$root")
-        );
-        assert_eq!(
-            threads.target_for_thread("$root").await.as_deref(),
+            threads.target_for_thread("$root").as_deref(),
             Some("research_agent")
         );
-        assert_eq!(
-            threads.latest_in_thread("$root").await.as_deref(),
-            Some("$root")
-        );
+        assert_eq!(threads.latest_in_thread("$root").as_deref(), Some("$root"));
     }
 
-    #[tokio::test]
-    async fn replay_after_restart_restores_untokened_reply_routing() {
+    #[test]
+    fn replay_after_restart_restores_untokened_reply_routing() {
         // The issue's exact scenario: a task thread is established, then the
         // daemon restarts. Replaying history must restore `thread_target` so
         // an un-tokened §5.2 reply resolves an agent instead of falling
@@ -2593,26 +2546,26 @@ mod replay_tests {
         // replay: the target follows the *latest* agent addressed, the task
         // root is never overwritten, and a later human reply advances only
         // `latest_in_thread`.
-        let threads = rpc::ThreadState::default();
+        let mut threads = rpc::ThreadState::default();
         let events = vec![
             agent_event("$root", None, "research_agent", Some("t")),
             agent_event("$reply1", Some("$root"), "writer_agent", Some("t")),
             human_thread_reply("$reply2", "$root", "and one more thing"),
         ];
-        replay_thread_events(&threads, &personas(), ROOM, &events).await;
+        replay_thread_events(&mut threads, &personas(), None, ROOM, &events);
 
         // Was empty before replay (the bug) — now resolves the last agent
         // addressed, so the un-tokened reply above routed to it, not "*".
         assert_eq!(
-            threads.target_for_thread("$root").await.as_deref(),
+            threads.target_for_thread("$root").as_deref(),
             Some("writer_agent")
         );
         assert_eq!(
-            threads.latest_in_thread("$root").await.as_deref(),
+            threads.latest_in_thread("$root").as_deref(),
             Some("$reply2")
         );
         assert_eq!(
-            threads.root_for_task(ROOM, "t").await.as_deref(),
+            threads.root_for_task(ROOM, "t").as_deref(),
             Some("$root"),
             "the first root seen for a task_id must never be overwritten"
         );
@@ -2621,60 +2574,54 @@ mod replay_tests {
     /// Replay runs room by room, and a task root replayed from one room must
     /// not leak into another: the same `task_id` in two rooms gets two roots,
     /// and a room that never saw the `task_id` has none.
-    #[tokio::test]
-    async fn replay_is_per_room() {
-        let threads = rpc::ThreadState::default();
+    #[test]
+    fn replay_is_per_room() {
+        let mut threads = rpc::ThreadState::default();
         replay_thread_events(
-            &threads,
+            &mut threads,
             &personas(),
+            None,
             ROOM,
             &[agent_event("$rootA", None, "research_agent", Some("t"))],
-        )
-        .await;
+        );
         assert!(
-            threads.root_for_task(OTHER_ROOM, "t").await.is_none(),
+            threads.root_for_task(OTHER_ROOM, "t").is_none(),
             "a root replayed from one room must not resolve in another"
         );
         replay_thread_events(
-            &threads,
+            &mut threads,
             &personas(),
+            None,
             OTHER_ROOM,
             &[agent_event("$rootB", None, "research_agent", Some("t"))],
-        )
-        .await;
-        assert_eq!(
-            threads.root_for_task(ROOM, "t").await.as_deref(),
-            Some("$rootA")
         );
+        assert_eq!(threads.root_for_task(ROOM, "t").as_deref(), Some("$rootA"));
         assert_eq!(
-            threads.root_for_task(OTHER_ROOM, "t").await.as_deref(),
+            threads.root_for_task(OTHER_ROOM, "t").as_deref(),
             Some("$rootB")
         );
-        assert!(threads.root_for_task("!c:example.org", "t").await.is_none());
+        assert!(threads.root_for_task("!c:example.org", "t").is_none());
     }
 
     /// The replay path reads envelopes regardless of msgtype: a history mixing
     /// `m.text` (older daemons) and `m.notice` (newer) rebuilds the same index.
-    #[tokio::test]
-    async fn replay_reads_notice_and_text_envelopes() {
-        let threads = rpc::ThreadState::default();
+    #[test]
+    fn replay_reads_notice_and_text_envelopes() {
+        let mut threads = rpc::ThreadState::default();
         let mut root = agent_event("$root", None, "research_agent", Some("t"));
         root["content"]["msgtype"] = json!("m.notice");
         let reply = agent_event("$reply", Some("$root"), "writer_agent", Some("t"));
-        replay_thread_events(&threads, &personas(), ROOM, &[root, reply]).await;
+        replay_thread_events(&mut threads, &personas(), None, ROOM, &[root, reply]);
+        assert_eq!(threads.root_for_task(ROOM, "t").as_deref(), Some("$root"));
         assert_eq!(
-            threads.root_for_task(ROOM, "t").await.as_deref(),
-            Some("$root")
-        );
-        assert_eq!(
-            threads.target_for_thread("$root").await.as_deref(),
+            threads.target_for_thread("$root").as_deref(),
             Some("writer_agent")
         );
     }
 
-    #[tokio::test]
-    async fn replay_skips_unsupported_versions_and_non_messages() {
-        let threads = rpc::ThreadState::default();
+    #[test]
+    fn replay_skips_unsupported_versions_and_non_messages() {
+        let mut threads = rpc::ThreadState::default();
         let unsupported = json!({
             "type": "m.room.message",
             "event_id": "$bad",
@@ -2697,25 +2644,31 @@ mod replay_tests {
             "sender": "@robb:x",
             "content": { "m.relates_to": { "rel_type": "m.annotation", "event_id": "$x" } },
         });
-        replay_thread_events(&threads, &personas(), ROOM, &[unsupported, reaction]).await;
+        replay_thread_events(
+            &mut threads,
+            &personas(),
+            None,
+            ROOM,
+            &[unsupported, reaction],
+        );
 
         // Neither event contributed to the index.
-        assert!(threads.root_for_task(ROOM, "t").await.is_none());
-        assert!(threads.target_for_thread("$bad").await.is_none());
+        assert!(threads.root_for_task(ROOM, "t").is_none());
+        assert!(threads.target_for_thread("$bad").is_none());
     }
 
-    #[tokio::test]
-    async fn replay_ignores_events_missing_an_event_id() {
+    #[test]
+    fn replay_ignores_events_missing_an_event_id() {
         // Defensive: a malformed history entry with no `event_id` must be
         // skipped, not panic or misindex.
-        let threads = rpc::ThreadState::default();
+        let mut threads = rpc::ThreadState::default();
         let malformed = json!({
             "type": "m.room.message",
             "sender": "@robb:x",
             "content": { "body": "no event id here" },
         });
-        replay_thread_events(&threads, &personas(), ROOM, &[malformed]).await;
-        assert!(threads.target_for_thread("$anything").await.is_none());
+        replay_thread_events(&mut threads, &personas(), None, ROOM, &[malformed]);
+        assert!(threads.target_for_thread("$anything").is_none());
     }
 
     // --- #277: replaying which inbound turns were voice notes --------------
@@ -2735,11 +2688,12 @@ mod replay_tests {
         })
     }
 
-    #[tokio::test]
-    async fn replay_records_voice_turns_for_threads_and_main_timeline_per_user() {
-        let threads = rpc::ThreadState::default();
-        replay_inbound_media(
-            &threads,
+    #[test]
+    fn replay_records_voice_turns_for_threads_and_main_timeline_per_user() {
+        let mut threads = rpc::ThreadState::default();
+        replay_thread_events(
+            &mut threads,
+            &personas(),
             Some("@safehoused:x"),
             ROOM,
             &[
@@ -2748,51 +2702,55 @@ mod replay_tests {
                 human_event("$v2", "@alice:x", true, Some("$t1")),
                 human_event("$t2", "@alice:x", false, None),
             ],
-        )
-        .await;
+        );
         // Alice's latest main-timeline message was typed, bob's too, so an
         // unthreaded reply to either is text-only...
-        assert!(!threads.inbound_was_voice(ROOM, None, "@alice:x").await);
-        assert!(!threads.inbound_was_voice(ROOM, None, "@bob:x").await);
-        // ...but bob's thread's latest inbound turn was alice's voice note.
-        assert!(threads.inbound_was_voice(ROOM, Some("$t1"), "@bob:x").await);
+        assert!(!threads.inbound_was_voice(ROOM, None, "@alice:x"));
+        assert!(!threads.inbound_was_voice(ROOM, None, "@bob:x"));
+        // A first threaded reply to Alice's earlier note still answers voice.
+        assert!(threads.inbound_was_voice(ROOM, Some("$v1"), "@alice:x"));
+        // Bob's thread's latest inbound turn was Alice's voice note.
+        assert!(threads.inbound_was_voice(ROOM, Some("$t1"), "@bob:x"));
         // The main-timeline slot is per room: a sender is not unique to one.
-        replay_inbound_media(
-            &threads,
+        replay_thread_events(
+            &mut threads,
+            &personas(),
             None,
             ROOM,
             &[human_event("$v3", "@bob:x", true, None)],
-        )
-        .await;
-        assert!(threads.inbound_was_voice(ROOM, None, "@bob:x").await);
-        assert!(!threads.inbound_was_voice(OTHER_ROOM, None, "@bob:x").await);
+        );
+        assert!(threads.inbound_was_voice(ROOM, None, "@bob:x"));
+        assert!(!threads.inbound_was_voice(OTHER_ROOM, None, "@bob:x"));
     }
 
-    #[tokio::test]
-    async fn replay_skips_own_events_and_tts_voice_replies() {
-        let threads = rpc::ThreadState::default();
+    #[test]
+    fn replay_skips_own_events_and_tts_voice_replies() {
+        let mut threads = rpc::ThreadState::default();
         let own_reply = human_event("$own", "@safehoused:x", true, None);
         // A daemon voice reply, by this account or a peer's.
-        let mut tts_reply = human_event("$tts", "@peer-bot:y", true, None);
+        let mut tts_reply = human_event("$tts", "@peer-bot:y", true, Some("$v"));
         tts_reply["content"][tts::TTS_KEY] =
-            json!({"v": 1, "from": "peer_bot", "source_event_id": "$s"});
-        replay_inbound_media(
-            &threads,
+            json!({"v": 1, "from": "peer_bot", "source_event_id": "$text"});
+        replay_thread_events(
+            &mut threads,
+            &personas(),
             Some("@safehoused:x"),
             ROOM,
             &[
                 human_event("$v", "@alice:x", true, None),
-                own_reply.clone(),
+                own_reply,
+                agent_event("$text", Some("$v"), "research_agent", None),
                 tts_reply,
             ],
-        )
-        .await;
+        );
+        assert_eq!(threads.latest_in_thread("$v").as_deref(), Some("$text"));
+        assert!(threads.inbound_was_voice(ROOM, Some("$v"), "@alice:x"));
         // The bot's own `m.audio` and the peer's voice reply never reset
         // alice's "spoken" slot — only a message from alice does.
-        assert!(threads.inbound_was_voice(ROOM, None, "@alice:x").await);
+        assert!(threads.inbound_was_voice(ROOM, None, "@alice:x"));
         // The own event's slot (keyed by sender) is not recorded at all.
-        assert!(!threads.inbound_was_voice(ROOM, None, "@safehoused:x").await);
-        assert!(!threads.inbound_was_voice(ROOM, None, "@peer-bot:y").await);
+        assert!(!threads.inbound_was_voice(ROOM, None, "@safehoused:x"));
+        assert!(!threads.inbound_was_voice(ROOM, None, "@peer-bot:y"));
     }
 }
 

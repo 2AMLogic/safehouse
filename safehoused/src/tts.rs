@@ -64,7 +64,7 @@ use tokio::{
     time::timeout,
 };
 
-use crate::transcribe::{read_all, AbortOnDrop, Running};
+use crate::transcribe::{AbortOnDrop, Running};
 
 /// The content key every daemon-synthesized voice message carries, so every
 /// safehoused that sees it knows it is output, not input. See the module
@@ -533,8 +533,11 @@ impl Synthesizer {
         let cap = self.config.max_bytes.saturating_add(1);
         let collect = async {
             let child = running.child_mut();
-            let (status, out, err) =
-                tokio::join!(child.wait(), read_capped(stdout, cap), read_all(stderr));
+            let (status, out, err) = tokio::join!(
+                child.wait(),
+                read_capped(stdout, cap),
+                read_diagnostic(stderr)
+            );
             Ok::<_, std::io::Error>((status?, out?, err?))
         };
         let (status, stdout, stderr) = match timeout(bound, collect).await {
@@ -583,6 +586,16 @@ async fn read_capped(pipe: impl AsyncRead + Unpin, cap: u64) -> std::io::Result<
     let mut buf = Vec::new();
     pipe.take(cap).read_to_end(&mut buf).await?;
     Ok(buf)
+}
+
+// A broken engine can write diagnostics faster than the timeout can stop it.
+// Keep a prefix for the error reply and drain the rest so the child can exit.
+const DIAGNOSTIC_BYTES: u64 = 1024;
+
+async fn read_diagnostic(mut pipe: impl AsyncRead + Unpin) -> std::io::Result<Vec<u8>> {
+    let prefix = read_capped(&mut pipe, DIAGNOSTIC_BYTES).await?;
+    tokio::io::copy(&mut pipe, &mut tokio::io::sink()).await?;
+    Ok(prefix)
 }
 
 #[cfg(test)]
@@ -856,6 +869,59 @@ mod tests {
         let err = s.synthesize("hi").await.unwrap_err();
         assert!(err.contains("exited with exit status: 2"), "{err}");
         assert!(err.contains("model not found"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn noisy_synthesizer_is_drained_and_its_diagnostic_is_bounded() {
+        // More than a pipe buffer, with no newline to bound the first line.
+        // A closed stderr pipe also makes head fail before the final command.
+        let noise = "head -c 1048576 /dev/zero >&2";
+        for (finish, success) in [("printf audio", true), ("exit 9", false)] {
+            let script = format!("{noise} && {finish}");
+            let s = Synthesizer::open(cfg(&["/bin/sh", "-c", &script])).unwrap();
+            let result = s.synthesize("hi").await;
+            if success {
+                assert_eq!(result.unwrap(), b"audio");
+            } else {
+                let error = result.unwrap_err();
+                let detail = error
+                    .strip_prefix("/bin/sh exited with exit status: 9: ")
+                    .unwrap();
+                assert_eq!(detail.len(), DIAGNOSTIC_BYTES as usize);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn example_wrapper_fails_if_piper_is_missing_and_encoder_succeeds() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = crate::test_support::tempdir("safehoused-piper-wrapper");
+        let wrapper = dir.join("piper-wrapper");
+        let encoder = dir.join("ffmpeg");
+        // Run the documented script against a private PATH with only an encoder
+        // that successfully emits container headers even when stdin is empty.
+        let script = include_str!("../example-config.toml")
+            .lines()
+            .skip_while(|line| *line != "# [tts]")
+            .skip_while(|line| !line.starts_with("#   #!"))
+            .map_while(|line| line.strip_prefix("#   "))
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&wrapper, script).unwrap();
+        std::fs::write(&encoder, "#!/bin/sh\nprintf OggS\n").unwrap();
+        for file in [&wrapper, &encoder] {
+            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path = format!("PATH={}", dir.display());
+        let s =
+            Synthesizer::open(cfg(&["/usr/bin/env", &path, wrapper.to_str().unwrap()])).unwrap();
+        let err = s.synthesize("hi").await.unwrap_err();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(
+            err.contains("exit status: 127") && err.contains("piper"),
+            "{err}"
+        );
     }
 
     #[tokio::test]

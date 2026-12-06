@@ -249,7 +249,8 @@ never backfills it — on this host and on peer daemons — so the bot's own spe
 "delivered" as a message or transcribed back. Design rationale: `design.md` §4.1.4; config:
 `safehoused/example-config.toml` (piper + ffmpeg wrapper). **Not benchmarked on a small host** —
 measure `piper` on your own hardware before trusting `timeout_seconds = 30`; the live
-"voice note in, voice reply out" check against Element is still owed. Schema bump 6 → 7.
+playback check in [#278](https://github.com/2AMLogic/safehouse/issues/278) should also record
+whether Element X displays a nonzero duration for a playable Opus reply. Schema bump 6 → 7.
 
 ## Deferred, with a deadline
 - ~~**D11 — CLA vs. DCO.**~~ ✅ Decided 2026-07-26: **DCO** (`CONTRIBUTING.md`, D11).

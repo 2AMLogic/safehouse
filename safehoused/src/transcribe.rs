@@ -859,7 +859,7 @@ impl Transcriber {
 }
 
 /// Read a child's output pipe to the end.
-pub(crate) async fn read_all(mut pipe: impl AsyncRead + Unpin) -> std::io::Result<Vec<u8>> {
+async fn read_all(mut pipe: impl AsyncRead + Unpin) -> std::io::Result<Vec<u8>> {
     let mut buf = Vec::new();
     pipe.read_to_end(&mut buf).await?;
     Ok(buf)
