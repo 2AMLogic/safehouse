@@ -61,7 +61,7 @@ thread reply, or no-wake broadcast). Both round-2 constraints honored: `[A-Za-z0
 sender-identity gating enforced in the daemon.
 
 ### Q-D. Daemon language / SDK — ✅ **ANSWERED**
-**Rust, directly on matrix-rust-sdk ≥ 0.18.0.** Settled by D8 (no wrapper crate) and confirmed by
+**Rust, directly on matrix-rust-sdk ≥ 0.19.** Settled by D8 (no wrapper crate) and confirmed by
 Q-G, which read the SDK source and verified the full headless path exists at that version. matrix-nio
 (Python) remains ruled out for the crypto-holding daemon — non-core-team and libolm-era. Agents
 remain any-language; they only speak the socket protocol.
