@@ -34,6 +34,9 @@
 #       LOOM_HOST_ID, not the raw value (#6322)
 #   (n) a lease comment carrying the raw hostname no longer matches the
 #       opaque default resolution -> ABORT SUPERSEDED (#6322)
+#   (n3) blank and padded env values resolve like Rust's `non_blank`
+#       (#13998): whitespace-only LOOM_LEASE_HOST_ID falls through to
+#       LOOM_HOST_ID; padded trims to the same opaque id as its bare form
 #   (o) a yielded (host, sweep)'s lease is excluded from "freshest" and the
 #       check falls back to the next-freshest, non-yielded lease (#6485)
 #   (p) every lease comment on the issue has yielded -> PASS, fail-open
@@ -50,9 +53,25 @@
 #       collision; the exit follows the lease legs (#10027). Which branches
 #       qualify (closed-unmerged tip, no open PR on it, no open linked PR on
 #       the issue) is decided and unit-tested in forge_check_branch.rs.
+#   (w2) #16198: the retained head of a MERGED PR (the daemon's exit-6 answer
+#       carrying the merged PR's number) passes the fence under a valid lease,
+#       and the next increment really pushes over it as a fast-forward.
+#       Controls: a live open PR on the branch (the daemon's exit 0) still
+#       aborts rc 5; a superseding lease from another Builder still stops the
+#       operation (rc 4). As in (w), the classification itself lives in
+#       forge_check_branch.rs (pinned end to end against real git in
+#       loom-daemon/tests/forge_check_branch_cli.rs); the stub daemon here
+#       stands in for it.
 #   (y) missing daemon binary / clap usage error (an old daemon) -> exit 6
 #       BRANCH_PROBE_UNAVAILABLE, not 5 (#10027)
 #   (z) --branch passthrough and default (#10027)
+#   (x) `--sweep-id ID` (#15043): with the flag, "own lease" requires the
+#       lease's `sweep=` to match the caller's dispatch id too, so a shared
+#       worker's same-host peer dispatches are told apart -- fresh own ->
+#       PASS; expired own -> ABORT EXPIRED; expired same-host peer ->
+#       PASS (abandoned peer); fresh same-host peer -> ABORT SUPERSEDED.
+#       Without the flag (and for an empty `--sweep-id ""`, treated as
+#       omitted) matching and messages stay host-only, unchanged.
 #   (s) LOOM_REPO unset (the common case -- this script has no --repo CLI
 #       flag) leaves `repo_args` a genuinely empty array; expanding
 #       `"${repo_args[@]}"` unguarded there is an "unbound variable" under
@@ -152,12 +171,23 @@ reset_state() {
     rm -f "$STUB_DIR"/comments.json "$STUB_DIR"/comments-fail \
         "$STUB_DIR"/check-branch-rc "$STUB_DIR"/check-branch-stdout \
         "$STUB_DIR"/check-branch-args.log "$STUB_DIR"/check-branch-legacy-rc
-    unset LOOM_LEASE_FENCE_NOW LOOM_HOST_ID LOOM_LEASE_TTL_MINUTES HOSTNAME \
+    unset LOOM_LEASE_FENCE_NOW LOOM_HOST_ID LOOM_LEASE_HOST_ID LOOM_LEASE_TTL_MINUTES HOSTNAME \
         LOOM_LEASE_PUBLISH_HOSTNAME LOOM_REPO 2> /dev/null || true
 }
 
 run_script() {
     OUT="$("$SCRIPT" "$@" 2>"$STUB_DIR/stderr.log")"
+    RC=$?
+    ERR="$(cat "$STUB_DIR/stderr.log" 2>/dev/null || true)"
+}
+
+# run_script_in <dir> <args...> -- run_script from inside <dir>: the fence's
+# own-push leg reads the CURRENT worktree's `@{u}`, so a scenario about a real
+# repository must stand in it, the way a Builder does.
+run_script_in() {
+    local dir="$1"
+    shift
+    OUT="$(cd "$dir" && "$SCRIPT" "$@" 2>"$STUB_DIR/stderr.log")"
     RC=$?
     ERR="$(cat "$STUB_DIR/stderr.log" 2>/dev/null || true)"
 }
@@ -301,6 +331,34 @@ cat > "$STUB_DIR/comments.json" <<'JSON'
 JSON
 LOOM_HOST_ID="opaque-test-host" LOOM_LEASE_FENCE_NOW="$NOW_EPOCH" run_script check 6309
 assert_eq "4" "$RC" "(n) a raw-hostname lease comment does not match the opaque default -> ABORT SUPERSEDED"
+
+# --- (n2) LOOM_LEASE_HOST_ID outranks LOOM_HOST_ID and $HOSTNAME: a session
+# in a container (its own hostname) is handed its dispatcher's lease host id
+# and must read the dispatcher's lease -- published under the opaque id of
+# THAT host, the pinned `host-60a4fb97` of (m) -- as its own.
+reset_state
+cat > "$STUB_DIR/comments.json" <<'JSON'
+[{"id": 1, "updated_at": "2026-08-15T15:51:00Z", "body": "<!-- loom:lease host=host-60a4fb97 sweep=step-builder-6309-1 -->\nprose"}]
+JSON
+LOOM_LEASE_HOST_ID="opaque-test-host" LOOM_HOST_ID="telemetry-host" HOSTNAME="a9a3f88cc974" LOOM_LEASE_FENCE_NOW="$NOW_EPOCH" run_script check 6309
+assert_eq "0" "$RC" "(n2) LOOM_LEASE_HOST_ID names the dispatcher's lease host from inside a container -> exit 0"
+# The same lease without the pin is what the container read before: a peer's.
+HOSTNAME="a9a3f88cc974" LOOM_LEASE_FENCE_NOW="$NOW_EPOCH" run_script check 6309
+assert_eq "4" "$RC" "(n2) without LOOM_LEASE_HOST_ID the container's own hostname decides -> ABORT SUPERSEDED"
+
+# --- (n3) blank and padded env values resolve like Rust's `non_blank`
+# (#13998): a whitespace-only value counts as unset and falls through to the
+# next chain link, and a padded value trims to the same opaque id as its
+# bare form -- before the fix, " " blocked the fall-through (`-n`) and
+# " opaque-test-host " hashed to a different id than `opaque-test-host`.
+reset_state
+cat > "$STUB_DIR/comments.json" <<'JSON'
+[{"id": 1, "updated_at": "2026-08-15T15:51:00Z", "body": "<!-- loom:lease host=host-60a4fb97 sweep=step-builder-6309-1 -->\nprose"}]
+JSON
+LOOM_LEASE_HOST_ID="   " LOOM_HOST_ID="opaque-test-host" HOSTNAME="a9a3f88cc974" LOOM_LEASE_FENCE_NOW="$NOW_EPOCH" run_script check 6309
+assert_eq "0" "$RC" "(n3) whitespace-only LOOM_LEASE_HOST_ID falls through to LOOM_HOST_ID -> exit 0"
+LOOM_LEASE_HOST_ID=" opaque-test-host " LOOM_HOST_ID="telemetry-host" HOSTNAME="a9a3f88cc974" LOOM_LEASE_FENCE_NOW="$NOW_EPOCH" run_script check 6309
+assert_eq "0" "$RC" "(n3) padded LOOM_LEASE_HOST_ID trims to the same opaque id -> exit 0"
 
 # --- (o) a lease excluded by a same (host, sweep) loom:lease-yield record
 # (#6485) falls back to the next-freshest, non-yielded candidate -- here
@@ -530,6 +588,86 @@ echo "$LEASE_PEER" > "$STUB_DIR/comments.json"
 LOOM_LEASE_FENCE_NOW="$NOW_EPOCH" run_script check 6309 --host studio-host
 assert_eq "4" "$RC" "(w) closed PR's preserved head + superseding peer lease -> exit 4 (the lease verdict decides)"
 
+# --- (w2) #16198: the retained head of a MERGED PR passes the fence ----------
+# The klayout-tools#7986 shape, as a real throwaway repository: PR #7900
+# merged, `feature/issue-6309` retained on origin at the merged head, the
+# default branch advanced -- so the Builder's next increment is an ordinary
+# fast-forward over that tip. Before #16198 the daemon still answered `0` for
+# such a tip and every fence on the issue aborted rc 5. `loom-daemon forge
+# check-branch --closed-pr-head` now classifies it as a dead head (exit 6, the
+# merged PR's number on stdout); that classification is decided in
+# forge_check_branch.rs and pinned end to end against real git in
+# loom-daemon/tests/forge_check_branch_cli.rs. Here the stub daemon stands in
+# for it: the fence must let the push through under a valid lease, and must
+# still be stopped by everything that is NOT "the branch is dead".
+RETAINED="$STUB_DIR/retained-merged"
+git init -q -b main --bare "$RETAINED.git"
+git init -q -b main "$RETAINED"
+(
+    cd "$RETAINED" || exit 1
+    git config user.email t@t
+    git config user.name t
+    git config commit.gpgsign false
+    git commit --allow-empty -q -m init
+    git remote add origin "$RETAINED.git"
+    git push -q origin main
+    # PR #7900's head; the branch is retained on origin after the merge.
+    git checkout -q -b feature/issue-6309
+    echo "first increment" > first.txt
+    git add -A
+    git commit -q -m "feat: first increment"
+    git push -q origin feature/issue-6309
+    # The PR merges, and the default branch moves on.
+    git checkout -q main
+    git merge -q --no-ff -m "Merge pull request #7900 from example/feature/issue-6309" feature/issue-6309
+    echo "next increment" > next.txt
+    git add -A
+    git commit -q -m "feat: the next increment"
+    git push -q origin main
+)
+# The fixture is what it claims: the merged head is the retained tip, and it
+# is on the default branch.
+MERGED_HEAD="$(git -C "$RETAINED" rev-parse feature/issue-6309)"
+RETAINED_TIP="$(git -C "$RETAINED" ls-remote --heads origin feature/issue-6309)"
+assert_eq "$MERGED_HEAD" "${RETAINED_TIP%%[[:space:]]*}" "(w2) fixture: the merged head is retained on origin"
+assert_true "$(git -C "$RETAINED" merge-base --is-ancestor "$MERGED_HEAD" origin/main && echo true || echo false)" "(w2) fixture: the retained head is an ancestor of the default branch"
+
+reset_state
+echo "6" > "$STUB_DIR/check-branch-rc"
+echo "7900" > "$STUB_DIR/check-branch-stdout"
+echo "$LEASE_OWN" > "$STUB_DIR/comments.json"
+LOOM_LEASE_FENCE_NOW="$NOW_EPOCH" run_script_in "$RETAINED" check 6309 --host studio-host
+assert_eq "0" "$RC" "(w2) merged PR's retained head + own fresh lease -> exit 0 (the push may proceed)"
+assert_contains "$ERR" "BRANCH OK: 7900" "(w2) stderr relays the daemon's merged-head answer"
+assert_contains "$ERR" "lease fence OK" "(w2) the lease verdict that lets the push through is printed"
+assert_contains "$ERR" "branch-exit=0 (feature/issue-6309) lease-exit=0" "(w2) the summary line reports both verdicts (a merged head is not a collision)"
+
+# Control: a LIVE open PR on the branch is the daemon's exit 0 -- still rc 5,
+# with the lease verdict reported alongside (#10027).
+echo "0" > "$STUB_DIR/check-branch-rc"
+echo "2026-09-29T03:48:22+00:00" > "$STUB_DIR/check-branch-stdout"
+LOOM_LEASE_FENCE_NOW="$NOW_EPOCH" run_script_in "$RETAINED" check 6309 --host studio-host
+assert_eq "5" "$RC" "(w2) control: a live open PR on the branch -> exit 5 (ABORT BRANCH_COLLISION)"
+assert_contains "$ERR" "BRANCH_COLLISION" "(w2) control: stderr names the collision"
+assert_contains "$ERR" "lease fence OK" "(w2) control: the lease verdict is still reported"
+
+# Control: a superseding lease from another Builder still stops the operation
+# although the branch is dead -- the branch leg never suppresses the lease
+# legs (#10027).
+echo "6" > "$STUB_DIR/check-branch-rc"
+echo "7900" > "$STUB_DIR/check-branch-stdout"
+echo "$LEASE_PEER" > "$STUB_DIR/comments.json"
+LOOM_LEASE_FENCE_NOW="$NOW_EPOCH" run_script_in "$RETAINED" check 6309 --host studio-host
+assert_eq "4" "$RC" "(w2) control: merged PR's retained head + superseding peer lease -> exit 4 (the lease verdict decides)"
+assert_contains "$ERR" "ABORT: SUPERSEDED" "(w2) control: stderr names the superseding lease"
+assert_contains "$ERR" "BRANCH OK: 7900" "(w2) control: the dead-head verdict is still printed"
+
+# ...and the push the fence gates really is an ordinary fast-forward: the
+# next increment lands on the retained branch with no --force.
+NEXT_HEAD="$(git -C "$RETAINED" rev-parse main)"
+git -C "$RETAINED" push -q origin "main:refs/heads/feature/issue-6309"
+assert_eq "$NEXT_HEAD" "$(git -C "$RETAINED" ls-remote --heads origin feature/issue-6309 | cut -f1)" "(w2) the next increment lands on the retained branch without --force"
+
 # --- (y) #10027: daemon cannot answer at all -> exit 6, not 5 ----------------
 reset_state
 echo "2" > "$STUB_DIR/check-branch-rc"
@@ -576,6 +714,64 @@ echo "0" > "$STUB_DIR/check-branch-rc"
 LOOM_LEASE_FENCE_NOW="$NOW_EPOCH" run_script check 6309 --branch topic/mining-log --host studio-host
 assert_eq "5" "$RC" "(z) an existing custom branch is a collision -> exit 5"
 assert_contains "$ERR" "topic/mining-log may already exist" "(z) the collision message names the requested branch"
+
+# --- (x) `--sweep-id ID` (Issue #15043): distinguish same-host dispatches.
+# A shared worker runs several dispatches under ONE host=, so host-only
+# OWNED matching cannot tell this sweep's lease from a same-host peer's.
+# With the flag, "own lease" additionally requires the lease's sweep= to
+# equal ID; without it (and for an empty --sweep-id "") behavior stays
+# host-only, byte-for-byte with the pre-#15043 contract.
+reset_state
+cat > "$STUB_DIR/comments.json" <<'JSON'
+[{"id": 1, "updated_at": "2026-08-15T15:51:00Z", "body": "<!-- loom:lease host=studio-host sweep=step-builder-6309-42 -->\nprose"}]
+JSON
+LOOM_LEASE_FENCE_NOW="$NOW_EPOCH" run_script check 6309 --host studio-host --sweep-id step-builder-6309-42
+assert_eq "0" "$RC" "(x1) fresh lease, own host + own sweep (--sweep-id) -> exit 0 (PASS)"
+assert_contains "$ERR" "lease fence OK" "(x1) stderr explains the pass"
+assert_contains "$ERR" "sweep=step-builder-6309-42" "(x1) stderr names the matching sweep id"
+
+# (x2) expired own (host + sweep) lease -> ABORT EXPIRED
+reset_state
+cat > "$STUB_DIR/comments.json" <<'JSON'
+[{"id": 1, "updated_at": "2026-08-15T15:30:00Z", "body": "<!-- loom:lease host=studio-host sweep=step-builder-6309-42 -->\nprose"}]
+JSON
+LOOM_LEASE_FENCE_NOW="$NOW_EPOCH" run_script check 6309 --host studio-host --sweep-id step-builder-6309-42
+assert_eq "3" "$RC" "(x2) expired lease, own host + own sweep (--sweep-id) -> exit 3 (ABORT EXPIRED)"
+assert_contains "$ERR" "ABORT: EXPIRED" "(x2) stderr names the EXPIRED abort"
+
+# (x3) expired same-host PEER (different sweep) lease -> PASS: an abandoned
+# same-host dispatch's record is no longer live evidence of a peer's claim.
+reset_state
+cat > "$STUB_DIR/comments.json" <<'JSON'
+[{"id": 1, "updated_at": "2026-08-15T15:30:00Z", "body": "<!-- loom:lease host=studio-host sweep=step-builder-6309-9999 -->\nprose"}]
+JSON
+LOOM_LEASE_FENCE_NOW="$NOW_EPOCH" run_script check 6309 --host studio-host --sweep-id step-builder-6309-42
+assert_eq "0" "$RC" "(x3) expired same-host peer lease (--sweep-id) -> exit 0 (PASS, abandoned peer -- #15043)"
+assert_contains "$ERR" "PASS" "(x3) stderr reports a PASS, not an ABORT"
+assert_contains "$ERR" "EXPIRED" "(x3) stderr still names the EXPIRED condition it is passing through"
+assert_contains "$ERR" "step-builder-6309-9999" "(x3) stderr names the abandoned peer's sweep id"
+
+# (x4) fresh same-host PEER (different sweep) lease -> ABORT SUPERSEDED
+reset_state
+cat > "$STUB_DIR/comments.json" <<'JSON'
+[{"id": 1, "updated_at": "2026-08-15T15:51:00Z", "body": "<!-- loom:lease host=studio-host sweep=step-builder-6309-9999 -->\nprose"}]
+JSON
+LOOM_LEASE_FENCE_NOW="$NOW_EPOCH" run_script check 6309 --host studio-host --sweep-id step-builder-6309-42
+assert_eq "4" "$RC" "(x4) fresh same-host peer lease (--sweep-id) -> exit 4 (ABORT SUPERSEDED)"
+assert_contains "$ERR" "ABORT: SUPERSEDED" "(x4) stderr names the SUPERSEDED abort"
+assert_contains "$ERR" "step-builder-6309-9999" "(x4) stderr names the superseding peer's sweep id"
+assert_contains "$ERR" "studio-host" "(x4) stderr names the shared host both dispatches run on"
+
+# (x5) without the flag: the SAME fresh same-host peer lease PASSes --
+# host-only matching and messages are unchanged for existing callers.
+LOOM_LEASE_FENCE_NOW="$NOW_EPOCH" run_script check 6309 --host studio-host
+assert_eq "0" "$RC" "(x5) same fixture WITHOUT --sweep-id -> exit 0 (host-only matching unchanged)"
+assert_contains "$ERR" "host matches this sweep" "(x5) the host-only PASS message is unchanged"
+
+# (x6) an EMPTY --sweep-id is treated as omitted, not as "match nothing".
+LOOM_LEASE_FENCE_NOW="$NOW_EPOCH" run_script check 6309 --host studio-host --sweep-id ""
+assert_eq "0" "$RC" "(x6) --sweep-id '' behaves as omitted -> exit 0 (host-only)"
+assert_contains "$ERR" "host matches this sweep" "(x6) the host-only PASS message is used"
 
 echo ""
 echo "Results: $TESTS_PASSED/$TESTS_RUN passed"
