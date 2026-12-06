@@ -353,6 +353,93 @@ recovery_passphrase = "change-me-as-well"
 # off. Defaults to 2.
 # backfill_per_read = 2
 
+# --- Local text-to-speech (issue #277) -----------------------------------
+
+# Opt-in. [transcribe] above turns inbound voice notes into text; this is the
+# reverse: an agent's text reply is turned into speech on the host and posted
+# as a voice message (m.audio with the MSC3245 voice marker), so a human who
+# spoke to an agent gets a spoken answer and the exchange can run as a
+# conversation. Leaving the [tts] table out entirely means no reply is ever
+# synthesized — behavior is exactly as it was before this feature existed.
+#
+# THE TEXT ALWAYS ARRIVES. The `send` op posts the text reply first and only
+# then attempts speech, so a missing engine, a crash, a timeout or an upload
+# failure can never lose or delay the text: the `send` reply is still
+# `ok: true` with the text `event_id`, plus `audio_event_id` when a voice
+# message followed or `audio_error` naming why one did not.
+#
+# LOCAL ONLY, DELIBERATELY — the same reasoning as [transcribe]: the reply is
+# end-to-end encrypted on the wire, and handing it to a hosted speech API
+# would undo that. `command` is a local subprocess (safehoused/src/tts.rs
+# opens no connection of its own) that receives the plain spoken text on
+# stdin and writes the audio to stdout.
+#
+# WHICH REPLIES SPEAK. `when` decides when the send itself does not say:
+#   "voice_reply" (default) — only when the message being answered was a
+#       voice note: a voice note gets a spoken answer, a typed message stays
+#       text-only. Tracked per thread, and on the main timeline per Matrix
+#       user the reply is addressed to (`to = "@user:server"`).
+#   "explicit" — never unless the send asks (`"speak": true`).
+#   "always" — every `chat` reply.
+# A send can always override it: `"speak": true` speaks regardless of `when`
+# (and of the envelope type); `"speak": false` declines. `safehouse-mcp send`
+# takes `--speak` / `--no-speak`, and the `safehouse_send` MCP tool a `speak`
+# boolean. Asking for speech with no [tts] block still sends the text and
+# reports `audio_error`.
+#
+# Boot-time fail-safe guards (safehoused/src/tts.rs::validate_tts_config):
+# `command` must be non-empty and `command[0]` an ABSOLUTE path (what runs
+# against E2EE reply text must not depend on whatever PATH resolves), none of
+# `max_chars` / `timeout_seconds` / `max_bytes` may be 0, and `content_type`
+# must be one of audio/ogg, audio/mpeg, audio/mp4, audio/wav, audio/webm —
+# otherwise the daemon refuses to start.
+#
+# [tts]
+#
+# Engine + wrapper. The recommended engine is piper (MIT; ONNX CPU TTS, a
+# ~60–75 MB voice model on disk) piped into ffmpeg for Opus-in-Ogg, the
+# Matrix voice-note format (ffmpeg is what [transcribe]'s wrapper uses too).
+# Latency and memory on a small 2-vCPU host are UNBENCHMARKED — measure
+# `time piper -m <model> < text` on your own host before trusting the
+# defaults below; synthesis is single-flight and awaited on the `send` path.
+# A wrapper to start from (verify piper's flags and the model's sample rate
+# against your build):
+#
+#   #!/bin/bash
+#   # /usr/local/bin/piper-wrapper — text on stdin, Opus-in-Ogg on stdout.
+#   set -eu -o pipefail
+#   piper -m /opt/piper/en_US-lessac-medium.onnx --output-raw | \
+#     ffmpeg -loglevel quiet -f s16le -ar 22050 -ac 1 -i pipe:0 \
+#       -c:a libopus -b:a 24k -application voip -f ogg pipe:1
+#
+# The wrapper must keep its children in its process group (no setsid/
+# setpgid): on a timeout the daemon stops the whole group, SIGTERM then
+# SIGKILL after 2s, so no piper/ffmpeg outlives the send it was part of.
+# command = ["/usr/local/bin/piper-wrapper"]
+#
+# When to speak — see above. Defaults to "voice_reply".
+# when = "voice_reply"
+#
+# Cap on the spoken text, in characters, after Markdown is stripped. A longer
+# reply is cut on a word boundary for the engine; the text event in the room
+# keeps the full body. Defaults to 2000.
+# max_chars = 2000
+#
+# Wall-clock cap, applied to each of three sequential stages: waiting for the
+# single-flight slot, the synthesizer subprocess (killed on expiry, with its
+# whole process group), and the attachment upload. A speaking send can take
+# up to ~3x this to answer — after its text is already in the room. Defaults
+# to 30.
+# timeout_seconds = 30
+#
+# Size cap on the synthesized audio, enforced while the engine's output is
+# read, so runaway output never buffers first. Defaults to 10485760 (10 MiB).
+# max_bytes = 10485760
+#
+# The audio's MIME type. Must match what `command` writes. Only "audio/ogg"
+# gets a duration derived for the voice bubble. Defaults to "audio/ogg".
+# content_type = "audio/ogg"
+
 # --- Config schema version (issue #101, provisioning parity) ------------
 
 # Which config schema this file was written against. Purely advisory: the
@@ -369,4 +456,4 @@ recovery_passphrase = "change-me-as-well"
 # entirely") — every config that existed before this field was introduced.
 # scripts/install.sh writes this automatically for every config it
 # generates; hand-written configs may set it explicitly or leave it out.
-# schema_version = 6
+# schema_version = 7

@@ -187,7 +187,7 @@ fn print_usage(out: &mut impl Write) {
     );
     let _ = writeln!(
         out,
-        "                      [--task-id ID] [--room <id|name|alias>] [--wake]"
+        "                      [--task-id ID] [--room <id|name|alias>] [--wake] [--speak|--no-speak]"
     );
     let _ = writeln!(
         out,
@@ -303,6 +303,16 @@ fn build_send_op(args: &[String]) -> Result<Value> {
             }
             "--wake" => {
                 op["wake"] = json!(true);
+                i += 1;
+            }
+            // #277: ask for, or decline, a spoken copy of this reply. Which
+            // one the daemon does otherwise is `[tts].when` on its side.
+            "--speak" => {
+                op["speak"] = json!(true);
+                i += 1;
+            }
+            "--no-speak" => {
+                op["speak"] = json!(false);
                 i += 1;
             }
             other => bail!("send: unknown argument {other:?}"),
@@ -518,6 +528,7 @@ fn handle_tool_call(msg: &Value) -> Result<Value> {
                     "thread_root",
                     "room",
                     "wake",
+                    "speak",
                 ],
             );
             op
@@ -652,7 +663,8 @@ fn tool_definitions() -> Value {
                     "task_id": {"type": "string", "description": "Stable task identifier, [A-Za-z0-9_]"},
                     "thread_root": {"type": "string", "description": "Matrix event id of a thread root; threads this message under it regardless of task_id. Use a received message's `matrix.thread_root` to answer inside a human-started thread"},
                     "room": {"type": "string", "description": "Room id, name, or alias; optional when only one room is joined. An ambiguous name/alias (matching more than one joined room) is an error, never a guess"},
-                    "wake": {"type": "boolean", "description": "Advisory hint only — the daemon never acts on it. For optional external wakers deciding whether to nudge the recipient."}
+                    "wake": {"type": "boolean", "description": "Advisory hint only — the daemon never acts on it. For optional external wakers deciding whether to nudge the recipient."},
+                    "speak": {"type": "boolean", "description": "Also post this reply as a voice message (local text-to-speech on the daemon's host). true asks for speech on this send regardless of the daemon's policy; false declines it; omitted follows the daemon's [tts].when policy (default: only when answering a voice note). The text reply is always sent first; if speech was requested but failed the reply carries `audio_error`, otherwise `audio_event_id`. Needs [tts] configured on the daemon — without it, speak=true still sends the text and reports `audio_error`."}
                 },
                 "required": ["to", "body"]
             }
@@ -802,6 +814,60 @@ mod tests {
         ]))
         .unwrap_err();
         assert!(err.to_string().contains("--type"));
+    }
+
+    // ---- `--speak` / `--no-speak` (#277) ----------------------------------
+
+    #[test]
+    fn send_defaults_to_no_speak_field_so_the_daemons_policy_decides() {
+        // Omitted is not the same as false: the daemon follows `[tts].when`.
+        let op = build_send_op(&args(&["--to", "x", "--body", "hi"])).unwrap();
+        assert!(op.get("speak").is_none(), "{op}");
+    }
+
+    #[test]
+    fn send_forwards_speak_and_no_speak_as_booleans() {
+        let op = build_send_op(&args(&["--to", "x", "--body", "hi", "--speak"])).unwrap();
+        assert_eq!(op["speak"], json!(true));
+        let op = build_send_op(&args(&["--to", "x", "--body", "hi", "--no-speak"])).unwrap();
+        assert_eq!(op["speak"], json!(false));
+        // Last one wins, like any repeated flag.
+        let op = build_send_op(&args(&[
+            "--to",
+            "x",
+            "--body",
+            "hi",
+            "--speak",
+            "--no-speak",
+        ]))
+        .unwrap();
+        assert_eq!(op["speak"], json!(false));
+    }
+
+    #[test]
+    fn safehouse_send_tool_forwards_speak_and_documents_it() {
+        // The tool-call path forwards the argument the schema advertises.
+        let tools = tool_definitions();
+        let send = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "safehouse_send")
+            .unwrap();
+        let props = &send["inputSchema"]["properties"];
+        assert_eq!(props["speak"]["type"], json!("boolean"));
+        let desc = props["speak"]["description"].as_str().unwrap();
+        for needed in [
+            "voice message",
+            "`audio_error`",
+            "`audio_event_id`",
+            "[tts]",
+        ] {
+            assert!(
+                desc.contains(needed),
+                "speak description must mention {needed:?}"
+            );
+        }
     }
 
     #[test]
