@@ -1,6 +1,6 @@
 {
-  "loom_version": "0.20.101",
-  "loom_commit": "bf15e773dfe2bb5d177b7d55343d46e744e0dedd",
+  "loom_version": "0.20.103",
+  "loom_commit": "93013fd8792fb57b65b3a90e80e0ce12c91ccea4",
   "install_date": "2026-07-29",
   "installed_files": [
     ".loom/credentials.md.example",
