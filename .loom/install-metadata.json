@@ -1,6 +1,6 @@
 {
-  "loom_version": "0.20.103",
-  "loom_commit": "93013fd8792fb57b65b3a90e80e0ce12c91ccea4",
+  "loom_version": "0.20.108",
+  "loom_commit": "b9bb7bb21b9d132ca6ef65c34d4537fb60c277f2",
   "install_date": "2026-07-29",
   "installed_files": [
     ".loom/credentials.md.example",
@@ -610,7 +610,6 @@
     ".claude/commands/loom/ci-refusals-reference.md",
     ".claude/commands/loom/curator-rate-budget.md",
     ".claude/commands/loom/hermit-patterns.md",
-    ".claude/commands/loom/probe-protocol.md",
     ".claude/commands/loom/sweep-examples.md",
     ".github/CONFIGURATION.md",
     ".loom/docs/agent-pool-cli.md",
@@ -641,7 +640,6 @@
     ".loom/roles/ci-refusals-reference.md",
     ".loom/roles/curator-rate-budget.md",
     ".loom/roles/hermit-patterns.md",
-    ".loom/roles/probe-protocol.md",
     ".loom/scripts/check-duplicate.sh",
     ".loom/scripts/check-main-freshness.sh",
     ".loom/scripts/check-safehouse-socket.sh",
@@ -736,9 +734,21 @@
     ".loom/scripts/lib/install-metadata-json.sh",
     ".loom/scripts/tests/lib/macos-readlink.sh",
     ".loom/scripts/tests/test-verify-install-newline-paths.sh",
-    ".loom/docs/codex-profile-provisioning.md"
+    ".loom/docs/codex-profile-provisioning.md",
+    ".loom/hooks/tests/test-guard-cdpath-root-resolution.sh",
+    ".loom/scripts/tests/test-champion-pr-merge-aged-holds.sh",
+    ".loom/scripts/tests/test-spawn-claude-prompt-cache-ttl.sh",
+    ".agents/skills/loom-driver/SKILL.md",
+    ".claude/commands/loom/driver.md",
+    ".claude/commands/loom/epic.md",
+    ".loom/hooks/guard-codex-bridge.sh",
+    ".loom/hooks/guard-mcp-tools.sh",
+    ".loom/hooks/guard-uncommitted-work.sh",
+    ".loom/hooks/methodology-inject.sh",
+    ".loom/hooks/skill-router.sh",
+    ".loom/roles/driver.md"
   ],
   "last_resync": "2026-12-07",
   "loom_source_remote": "https://github.com/2AMLogic/loom.git",
-  "requires_daemon": "0.20.99"
+  "requires_daemon": "0.20.107"
 }
