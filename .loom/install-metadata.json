@@ -1,6 +1,6 @@
 {
-  "loom_version": "0.20.108",
-  "loom_commit": "b9bb7bb21b9d132ca6ef65c34d4537fb60c277f2",
+  "loom_version": "0.20.112",
+  "loom_commit": "31782140d5be0c65540df4f3009455e495514d4d",
   "install_date": "2026-07-29",
   "installed_files": [
     ".loom/credentials.md.example",
@@ -746,9 +746,19 @@
     ".loom/hooks/guard-uncommitted-work.sh",
     ".loom/hooks/methodology-inject.sh",
     ".loom/hooks/skill-router.sh",
-    ".loom/roles/driver.md"
+    ".loom/roles/driver.md",
+    ".loom/scripts/hermit-backlog-candidates.sh",
+    ".loom/scripts/tests/test-hermit-backlog-candidates.sh",
+    ".loom/scripts/cli/safehoused-service.sh",
+    ".loom/scripts/probe-tokens.sh",
+    ".loom/scripts/stop-daemon.sh",
+    ".loom/scripts/tests/run-ci-suites.sh",
+    ".loom/scripts/tests/test-run-ci-suites-retry.sh",
+    ".loom/scripts/tests/test-run-ci-suites-serial-lane.sh",
+    ".loom/scripts/tests/test-run-ci-suites-shard.sh",
+    ".loom/scripts/tests/test-run-ci-suites-timings.sh"
   ],
-  "last_resync": "2026-12-07",
+  "last_resync": "2026-12-08",
   "loom_source_remote": "https://github.com/2AMLogic/loom.git",
   "requires_daemon": "0.20.107"
 }
