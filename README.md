@@ -308,12 +308,16 @@ straight to a `0600` file — the path from `PROVISION_PASSWORD_FILE` if you exp
 must not already exist; it is created exclusively and never overwritten), otherwise a fresh file it
 creates in `$TMPDIR` — and prints only `PASSWORD_FILE=<path>` (plus `USERNAME=<bot>`), so the
 credential cannot leak into scrollback, an agent-session capture, or a CI log. Admin-room replies
-are echoed with any line mentioning a password redacted. `scripts/provision-host.sh` captures the
+are echoed with the minted value removed wherever it occurs and any line mentioning a password
+redacted. The file is written (exclusively, complete or not at all) *before* the command is sent, so an
+existing destination aborts the run before any account is minted. A relative `PROVISION_PASSWORD_FILE`
+is resolved against your working directory, and unconfirmed-ack warnings are passed through. `scripts/provision-host.sh` captures the
 provisioner's stdout instead of `tee`-ing it, and in standalone use leaves the password file in
 place for you to deliver out of band (e.g. `scp`, or
 `ssh host 'umask 077; cat > bot-password' < "$PASSWORD_FILE"`). `scripts/install.sh` consumes it
-automatically: it hands over its own `PROVISION_PASSWORD_FILE`, reads the value into the 0600
-config, and deletes the file — the value is never echoed to the terminal.
+automatically: it hands over a file inside its own private temp directory, reads the value into the 0600
+config, and deletes the directory only once the config is written (on an earlier failure the file is
+kept and its path reported) — the value is never echoed to the terminal.
 
 `scripts/install.sh` calls this automatically when `SAFEHOUSE_ADMIN_*` is present in the
 environment and it is writing a fresh config — see "Running it" above. The manual walkthrough in

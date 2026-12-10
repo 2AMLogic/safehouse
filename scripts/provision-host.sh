@@ -116,6 +116,17 @@ export PROVISION_HOST="$HOST"
 # binary's stdout here — NOT teed — so nothing credential-bearing can reach
 # a terminal or a captured log. Stderr (progress, warnings) still flows
 # through live.
+#
+# A caller-supplied handoff path is resolved against the CALLER's directory
+# before we cd into the checkout, so a relative path means the same thing to
+# the binary, to this script's check, and to the caller reading the result.
+if [ -n "${PROVISION_PASSWORD_FILE:-}" ]; then
+	case "$PROVISION_PASSWORD_FILE" in
+	/*) ;;
+	*) PROVISION_PASSWORD_FILE="$PWD/$PROVISION_PASSWORD_FILE" ;;
+	esac
+	export PROVISION_PASSWORD_FILE
+fi
 STATUS=0
 OUT=$( cd "$REPO_ROOT" && cargo run --quiet -p provision-host -- create ) || STATUS=$?
 
@@ -135,6 +146,13 @@ NEW_USERNAME=$(printf '%s\n' "$OUT" | grep -E '^USERNAME=' | tail -1 | cut -d= -
 PASSWORD_FILE=$(printf '%s\n' "$OUT" | grep -E '^PASSWORD_FILE=' | tail -1 | cut -d= -f2- || true)
 [ -n "$PASSWORD_FILE" ] || die "could not find PASSWORD_FILE in provision-host output."
 [ -f "$PASSWORD_FILE" ] || die "password file $PASSWORD_FILE missing — the provisioner did not write it."
+
+# Carry the provisioner's own (credential-free) warnings, e.g. a missing or
+# unmatched admin-room ack, through to the caller on stderr: a minted account
+# that could not be confirmed must not look like a clean success.
+while IFS= read -r line; do
+	warn "$line"
+done < <(printf '%s\n' "$OUT" | grep -E '^provision-host: warning:' || true)
 
 # Machine-readable lines for callers (scripts/install.sh greps USERNAME=
 # from this script's stdout). The password is only ever at $PASSWORD_FILE.

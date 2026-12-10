@@ -26,8 +26,8 @@
 # script calls scripts/provision-host.sh to mint the bot account via Matrix admin-room
 # automation instead of prompting for one — no human action on the homeserver, and
 # allow_registration stays false throughout. The minted password is handed over via a
-# 0600 file (PROVISION_PASSWORD_FILE, created exclusively by the provisioner and deleted
-# here after the value is read into the config) — never via the terminal or the captured
+# 0600 file (PROVISION_PASSWORD_FILE, created exclusively by the provisioner inside an installer-owned
+# temp dir, removed here once the value is written into the config) — never via the terminal or the captured
 # log (issue #274). Without that env, account creation is still
 # a manual admin action on the server — see the pointer printed near the top of a run, or
 # docs/research/2026-07-26-homeserver.md#creating-a-user-on-an-already-running-server
@@ -84,6 +84,25 @@ esac
 # ---------------------------------------------------------------------------
 # Paths
 # ---------------------------------------------------------------------------
+
+PROV_DIR=
+PROV_PENDING=0
+VERIFY_LOG=
+# Cleanup is limited to what this run created: PROV_DIR is set only by the
+# provisioning branch and starts empty here, so an inherited environment value
+# can never name something to delete. A handoff whose password is not yet in the config
+# (PROV_PENDING=1) is kept so the operator can recover it.
+cleanup() {
+	[ -z "$VERIFY_LOG" ] || rm -f "$VERIFY_LOG"
+	if [ -n "${PROV_DIR:-}" ]; then
+		if [ "${PROV_PENDING:-0}" = 1 ]; then
+			warn "the minted password is not yet in the config — its handoff was kept in $PROV_DIR (0700); delete it once recovered."
+		else
+			rm -rf "$PROV_DIR"
+		fi
+	fi
+}
+trap cleanup EXIT
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO_ROOT=$(cd "$SCRIPT_DIR/.." && pwd)
@@ -220,40 +239,32 @@ else
 		step "Minting the bot account via admin-room automation (scripts/provision-host.sh, #94)"
 		HOST_LABEL=${SAFEHOUSE_HOST_LABEL:-$(hostname -s 2>/dev/null || hostname)}
 		# The minted password travels by 0600 file, never by a stream or a
-		# captured log (issue #274): pick a path, let the provisioner create
-		# it exclusively at 0600 (it refuses an existing file), read the
-		# value back from the file, then delete it. The captured provisioner
-		# output holds no credential, so `cat`-ing it on failure is safe.
-		PASSWORD_FILE=$(mktemp "${TMPDIR:-/tmp}/safehoused-password.XXXXXX")
-		rm -f "$PASSWORD_FILE"
-		trap 'rm -f "${PASSWORD_FILE:-}"' EXIT
+		# captured log (issue #274). The handoff lives in an installer-owned
+		# private directory (never a caller-supplied path), so cleanup can only
+		# ever remove what this run created. The captured provisioner output
+		# holds no credential, so `cat`-ing it on failure is safe.
+		PROV_DIR=$(mktemp -d "${TMPDIR:-/tmp}/safehoused-provision.XXXXXX")
+		PROV_PENDING=1
+		PASSWORD_FILE="$PROV_DIR/password"
 		export PROVISION_PASSWORD_FILE="$PASSWORD_FILE"
-		PROV_OUT=$(mktemp "${TMPDIR:-/tmp}/safehoused-provision.XXXXXX")
+		PROV_OUT="$PROV_DIR/output"
 		if "$SCRIPT_DIR/provision-host.sh" --host "$HOST_LABEL" >"$PROV_OUT" 2>&1; then
 			USERNAME=$(grep -E '^USERNAME=' "$PROV_OUT" | tail -1 | cut -d= -f2- || true)
-			[ -n "$USERNAME" ] || {
-				rm -f "$PROV_OUT"
-				die "provision-host.sh did not print USERNAME — see output above."
-			}
-			[ -f "$PASSWORD_FILE" ] || {
-				rm -f "$PROV_OUT"
-				die "provision-host.sh did not write the password file $PASSWORD_FILE — see output above."
-			}
-			[ -s "$PASSWORD_FILE" ] || {
-				rm -f "$PROV_OUT"
-				die "password file $PASSWORD_FILE is empty — see output above."
-			}
+			[ -n "$USERNAME" ] || die "provision-host.sh did not print USERNAME — see $PROV_OUT (handoff kept in $PROV_DIR)."
+			[ -f "$PASSWORD_FILE" ] || die "provision-host.sh did not write the password file $PASSWORD_FILE — see $PROV_OUT."
+			[ -s "$PASSWORD_FILE" ] || die "password file $PASSWORD_FILE is empty — see $PROV_OUT."
 			PASSWORD=$(cat "$PASSWORD_FILE")
-			rm -f "$PASSWORD_FILE"
 			ok "minted bot account $USERNAME via admin-room automation"
-			info "(password came in via a 0600 file, is now in the config below; file deleted)"
+			info "(password came in via a 0600 file; it is kept until the config below is written)"
+			# Surface what the wrapper reported on success: unconfirmed-ack
+			# warnings and the manual invite instructions (credential-free).
+			grep -E '^warn ' "$PROV_OUT" >&2 || true
 		else
 			cat "$PROV_OUT" >&2
-			rm -f "$PROV_OUT"
-			die "admin-room account creation failed — see output above, or unset SAFEHOUSE_ADMIN_*
-     to fall back to manual entry."
+			die "admin-room account creation failed — see output above. If the account may have been
+     created, its password handoff (if any) is kept in $PROV_DIR; otherwise unset
+     SAFEHOUSE_ADMIN_* to fall back to manual entry."
 		fi
-		rm -f "$PROV_OUT"
 		unset PROVISION_PASSWORD_FILE
 	else
 		printf 'Bot username (login only — no @, no :server) [safehouse-bot]: '
@@ -318,6 +329,9 @@ else
 	# Scrub secrets from the shell as soon as they are on disk.
 	unset PASSWORD RECOVERY STORE_PASSPHRASE
 
+	# The config now holds the password: only now is the handoff disposable.
+	PROV_PENDING=0
+
 	ok "wrote $CONFIG (0600)"
 fi
 
@@ -344,9 +358,6 @@ step "Verifying boot (login, cross-signing, recovery)"
 stop_service
 
 VERIFY_LOG=$(mktemp "${TMPDIR:-/tmp}/safehoused-verify.XXXXXX")
-# Chained (not replaced): PASSWORD_FILE is empty/unset unless this run
-# provisioned an account, and its file is already gone on the success path.
-trap 'rm -f "${PASSWORD_FILE:-}" "$VERIFY_LOG"' EXIT
 
 "$BIN" "$CONFIG" >"$VERIFY_LOG" 2>&1 &
 VERIFY_PID=$!

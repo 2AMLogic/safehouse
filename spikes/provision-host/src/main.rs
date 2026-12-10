@@ -128,12 +128,19 @@ fn random_hex_from(source: &mut impl std::io::Read, bytes: usize) -> Result<Stri
     Ok(hex)
 }
 
-/// Replaces every line of `body` that mentions a password (case-insensitive)
-/// with a fixed redaction marker, so echoing the admin bot's reply to the
-/// terminal can never surface a credential the server may have included in
-/// it (create-user replies are observed to carry `password: <value>`).
-fn redact_reply_lines(body: &str) -> String {
-    body.lines()
+/// Redacts `body` before it is echoed to the terminal: the minted `secret`
+/// is removed wherever it occurs (any line, any formatting), and every line
+/// that mentions a password (case-insensitive) is replaced with a fixed
+/// marker too (create-user replies are observed to carry `password: <value>`).
+/// An empty `secret` removes nothing.
+fn redact_reply(body: &str, secret: &str) -> String {
+    let scrubbed = if secret.is_empty() {
+        body.to_owned()
+    } else {
+        body.replace(secret, "[redacted]")
+    };
+    scrubbed
+        .lines()
         .map(|line| {
             if line.to_lowercase().contains("password") {
                 "[redacted: this line mentioned a password]".to_owned()
@@ -193,14 +200,24 @@ fn write_password_file(path: Option<&Path>, password: &str) -> Result<PathBuf> {
     }
 }
 
-/// Creates `path` exclusively at 0600 and writes `contents` into it.
+/// Creates `path` exclusively at 0600 and writes `contents` into it. A
+/// failure after the file was created removes it again, so a partial handoff
+/// is never left behind.
 fn write_exclusive(path: &Path, contents: &str) -> std::io::Result<()> {
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(path)?;
-    file.write_all(contents.as_bytes())
+    let written = file
+        .write_all(contents.as_bytes())
+        .and_then(|()| file.sync_all());
+    if let Err(e) = written {
+        drop(file);
+        let _ = fs::remove_file(path);
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// Substitutes `{user}`/`{password}` in the configured admin-room command
@@ -408,6 +425,22 @@ async fn main() -> Result<()> {
     }));
     client.add_event_handler(on_message);
 
+    // The handoff is established BEFORE the command is sent: an existing
+    // destination or a write failure aborts here, while no account has been
+    // minted yet. The file is exclusive and complete (a partial write removes
+    // itself) by the time the server hears the password.
+    let password_file_path = if is_create {
+        let caller_path = env::var_os("PROVISION_PASSWORD_FILE").map(PathBuf::from);
+        Some(
+            write_password_file(caller_path.as_deref(), &new_password).context(
+                "writing the minted password to a 0600 file (PROVISION_PASSWORD_FILE if set, \
+                 else a fresh file in $TMPDIR)",
+            )?,
+        )
+    } else {
+        None
+    };
+
     println!(
         "provision-host: sending to {}: {:?}",
         room.room_id(),
@@ -422,22 +455,17 @@ async fn main() -> Result<()> {
         json!({"msgtype": "m.text", "body": command}),
     )
     .await
-    .context("sending admin command")?;
-
-    // The command is away, so the account now exists server-side: the minted
-    // password leaves the process the only safe way — into a 0600 file. A
-    // send failure above means no password file is ever left behind.
-    let password_file_path = if is_create {
-        let caller_path = env::var_os("PROVISION_PASSWORD_FILE").map(PathBuf::from);
-        Some(
-            write_password_file(caller_path.as_deref(), &new_password).context(
-                "writing the minted password to a 0600 file (PROVISION_PASSWORD_FILE if set, \
-                 else a fresh file in $TMPDIR)",
-            )?,
-        )
-    } else {
-        None
-    };
+    .with_context(|| match &password_file_path {
+        // The send outcome is ambiguous (the server may have executed the
+        // command), so the handoff file is kept rather than risk losing the
+        // password of an account that exists.
+        Some(file) => format!(
+            "sending admin command; the account may or may not exist — the password handoff \
+             file {} was kept, delete it once you have confirmed the account was not created",
+            file.display()
+        ),
+        None => "sending admin command".to_owned(),
+    })?;
 
     println!(
         "provision-host: waiting up to {ack_timeout_secs}s for a reply in the admin room \
@@ -447,7 +475,7 @@ async fn main() -> Result<()> {
         Some((sender, body)) => {
             println!(
                 "provision-host: reply from {sender}: {}",
-                redact_reply_lines(&body)
+                redact_reply(&body, &new_password)
             );
             if ack_mentions_user(&body, &bot_localpart) {
                 println!("provision-host: reply mentions {bot_localpart:?} — treating as success");
@@ -578,19 +606,34 @@ mod tests {
     /// hunter2` in this file's own fixture) — echoing that reply to a
     /// captured terminal would leak it. The redaction must remove the value.
     #[test]
-    fn redact_reply_lines_removes_the_password_value() {
+    fn redact_reply_removes_the_password_value() {
         let reply = "Created user with user_id: @bot-a:example.com and password: hunter2";
-        let redacted = redact_reply_lines(reply);
+        let redacted = redact_reply(reply, "hunter2");
         assert!(
             !redacted.contains("hunter2"),
             "echoed reply leaked the password value: {redacted}"
         );
     }
 
+    /// A server that puts the value on its own line (no keyword) must not
+    /// pass it through: the actual secret is removed wherever it occurs.
     #[test]
-    fn redact_reply_lines_is_case_insensitive_and_keeps_clean_lines() {
+    fn redact_reply_removes_the_value_on_a_line_without_the_keyword() {
+        let reply = "Created @bot-a:example.com\nhunter2\ntoken=xhunter2y";
+        let redacted = redact_reply(reply, "hunter2");
+        assert!(!redacted.contains("hunter2"), "leaked: {redacted}");
+        assert!(redacted.contains("Created @bot-a:example.com"));
+    }
+
+    #[test]
+    fn redact_reply_with_empty_secret_keeps_clean_text() {
+        assert_eq!(redact_reply("ok\ndone", ""), "ok\ndone");
+    }
+
+    #[test]
+    fn redact_reply_is_case_insensitive_and_keeps_clean_lines() {
         let reply = "pong\nPASSWORD=hunter2\nnote: Password: hunter2 rotated\nbye";
-        let redacted = redact_reply_lines(reply);
+        let redacted = redact_reply(reply, "hunter2");
         assert!(!redacted.contains("hunter2"));
         let lines: Vec<&str> = redacted.lines().collect();
         assert_eq!(lines.len(), 4);
