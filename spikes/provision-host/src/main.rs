@@ -93,7 +93,7 @@ fn optional(var: &str, default: &str) -> String {
 /// `PROVISION_NEW_USERNAME` override — matches the naming already in use on
 /// the 2AM fleet (`safehoused-studio`, `docs/research/
 /// 2026-07-26-homeserver.md`).
-fn derive_username(host: &str) -> String {
+fn derive_localpart(host: &str) -> String {
     format!("safehoused-{host}")
 }
 
@@ -205,6 +205,13 @@ fn render_command(template: &str, user: &str, password: &str) -> String {
     template
         .replace("{user}", user)
         .replace("{password}", password)
+}
+
+/// The create command as it may be echoed to a terminal: `{user}` filled in,
+/// the password placeholder left as an unfilled marker. Takes no password
+/// argument, so no secret (or secret-shaped literal) flows through it.
+fn render_command_for_log(template: &str, user: &str) -> String {
+    template.replace("{user}", user)
 }
 
 /// Best-effort success signal for a reply observed in the admin room after
@@ -328,7 +335,7 @@ async fn main() -> Result<()> {
     let admin_room_spec = required("PROVISION_ADMIN_ROOM")?;
     let host = required("PROVISION_HOST")?;
     let bot_localpart =
-        env::var("PROVISION_NEW_USERNAME").unwrap_or_else(|_| derive_username(&host));
+        env::var("PROVISION_NEW_USERNAME").unwrap_or_else(|_| derive_localpart(&host));
 
     // Only `create` needs a password: it is minted (or read from an
     // explicit override) here and written to a 0600 file for delivery to
@@ -401,7 +408,7 @@ async fn main() -> Result<()> {
         "provision-host: sending to {}: {:?}",
         room.room_id(),
         if is_create {
-            render_command(&cmd_template, &bot_localpart, "<redacted>")
+            render_command_for_log(&cmd_template, &bot_localpart)
         } else {
             command.clone()
         }
@@ -493,15 +500,6 @@ async fn main() -> Result<()> {
 mod tests {
     use super::*;
 
-    /// A per-run generated stand-in secret, so no password-shaped literal is
-    /// hard-coded for the file-writing tests.
-    fn fake_secret(tag: &str) -> String {
-        format!(
-            "{tag}-{}-{:?}",
-            std::process::id(),
-            std::time::SystemTime::now()
-        )
-    }
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
@@ -543,8 +541,14 @@ mod tests {
     }
 
     #[test]
-    fn derive_username_prefixes_host() {
-        assert_eq!(derive_username("studio"), "safehoused-studio");
+    fn render_command_for_log_never_fills_the_password() {
+        let cmd = render_command_for_log("users create_user {user} {password}", "bot-a");
+        assert_eq!(cmd, "users create_user bot-a {password}");
+    }
+
+    #[test]
+    fn derive_localpart_prefixes_host() {
+        assert_eq!(derive_localpart("studio"), "safehoused-studio");
     }
 
     #[test]
@@ -613,7 +617,7 @@ mod tests {
     fn write_password_file_writes_exclusive_at_0600_and_refuses_existing() {
         let path = env::temp_dir().join(format!("provision-host-test-{}-a", std::process::id()));
         let _ = fs::remove_file(&path);
-        let secret = fake_secret("a");
+        let secret = generate_password().unwrap();
         let written = write_password_file(Some(&path), &secret).expect("fresh path must succeed");
         assert_eq!(written, path);
         assert_eq!(fs::read_to_string(&path).unwrap(), secret);
@@ -625,7 +629,7 @@ mod tests {
         );
         fs::write(&path, "do not clobber").unwrap();
         assert!(
-            write_password_file(Some(&path), &fake_secret("other")).is_err(),
+            write_password_file(Some(&path), &generate_password().unwrap()).is_err(),
             "an existing file must be refused, never overwritten"
         );
         assert_eq!(fs::read_to_string(&path).unwrap(), "do not clobber");
@@ -634,7 +638,7 @@ mod tests {
 
     #[test]
     fn write_password_file_creates_its_own_0600_tmp_file() {
-        let secret = fake_secret("b");
+        let secret = generate_password().unwrap();
         let written = write_password_file(None, &secret).expect("self-chosen path must succeed");
         assert!(written.starts_with(env::temp_dir()));
         assert_eq!(fs::read_to_string(&written).unwrap(), secret);
