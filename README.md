@@ -256,7 +256,10 @@ same class of invisible-until-it-bites-you problem, just for the binary instead 
    `{"op": "members", "room": "<id|name|alias>"}`, or from a shell
    `safehouse-mcp members --room <id|name|alias>` — and the reply lists the room's **joined and
    invited** members, each as `{"user_id", "membership": "join"|"invite", "display_name"}`, sorted
-   by `user_id`. Left, banned and knocked members are not listed. It is served from the state the
+   by `user_id`. The shim marks `display_name` — the member sets it themselves — the same way it
+   marks room names (see "Shim-side guards" §1): it comes back as `display_name_untrusted` (raw)
+   and `display_name_display` (flattened, capped), with a scoped `untrusted_fields` notice; decide
+   trust from `user_id`. Left, banned and knocked members are not listed. It is served from the state the
    sync already holds (no extra homeserver call), resolves `room` like `read` does (the sole joined
    room when `room` is omitted), and is gated by the same persona `hello`. A bot that treats room
    membership as its trust boundary compares this list against its allowlist before it acts.
@@ -537,6 +540,34 @@ comment in [`safehoused/example-config.toml`](safehoused/example-config.toml)); 
 allowlist entry, not special-cased by the daemon, but it keeps operator traffic out of any real
 agent's identity and mailbox.
 
+### Socket ops
+
+Every op the daemon answers, one row per entry in `OPS` (`safehoused/src/rpc.rs`). A test
+(`readme_lists_every_advertised_op`) fails if this table and `OPS` disagree, naming the op. Fields are
+taken from the request parsers in `rpc.rs`. Every op takes an optional `id`, echoed on the reply.
+**`hello`** column: `yes` means the connection must have sent `hello` first (otherwise the reply is
+`hello first`); `status` alone does not need it. `room` is an id, name or alias of a joined room.
+Where the table allows `room` to be omitted, the daemon selects its sole joined room.
+
+| Op | Required fields | Optional fields | `hello` | CLI | Documented in |
+|----|-----------------|-----------------|---------|-----|---------------|
+| `hello` | `persona` | | n/a (it is the handshake) | | [Scripting the socket](#scripting-the-socket), [which ops a daemon answers](#scripting-the-socket) (#220) |
+| `status` | | | no | `status` | [Diagnosing "healthy and idle"](#scripting-the-socket) (#85), `rooms` (#222) |
+| `send` | `to`, `body`, and valid `completion-v1` `meta` when `type` is `completion` (omit `meta` or use `null` for other types) | `room`, `type`, `task_id`, `wake`, `speak`, `thread_root` | yes | `send` | [envelope-v1 §7](docs/protocol/envelope-v1.md), `speak` (#277) |
+| `send_image` | `image_base64`, `content_type` | `room`, `filename`, `caption`, `to`, `width`, `height`, `reply_to` | yes | | [Status](#status) |
+| `fetch_media` | `event_id` | `room` | yes | | [Status](#status) |
+| `react` | `room` (required), `event_id`, `key` | | yes | | [Reactions (#220)](https://github.com/2AMLogic/safehouse/issues/220) |
+| `redact` | `room` (required), `event_id` | `reason` | yes | | [Reactions (#220)](https://github.com/2AMLogic/safehouse/issues/220) |
+| `reactions` | `room` (required), `event_id` | `key`, `limit` | yes | | [envelope-v1 §7c](docs/protocol/envelope-v1.md#7c-reading-reactions--the-reactions-op) (#252) |
+| `create_room` | `name` | `space`, `parent`, `invite` | yes | | [Status](#status) |
+| `invite` | `user` | `room` | yes | `invite` | [Unattended host onboarding](#unattended-host-onboarding-issue-94) (#39) |
+| `leave` | `room` (required) | `reason` | yes | `leave` | [Leaving a room (#201)](https://github.com/2AMLogic/safehouse/issues/201) |
+| `add_to_space` | `space` and `room` when multiple rooms are joined | With one joined room, each omitted field selects that room. In all cases `space` must resolve to a Matrix Space. | yes | | [Status](#status) |
+| `list_rooms` | | | yes | `list-rooms` | [Scripting the socket](#scripting-the-socket) |
+| `members` | | `room` | yes | `members` | [Listing room members (#250)](https://github.com/2AMLogic/safehouse/issues/250) |
+| `read` | | `room`, `limit` | yes | `read` | [The read-vs-check cursor trap](#scripting-the-socket), #252 |
+| `check` | | `peek`, `limit` | yes | `check` | [The read-vs-check cursor trap](#scripting-the-socket) |
+
 ### Shim-side guards
 
 Three guards live in `safehouse-mcp` itself (`safehouse-mcp/src/guard.rs`, #181), because the shim —
@@ -559,7 +590,9 @@ describing its own state and are deliberately left unfenced. `list-rooms` is unf
 that each room's name is the remote-authored `m.room.name` (#185): the shim replaces `name` with
 `name_untrusted` (the raw value, for matching) and `name_display` (flattened to one line with
 control/bidi characters removed and capped at 64 characters), and adds a scoped `untrusted_fields`
-notice — marking the one untrusted field rather than fencing four trustworthy ones.
+notice — marking the one untrusted field rather than fencing four trustworthy ones. `members`
+replies get the same treatment for `display_name`, which the member chooses (#254): it becomes
+`display_name_untrusted` and `display_name_display`, with its own scoped notice.
 
 **2. A credential-shaped body is refused before the socket is opened.** `send` scans the outgoing
 body for PEM private-key blocks, AWS access key ids, known vendor token prefixes (GitHub, GitLab,

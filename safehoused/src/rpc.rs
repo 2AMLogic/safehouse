@@ -17,7 +17,7 @@ use std::{
 use anyhow::{Context, Result};
 use futures_util::StreamExt;
 use matrix_sdk::{
-    attachment::{AttachmentConfig, AttachmentInfo, BaseImageInfo},
+    attachment::{AttachmentConfig, AttachmentInfo, BaseAudioInfo, BaseImageInfo},
     deserialized_responses::SyncOrStrippedState,
     room::{
         reply::{EnforceThread, Reply},
@@ -45,6 +45,7 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
     sync::{mpsc, Mutex},
+    time::timeout,
 };
 
 /// The running binary's own version, advertised in the `hello` and `status`
@@ -111,6 +112,7 @@ use crate::{
     mailbox::{Mailbox, MailboxCheckResult},
     transcribe,
     transcripts::VoiceNotes,
+    tts::{self, Synthesizer},
 };
 
 pub struct Registry {
@@ -124,7 +126,7 @@ pub struct Registry {
     /// §2/§5.2 thread-relation bookkeeping, populated from the synced event
     /// stream (D6 — one code path) and consulted both when composing outbound
     /// `m.relates_to` and when routing un-tokened human thread replies.
-    pub threads: ThreadState,
+    pub threads: Mutex<ThreadState>,
     /// The durable per-persona mailbox (D16/D17) — populated as the room
     /// stream is dispatched (`mailbox_deliver`), consumed via the `check` op.
     /// Delivery to a live connection above is a low-latency convenience; the
@@ -156,6 +158,10 @@ pub struct Registry {
     /// at boot when `[transcribe]` is configured. Unset, `read` returns an
     /// `m.audio` row's file name exactly as before.
     voice: std::sync::OnceLock<Arc<VoiceNotes>>,
+    /// The text-to-speech runtime (#277), set once at boot when `[tts]` is
+    /// configured. Unset, no `send` ever synthesizes; one that asks
+    /// (`"speak": true`) still succeeds and reports `audio_error`.
+    tts: std::sync::OnceLock<Arc<Synthesizer>>,
 }
 
 /// A snapshot of an in-progress sync retry/backoff cycle (#85). See
@@ -181,58 +187,99 @@ pub struct ThreadState {
     /// Keyed by room because a thread root is an event in one room: the same
     /// `task_id` used in two rooms is two threads, and a send must never carry
     /// an `m.thread` relation to an event that doesn't exist in its own room
-    /// (clients render that as an orphaned or top-level message). The other
-    /// two maps are keyed by event id, which is already globally unique.
-    task_roots: Mutex<HashMap<(String, String), String>>,
+    /// (clients render that as an orphaned or top-level message).
+    task_roots: HashMap<(String, String), String>,
     /// thread root event id -> the most recent event id observed in that
     /// thread, for the `m.in_reply_to` rich-reply fallback (§2).
-    latest_in_thread: Mutex<HashMap<String, String>>,
+    latest_in_thread: HashMap<String, String>,
     /// thread root event id -> the persona most recently addressed within
     /// that thread, so a human's un-tokened in-thread reply (§5.2) still
     /// routes correctly.
-    thread_target: Mutex<HashMap<String, String>>,
+    thread_target: HashMap<String, String>,
+    /// Roots whose latest inbound message was a voice note, including
+    /// main-timeline notes that can receive their first threaded reply.
+    thread_voice: HashSet<String>,
+    /// #277: `(room_id, Matrix user)` -> whether that user's latest non-own
+    /// *main-timeline* message in that room was a voice note — the unthreaded
+    /// counterpart, consulted when an agent replies to `@user:server` with no
+    /// thread to look in.
+    main_voice: HashMap<(String, String), bool>,
 }
 
 impl ThreadState {
     /// The thread root already recorded for `task_id` in `room_id`, if any.
     /// A root seen for the same `task_id` in another room is never returned.
-    pub async fn root_for_task(&self, room_id: &str, task_id: &str) -> Option<String> {
+    pub fn root_for_task(&self, room_id: &str, task_id: &str) -> Option<String> {
         self.task_roots
-            .lock()
-            .await
             .get(&(room_id.to_owned(), task_id.to_owned()))
             .cloned()
     }
 
     /// The most recent event id observed in the thread rooted at
     /// `root_event_id`, if any.
-    pub async fn latest_in_thread(&self, root_event_id: &str) -> Option<String> {
-        self.latest_in_thread
-            .lock()
-            .await
-            .get(root_event_id)
-            .cloned()
+    pub fn latest_in_thread(&self, root_event_id: &str) -> Option<String> {
+        self.latest_in_thread.get(root_event_id).cloned()
     }
 
     /// The persona currently addressed within the thread rooted at
     /// `root_event_id` (§5.2), if any.
-    pub async fn target_for_thread(&self, root_event_id: &str) -> Option<String> {
-        self.thread_target.lock().await.get(root_event_id).cloned()
+    pub fn target_for_thread(&self, root_event_id: &str) -> Option<String> {
+        self.thread_target.get(root_event_id).cloned()
+    }
+
+    /// #277: record whether the latest inbound (non-own) message — `sender`'s
+    /// `event_id` in `thread_root`, or on the main timeline when
+    /// `threaded` is false — was a voice note (`is_audio`). Called for every
+    /// non-own `m.room.message` the daemon observes, audio or not, so a
+    /// typed message resets its thread (or sender's main-timeline slot) to
+    /// "not spoken": the next reply to it stays text-only.
+    pub fn observe_inbound_media(
+        &mut self,
+        room_id: &str,
+        thread_root: &str,
+        threaded: bool,
+        sender: &str,
+        is_audio: bool,
+    ) {
+        // A main-timeline event can become a thread root on the first reply.
+        if is_audio {
+            self.thread_voice.insert(thread_root.to_owned());
+        } else {
+            self.thread_voice.remove(thread_root);
+        }
+        if !threaded {
+            self.main_voice
+                .insert((room_id.to_owned(), sender.to_owned()), is_audio);
+        }
+    }
+
+    /// #277: whether the message a `send` answers was a voice note. In a
+    /// thread (`thread_root` is `Some`) that is the thread's latest inbound
+    /// message; unthreaded, only when `to` names a Matrix user (`@user:server`)
+    /// does the question have an answer — that user's latest main-timeline
+    /// message in `room_id`. A broadcast, or a reply to another persona,
+    /// answers no one's voice note.
+    pub fn inbound_was_voice(&self, room_id: &str, thread_root: Option<&str>, to: &str) -> bool {
+        match thread_root {
+            Some(root) => self.thread_voice.contains(root),
+            None if tts::is_matrix_user(to) => self
+                .main_voice
+                .get(&(room_id.to_owned(), to.to_owned()))
+                .copied()
+                .unwrap_or(false),
+            None => false,
+        }
     }
 
     /// Record that `event_id` in `room_id` (belonging to the thread rooted at
     /// `thread_root`) carried `env`. Called for every dispatched envelope —
     /// own, remote, or human-synthesized — so thread state always reflects
     /// what actually round-tripped through the room (D6).
-    pub async fn observe(&self, room_id: &str, thread_root: &str, event_id: &str, env: &Envelope) {
+    pub fn observe(&mut self, room_id: &str, thread_root: &str, event_id: &str, env: &Envelope) {
         self.latest_in_thread
-            .lock()
-            .await
             .insert(thread_root.to_owned(), event_id.to_owned());
         if let Some(task_id) = &env.task_id {
             self.task_roots
-                .lock()
-                .await
                 .entry((room_id.to_owned(), task_id.clone()))
                 .or_insert_with(|| thread_root.to_owned());
         }
@@ -240,8 +287,6 @@ impl ThreadState {
         // useful as a §5.2 routing target.
         if envelope::valid_persona(&env.to) {
             self.thread_target
-                .lock()
-                .await
                 .insert(thread_root.to_owned(), env.to.clone());
         }
     }
@@ -259,18 +304,24 @@ impl Registry {
             next_id: std::sync::atomic::AtomicU64::new(1),
             personas,
             surfaced_unsupported: Mutex::new(HashSet::new()),
-            threads: ThreadState::default(),
+            threads: Mutex::default(),
             mailbox,
             last_event_received_at: std::sync::Mutex::new(None),
             last_sync_completed_at: std::sync::Mutex::new(None),
             retry_state: std::sync::Mutex::new(None),
             voice: std::sync::OnceLock::new(),
+            tts: std::sync::OnceLock::new(),
         })
     }
 
     /// Hand the `read` op the transcript store (#231). Called once at boot.
     pub fn set_voice_notes(&self, voice: Arc<VoiceNotes>) {
         let _ = self.voice.set(voice);
+    }
+
+    /// Hand the `send` op the speech synthesizer (#277). Called once at boot.
+    pub fn set_tts(&self, tts: Arc<Synthesizer>) {
+        let _ = self.tts.set(tts);
     }
 
     /// Record that a room event (message, invite, redaction, or
@@ -633,7 +684,11 @@ async fn handle_op(
 ) -> Result<Value> {
     match op {
         "send" => {
-            let OutboundSend { env, degraded_from } = build_send_envelope(persona, req)?;
+            let OutboundSend {
+                env,
+                degraded_from,
+                speak,
+            } = build_send_envelope(persona, req)?;
             let room = resolve_room(client, req.get("room").and_then(Value::as_str))?;
 
             // §2: task/handoff chains sharing a `task_id` thread under that
@@ -646,8 +701,23 @@ async fn handle_op(
             // `matrix.thread_root` from a `check` entry) takes precedence
             // and threads the send under that event regardless of `task_id`,
             // so an agent can answer inside a human-started thread.
-            let (known_root, relates_to) =
-                resolve_send_thread(registry, room.room_id().as_str(), req, &env).await;
+            let room_id = room.room_id().as_str();
+            let (known_root, relates_to, should_speak) = {
+                let threads = registry.threads.lock().await;
+                let (root, relation) = resolve_send_thread(&threads, room_id, req, &env);
+                // A new inbound turn can arrive while Matrix is accepting the text.
+                // Decide speech from the same snapshot as the rich-reply fallback.
+                let should_speak = match registry.tts.get() {
+                    Some(synth) => tts::should_speak(
+                        synth.when(),
+                        speak,
+                        env.kind == "chat",
+                        threads.inbound_was_voice(room_id, root.as_deref(), &env.to),
+                    ),
+                    None => speak == Some(true),
+                };
+                (root, relation, should_speak)
+            };
 
             let content = envelope::to_event_content(&env, relates_to);
             let response = room
@@ -661,19 +731,44 @@ async fn handle_op(
             // closes the race where two rapid sends for a brand-new
             // `task_id` would each miss the other's root (§2).
             if env.task_id.is_some() {
-                let root = known_root.unwrap_or_else(|| event_id.clone());
-                registry
-                    .threads
-                    .observe(room.room_id().as_str(), &root, &event_id, &env)
-                    .await;
+                let root = known_root.clone().unwrap_or_else(|| event_id.clone());
+                registry.threads.lock().await.observe(
+                    room.room_id().as_str(),
+                    &root,
+                    &event_id,
+                    &env,
+                );
             }
 
-            Ok(send_reply(
+            let mut reply = send_reply(
                 &event_id,
                 room.room_id().as_str(),
                 &env.kind,
                 degraded_from.as_deref(),
-            ))
+            );
+            // #277: the text reply is in the room. Only now is speech
+            // attempted, so nothing about it can lose or delay the text.
+            if should_speak {
+                match speak_reply(
+                    registry,
+                    &room,
+                    known_root.as_deref(),
+                    persona,
+                    &env,
+                    &event_id,
+                )
+                .await
+                {
+                    Ok(audio_event_id) => reply["audio_event_id"] = json!(audio_event_id),
+                    Err(reason) => {
+                        eprintln!(
+                            "safehoused: voice reply to {event_id} in {room_id} not sent: {reason}"
+                        );
+                        reply["audio_error"] = json!(reason);
+                    }
+                }
+            }
+            Ok(reply)
         }
         "send_image" => {
             let img = parse_send_image(req)?;
@@ -1193,6 +1288,12 @@ async fn read_messages(events: &[Value], own: &str, registry: &Registry) -> Resu
                 .filter_map(|parsed| {
                     let event_id = parsed.get("event_id").and_then(Value::as_str)?;
                     let content = parsed.get("content")?;
+                    // #277: a TTS voice reply is this daemon's own output (or
+                    // a peer daemon's), a copy of text that was already
+                    // delivered — never something to transcribe back.
+                    if tts::is_tts_event(content) {
+                        return None;
+                    }
                     Some((event_id.to_owned(), content.clone()))
                 })
                 .collect();
@@ -1241,7 +1342,7 @@ async fn read_messages(events: &[Value], own: &str, registry: &Registry) -> Resu
         }
         let routing_root = relation_root.or_else(|| event_id.map(str::to_owned));
         let thread_agent = match &routing_root {
-            Some(root) => registry.threads.target_for_thread(root).await,
+            Some(root) => registry.threads.lock().await.target_for_thread(root),
             None => None,
         };
         // §7.2: never hand an agent a guessed envelope for a version we
@@ -1294,23 +1395,21 @@ fn read_undecryptable(events: &[Value]) -> u64 {
 /// resolution (#194); a `task_id` only resolves to a root recorded in the same
 /// room. The `latest` event of the reply chain is whatever the registry has
 /// seen for that root, else the root itself.
-async fn resolve_send_thread(
-    registry: &Registry,
+fn resolve_send_thread(
+    threads: &ThreadState,
     room_id: &str,
     req: &Value,
     env: &Envelope,
 ) -> (Option<String>, Option<Value>) {
     let known_root = match (send_thread_root(req), &env.task_id) {
         (Some(root), _) => Some(root),
-        (None, Some(task_id)) => registry.threads.root_for_task(room_id, task_id).await,
+        (None, Some(task_id)) => threads.root_for_task(room_id, task_id),
         (None, None) => None,
     };
     let relates_to = match &known_root {
         Some(root) => {
-            let latest = registry
-                .threads
+            let latest = threads
                 .latest_in_thread(root)
-                .await
                 .unwrap_or_else(|| root.clone());
             Some(envelope::thread_relation(root, &latest))
         }
@@ -1326,6 +1425,86 @@ fn send_thread_root(req: &Value) -> Option<String> {
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
+}
+
+/// Synthesize and send the audio companion once Matrix accepts the text.
+async fn speak_reply(
+    registry: &Registry,
+    room: &Room,
+    known_root: Option<&str>,
+    persona: &str,
+    env: &Envelope,
+    text_event_id: &str,
+) -> std::result::Result<String, String> {
+    let synth = registry.tts.get().ok_or("tts is not configured")?;
+    let spoken = tts::spoken_text(&env.body, synth.max_chars());
+    let bytes = synth.synthesize(&spoken).await?;
+    let relation = reply_relation(known_root, env.task_id.is_some(), text_event_id);
+    timeout(
+        Duration::from_secs(synth.timeout_seconds()),
+        send_voice_reply(room, synth, persona, text_event_id, relation, bytes),
+    )
+    .await
+    .map_err(|_| {
+        format!(
+            "uploading the voice reply took longer than the {}s tts.timeout_seconds cap",
+            synth.timeout_seconds()
+        )
+    })?
+    .map_err(|err| format!("uploading the voice reply failed: {err:#}"))
+}
+
+/// #277: the `m.relates_to` tying a voice reply to its text event. Inside a
+/// thread — a known root, or a `task_id` send that just *became* the root —
+/// it is a native `m.thread` reply, so the bubble lands where the
+/// conversation is; on the main timeline a plain rich reply, so clients show
+/// it under the text rather than as an unrelated message.
+fn reply_relation(known_root: Option<&str>, starts_thread: bool, text_event_id: &str) -> Value {
+    match known_root {
+        Some(root) => envelope::thread_relation(root, text_event_id),
+        None if starts_thread => envelope::thread_relation(text_event_id, text_event_id),
+        None => json!({"m.in_reply_to": {"event_id": text_event_id}}),
+    }
+}
+
+/// #277: upload `bytes` and post them as an MSC3245 voice message related to
+/// `text_event_id`. `AttachmentInfo::Voice` is what makes it a voice message
+/// (`msgtype: "m.audio"` plus `org.matrix.msc3245.voice`), and
+/// `send_attachment` encrypts the media automatically in an encrypted room.
+/// `extra_content` carries the relation and the [`tts::TTS_KEY`] marker
+/// without the extra `GET /event` round-trip `AttachmentConfig::reply` would
+/// make. Returns the audio event's id.
+async fn send_voice_reply(
+    room: &Room,
+    synth: &Synthesizer,
+    persona: &str,
+    text_event_id: &str,
+    relation: Value,
+    bytes: Vec<u8>,
+) -> Result<String> {
+    // Only Ogg Opus bytes yield a duration; anything else shows no length
+    // rather than a wrong one.
+    let duration = tts::ogg_opus_duration_ms(&bytes).map(Duration::from_millis);
+    let mut extra = serde_json::Map::new();
+    extra.insert("m.relates_to".to_owned(), relation);
+    extra.insert(
+        tts::TTS_KEY.to_owned(),
+        json!({"v": 1, "from": persona, "source_event_id": text_event_id}),
+    );
+    let config = AttachmentConfig::new()
+        .info(AttachmentInfo::Voice(BaseAudioInfo {
+            duration,
+            size: UInt::new(bytes.len() as u64),
+            // The SDK emits MSC1767 duration only with a waveform. An empty
+            // vector enables the duration block and serializes without samples.
+            waveform: Some(Vec::new()),
+        }))
+        .extra_content(Some(extra));
+    let response = room
+        .send_attachment(synth.filename(), synth.mime(), bytes, config)
+        .await
+        .context("sending the voice message")?;
+    Ok(response.event_id.to_string())
 }
 
 /// Build the outbound envelope for a `send` request. `persona` comes from the
@@ -1367,6 +1546,15 @@ fn build_send_envelope(persona: &str, req: &Value) -> Result<OutboundSend> {
     // Advisory only (D16) — the daemon never acts on this, it just carries it
     // through so a receiver's `check` output preserves the sender's hint.
     let wake = req.get("wake").and_then(Value::as_bool);
+    // #277: per-send speech override. Absent or `null` follows `tts.when`;
+    // anything other than a boolean is a request error, never a silent
+    // "follow the policy" — a caller that meant to ask for speech and got it
+    // ignored would never know.
+    let speak = match req.get("speak") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(explicit)) => Some(*explicit),
+        Some(other) => anyhow::bail!("`speak` must be a boolean, got {other}"),
+    };
     // §4a: agent-originated `completion` meta (#30). Unlike ingest — which
     // degrades an invalid completion to `chat` (D18) — an agent's *own* send is
     // rejected outright on bad meta rather than silently downgraded, so the
@@ -1404,6 +1592,7 @@ fn build_send_envelope(persona: &str, req: &Value) -> Result<OutboundSend> {
             meta,
         },
         degraded_from,
+        speak,
     })
 }
 
@@ -1823,6 +2012,9 @@ struct OutboundSend {
     /// warning lands on the daemon's stderr (possibly another host), and the
     /// `known_types` advertisement only helps a caller that actively diffs it.
     degraded_from: Option<String>,
+    /// #277: the caller's `speak` override — `Some(true)`/`Some(false)` as
+    /// sent, `None` when absent or `null` (follow `tts.when`).
+    speak: Option<bool>,
 }
 
 /// A joined room's addressable identifiers, projected out of a `Room` so the
@@ -2943,27 +3135,19 @@ mod tests {
         crate::test_support::envelope(from, to, "chat", "hi")
     }
 
-    #[tokio::test]
-    async fn thread_state_records_root_the_first_time_a_task_id_is_seen() {
-        let threads = ThreadState::default();
-        assert!(threads
-            .root_for_task(TEST_ROOM, "source_check")
-            .await
-            .is_none());
+    #[test]
+    fn thread_state_records_root_the_first_time_a_task_id_is_seen() {
+        let mut threads = ThreadState::default();
+        assert!(threads.root_for_task(TEST_ROOM, "source_check").is_none());
 
-        threads
-            .observe(
-                TEST_ROOM,
-                "$root",
-                "$root",
-                &thread_env("research_agent", Some("source_check")),
-            )
-            .await;
+        threads.observe(
+            TEST_ROOM,
+            "$root",
+            "$root",
+            &thread_env("research_agent", Some("source_check")),
+        );
         assert_eq!(
-            threads
-                .root_for_task(TEST_ROOM, "source_check")
-                .await
-                .as_deref(),
+            threads.root_for_task(TEST_ROOM, "source_check").as_deref(),
             Some("$root")
         );
     }
@@ -3030,174 +3214,137 @@ mod tests {
     /// A `task_id` is per room: the same id seen in two rooms gets two roots,
     /// each first-seen-wins within its own room, and a lookup in a third room
     /// finds neither.
-    #[tokio::test]
-    async fn thread_state_same_task_id_in_two_rooms_has_two_roots() {
-        let threads = ThreadState::default();
+    #[test]
+    fn thread_state_same_task_id_in_two_rooms_has_two_roots() {
+        let mut threads = ThreadState::default();
         let env = thread_env("research_agent", Some("source_check"));
-        threads.observe(TEST_ROOM, "$rootA", "$rootA", &env).await;
+        threads.observe(TEST_ROOM, "$rootA", "$rootA", &env);
         assert!(
-            threads
-                .root_for_task(OTHER_ROOM, "source_check")
-                .await
-                .is_none(),
+            threads.root_for_task(OTHER_ROOM, "source_check").is_none(),
             "a root in one room must not resolve for another"
         );
-        threads.observe(OTHER_ROOM, "$rootB", "$rootB", &env).await;
+        threads.observe(OTHER_ROOM, "$rootB", "$rootB", &env);
         // A later event in room A does not displace room A's first root.
-        threads.observe(TEST_ROOM, "$later", "$later", &env).await;
+        threads.observe(TEST_ROOM, "$later", "$later", &env);
         assert_eq!(
-            threads
-                .root_for_task(TEST_ROOM, "source_check")
-                .await
-                .as_deref(),
+            threads.root_for_task(TEST_ROOM, "source_check").as_deref(),
             Some("$rootA")
         );
         assert_eq!(
-            threads
-                .root_for_task(OTHER_ROOM, "source_check")
-                .await
-                .as_deref(),
+            threads.root_for_task(OTHER_ROOM, "source_check").as_deref(),
             Some("$rootB")
         );
-        assert!(threads
-            .root_for_task("!third:x", "source_check")
-            .await
-            .is_none());
+        assert!(threads.root_for_task("!third:x", "source_check").is_none());
     }
 
     /// The send path: a `task_id` known only in room A must not thread a send
     /// to room B (that root doesn't exist there — the message would render
     /// orphaned); the send becomes room B's root instead.
-    #[tokio::test]
-    async fn send_task_id_threads_only_under_a_root_in_the_same_room() {
-        let (_w, _r, registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
+    #[test]
+    fn send_task_id_threads_only_under_a_root_in_the_same_room() {
+        let mut threads = ThreadState::default();
         let req = json!({"to": "research_agent", "body": "hi", "task_id": "t"});
         let env = build_send_envelope("writer_agent", &req).unwrap().env;
-        registry
-            .threads
-            .observe(TEST_ROOM, "$rootA", "$rootA", &env)
-            .await;
+        threads.observe(TEST_ROOM, "$rootA", "$rootA", &env);
 
-        let (root, relates) = resolve_send_thread(&registry, TEST_ROOM, &req, &env).await;
+        let (root, relates) = resolve_send_thread(&threads, TEST_ROOM, &req, &env);
         assert_eq!(root.as_deref(), Some("$rootA"));
         assert_eq!(relates.unwrap()["event_id"], "$rootA");
 
-        let (root, relates) = resolve_send_thread(&registry, OTHER_ROOM, &req, &env).await;
+        let (root, relates) = resolve_send_thread(&threads, OTHER_ROOM, &req, &env);
         assert!(root.is_none() && relates.is_none(), "no cross-room thread");
     }
 
-    #[tokio::test]
-    async fn thread_state_never_overwrites_an_established_root() {
+    #[test]
+    fn thread_state_never_overwrites_an_established_root() {
         // Every subsequent event for the same task_id must thread under the
         // *original* root, even if it arrives with a different root (which
         // shouldn't happen in practice, but the map must not drift).
-        let threads = ThreadState::default();
-        threads
-            .observe(
-                TEST_ROOM,
-                "$root",
-                "$root",
-                &thread_env("research_agent", Some("source_check")),
-            )
-            .await;
-        threads
-            .observe(
-                TEST_ROOM,
-                "$root",
-                "$reply1",
-                &thread_env("writer_agent", Some("source_check")),
-            )
-            .await;
+        let mut threads = ThreadState::default();
+        threads.observe(
+            TEST_ROOM,
+            "$root",
+            "$root",
+            &thread_env("research_agent", Some("source_check")),
+        );
+        threads.observe(
+            TEST_ROOM,
+            "$root",
+            "$reply1",
+            &thread_env("writer_agent", Some("source_check")),
+        );
         assert_eq!(
-            threads
-                .root_for_task(TEST_ROOM, "source_check")
-                .await
-                .as_deref(),
+            threads.root_for_task(TEST_ROOM, "source_check").as_deref(),
             Some("$root")
         );
     }
 
-    #[tokio::test]
-    async fn thread_state_tracks_latest_event_in_thread() {
-        let threads = ThreadState::default();
-        threads
-            .observe(
-                TEST_ROOM,
-                "$root",
-                "$root",
-                &thread_env("research_agent", Some("t")),
-            )
-            .await;
-        assert_eq!(
-            threads.latest_in_thread("$root").await.as_deref(),
-            Some("$root")
+    #[test]
+    fn thread_state_tracks_latest_event_in_thread() {
+        let mut threads = ThreadState::default();
+        threads.observe(
+            TEST_ROOM,
+            "$root",
+            "$root",
+            &thread_env("research_agent", Some("t")),
         );
+        assert_eq!(threads.latest_in_thread("$root").as_deref(), Some("$root"));
 
-        threads
-            .observe(
-                TEST_ROOM,
-                "$root",
-                "$reply1",
-                &thread_env("writer_agent", Some("t")),
-            )
-            .await;
+        threads.observe(
+            TEST_ROOM,
+            "$root",
+            "$reply1",
+            &thread_env("writer_agent", Some("t")),
+        );
         assert_eq!(
-            threads.latest_in_thread("$root").await.as_deref(),
+            threads.latest_in_thread("$root").as_deref(),
             Some("$reply1")
         );
     }
 
-    #[tokio::test]
-    async fn thread_state_tracks_last_addressed_persona_for_thread_replies() {
+    #[test]
+    fn thread_state_tracks_last_addressed_persona_for_thread_replies() {
         // §5.2: whoever was last addressed within a thread is who an
         // un-tokened human reply should route to.
-        let threads = ThreadState::default();
-        threads
-            .observe(
-                TEST_ROOM,
-                "$root",
-                "$root",
-                &thread_env("research_agent", Some("t")),
-            )
-            .await;
+        let mut threads = ThreadState::default();
+        threads.observe(
+            TEST_ROOM,
+            "$root",
+            "$root",
+            &thread_env("research_agent", Some("t")),
+        );
         assert_eq!(
-            threads.target_for_thread("$root").await.as_deref(),
+            threads.target_for_thread("$root").as_deref(),
             Some("research_agent")
         );
 
-        threads
-            .observe(
-                TEST_ROOM,
-                "$root",
-                "$reply1",
-                &thread_env("writer_agent", Some("t")),
-            )
-            .await;
+        threads.observe(
+            TEST_ROOM,
+            "$root",
+            "$reply1",
+            &thread_env("writer_agent", Some("t")),
+        );
         assert_eq!(
-            threads.target_for_thread("$root").await.as_deref(),
+            threads.target_for_thread("$root").as_deref(),
             Some("writer_agent")
         );
     }
 
-    #[tokio::test]
-    async fn thread_state_ignores_broadcast_and_matrix_user_targets() {
+    #[test]
+    fn thread_state_ignores_broadcast_and_matrix_user_targets() {
         // "*" and a Matrix user id are not persona-shaped — never useful as
         // a §5.2 routing target.
-        let threads = ThreadState::default();
-        threads
-            .observe(TEST_ROOM, "$root", "$root", &thread_env("*", None))
-            .await;
-        assert!(threads.target_for_thread("$root").await.is_none());
+        let mut threads = ThreadState::default();
+        threads.observe(TEST_ROOM, "$root", "$root", &thread_env("*", None));
+        assert!(threads.target_for_thread("$root").is_none());
 
-        threads
-            .observe(
-                TEST_ROOM,
-                "$root",
-                "$root",
-                &thread_env("@robb:safehouse.local", None),
-            )
-            .await;
-        assert!(threads.target_for_thread("$root").await.is_none());
+        threads.observe(
+            TEST_ROOM,
+            "$root",
+            "$root",
+            &thread_env("@robb:safehouse.local", None),
+        );
+        assert!(threads.target_for_thread("$root").is_none());
     }
 
     #[tokio::test]
@@ -3254,20 +3401,20 @@ mod tests {
             .is_empty());
     }
 
-    #[tokio::test]
-    async fn send_thread_root_threads_independent_of_task_id() {
-        let (_w, _r, registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
+    #[test]
+    fn send_thread_root_threads_independent_of_task_id() {
+        let threads = ThreadState::default();
         let req = json!({"to": "*", "body": "hi", "thread_root": "$humanroot"});
         let env = build_send_envelope("writer_agent", &req).unwrap().env;
         assert!(env.task_id.is_none());
-        let (root, relates) = resolve_send_thread(&registry, TEST_ROOM, &req, &env).await;
+        let (root, relates) = resolve_send_thread(&threads, TEST_ROOM, &req, &env);
         assert_eq!(root.as_deref(), Some("$humanroot"));
         let relates = relates.unwrap();
         assert_eq!(relates["rel_type"], "m.thread");
         assert_eq!(relates["event_id"], "$humanroot");
         // No thread_root and no task_id: no relation.
         let req = json!({"to": "*", "body": "hi"});
-        let (root, relates) = resolve_send_thread(&registry, TEST_ROOM, &req, &env).await;
+        let (root, relates) = resolve_send_thread(&threads, TEST_ROOM, &req, &env);
         assert!(root.is_none() && relates.is_none());
     }
 
@@ -3368,8 +3515,9 @@ mod tests {
         let env = thread_env("research_agent", None);
         registry
             .threads
-            .observe(TEST_ROOM, "$root", "$root", &env)
-            .await;
+            .lock()
+            .await
+            .observe(TEST_ROOM, "$root", "$root", &env);
         // The root event itself: routed via its own id, but no thread_root key.
         let ev = json!({"type": "m.room.message", "event_id": "$root", "sender": "@h:x",
             "content": {"msgtype": "m.text", "body": "start"}});
@@ -4326,6 +4474,11 @@ mod tests {
         Some(event)
     }
     const FAKE_REACTION_ID: &str = "$new-reaction";
+    /// #277: what `PUT /send/m.room.message/` answers for the text event and
+    /// for the voice reply after it, and the media URI `POST /upload` returns.
+    const FAKE_TEXT_ID: &str = "$text-message";
+    const FAKE_AUDIO_ID: &str = "$audio-message";
+    const FAKE_MXC: &str = "mxc://example.org/tts-audio";
 
     /// The room's recent history as `/messages` returns it, newest first
     /// (#252): one readable message, and one nobody shared the key for.
@@ -4417,7 +4570,7 @@ mod tests {
         String::from_utf8(out).expect("utf-8 path")
     }
 
-    fn fake_route(method: &str, path: &str, query: &str) -> (u16, Value) {
+    fn fake_route(method: &str, path: &str, query: &str, body: &Value) -> (u16, Value) {
         let not_found = json!({"errcode": "M_NOT_FOUND", "error": "not found"});
         let room_prefix = format!("/_matrix/client/v3/rooms/{FAKE_ROOM}/");
         let relations = format!(
@@ -4434,6 +4587,13 @@ mod tests {
                 json!({"one_time_key_counts": {"signed_curve25519": 50}}),
             ),
             ("POST", "/_matrix/client/v3/keys/query") => (200, json!({"device_keys": {}})),
+            // #277: a TTS voice reply is uploaded before it is sent. The
+            // room is not encrypted, so the plain media endpoints are used,
+            // and matrix-sdk asks the server's upload limit first.
+            ("GET", "/_matrix/client/v1/media/config") => {
+                (200, json!({"m.upload.size": 50 * 1024 * 1024}))
+            }
+            ("POST", "/_matrix/media/v3/upload") => (200, json!({"content_uri": FAKE_MXC})),
             ("GET", "/_matrix/client/v3/sync") => (
                 200,
                 json!({
@@ -4461,6 +4621,14 @@ mod tests {
                 let rest = &p[room_prefix.len()..];
                 if m == "PUT" && rest.starts_with("send/m.reaction/") {
                     (200, json!({"event_id": FAKE_REACTION_ID}))
+                } else if m == "PUT" && rest.starts_with("send/m.room.message/") {
+                    // #277: a voice reply (an `m.audio` with the TTS marker)
+                    // and the text event before it get distinct ids.
+                    if body["msgtype"] == "m.audio" {
+                        (200, json!({"event_id": FAKE_AUDIO_ID}))
+                    } else {
+                        (200, json!({"event_id": FAKE_TEXT_ID}))
+                    }
                 } else if m == "PUT" && rest.starts_with("redact/") {
                     (200, json!({"event_id": "$redaction"}))
                 } else if m == "GET" && rest == "messages" {
@@ -4483,6 +4651,10 @@ mod tests {
 
     impl FakeHomeserver {
         async fn start() -> Self {
+            Self::with_text_send_barrier(None).await
+        }
+
+        async fn with_text_send_barrier(barrier: Option<Arc<tokio::sync::Barrier>>) -> Self {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
                 .await
                 .expect("bind loopback");
@@ -4495,8 +4667,9 @@ mod tests {
                         return;
                     };
                     let log = log.clone();
+                    let barrier = barrier.clone();
                     tokio::spawn(async move {
-                        let _ = Self::serve_one(stream, log).await;
+                        let _ = Self::serve_one(stream, log, barrier).await;
                     });
                 }
             });
@@ -4506,6 +4679,7 @@ mod tests {
         async fn serve_one(
             stream: tokio::net::TcpStream,
             log: Arc<std::sync::Mutex<Vec<FakeRequest>>>,
+            barrier: Option<Arc<tokio::sync::Barrier>>,
         ) -> std::io::Result<()> {
             use tokio::io::AsyncReadExt;
             let mut stream = BufReader::new(stream);
@@ -4534,13 +4708,19 @@ mod tests {
             let mut body = vec![0; content_length];
             stream.read_exact(&mut body).await?;
             let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
-            let (status, reply) = fake_route(&method, &path, &query);
+            let (status, reply) = fake_route(&method, &path, &query, &body);
             log.lock().unwrap().push(FakeRequest {
                 method,
                 path,
                 query,
                 body,
             });
+            if let Some(barrier) = barrier {
+                if reply["event_id"] == FAKE_TEXT_ID {
+                    barrier.wait().await; // The text request has arrived.
+                    barrier.wait().await; // The test has recorded the next inbound turn.
+                }
+            }
             let reply = reply.to_string();
             let response = format!(
                 "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n\
@@ -4594,9 +4774,27 @@ mod tests {
         tokio::net::unix::OwnedWriteHalf,
         BufReader<tokio::net::unix::OwnedReadHalf>,
     ) {
+        spawn_live_conn_with(
+            hs,
+            Registry::new(
+                vec!["writer_agent".to_owned()],
+                Mailbox::open_in_memory().expect("in-memory mailbox for tests"),
+            ),
+        )
+        .await
+    }
+
+    /// [`spawn_live_conn`] with a caller-built `Registry`, for tests that
+    /// need a registry carrying something set after construction (the
+    /// synthesizer, #277).
+    async fn spawn_live_conn_with(
+        hs: &FakeHomeserver,
+        registry: Arc<Registry>,
+    ) -> (
+        tokio::net::unix::OwnedWriteHalf,
+        BufReader<tokio::net::unix::OwnedReadHalf>,
+    ) {
         let (server, client_side) = UnixStream::pair().expect("socketpair");
-        let mailbox = Mailbox::open_in_memory().expect("in-memory mailbox for tests");
-        let registry = Registry::new(vec!["writer_agent".to_owned()], mailbox);
         let client = hs.logged_in_client().await;
         tokio::spawn(async move {
             let _ = handle_conn(server, client, registry).await;
@@ -4854,6 +5052,554 @@ mod tests {
             let error = reply["error"].as_str().unwrap_or("");
             assert!(!error.contains("unknown op"), "{op}: {reply}");
         }
+    }
+
+    /// The README's "Socket ops" table has one row per entry in `OPS`, and no
+    /// others (#255). A row's first cell is the backticked op name.
+    #[test]
+    fn readme_lists_every_advertised_op() {
+        fn first_cell(line: &str) -> &str {
+            let line = line.trim_start();
+            let row = line.strip_prefix('|').unwrap_or(line);
+            row.split('|').next().unwrap().trim()
+        }
+
+        let readme = include_str!("../../README.md");
+        let table = readme
+            .lines()
+            .skip_while(|line| line.trim_end() != "### Socket ops")
+            .skip(1)
+            .take_while(|line| !line.starts_with('#'))
+            .skip_while(|line| first_cell(line) != "Op")
+            .skip(2) // header and delimiter
+            .take_while(|line| !line.trim().is_empty());
+        let mut rows: Vec<&str> = Vec::new();
+        for line in table {
+            let cell = first_cell(line);
+            let op = cell
+                .strip_prefix('`')
+                .and_then(|name| name.strip_suffix('`'))
+                .unwrap_or_else(|| {
+                    panic!("expected a backticked socket op in first cell of {line:?}")
+                });
+            rows.push(op);
+        }
+        let missing: Vec<&str> = OPS.iter().copied().filter(|o| !rows.contains(o)).collect();
+        let extra: Vec<&str> = rows.iter().copied().filter(|r| !OPS.contains(r)).collect();
+        assert!(
+            missing.is_empty() && extra.is_empty(),
+            "README `### Socket ops` table out of step with OPS: missing rows for {missing:?}, rows not in OPS: {extra:?}"
+        );
+        let mut seen = rows.clone();
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(seen.len(), rows.len(), "duplicate op rows: {rows:?}");
+    }
+
+    // --- #277: speech on `send` ----------------------------------------------
+
+    /// A registry with `[tts]` configured around `script` — a `/bin/sh -c`
+    /// body with the spoken text on stdin — under the given policy.
+    fn tts_registry(script: &str, when: tts::SpeakWhen, timeout_seconds: u64) -> Arc<Registry> {
+        let synth = tts::Synthesizer::open(tts::TtsConfig {
+            command: vec!["/bin/sh".into(), "-c".into(), script.to_owned()],
+            when,
+            max_chars: tts::DEFAULT_MAX_CHARS,
+            timeout_seconds,
+            max_bytes: tts::DEFAULT_MAX_BYTES,
+            content_type: tts::DEFAULT_CONTENT_TYPE.to_owned(),
+        })
+        .unwrap();
+        let registry = Registry::new(
+            vec!["writer_agent".into()],
+            Mailbox::open_in_memory().unwrap(),
+        );
+        registry.set_tts(synth);
+        registry
+    }
+
+    /// The human's latest inbound message in `FAKE_ROOM` was a voice note
+    /// (`audio`) or was not — what `on_message` records for `voice_reply`.
+    async fn human_sent(registry: &Registry, audio: bool) {
+        registry.threads.lock().await.observe_inbound_media(
+            FAKE_ROOM,
+            if audio { "$voice" } else { "$typed" },
+            false,
+            "@alice:example.org",
+            audio,
+        );
+    }
+
+    async fn send_and_recv(
+        write: &mut tokio::net::unix::OwnedWriteHalf,
+        read: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
+        req: Value,
+    ) -> Value {
+        send(write, req).await;
+        recv(read).await
+    }
+
+    /// The order of the Matrix requests a speaking send makes, by kind.
+    fn send_order(hs: &FakeHomeserver) -> Vec<&'static str> {
+        hs.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|r| match (r.method.as_str(), r.path.as_str()) {
+                ("PUT", p) if p.contains("/send/m.room.message/") => {
+                    Some(if r.body["msgtype"] == "m.audio" {
+                        "audio"
+                    } else {
+                        "text"
+                    })
+                }
+                ("POST", "/_matrix/media/v3/upload") => Some("upload"),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn replying_to_a_voice_note_posts_the_text_first_then_a_voice_message() {
+        let hs = FakeHomeserver::start().await;
+        // /bin/cat "speaks" its stdin verbatim.
+        let registry = tts_registry("cat", tts::SpeakWhen::VoiceReply, 10);
+        human_sent(&registry, true).await;
+        let (mut write, mut read) = spawn_live_conn_with(&hs, registry).await;
+        let reply = send_and_recv(
+            &mut write,
+            &mut read,
+            json!({
+                "op": "send", "id": 5, "room": FAKE_ROOM, "to": "@alice:example.org",
+                "body": "**Done.** It works.",
+            }),
+        )
+        .await;
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        assert_eq!(reply["event_id"], json!(FAKE_TEXT_ID));
+        assert_eq!(reply["audio_event_id"], json!(FAKE_AUDIO_ID));
+        assert!(reply.get("audio_error").is_none(), "{reply}");
+
+        // Text first, then the upload, then the audio — the text is in the
+        // room before any synthesis is even attempted.
+        assert_eq!(send_order(&hs), ["text", "upload", "audio"]);
+
+        let sent = hs.requests_matching("PUT", "/send/m.room.message/");
+        // The text event is the ordinary envelope, with the full body
+        // exactly as the agent wrote it (Markdown included).
+        assert_eq!(
+            sent[0].body["org.safehouse.envelope"]["body"],
+            "**Done.** It works."
+        );
+        // The audio is an MSC3245 voice message related to the text, marked
+        // as daemon output, and carrying no envelope of its own.
+        let audio = &sent[1].body;
+        assert_eq!(audio["msgtype"], "m.audio");
+        assert_eq!(audio["org.matrix.msc3245.voice"], json!({}));
+        assert_eq!(audio["body"], "voice-reply.ogg");
+        assert_eq!(audio["url"], FAKE_MXC);
+        assert_eq!(
+            audio["m.relates_to"],
+            json!({"m.in_reply_to": {"event_id": FAKE_TEXT_ID}})
+        );
+        assert_eq!(
+            audio[tts::TTS_KEY],
+            json!({"v": 1, "from": "writer_agent", "source_event_id": FAKE_TEXT_ID})
+        );
+        assert!(audio.get("org.safehouse.envelope").is_none(), "{audio}");
+        // Only the spoken words were handed to the engine, and the advertised
+        // size is the real one.
+        let spoken = tts::spoken_text("**Done.** It works.", 2000);
+        assert_eq!(spoken, "Done. It works.");
+        assert_eq!(audio["info"]["size"], json!(spoken.len()));
+    }
+
+    #[tokio::test]
+    async fn a_typed_message_before_the_reply_keeps_it_text_only() {
+        let hs = FakeHomeserver::start().await;
+        let registry = tts_registry("cat", tts::SpeakWhen::VoiceReply, 10);
+        human_sent(&registry, false).await;
+        let (mut write, mut read) = spawn_live_conn_with(&hs, registry).await;
+        let reply = send_and_recv(
+            &mut write,
+            &mut read,
+            json!({"op": "send", "room": FAKE_ROOM, "to": "@alice:example.org", "body": "ok"}),
+        )
+        .await;
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        assert_eq!(reply["event_id"], json!(FAKE_TEXT_ID));
+        assert!(reply.get("audio_event_id").is_none(), "{reply}");
+        assert!(reply.get("audio_error").is_none(), "{reply}");
+        assert_eq!(send_order(&hs), ["text"]);
+    }
+
+    #[tokio::test]
+    async fn speech_follows_the_addressed_turn_while_text_delivery_is_in_flight() {
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let hs = FakeHomeserver::with_text_send_barrier(Some(barrier.clone())).await;
+        let registry = tts_registry("cat", tts::SpeakWhen::VoiceReply, 10);
+        let (mut write, mut read) = spawn_live_conn_with(&hs, registry.clone()).await;
+        timeout(Duration::from_secs(10), async {
+            for was_audio in [true, false] {
+                human_sent(&registry, was_audio).await;
+                let req = json!({"op": "send", "room": FAKE_ROOM, "to": "@alice:example.org", "body": "ok"});
+                send(&mut write, req).await;
+                barrier.wait().await;
+                human_sent(&registry, !was_audio).await;
+                barrier.wait().await;
+                let reply = recv(&mut read).await;
+                assert_eq!(reply["event_id"], FAKE_TEXT_ID, "{reply}");
+                assert_eq!(
+                    reply.get("audio_event_id").and_then(Value::as_str),
+                    was_audio.then_some(FAKE_AUDIO_ID),
+                    "{reply}"
+                );
+                assert!(reply.get("audio_error").is_none(), "{reply}");
+            }
+        })
+        .await
+        .expect("inbound observations and text sends must both make progress");
+        assert_eq!(send_order(&hs), ["text", "upload", "audio", "text"]);
+    }
+
+    #[tokio::test]
+    async fn a_failing_synthesizer_keeps_the_text_and_names_the_failure() {
+        let hs = FakeHomeserver::start().await;
+        let registry = tts_registry(
+            "cat >/dev/null; echo 'model not found' >&2; exit 2",
+            tts::SpeakWhen::VoiceReply,
+            10,
+        );
+        human_sent(&registry, true).await;
+        let (mut write, mut read) = spawn_live_conn_with(&hs, registry).await;
+        let reply = send_and_recv(
+            &mut write,
+            &mut read,
+            json!({"op": "send", "room": FAKE_ROOM, "to": "@alice:example.org", "body": "ok"}),
+        )
+        .await;
+        // The send succeeded: the text is in the room. Only the audio failed.
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        assert_eq!(reply["event_id"], json!(FAKE_TEXT_ID));
+        assert!(reply.get("audio_event_id").is_none(), "{reply}");
+        let err = reply["audio_error"].as_str().unwrap();
+        assert!(err.contains("exited with exit status: 2"), "{err}");
+        assert!(err.contains("model not found"), "{err}");
+        assert_eq!(send_order(&hs), ["text"]);
+    }
+
+    #[tokio::test]
+    async fn a_hung_synthesizer_is_cut_off_and_the_text_stays() {
+        let hs = FakeHomeserver::start().await;
+        let registry = tts_registry("cat >/dev/null; sleep 30", tts::SpeakWhen::Always, 1);
+        let (mut write, mut read) = spawn_live_conn_with(&hs, registry).await;
+        let begun = Instant::now();
+        let reply = send_and_recv(
+            &mut write,
+            &mut read,
+            json!({"op": "send", "room": FAKE_ROOM, "to": "@alice:example.org", "body": "ok"}),
+        )
+        .await;
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        assert_eq!(reply["event_id"], json!(FAKE_TEXT_ID));
+        let err = reply["audio_error"].as_str().unwrap();
+        assert!(err.contains("tts.timeout_seconds"), "{err}");
+        assert!(
+            begun.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            begun.elapsed()
+        );
+        assert_eq!(send_order(&hs), ["text"]);
+    }
+
+    #[tokio::test]
+    async fn an_oversized_synthesis_is_not_uploaded_and_the_text_stays() {
+        let hs = FakeHomeserver::start().await;
+        let synth = tts::Synthesizer::open(tts::TtsConfig {
+            command: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "head -c 100000 /dev/zero".into(),
+            ],
+            when: tts::SpeakWhen::Always,
+            max_chars: tts::DEFAULT_MAX_CHARS,
+            timeout_seconds: 10,
+            max_bytes: 1024,
+            content_type: tts::DEFAULT_CONTENT_TYPE.to_owned(),
+        })
+        .unwrap();
+        let registry = Registry::new(
+            vec!["writer_agent".into()],
+            Mailbox::open_in_memory().unwrap(),
+        );
+        registry.set_tts(synth);
+        let (mut write, mut read) = spawn_live_conn_with(&hs, registry).await;
+        let reply = send_and_recv(
+            &mut write,
+            &mut read,
+            json!({"op": "send", "room": FAKE_ROOM, "to": "@alice:example.org", "body": "ok"}),
+        )
+        .await;
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        assert!(
+            reply["audio_error"]
+                .as_str()
+                .unwrap()
+                .contains("tts.max_bytes"),
+            "{reply}"
+        );
+        assert!(hs
+            .requests_matching("POST", "/_matrix/media/v3/upload")
+            .is_empty());
+        assert_eq!(send_order(&hs), ["text"]);
+    }
+
+    #[tokio::test]
+    async fn an_explicit_speak_without_tts_configured_still_sends_the_text() {
+        let hs = FakeHomeserver::start().await;
+        let (mut write, mut read) = spawn_live_conn(&hs).await;
+        let reply = send_and_recv(
+            &mut write,
+            &mut read,
+            json!({"op": "send", "room": FAKE_ROOM, "to": "@alice:example.org", "body": "ok", "speak": true}),
+        )
+        .await;
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        assert_eq!(reply["event_id"], json!(FAKE_TEXT_ID));
+        assert_eq!(reply["audio_error"], json!("tts is not configured"));
+        assert_eq!(send_order(&hs), ["text"]);
+    }
+
+    #[tokio::test]
+    async fn without_a_speak_request_an_unconfigured_daemon_adds_nothing() {
+        let hs = FakeHomeserver::start().await;
+        let (mut write, mut read) = spawn_live_conn(&hs).await;
+        let reply = send_and_recv(
+            &mut write,
+            &mut read,
+            json!({"op": "send", "room": FAKE_ROOM, "to": "@alice:example.org", "body": "ok"}),
+        )
+        .await;
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        // The reply is byte-for-byte what a daemon without #277 returned.
+        assert!(reply.get("audio_event_id").is_none(), "{reply}");
+        assert!(reply.get("audio_error").is_none(), "{reply}");
+    }
+
+    #[tokio::test]
+    async fn speak_overrides_the_policy_both_ways_and_for_any_type() {
+        // `explicit` never speaks on its own, but `speak: true` speaks —
+        // even for a non-chat type and with no voice note answered.
+        let hs = FakeHomeserver::start().await;
+        let registry = tts_registry("cat", tts::SpeakWhen::Explicit, 10);
+        let (mut write, mut read) = spawn_live_conn_with(&hs, registry).await;
+        let reply = send_and_recv(
+            &mut write,
+            &mut read,
+            json!({"op": "send", "room": FAKE_ROOM, "to": "@alice:example.org", "body": "do it",
+                   "type": "task", "task_id": "t1", "speak": true}),
+        )
+        .await;
+        assert_eq!(reply["audio_event_id"], json!(FAKE_AUDIO_ID), "{reply}");
+        // A `task_id` send with no known root becomes the thread root, so
+        // its voice reply threads under the text event itself.
+        let audio = &hs.requests_matching("PUT", "/send/m.room.message/")[1].body;
+        assert_eq!(
+            audio["m.relates_to"],
+            envelope::thread_relation(FAKE_TEXT_ID, FAKE_TEXT_ID)
+        );
+
+        // `voice_reply` after a voice note would speak, but `speak: false` declines.
+        let hs = FakeHomeserver::start().await;
+        let registry = tts_registry("cat", tts::SpeakWhen::VoiceReply, 10);
+        human_sent(&registry, true).await;
+        let (mut write, mut read) = spawn_live_conn_with(&hs, registry).await;
+        let reply = send_and_recv(
+            &mut write,
+            &mut read,
+            json!({"op": "send", "room": FAKE_ROOM, "to": "@alice:example.org", "body": "ok", "speak": false}),
+        )
+        .await;
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        assert!(
+            reply.get("audio_event_id").is_none() && reply.get("audio_error").is_none(),
+            "{reply}"
+        );
+        assert_eq!(send_order(&hs), ["text"]);
+    }
+
+    #[tokio::test]
+    async fn always_speaks_for_chat_only() {
+        let hs = FakeHomeserver::start().await;
+        let registry = tts_registry("cat", tts::SpeakWhen::Always, 10);
+        let (mut write, mut read) = spawn_live_conn_with(&hs, registry).await;
+        let reply = send_and_recv(
+            &mut write,
+            &mut read,
+            json!({"op": "send", "room": FAKE_ROOM, "to": "@alice:example.org", "body": "hi"}),
+        )
+        .await;
+        assert_eq!(reply["audio_event_id"], json!(FAKE_AUDIO_ID), "{reply}");
+        let reply = send_and_recv(
+            &mut write,
+            &mut read,
+            json!({"op": "send", "room": FAKE_ROOM, "to": "@alice:example.org", "body": "do it",
+                   "type": "task", "task_id": "t2"}),
+        )
+        .await;
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        assert!(
+            reply.get("audio_event_id").is_none() && reply.get("audio_error").is_none(),
+            "{reply}"
+        );
+        assert_eq!(send_order(&hs), ["text", "upload", "audio", "text"]);
+    }
+
+    #[tokio::test]
+    async fn first_threaded_reply_to_a_main_timeline_voice_note_speaks() {
+        let hs = FakeHomeserver::start().await;
+        // 100 ms of mono silence encoded with FFmpeg's libopus encoder.
+        let registry = tts_registry(
+            "cat tests/fixtures/silence-100ms.ogg",
+            tts::SpeakWhen::VoiceReply,
+            10,
+        );
+        registry.threads.lock().await.observe_inbound_media(
+            FAKE_ROOM,
+            "$root",
+            false,
+            "@alice:example.org",
+            true,
+        );
+        let (mut write, mut read) = spawn_live_conn_with(&hs, registry).await;
+        let reply = send_and_recv(
+            &mut write,
+            &mut read,
+            json!({"op": "send", "room": FAKE_ROOM, "to": "@alice:example.org", "body": "ok",
+                   "thread_root": "$root"}),
+        )
+        .await;
+        assert_eq!(reply["audio_event_id"], json!(FAKE_AUDIO_ID), "{reply}");
+        let sent = hs.requests_matching("PUT", "/send/m.room.message/");
+        assert_eq!(
+            sent[0].body["m.relates_to"],
+            envelope::thread_relation("$root", "$root")
+        );
+        assert_eq!(
+            sent[1].body["org.matrix.msc1767.audio"],
+            json!({"duration": 100})
+        );
+        // The bubble lands in the thread, right under the text reply.
+        assert_eq!(
+            sent[1].body["m.relates_to"],
+            envelope::thread_relation("$root", FAKE_TEXT_ID)
+        );
+    }
+
+    #[test]
+    fn a_broadcast_or_a_persona_reply_never_answers_a_voice_note() {
+        // `to: "*"` and `to: <persona>` name no one whose voice note could be
+        // answered, so `voice_reply` has nothing to go on — even right after
+        // a voice note from alice.
+        let mut threads = ThreadState::default();
+        threads.observe_inbound_media(FAKE_ROOM, "$human", false, "@alice:example.org", true);
+        assert!(threads.inbound_was_voice(FAKE_ROOM, None, "@alice:example.org"));
+        assert!(!threads.inbound_was_voice(FAKE_ROOM, None, "*"));
+        assert!(!threads.inbound_was_voice(FAKE_ROOM, None, "writer_agent"));
+        assert!(!threads.inbound_was_voice("!elsewhere:example.org", None, "@alice:example.org"));
+        // A voice note in a thread is tracked by thread, not by sender.
+        threads.observe_inbound_media(FAKE_ROOM, "$t", true, "@bob:example.org", true);
+        assert!(threads.inbound_was_voice(FAKE_ROOM, Some("$t"), "*"));
+        assert!(!threads.inbound_was_voice(FAKE_ROOM, Some("$other"), "@bob:example.org"));
+        // A typed message resets the slot; an own reply is never recorded here.
+        threads.observe_inbound_media(FAKE_ROOM, "$t", true, "@bob:example.org", false);
+        assert!(!threads.inbound_was_voice(FAKE_ROOM, Some("$t"), "*"));
+    }
+
+    #[tokio::test]
+    async fn a_non_boolean_speak_is_a_request_error_before_anything_is_sent() {
+        let (mut write, mut read, _registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
+        send(
+            &mut write,
+            json!({"op": "hello", "persona": "writer_agent"}),
+        )
+        .await;
+        assert_eq!(recv(&mut read).await["ok"], json!(true));
+        for bad in [json!("yes"), json!(1), json!([true])] {
+            send(
+                &mut write,
+                json!({"op": "send", "to": "research_agent", "body": "hi", "speak": bad}),
+            )
+            .await;
+            let reply = recv(&mut read).await;
+            assert_eq!(reply["ok"], json!(false), "{reply}");
+            assert!(
+                reply["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("`speak` must be a boolean"),
+                "{reply}"
+            );
+        }
+        // `null` is "unsaid", not an error.
+        let built = build_send_envelope(
+            "writer_agent",
+            &json!({"to": "x", "body": "hi", "speak": null}),
+        );
+        assert_eq!(built.unwrap().speak, None);
+        let built = build_send_envelope(
+            "writer_agent",
+            &json!({"to": "x", "body": "hi", "speak": true}),
+        );
+        assert_eq!(built.unwrap().speak, Some(true));
+        assert_eq!(
+            build_send_envelope("writer_agent", &json!({"to": "x", "body": "hi"}))
+                .unwrap()
+                .speak,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn the_voice_relation_threads_or_replies() {
+        assert_eq!(
+            reply_relation(Some("$root"), true, "$text"),
+            envelope::thread_relation("$root", "$text")
+        );
+        assert_eq!(
+            reply_relation(None, true, "$text"),
+            envelope::thread_relation("$text", "$text")
+        );
+        assert_eq!(
+            reply_relation(None, false, "$text"),
+            json!({"m.in_reply_to": {"event_id": "$text"}})
+        );
+    }
+
+    #[tokio::test]
+    async fn read_does_not_queue_a_tts_voice_reply_for_transcription() {
+        // The loop-back half: a voice reply reaching `read` (this daemon's
+        // own after a restart, or a peer's) must not be handed to the
+        // transcriber as if a human had spoken it.
+        let dir = crate::test_support::tempdir("safehoused-read-tts");
+        let (registry, _voice, mut rx) = voice_registry(&dir.join("runs"), 2).await;
+        let mut reply = voice_event("$reply");
+        reply["content"][tts::TTS_KEY] =
+            json!({"v": 1, "from": "writer_agent", "source_event_id": "$text"});
+        let rows = read_messages(&[reply.clone()], FAKE_BOT, &registry)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1, "the row itself still reads back");
+        assert!(
+            rx.try_recv().is_err(),
+            "a TTS voice reply was queued for transcription"
+        );
+        // The same event without the marker is a human's voice note, and is.
+        read_messages(&[voice_event("$human")], FAKE_BOT, &registry)
+            .await
+            .unwrap();
+        assert_eq!(rx.try_recv().unwrap().event_id, "$human");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // --- #231: voice-note transcripts in `read` ----------------------------

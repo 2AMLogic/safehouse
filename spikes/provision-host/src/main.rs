@@ -141,12 +141,12 @@ fn redact_reply_lines(body: &str) -> String {
         .join("\n")
 }
 
-/// The create-mode summary block: username and the path of the file holding
+/// The create-mode summary block: bot localpart (a public Matrix identifier, not a secret) and the path of the file holding
 /// the minted password — never the value itself.
-fn create_summary(homeserver: &str, username: &str, password_file: &Path) -> String {
+fn create_summary(homeserver: &str, localpart: &str, password_file: &Path) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "HOMESERVER={homeserver}");
-    let _ = writeln!(out, "USERNAME={username}");
+    let _ = writeln!(out, "USERNAME={localpart}");
     let _ = writeln!(out, "PASSWORD_FILE={}", password_file.display());
     out
 }
@@ -327,7 +327,7 @@ async fn main() -> Result<()> {
     let admin_password = required("PROVISION_ADMIN_PASSWORD")?;
     let admin_room_spec = required("PROVISION_ADMIN_ROOM")?;
     let host = required("PROVISION_HOST")?;
-    let new_username =
+    let bot_localpart =
         env::var("PROVISION_NEW_USERNAME").unwrap_or_else(|_| derive_username(&host));
 
     // Only `create` needs a password: it is minted (or read from an
@@ -362,7 +362,7 @@ async fn main() -> Result<()> {
         .parse()
         .context("PROVISION_ACK_TIMEOUT_SECS must be a non-negative integer")?;
 
-    let command = render_command(&cmd_template, &new_username, &new_password);
+    let command = render_command(&cmd_template, &bot_localpart, &new_password);
 
     let client = Client::builder()
         .homeserver_url(&homeserver)
@@ -401,7 +401,7 @@ async fn main() -> Result<()> {
         "provision-host: sending to {}: {:?}",
         room.room_id(),
         if is_create {
-            render_command(&cmd_template, &new_username, "<redacted>")
+            render_command(&cmd_template, &bot_localpart, "<redacted>")
         } else {
             command.clone()
         }
@@ -438,11 +438,11 @@ async fn main() -> Result<()> {
                 "provision-host: reply from {sender}: {}",
                 redact_reply_lines(&body)
             );
-            if ack_mentions_user(&body, &new_username) {
-                println!("provision-host: reply mentions {new_username:?} — treating as success");
+            if ack_mentions_user(&body, &bot_localpart) {
+                println!("provision-host: reply mentions {bot_localpart:?} — treating as success");
             } else {
                 println!(
-                    "provision-host: warning: reply does not mention {new_username:?} — \
+                    "provision-host: warning: reply does not mention {bot_localpart:?} — \
                      verify manually (e.g. `!admin users list`) before trusting the minted \
                      credential"
                 );
@@ -463,7 +463,7 @@ async fn main() -> Result<()> {
         let file = password_file_path
             .as_deref()
             .expect("create mode always writes a password file");
-        print!("{}", create_summary(&homeserver, &new_username, file));
+        print!("{}", create_summary(&homeserver, &bot_localpart, file));
         println!("==================================================================");
         println!(
             "Deliver USERNAME and the password file at {} to the new host out of band — \
@@ -475,11 +475,11 @@ async fn main() -> Result<()> {
         );
     } else {
         println!("HOMESERVER={homeserver}");
-        println!("USERNAME={new_username}");
+        println!("USERNAME={bot_localpart}");
         println!("STATUS=deactivated");
         println!("==================================================================");
         println!(
-            "{new_username} has been sent a deactivate command. Tuwunel's admin API mirrors \
+            "{bot_localpart} has been sent a deactivate command. Tuwunel's admin API mirrors \
              Synapse's deactivate semantics, which force-leave every room the account was \
              joined to — verify with the fleet room's member list if you need to confirm this \
              account is gone from it."
@@ -492,6 +492,16 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A per-run generated stand-in secret, so no password-shaped literal is
+    /// hard-coded for the file-writing tests.
+    fn fake_secret(tag: &str) -> String {
+        format!(
+            "{tag}-{}-{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+        )
+    }
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
@@ -603,9 +613,10 @@ mod tests {
     fn write_password_file_writes_exclusive_at_0600_and_refuses_existing() {
         let path = env::temp_dir().join(format!("provision-host-test-{}-a", std::process::id()));
         let _ = fs::remove_file(&path);
-        let written = write_password_file(Some(&path), "hunter2").expect("fresh path must succeed");
+        let secret = fake_secret("a");
+        let written = write_password_file(Some(&path), &secret).expect("fresh path must succeed");
         assert_eq!(written, path);
-        assert_eq!(fs::read_to_string(&path).unwrap(), "hunter2");
+        assert_eq!(fs::read_to_string(&path).unwrap(), secret);
         #[cfg(unix)]
         assert_eq!(
             fs::metadata(&path).unwrap().permissions().mode() & 0o777,
@@ -614,7 +625,7 @@ mod tests {
         );
         fs::write(&path, "do not clobber").unwrap();
         assert!(
-            write_password_file(Some(&path), "other").is_err(),
+            write_password_file(Some(&path), &fake_secret("other")).is_err(),
             "an existing file must be refused, never overwritten"
         );
         assert_eq!(fs::read_to_string(&path).unwrap(), "do not clobber");
@@ -623,9 +634,10 @@ mod tests {
 
     #[test]
     fn write_password_file_creates_its_own_0600_tmp_file() {
-        let written = write_password_file(None, "hunter2").expect("self-chosen path must succeed");
+        let secret = fake_secret("b");
+        let written = write_password_file(None, &secret).expect("self-chosen path must succeed");
         assert!(written.starts_with(env::temp_dir()));
-        assert_eq!(fs::read_to_string(&written).unwrap(), "hunter2");
+        assert_eq!(fs::read_to_string(&written).unwrap(), secret);
         #[cfg(unix)]
         assert_eq!(
             fs::metadata(&written).unwrap().permissions().mode() & 0o777,

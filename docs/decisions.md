@@ -165,8 +165,8 @@ the same secret-storage-based self-signing approach.
 
 **Consequences that are now v0-mandatory, not v1 niceties:**
 - `EncryptionSettings` defaults are **all off**. `auto_enable_cross_signing` and
-  `auto_enable_backups` must be set explicitly, or the daemon works today and gets excluded when
-  Element's rollout lands (~Oct 2026).
+  `auto_enable_backups` must be set explicitly, or the daemon would have been excluded when
+  Element's rollout landed (~Oct 2026; now cleared — see `open-questions.md`).
 - The **recovery passphrase is required config, not `Option`**. It is the *only* headless path back
   after a crypto-store loss: `bootstrap_cross_signing_if_needed` no-ops once a server-side identity
   exists, so without the passphrase a replacement device is permanently unsigned.
@@ -174,7 +174,7 @@ the same secret-storage-based self-signing approach.
   in backup, so a passphrase typo would silently destroy history.
 - Pin `matrix-sdk` **≥ 0.18.0**. CVE-2026-45056 (fixed 0.16.1) is a sender-binding gap in to-device
   attribution — directly our threat model, since the daemon decrypts to-device traffic and dispatches
-  it to agents that act on it.
+  it to agents that act on it. (Raised to 0.19 on 2026-10-23 by #242, PR #245.)
 
 Optional and cosmetic: a one-time human user-to-user verification from Element gets a green check on
 `@safehoused:host`. Operator confidence only. If we ever implement the daemon side, auto-`confirm()`
@@ -197,6 +197,15 @@ onto `main` with `-s`), never a force-push of the agent's branch. The rule above
 `dco.yml` has no bot exemption, and a standing blanket attestation for the fleet App was considered
 and rejected, because it would replace a per-commit human attestation with one covering whatever
 the fleet writes.
+
+**Reversed 2026-12-02** (operator, #193): the sign-off requirement is removed. Contributions stay
+inbound = outbound Apache-2.0, with no `Signed-off-by` trailer, no `dco.yml` check and no
+operator-signed replacement commit for fleet PRs. Why: the requirement had only ever bound the
+project's own agents (no outside contribution had arrived), and the machinery it needed to let
+agent work merge (a hook, then replacement commits, then a per-PR operator step) had become more
+complex than the thing it protected. Everything above this paragraph in D11 is history. Known
+trade-off, accepted: commits merged from here on carry no per-commit certificate of origin, so
+if outside contributions arrive and a certificate is wanted, that is a new decision.
 
 ## D12 — Homeserver: **tuwunel**, pinned ≥ v1.8.2 (reverses the provisional pick)
 **Decision:** run **tuwunel** ≥ v1.8.2, federation off. Runner-up continuwuity v26.6.2.
