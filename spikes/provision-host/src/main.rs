@@ -115,8 +115,12 @@ fn generate_password_from(source: &mut impl std::io::Read) -> Result<String> {
 
 /// Hex-encodes `bytes` fresh random bytes read from `source`.
 fn random_hex_from(source: &mut impl std::io::Read, bytes: usize) -> Result<String> {
-    let mut buf = vec![0u8; bytes];
-    source.read_exact(&mut buf).context("reading randomness")?;
+    // Fill the buffer from the source itself (no literal-seeded buffer): take
+    // exactly `bytes` and fail if the source ends early.
+    let mut buf = Vec::with_capacity(bytes);
+    std::io::Read::read_to_end(&mut std::io::Read::take(source, bytes as u64), &mut buf)
+        .context("reading randomness")?;
+    anyhow::ensure!(buf.len() == bytes, "short read of randomness");
     let mut hex = String::with_capacity(bytes * 2);
     for byte in buf {
         write!(hex, "{byte:02x}").expect("writing to a String cannot fail");
