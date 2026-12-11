@@ -4,7 +4,7 @@ Prioritized roadmap generated from current GitHub label state, maintained by
 the Guide triage agent. Regenerated whenever label state changes.
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-11T00:26:00Z (snapshot; compare against live labels)_
+_Generated: 2026-12-11T22:27:29Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -52,7 +52,7 @@ _None._
 
 PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-merge, PRs marked `*(held …)*` are not (the hold decides).
 
-- **#275**: fix: hand the minted bot password over by exclusive 0600 file, never a stream — closes #274
+_None._
 
 ## Proposed
 
@@ -83,7 +83,7 @@ _None._
 | In Progress (`loom:building`) | 0 |
 | Held, no other bucket | 1 |
 | PRs awaiting review | 0 |
-| Approved PRs awaiting merge | 1 |
+| Approved PRs awaiting merge | 0 |
 | Curated | 5 |
 | Architect / Hermit proposals | 0 |
 | Active epics | 0 |
