@@ -42,7 +42,7 @@
 # else a fresh file it creates in `$TMPDIR` — and prints only its path. This
 # script captures the provisioner's stdout (it is not teed), reads
 # `USERNAME=`/`PASSWORD_FILE=` from it, and leaves the password file in
-# place for you to deliver out of band (e.g. `scp`). The value itself is
+# place for you to deliver out of band (a fresh private destination; never overwrite an existing file). The value itself is
 # never printed by either the binary or this script.
 #
 # Usage:  scripts/provision-host.sh --host <name> [--help]
@@ -183,6 +183,6 @@ fi
 
 printf '\n'
 ok "done — account minted for host '$HOST': USERNAME=$NEW_USERNAME, password in the 0600"
-ok "file at $PASSWORD_FILE. Deliver that file to the host out of band (e.g. scp) — the"
+ok "file at $PASSWORD_FILE. Deliver that file to the host out of band into a fresh private destination — the"
 ok "password value itself never appears on this terminal."
 ok "That host's scripts/install.sh consumes them as its username/password config fields."

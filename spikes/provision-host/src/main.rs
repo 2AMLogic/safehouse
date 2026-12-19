@@ -49,7 +49,9 @@
 //! itself. A missing/ambiguous ack from the admin room is reported as a
 //! warning, not a failure — the command was still sent, and the operator (or
 //! calling script) can verify with `!admin users list` before trusting the
-//! minted credential.
+//! minted credential. A *definite* rejection (a duplicate account, a
+//! disallowed username — any failed-command reply) is the exception: the
+//! handoff file is removed and the process exits non-zero.
 //!
 //! Deliberately NOT a persistent session (matches `create-claims-room`): a
 //! fresh login every run, matrix-sdk's default in-memory store, nothing
@@ -126,6 +128,65 @@ fn random_hex_from(source: &mut impl std::io::Read, bytes: usize) -> Result<Stri
         write!(hex, "{byte:02x}").expect("writing to a String cannot fail");
     }
     Ok(hex)
+}
+
+/// Picks the password for the new account: the explicit override if one was
+/// given, else a freshly generated one. An empty override is refused before
+/// anything is sent — Tuwunel generates its own password when the argument is
+/// omitted, so an empty value would mint an account whose real password is
+/// not the (empty) one handed off.
+fn select_password(
+    override_value: Option<String>,
+    generate: impl FnOnce() -> Result<String>,
+) -> Result<String> {
+    match override_value {
+        Some(p) => {
+            anyhow::ensure!(
+                !p.is_empty(),
+                "PROVISION_NEW_PASSWORD is set but empty — unset it to have a password \
+                 generated, or give it a non-empty value"
+            );
+            Ok(p)
+        }
+        None => generate().context("generating a password for the new account"),
+    }
+}
+
+/// What an admin-room reply says about a `create_user` command.
+#[derive(Debug, PartialEq, Eq)]
+enum CreateOutcome {
+    /// The server definitively refused the command (duplicate account,
+    /// disallowed username, any failed-command reply): the handoff
+    /// credential does NOT belong to a usable account.
+    Rejected,
+    /// The reply mentions the new username and carries no rejection.
+    Acknowledged,
+    /// The reply is ambiguous — a best-effort warning, not a failure.
+    Unconfirmed,
+}
+
+/// Classifies a reply to a create-user command. Matches the wording of
+/// Tuwunel v1.8.2's `create_user` (`User {id} already exists`, `Username
+/// {id} contains disallowed characters ...`, and the admin room's
+/// `Command failed with error:` wrapper). The minted `secret` is stripped
+/// first so a password containing a marker phrase cannot flip the verdict.
+fn classify_create_reply(reply_body: &str, username: &str, secret: &str) -> CreateOutcome {
+    let body = if secret.is_empty() {
+        reply_body.to_owned()
+    } else {
+        reply_body.replace(secret, "")
+    };
+    let lower = body.to_lowercase();
+    if ["already exists", "command failed", "disallowed characters"]
+        .iter()
+        .any(|marker| lower.contains(marker))
+    {
+        CreateOutcome::Rejected
+    } else if ack_mentions_user(&body, username) {
+        CreateOutcome::Acknowledged
+    } else {
+        CreateOutcome::Unconfirmed
+    }
 }
 
 /// Redacts `body` before it is echoed to the terminal: the minted `secret`
@@ -364,10 +425,7 @@ async fn main() -> Result<()> {
     // `deactivate` never touches a password — the account is being retired,
     // not logged into.
     let new_password = if is_create {
-        match env::var("PROVISION_NEW_PASSWORD") {
-            Ok(p) => p,
-            Err(_) => generate_password().context("generating a password for the new account")?,
-        }
+        select_password(env::var("PROVISION_NEW_PASSWORD").ok(), generate_password)?
     } else {
         String::new()
     };
@@ -477,14 +535,39 @@ async fn main() -> Result<()> {
                 "provision-host: reply from {sender}: {}",
                 redact_reply(&body, &new_password)
             );
-            if ack_mentions_user(&body, &bot_localpart) {
-                println!("provision-host: reply mentions {bot_localpart:?} — treating as success");
+            let outcome = if is_create {
+                classify_create_reply(&body, &bot_localpart, &new_password)
+            } else if ack_mentions_user(&body, &bot_localpart) {
+                CreateOutcome::Acknowledged
             } else {
-                println!(
-                    "provision-host: warning: reply does not mention {bot_localpart:?} — \
-                     verify manually (e.g. `!admin users list`) before trusting the minted \
-                     credential"
-                );
+                CreateOutcome::Unconfirmed
+            };
+            match outcome {
+                CreateOutcome::Rejected => {
+                    // Nothing was minted with this password: drop the handoff
+                    // so it cannot be delivered, and fail so no caller reports
+                    // a usable credential. A retry may reuse the same path.
+                    if let Some(file) = &password_file_path {
+                        let _ = fs::remove_file(file);
+                    }
+                    anyhow::bail!(
+                        "the server rejected the create-user command for {bot_localpart:?} \
+                         (e.g. the account already exists) — no account was minted with the \
+                         generated password and the handoff file was removed"
+                    );
+                }
+                CreateOutcome::Acknowledged => {
+                    println!(
+                        "provision-host: reply mentions {bot_localpart:?} — treating as success"
+                    );
+                }
+                CreateOutcome::Unconfirmed => {
+                    println!(
+                        "provision-host: warning: reply does not mention {bot_localpart:?} — \
+                         verify manually (e.g. `!admin users list`) before trusting the minted \
+                         credential"
+                    );
+                }
             }
         }
         None => {
@@ -553,6 +636,92 @@ mod tests {
             "Created user with user_id: @bot-a:example.com and password: hunter2",
             "bot-a"
         ));
+    }
+
+    #[test]
+    fn classify_flags_tuwunel_duplicate_user_as_rejected() {
+        let dup = "User @bot-a:example.com already exists";
+        assert_eq!(
+            classify_create_reply(dup, "bot-a", "s3cret"),
+            CreateOutcome::Rejected
+        );
+        let wrapped =
+            "Command failed with error:\n\n```\nUser @bot-a:example.com already exists\n```";
+        assert_eq!(
+            classify_create_reply(wrapped, "bot-a", "s3cret"),
+            CreateOutcome::Rejected
+        );
+    }
+
+    #[test]
+    fn classify_flags_disallowed_username_as_rejected() {
+        let r = "Username @bad name:example.com contains disallowed characters or spaces: x";
+        assert_eq!(
+            classify_create_reply(r, "bad", "s3cret"),
+            CreateOutcome::Rejected
+        );
+    }
+
+    #[test]
+    fn classify_accepts_success_reply() {
+        let ok = "Created user with user_id: @bot-a:example.com and password: `s3cret`";
+        assert_eq!(
+            classify_create_reply(ok, "bot-a", "s3cret"),
+            CreateOutcome::Acknowledged
+        );
+    }
+
+    #[test]
+    fn classify_password_containing_marker_cannot_flip_success() {
+        let ok = "Created user with user_id: @bot-a:example.com and password: `already exists`";
+        assert_eq!(
+            classify_create_reply(ok, "bot-a", "already exists"),
+            CreateOutcome::Acknowledged
+        );
+    }
+
+    #[test]
+    fn classify_unrelated_reply_is_unconfirmed_not_rejected() {
+        assert_eq!(
+            classify_create_reply("pong", "bot-a", "s3cret"),
+            CreateOutcome::Unconfirmed
+        );
+    }
+
+    #[test]
+    fn select_password_rejects_empty_override() {
+        let err = select_password(Some(String::new()), || Ok("generated".to_owned()))
+            .expect_err("empty override must be refused");
+        assert!(err.to_string().contains("empty"), "{err}");
+    }
+
+    #[test]
+    fn select_password_uses_override_or_generates() {
+        assert_eq!(
+            select_password(Some("given".into()), || panic!("must not generate")).unwrap(),
+            "given"
+        );
+        assert_eq!(
+            select_password(None, || Ok("generated".into())).unwrap(),
+            "generated"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn credential_sent_and_delivered_agree() {
+        let dir = env::temp_dir().join(format!("ph-agree-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("pw");
+        let pw = select_password(None, || Ok("0123abcd".into())).unwrap();
+        let written = write_password_file(Some(&path), &pw).unwrap();
+        let delivered = fs::read_to_string(&written).unwrap();
+        let sent = render_command("users create_user {user} {password}", "bot-a", &pw);
+        assert!(sent.ends_with(&delivered), "{sent} vs {delivered}");
+        // A retry after a rejection removes the file and may reuse the path.
+        fs::remove_file(&written).unwrap();
+        write_password_file(Some(&path), &pw).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
