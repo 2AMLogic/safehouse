@@ -12,6 +12,10 @@ triage agent. Newest first.
 - [2026-08](work_log/WORK_LOG_2026-08.md)
 - [2026-07](work_log/WORK_LOG_2026-07.md)
 
+### 2026-12-17
+
+- **PR #286**: Bump Repo Skills 0.26.1 -> 0.29.20
+
 ### 2026-12-10
 
 - **Issue #268** (closed): deps: resolve the 9 RustSec advisories in the locked graph (3 in vodozemac)
