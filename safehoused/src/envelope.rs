@@ -57,6 +57,13 @@ pub enum Inbound {
     UnsupportedVersion(u64),
 }
 
+/// Where replay can look for evidence of the original recipient.
+pub(crate) enum Addressing {
+    Carried,
+    HumanExplicit,
+    HumanImplicit,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Envelope {
     pub v: u32,
@@ -1093,6 +1100,15 @@ pub fn from_event_json(
     personas: &[String],
     thread_agent: Option<&str>,
 ) -> Inbound {
+    from_event_json_with_addressing(content, sender, personas, thread_agent).0
+}
+
+pub(crate) fn from_event_json_with_addressing(
+    content: &Value,
+    sender: &str,
+    personas: &[String],
+    thread_agent: Option<&str>,
+) -> (Inbound, Addressing) {
     if let Some(raw) = content.get(ENVELOPE_KEY) {
         // Read `v` before attempting to interpret the rest. An envelope with a
         // present-but-unsupported integer `v` is never guess-parsed and never
@@ -1100,7 +1116,7 @@ pub fn from_event_json(
         // another daemon, never from Element (§5).
         if let Some(v) = raw.get("v").and_then(Value::as_u64) {
             if v != u64::from(SUPPORTED_VERSION) {
-                return Inbound::UnsupportedVersion(v);
+                return (Inbound::UnsupportedVersion(v), Addressing::Carried);
             }
         }
         // Supported version (or a malformed envelope with no integer `v`):
@@ -1132,15 +1148,16 @@ pub fn from_event_json(
                     env.meta = None;
                 }
             }
-            return Inbound::Envelope(env, None);
+            return (Inbound::Envelope(env, None), Addressing::Carried);
         }
     }
     let body = content
         .get("body")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let (env, unknown_persona) = synthesize_for_human(sender, body, personas, thread_agent);
-    Inbound::Envelope(env, unknown_persona)
+    let (env, unknown_persona, addressing) =
+        synthesize_for_human(sender, body, personas, thread_agent);
+    (Inbound::Envelope(env, unknown_persona), addressing)
 }
 
 /// §5 synthesis, in priority order: §5.1 explicit `@token` address, §5.2
@@ -1151,7 +1168,7 @@ fn synthesize_for_human(
     body: &str,
     personas: &[String],
     thread_agent: Option<&str>,
-) -> (Envelope, Option<String>) {
+) -> (Envelope, Option<String>, Addressing) {
     if let Some(rest) = body.strip_prefix('@') {
         let token: String = rest
             .chars()
@@ -1178,13 +1195,18 @@ fn synthesize_for_human(
                         extra: Map::new(),
                     },
                     None,
+                    Addressing::HumanExplicit,
                 );
             }
             // §5.1: "a typo addresses nobody" — falls through to the §5.3
             // broadcast below, but the caller must be told so it can post
             // the visible ack the spec mandates instead of misdelivering
             // silently.
-            return (broadcast(sender, body), Some(token));
+            return (
+                broadcast(sender, body),
+                Some(token),
+                Addressing::HumanExplicit,
+            );
         }
     }
     // §5.2 — no explicit token, but the message is inside a thread the
@@ -1206,10 +1228,11 @@ fn synthesize_for_human(
                 extra: Map::new(),
             },
             None,
+            Addressing::HumanImplicit,
         );
     }
     // §5.3 — unaddressed human message: broadcast, wakes no one.
-    (broadcast(sender, body), None)
+    (broadcast(sender, body), None, Addressing::HumanImplicit)
 }
 
 fn broadcast(sender: &str, body: &str) -> Envelope {
@@ -2232,7 +2255,7 @@ mod tests {
     /// unaffected by the unknown-persona handling added alongside it.
     #[test]
     fn known_persona_address_unchanged() {
-        let (env, unknown) = synthesize_for_human(
+        let (env, unknown, _) = synthesize_for_human(
             "@robb:safehouse.local",
             "@research-agent confirm the source list",
             &personas(),
@@ -2249,7 +2272,7 @@ mod tests {
     /// token still resolves normally.
     #[test]
     fn known_persona_address_with_colon_unchanged() {
-        let (env, unknown) = synthesize_for_human(
+        let (env, unknown, _) = synthesize_for_human(
             "@robb:safehouse.local",
             "@research-agent: hello",
             &personas(),
@@ -2266,7 +2289,7 @@ mod tests {
     /// the token so it can post a visible ack.
     #[test]
     fn unknown_persona_flagged_for_ack() {
-        let (env, unknown) = synthesize_for_human(
+        let (env, unknown, _) = synthesize_for_human(
             "@robb:safehouse.local",
             "@typo-agent do the thing",
             &personas(),
@@ -2283,7 +2306,7 @@ mod tests {
     /// unknown-persona token, still a no-wake broadcast.
     #[test]
     fn unaddressed_broadcast_unaffected() {
-        let (env, unknown) = synthesize_for_human(
+        let (env, unknown, _) = synthesize_for_human(
             "@robb:safehouse.local",
             "hmm, the timeline looks off",
             &personas(),
@@ -2301,7 +2324,7 @@ mod tests {
     /// address, so the daemon doesn't ack on stray `@` usage.
     #[test]
     fn bare_at_sign_is_not_an_unknown_address() {
-        let (env, unknown) =
+        let (env, unknown, _) =
             synthesize_for_human("@robb:safehouse.local", "@ hello", &personas(), None);
         assert_eq!(env.to, "*");
         assert_eq!(env.body, "@ hello");

@@ -366,7 +366,7 @@ impl ThreadState {
         event_id: &str,
         env: &Envelope,
     ) -> bool {
-        self.observe_with_recipient(room_id, thread_root, event_id, env, &env.to)
+        self.observe_with_recipient(room_id, thread_root, event_id, env, Some(&env.to))
     }
 
     /// Replay can resolve an explicit address differently under today's
@@ -378,12 +378,14 @@ impl ThreadState {
         thread_root: &str,
         event_id: &str,
         env: &Envelope,
-        recipient: &str,
+        recipient: Option<&str>,
     ) -> bool {
-        self.recipients
-            .entry(room_id.to_owned())
-            .or_default()
-            .record(event_id, recipient);
+        if let Some(recipient) = recipient {
+            self.recipients
+                .entry(room_id.to_owned())
+                .or_default()
+                .record(event_id, recipient);
+        }
         self.latest_in_thread
             .insert(thread_root.to_owned(), event_id.to_owned());
         if let Some(task_id) = &env.task_id {

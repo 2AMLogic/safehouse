@@ -1282,8 +1282,9 @@ async fn collect_recent_events(room: &Room, max: usize) -> Result<Vec<Value>> {
 ///
 /// A redacted event can lose both its address and its thread relation.
 /// Recover them from a saved thread target or mailbox delivery when possible.
-/// An intact event's explicit address still sets the current thread target.
-/// For edits of the event itself, its saved delivery takes precedence.
+/// Intact events rebuild ordinary thread routing using today's personas.
+/// Edit routing uses historical recipients, which can differ if a handoff
+/// is missing or a human address resolved differently at the time.
 fn replay_thread_events(
     threads: &mut rpc::ThreadState,
     personas: &[String],
@@ -1292,16 +1293,17 @@ fn replay_thread_events(
     events: &[Value],
     recorded: &std::collections::HashMap<String, mailbox::ThreadTarget>,
 ) {
-    // A redacted handoff without a saved route has lost even its thread
-    // relation. Targets inferred before that gap can no longer establish
-    // where a later tokenless reply went. Explicit or saved addresses after
-    // the gap make their individual threads usable for inference again.
-    let mut known_threads = std::collections::HashSet::new();
+    let mut historical_targets = std::collections::HashMap::<String, String>::new();
     for parsed in events {
         let redacted = is_redacted(parsed);
         let encrypted = match parsed["type"].as_str() {
             Some("m.room.message") => false,
             Some("m.room.encrypted") if redacted => true,
+            Some("m.room.encrypted") => {
+                // Undecryptable history can also hide a handoff.
+                historical_targets.clear();
+                continue;
+            }
             _ => continue,
         };
         let Some(event_id) = parsed.get("event_id").and_then(Value::as_str) else {
@@ -1320,13 +1322,23 @@ fn replay_thread_events(
         let delivery = recorded.get(event_id);
         let saved_target =
             delivery.filter(|target| target.persona == "*" || personas.contains(&target.persona));
-        if redacted && saved_target.is_none_or(|t| t.thread_root.is_none() && t.persona != "*") {
-            // Older mailbox rows can identify the recipient without the root.
-            // Only a surviving thread relation can narrow down the gap then.
-            if let Some(root) = &relation_root {
-                known_threads.remove(root);
+        let historical_root = if redacted {
+            delivery
+                .and_then(|target| target.thread_root.as_deref())
+                .or(relation_root.as_deref())
+        } else {
+            Some(thread_root)
+        };
+        if redacted
+            && delivery
+                .is_none_or(|t| envelope::valid_persona(&t.persona) && historical_root.is_none())
+        {
+            // A handoff may be hidden. Only a surviving relation or saved
+            // root can narrow the gap to an individual thread.
+            if let Some(root) = historical_root {
+                historical_targets.remove(root);
             } else {
-                known_threads.clear();
+                historical_targets.clear();
             }
         }
         // Without a local record, the encrypted event could have been
@@ -1334,22 +1346,46 @@ fn replay_thread_events(
         if encrypted && delivery.is_none() {
             continue;
         }
-        let thread_agent = if let Some(target) = saved_target {
-            Some(target.persona.clone())
-        } else if !redacted && (replaces.is_some() || known_threads.contains(thread_root)) {
-            threads.route_for(room_id, thread_root, replaces.as_deref())
-        } else {
-            None
+        let thread_agent = threads.route_for(room_id, thread_root, replaces.as_deref());
+        let (inbound, addressing) = envelope::from_event_json_with_addressing(
+            &content,
+            sender,
+            personas,
+            thread_agent.as_deref(),
+        );
+        // §7.2: the live path drops unsupported versions, so replay does too.
+        let envelope::Inbound::Envelope(mut env, _) = inbound else {
+            continue;
         };
-        let mut env =
-            match envelope::from_event_json(&content, sender, personas, thread_agent.as_deref()) {
-                envelope::Inbound::Envelope(env, _unknown) => env,
-                // §7.2: never let an unsupported-version envelope into the index —
-                // the live path drops it, so replay must too.
-                envelope::Inbound::UnsupportedVersion(_) => continue,
-            };
-        // Observe a redacted addressing event with its recorded root and
-        // recipient, so both thread replies and edits of this event can route.
+        let recipient = if let Some(target) = delivery {
+            Some(target.persona.clone())
+        } else if redacted {
+            None
+        } else {
+            match addressing {
+                envelope::Addressing::Carried => Some(env.to.clone()),
+                envelope::Addressing::HumanExplicit => {
+                    // Without a saved delivery, this address might have been
+                    // a handoff or a broadcast. A later tokenless reply
+                    // cannot establish a recipient from it.
+                    historical_targets.remove(thread_root);
+                    None
+                }
+                envelope::Addressing::HumanImplicit if replaces.is_some() => thread_agent,
+                envelope::Addressing::HumanImplicit if relation_root.is_none() => {
+                    Some("*".to_owned())
+                }
+                envelope::Addressing::HumanImplicit => historical_targets.get(thread_root).cloned(),
+            }
+        };
+        let addressed_persona = recipient
+            .as_deref()
+            .filter(|to| envelope::valid_persona(to));
+        if let (Some(root), Some(to)) = (historical_root, addressed_persona) {
+            historical_targets.insert(root.to_owned(), to.to_owned());
+        }
+        // Redaction is the one case where a saved route can also restore
+        // ordinary thread state, since history has lost the addressing.
         let observed_root = match saved_target {
             Some(target) if redacted => {
                 env.to.clone_from(&target.persona);
@@ -1357,10 +1393,13 @@ fn replay_thread_events(
             }
             _ => thread_root,
         };
-        let recipient = delivery.map_or(env.to.as_str(), |target| target.persona.as_str());
-        if threads.observe_with_recipient(room_id, observed_root, event_id, &env, recipient) {
-            known_threads.insert(observed_root.to_owned());
-        }
+        threads.observe_with_recipient(
+            room_id,
+            observed_root,
+            event_id,
+            &env,
+            recipient.as_deref(),
+        );
         if !encrypted && own != Some(sender) {
             threads.observe_inbound_media(
                 room_id,
@@ -3405,7 +3444,14 @@ mod replay_tests {
             human_thread_reply("$later", "$root", "@writer-agent start the draft"),
             human("$edit", edit),
         ];
-        replay_thread_events(&mut threads, &personas(), None, ROOM, &events);
+        super::replay_thread_events(
+            &mut threads,
+            &personas(),
+            None,
+            ROOM,
+            &events,
+            &recorded(&[("$root", "$root", "research_agent")]),
+        );
 
         assert_eq!(
             threads.target_for_thread("$root").as_deref(),
@@ -4867,6 +4913,15 @@ mod catch_up_tests {
 
     #[tokio::test]
     async fn edits_after_restart_preserve_a_broadcast_when_a_persona_is_added() {
+        check_broadcast_edit_after_adding_a_persona(false).await;
+    }
+
+    #[tokio::test]
+    async fn edits_after_restart_broadcast_when_the_original_delivery_was_collected() {
+        check_broadcast_edit_after_adding_a_persona(true).await;
+    }
+
+    async fn check_broadcast_edit_after_adding_a_persona(collect_original: bool) {
         let hs = Homeserver::start().await;
         let dir = test_support::tempdir("safehoused-catch-up-test");
         let daemon = Daemon::start(&hs, &dir).await;
@@ -4876,6 +4931,27 @@ mod catch_up_tests {
         for persona in personas() {
             assert_eq!(daemon.check(&persona).await, [mail("$original", "*", body)]);
         }
+        if collect_original {
+            hs.post(human("$collect", None, "another note"));
+            daemon.sync_until_caught_up(&hs).await;
+            for persona in personas() {
+                assert_eq!(
+                    daemon.check(&persona).await,
+                    [mail("$collect", "*", "another note")]
+                );
+            }
+        }
+        let recorded = daemon
+            .registry
+            .recorded_thread_targets(ROOM, &["$original"])
+            .await
+            .unwrap();
+        assert_eq!(
+            recorded
+                .get("$original")
+                .map(|entry| entry.persona.as_str()),
+            (!collect_original).then_some("*")
+        );
         drop(daemon);
 
         let mut configured = personas();
@@ -4921,6 +4997,44 @@ mod catch_up_tests {
                 .as_deref(),
             Some("editor_agent")
         );
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_saved_reply_recipient_does_not_override_the_replayed_thread_handoff() {
+        let hs = Homeserver::start().await;
+        let dir = test_support::tempdir("safehoused-catch-up-test");
+        let daemon = Daemon::start(&hs, &dir).await;
+        hs.post(human("$root", None, "@writer_agent start the draft"));
+        hs.post(human("$handoff", Some("$root"), "@editor_agent take over"));
+        hs.post(human("$previous", Some("$root"), "previous reply"));
+        daemon.sync_until_caught_up(&hs).await;
+        assert_eq!(
+            daemon.check("writer_agent").await,
+            [
+                mail("$root", "writer_agent", "start the draft"),
+                mail("$handoff", "*", "@editor_agent take over"),
+                mail("$previous", "writer_agent", "previous reply"),
+            ]
+        );
+        assert_eq!(
+            daemon.check("reviewer_agent").await,
+            [mail("$handoff", "*", "@editor_agent take over")]
+        );
+        drop(daemon);
+
+        let mut configured = personas();
+        configured.push("editor_agent".to_owned());
+        let daemon = Daemon::start_with(&hs, &dir, configured, None, None).await;
+        hs.post(human("$reply", Some("$root"), "next reply"));
+        daemon.sync_until_caught_up(&hs).await;
+        assert_eq!(
+            daemon.check("editor_agent").await,
+            [mail("$reply", "editor_agent", "next reply")]
+        );
+        assert!(daemon.check("writer_agent").await.is_empty());
+        assert!(daemon.check("reviewer_agent").await.is_empty());
         drop(daemon);
         let _ = std::fs::remove_dir_all(&dir);
     }
