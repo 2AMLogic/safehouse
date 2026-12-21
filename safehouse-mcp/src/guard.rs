@@ -1067,6 +1067,26 @@ mod tests {
         );
     }
 
+    /// #321: `evicted_unread` is the daemon's own count of unread rows the
+    /// retention cap dropped — it rides beside `remaining` on a `check`
+    /// reply and must reach the client unmangled through the fence, or a
+    /// returning agent cannot tell an incomplete mailbox from a quiet one.
+    #[test]
+    fn mark_untrusted_preserves_the_evicted_unread_count() {
+        let reply = json!({
+            "ok": true,
+            "advanced": false,
+            "messages": [],
+            "more_available": false,
+            "remaining": 0,
+            "evicted_unread": 7,
+        });
+        let marked = mark_untrusted(&reply);
+        assert_eq!(marked["untrusted_content"], json!(UNTRUSTED_NOTICE));
+        assert_eq!(marked["evicted_unread"], json!(7));
+        assert_eq!(marked["remaining"], json!(0));
+    }
+
     fn list_rooms_reply(name: Value) -> Value {
         json!({
             "ok": true,
