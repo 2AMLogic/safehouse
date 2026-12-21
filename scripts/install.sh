@@ -8,9 +8,9 @@
 #   2. Writes a 0600 config.toml (prompts for homeserver + bot credentials +
 #      recovery passphrase; generates the store passphrase for you).
 #   3. Verifies the first boot in the foreground — password login, headless
-#      cross-signing, recovery enable — and surfaces the daemon's own error
-#      verbatim if anything is wrong (bad password, wrong recovery passphrase,
-#      unreachable homeserver).
+#      cross-signing, recovery enable, then a clean shutdown — and surfaces the
+#      daemon's own error verbatim if anything is wrong (bad password, wrong
+#      recovery passphrase, unreachable homeserver, a failed backup flush).
 #   4. Registers a supervised service (launchd LaunchAgent on macOS, systemd
 #      --user unit on Linux) that keeps the daemon alive across crashes/reboots.
 #   5. Prints the loom-side handoff block to wire loom-daemon at it.
@@ -301,7 +301,8 @@ fi
 # 3. First-run / warm-start verification
 # ---------------------------------------------------------------------------
 #
-# Run the daemon in the foreground and watch for its own boot-success line.
+# Run the daemon in the foreground and watch for its own boot-success line,
+# then stop it and require a clean exit — both, or the host is not ready.
 # Only one process may hold the encrypted store at a time, so if the service
 # is already installed we stop it first, verify, then (re)start it below.
 
@@ -341,8 +342,20 @@ done
 if [ "$boot_ok" -eq 1 ]; then
 	# Show the load-bearing "device ... cross-signed; backup ..." line.
 	grep "cross-signed" "$VERIFY_LOG" | sed 's/^/    /' || true
+	# Reaching the sync loop is only half the check. The daemon can still fail
+	# on the way out — its final room-key backup flush turns an error into a
+	# failing exit — so ask it to stop and require a clean exit before calling
+	# the host ready.
 	kill -INT "$VERIFY_PID" 2>/dev/null || true
-	wait "$VERIFY_PID" 2>/dev/null || true
+	verify_rc=0
+	wait "$VERIFY_PID" 2>/dev/null || verify_rc=$?
+	if [ "$verify_rc" -ne 0 ]; then
+		printf '\n%s--- daemon reached the sync loop, then exited with status %s when asked to stop ---%s\n' "$C_RED" "$verify_rc" "$C_RESET" >&2
+		sed 's/^/    /' "$VERIFY_LOG" >&2
+		die "boot verification failed at shutdown — service NOT installed. The
+     daemon booted, but did not exit cleanly when asked to stop (exit status
+     $verify_rc); its own error is shown above. Fix the cause and re-run."
+	fi
 	ok "boot verified (device cross-signed, recovery enabled)"
 else
 	# Failed or timed out — reproduce the daemon's own error and stop.
