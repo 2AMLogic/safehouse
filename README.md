@@ -206,9 +206,10 @@ same class of invisible-until-it-bites-you problem, just for the binary instead 
    device's live Matrix access token in cleartext. The daemon keeps both owner-only itself: at
    every boot it creates `state_dir` at `0700` and `session.json` at `0600`, removes group/other
    access from existing ones, and logs each mode it changes (or cannot change, when it does not
-   own the path). So the default socket inside `state_dir` is reachable only by the daemon's own
-   user; a socket other users must reach goes outside it via `socket_path`, whose mode the
-   daemon never touches.
+   own the path). An existing `session.json` must be a regular file. The default socket inside
+   `state_dir` is reachable only by the daemon's user. For access by other users, configure
+   `socket_path` outside that directory. Permission repair skips the socket. The RPC listener
+   recreates it on startup, so a mode set on the old socket can be lost.
 
 3. **Run the daemon:**
 

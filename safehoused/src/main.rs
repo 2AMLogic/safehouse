@@ -1023,16 +1023,14 @@ fn replay_thread_events(
 /// the mandatory passphrase.
 async fn boot(config: &Config, secrets: &BootSecrets) -> Result<Client> {
     let store_dir = config.state_dir.join("store");
-    let session_path = state_dir::session_path(&config.state_dir);
 
     // The lock holder tightens existing state before opening the store.
-    for line in state_dir::tighten_existing(&config.state_dir) {
-        eprintln!("safehoused: {line}");
-    }
+    let existing_session =
+        state_dir::prepare_session(&config.state_dir, |line| eprintln!("safehoused: {line}"))?;
 
     // Store and session blob are one unit. A store without its session is
     // undecryptable; refuse to guess (open-questions Q-B).
-    if store_dir.exists() && !session_path.exists() {
+    if store_dir.exists() && existing_session.is_none() {
         bail!(
             "store exists but session.json is missing — the store is undecryptable; \
              wipe {} and cold-start (recovery passphrase will restore keys)",
@@ -1053,8 +1051,8 @@ async fn boot(config: &Config, secrets: &BootSecrets) -> Result<Client> {
         .build()
         .await?;
 
-    if session_path.exists() {
-        let session: MatrixSession = serde_json::from_str(&fs::read_to_string(&session_path)?)?;
+    if let Some(file) = existing_session {
+        let session: MatrixSession = serde_json::from_reader(std::io::BufReader::new(file))?;
         client.restore_session(session).await?;
         println!("safehoused: warm start");
     } else {
@@ -1069,6 +1067,7 @@ async fn boot(config: &Config, secrets: &BootSecrets) -> Result<Client> {
             .matrix_auth()
             .session()
             .context("no session after login")?;
+        let session_path = state_dir::session_path(&config.state_dir);
         state_dir::write_session(&session_path, &serde_json::to_string(&session)?)
             .with_context(|| format!("writing {}", session_path.display()))?;
         println!("safehoused: cold start, new device");

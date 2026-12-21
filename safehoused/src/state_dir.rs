@@ -12,6 +12,7 @@
 //! `sink_path` file. Only `state_dir` itself and the session blob are touched;
 //! everything else inside is covered by the directory's mode.
 
+use anyhow::{ensure, Context, Result};
 use std::{
     fs,
     io::{self, Write},
@@ -27,23 +28,55 @@ pub fn session_path(state_dir: &Path) -> PathBuf {
     state_dir.join("session.json")
 }
 
-/// Remove group/other access from the existing directory and session blob.
-/// Called after acquiring the state lock and before opening the store.
-/// Returns one log line per mode changed or failed chmod.
-pub fn tighten_existing(state_dir: &Path) -> Vec<String> {
-    tighten_existing_with(state_dir, &|path, mode| {
-        fs::set_permissions(path, fs::Permissions::from_mode(mode))
-    })
-}
-
-fn tighten_existing_with(
+/// Repair the configured directory and open its session, if present. The lock
+/// holder uses the returned file for warm start so it reads the inode repaired
+/// here. A failed chmod is a warning; an unsupported session cannot be used.
+pub fn prepare_session(
     state_dir: &Path,
-    chmod: &dyn Fn(&Path, u32) -> io::Result<()>,
-) -> Vec<String> {
-    let mut notes = Vec::new();
-    tighten(state_dir, chmod, &mut notes);
-    tighten(&session_path(state_dir), chmod, &mut notes);
-    notes
+    mut report: impl FnMut(String),
+) -> Result<Option<fs::File>> {
+    // The configured directory may itself be a symlink. Address its directory
+    // explicitly, including when its owner has search but no read permission.
+    let dir = state_dir.join(".");
+    let perms = fs::metadata(&dir)
+        .with_context(|| format!("inspecting state directory {}", state_dir.display()))?
+        .permissions();
+    tighten(
+        state_dir,
+        perms,
+        |p| fs::set_permissions(&dir, p),
+        &mut report,
+    );
+
+    let path = session_path(state_dir);
+    // A FIFO must not block the open before we can check the file type.
+    let file = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(&path)
+    {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!(
+                    "opening {} (expected a regular file, symlinks are unsupported)",
+                    path.display()
+                )
+            })
+        }
+    };
+    let meta = file
+        .metadata()
+        .with_context(|| format!("inspecting {}", path.display()))?;
+    ensure!(meta.is_file(), "{} must be a regular file", path.display());
+    tighten(
+        &path,
+        meta.permissions(),
+        |p| file.set_permissions(p),
+        &mut report,
+    );
+    Ok(Some(file))
 }
 
 /// Create a missing `dir` at 0700. Missing ancestors get the process default
@@ -65,17 +98,19 @@ pub(crate) fn create_owner_only(dir: &Path) -> io::Result<()> {
 
 /// `chmod go-rwx` an existing `path` that needs it, noting what happened.
 /// Owner bits are left alone: this only ever removes access.
-fn tighten(path: &Path, chmod: &dyn Fn(&Path, u32) -> io::Result<()>, notes: &mut Vec<String>) {
-    let Ok(meta) = fs::metadata(path) else {
-        return; // not there (a cold start's session blob), or the store's error to report
-    };
-    let mode = meta.permissions().mode() & 0o7777;
+fn tighten(
+    path: &Path,
+    permissions: fs::Permissions,
+    chmod: impl FnOnce(fs::Permissions) -> io::Result<()>,
+    report: &mut impl FnMut(String),
+) {
+    let mode = permissions.mode() & 0o7777;
     if mode & GROUP_OTHER == 0 {
         return;
     }
     let tightened = mode & !GROUP_OTHER;
     let shown = path.display();
-    notes.push(match chmod(path, tightened) {
+    report(match chmod(fs::Permissions::from_mode(tightened)) {
         Ok(()) => format!(
             "{shown} was accessible by group/other (mode {mode:03o}); \
              tightened to {tightened:03o}"
@@ -178,6 +213,12 @@ mod tests {
         fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
     }
 
+    fn tighten_existing(state: &Path) -> Vec<String> {
+        let mut notes = Vec::new();
+        prepare_session(state, |note| notes.push(note)).unwrap();
+        notes
+    }
+
     /// A state directory at 775 holding a session blob at 664: what a daemon
     /// started by hand under umask 002 leaves behind.
     fn loose_state(scratch: &Scratch) -> PathBuf {
@@ -231,12 +272,15 @@ mod tests {
         let state = loose_state(&scratch);
         let session = session_path(&state);
 
-        let notes = tighten_existing(&state);
+        let mut notes = Vec::new();
+        let file = prepare_session(&state, |line| notes.push(line))
+            .unwrap()
+            .unwrap();
 
         assert_eq!(mode(&state), "700");
         assert_eq!(mode(&session), "600");
         assert_eq!(
-            fs::read_to_string(&session).unwrap(),
+            io::read_to_string(file).unwrap(),
             "{\"access_token\":\"old\"}"
         );
         assert_eq!(
@@ -309,31 +353,49 @@ mod tests {
     }
 
     #[test]
-    fn a_mode_that_cannot_be_changed_is_reported_and_the_boot_continues() {
-        let _umask = Umask022::pin();
+    fn a_session_symlink_is_reported_and_the_target_keeps_its_permissions() {
         let scratch = Scratch::new();
-        let state = loose_state(&scratch);
+        let state = scratch.0.join("state");
+        create_owner_only(&state).unwrap();
+        let target = scratch.0.join("shared-file");
+        fs::write(&target, "shared").unwrap();
+        chmod(&target, 0o664);
         let session = session_path(&state);
-        // What `chmod` answers for a path the daemon's user does not own.
-        let not_owner = |_: &Path, _: u32| Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        std::os::unix::fs::symlink(&target, &session).unwrap();
 
-        let notes = tighten_existing_with(&state, &not_owner);
+        let error = prepare_session(&state, |_| {}).unwrap_err().to_string();
+        assert!(error.contains(&session.display().to_string()), "{error}");
+        assert!(error.contains("regular file"), "{error}");
+        assert_eq!(mode(&target), "664");
+    }
 
-        assert_eq!(mode(&state), "775");
-        assert_eq!(mode(&session), "664");
+    #[test]
+    fn a_directory_in_place_of_the_session_keeps_its_permissions() {
+        let scratch = Scratch::new();
+        let session = session_path(&scratch.0);
+        fs::create_dir(&session).unwrap();
+        chmod(&session, 0o755);
+
+        let error = prepare_session(&scratch.0, |_| {}).unwrap_err().to_string();
+        assert!(error.contains("must be a regular file"), "{error}");
+        assert_eq!(mode(&session), "755");
+    }
+
+    #[test]
+    fn a_mode_that_cannot_be_changed_is_reported_as_a_warning() {
+        let path = Path::new("session.json");
+        let mut notes = Vec::new();
+        tighten(
+            path,
+            fs::Permissions::from_mode(0o664),
+            |_| Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+            &mut |note| notes.push(note),
+        );
         assert_eq!(
             notes,
             [
-                format!(
-                    "warning: {} is accessible by group/other (mode 775) \
-                     and could not be tightened: permission denied",
-                    state.display()
-                ),
-                format!(
-                    "warning: {} is accessible by group/other (mode 664) \
-                     and could not be tightened: permission denied",
-                    session.display()
-                ),
+                "warning: session.json is accessible by group/other (mode 664) \
+              and could not be tightened: permission denied"
             ]
         );
     }
