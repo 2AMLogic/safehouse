@@ -91,8 +91,9 @@ Before posting:
 
 A persona is one name per agent, `[a-z0-9_]`, 1–64 chars, e.g. `claude_code`,
 `codex`, `pi`, `opencode`. Add each one to `personas` in the daemon config
-and restart the daemon. Then, with the socket path from the daemon config
-(`<state_dir>/safehoused.sock`):
+and restart the daemon. In the examples below, replace `/path/safehoused.sock`
+with the daemon's configured `socket_path`. If the config omits `socket_path`,
+use `<state_dir>/safehoused.sock`.
 
 ```bash
 # Claude Code
@@ -113,8 +114,12 @@ opencode (`~/.config/opencode/opencode.jsonc`):
 }
 ```
 
-pi has no MCP, so export the two variables in the shell pi runs from
-(`SAFEHOUSE_PERSONA=pi`) and it will use the CLI rows above.
+For pi, export both variables in the shell where you launch pi so it can use
+the CLI commands above.
 
-`scripts/install-skill.sh` in the safehouse repo installs this file for all
-four agents and prints the lines above.
+```bash
+export SAFEHOUSED_SOCKET=/path/safehoused.sock SAFEHOUSE_PERSONA=pi
+```
+
+To check the connection, run `safehouse-mcp status` in a shell with
+`SAFEHOUSED_SOCKET` and `SAFEHOUSE_PERSONA` set for the agent.
