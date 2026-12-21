@@ -8,7 +8,7 @@
 //! `{"event":"message", ...}` lines (no `id`).
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
@@ -176,6 +176,12 @@ pub struct RetryState {
     pub backoff_secs: u64,
 }
 
+/// How many events per room [`ThreadState`] remembers the destination of, so
+/// that a later edit of one can be routed (#308). Twice what a restart
+/// replays, so the replayed history is always held whole with as much again
+/// for live traffic. An edit of anything older is broadcast (§5.4).
+pub const RECIPIENTS_PER_ROOM: usize = 1000;
+
 /// In-memory thread bookkeeping. All state here is derived from observed
 /// room events (`ThreadState::observe`, called once per dispatched envelope
 /// in `on_message`) — never persisted, since it's rebuildable from room
@@ -208,6 +214,43 @@ pub struct ThreadState {
     /// counterpart, consulted when an agent replies to `@user:server` with no
     /// thread to look in.
     main_voice: HashMap<(String, String), bool>,
+    /// #308: `room_id` -> the envelope `to` each recent event in that room
+    /// resolved to. A human's edit with no `@persona` of its own goes where
+    /// the message it replaces went (§5.4), and nothing else here can say
+    /// where that was: `thread_target` holds a thread's *current* agent,
+    /// which a later reply may have changed.
+    recipients: HashMap<String, RoomRecipients>,
+}
+
+/// One room's share of [`ThreadState::recipients`]: at most
+/// [`RECIPIENTS_PER_ROOM`] events, oldest forgotten first. Per room, so a
+/// busy room cannot push a quiet one's entries out.
+#[derive(Default)]
+struct RoomRecipients {
+    /// event id -> the envelope `to` it resolved to when first observed.
+    to: HashMap<String, String>,
+    /// The same event ids, oldest first.
+    order: VecDeque<String>,
+}
+
+impl RoomRecipients {
+    /// Record `event_id`'s destination unless one is on record already. An
+    /// event is observed more than once (a send and its sync round trip, a
+    /// replayed event seen again live); what it resolved to the first time
+    /// is where it was delivered, and later thread activity must not move
+    /// it.
+    fn record(&mut self, event_id: &str, to: &str) {
+        if self.to.contains_key(event_id) {
+            return;
+        }
+        if self.order.len() >= RECIPIENTS_PER_ROOM {
+            if let Some(oldest) = self.order.pop_front() {
+                self.to.remove(&oldest);
+            }
+        }
+        self.to.insert(event_id.to_owned(), to.to_owned());
+        self.order.push_back(event_id.to_owned());
+    }
 }
 
 impl ThreadState {
@@ -229,6 +272,36 @@ impl ThreadState {
     /// `root_event_id` (§5.2), if any.
     pub fn target_for_thread(&self, root_event_id: &str) -> Option<String> {
         self.thread_target.get(root_event_id).cloned()
+    }
+
+    /// #308: the envelope `to` that `event_id` in `room_id` resolved to when
+    /// it was observed: a persona, `"*"`, or whatever an agent's envelope
+    /// said. `None` once the entry has aged out, or if this daemon never
+    /// observed the event.
+    pub fn recipient_of(&self, room_id: &str, event_id: &str) -> Option<String> {
+        self.recipients.get(room_id)?.to.get(event_id).cloned()
+    }
+
+    /// Where a human message that names no `@persona` goes, for
+    /// `envelope::from_event_json`: the one answer live delivery, startup
+    /// replay and `read` all use.
+    ///
+    /// Ordinarily that is the agent of the thread it sits in (§5.2).
+    /// `replaces` is `Some` for a human's edit, which instead goes where the
+    /// event it replaces went (§5.4), and nowhere in particular when that is
+    /// not on record. An edit never takes the thread's current agent: after
+    /// a thread changes hands that is a different persona from the one
+    /// holding the message being corrected.
+    pub fn route_for(
+        &self,
+        room_id: &str,
+        thread_root: &str,
+        replaces: Option<&str>,
+    ) -> Option<String> {
+        match replaces {
+            Some(original) => self.recipient_of(room_id, original),
+            None => self.target_for_thread(thread_root),
+        }
     }
 
     /// #277: record whether the latest inbound (non-own) message — `sender`'s
@@ -280,6 +353,10 @@ impl ThreadState {
     /// own, remote, or human-synthesized — so thread state always reflects
     /// what actually round-tripped through the room (D6).
     pub fn observe(&mut self, room_id: &str, thread_root: &str, event_id: &str, env: &Envelope) {
+        self.recipients
+            .entry(room_id.to_owned())
+            .or_default()
+            .record(event_id, &env.to);
         self.latest_in_thread
             .insert(thread_root.to_owned(), event_id.to_owned());
         if let Some(task_id) = &env.task_id {
@@ -1322,7 +1399,7 @@ async fn handle_op(
                 .rev()
                 .filter_map(|event| serde_json::from_str::<Value>(event.raw().json().get()).ok())
                 .collect();
-            let messages = read_messages(&events, &own, registry).await?;
+            let messages = read_messages(room.room_id().as_str(), &events, &own, registry).await?;
             // #252: events that stayed encrypted produce no row; say how
             // many, so a caller that counts rows can tell "nothing was
             // said" from "something was said I can't see".
@@ -1400,7 +1477,15 @@ async fn handle_op(
 /// (the stored transcript, or the file name plus the failure note) instead of
 /// the bare file name. A voice note with nothing stored is queued for a
 /// bounded background backfill and keeps its file name for this read.
-async fn read_messages(events: &[Value], own: &str, registry: &Registry) -> Result<Vec<Value>> {
+///
+/// `room_id` is the room the events came from: where an edit's original
+/// went (#308) is on record per room.
+async fn read_messages(
+    room_id: &str,
+    events: &[Value],
+    own: &str,
+    registry: &Registry,
+) -> Result<Vec<Value>> {
     let parsed_messages: Vec<&Value> = events
         .iter()
         .filter(|parsed| parsed.get("type").and_then(Value::as_str) == Some("m.room.message"))
@@ -1434,6 +1519,10 @@ async fn read_messages(events: &[Value], own: &str, registry: &Registry) -> Resu
             .unwrap_or("")
             .to_owned();
         let mut content = parsed.get("content").cloned().unwrap_or(Value::Null);
+        // #308: a human's edit is read as the message it turns its target
+        // into, before anything below looks at the body, exactly as live
+        // delivery reads it.
+        let replaces = envelope::apply_correction(&mut content);
         let mut message = json!({
             "event_id": parsed.get("event_id"),
             "sender": sender,
@@ -1465,9 +1554,21 @@ async fn read_messages(events: &[Value], own: &str, registry: &Registry) -> Resu
         if let Some(root) = &relation_root {
             obj.insert("thread_root".into(), json!(root));
         }
+        // #308: a top-level `replaces` names the event a human's edit
+        // replaces, so a client holding that event can supersede its copy.
+        // Absent on every other row. The envelope below is addressed from
+        // the same record live delivery used (`route_for`), which is why an
+        // edit read on a page without its original still names the same
+        // recipient.
+        if let Some(original) = &replaces {
+            obj.insert("replaces".into(), json!(original));
+        }
         let routing_root = relation_root.or_else(|| event_id.map(str::to_owned));
         let thread_agent = match &routing_root {
-            Some(root) => registry.threads.lock().await.target_for_thread(root),
+            Some(root) => {
+                let threads = registry.threads.lock().await;
+                threads.route_for(room_id, root, replaces.as_deref())
+            }
             None => None,
         };
         // §7.2: never hand an agent a guessed envelope for a version we
@@ -3472,6 +3573,77 @@ mod tests {
         assert!(threads.target_for_thread("$root").is_none());
     }
 
+    // ---- #308: where each event went, for routing a later edit of it -------
+
+    #[test]
+    fn thread_state_keeps_where_an_event_went_after_its_thread_moves_on() {
+        let mut threads = ThreadState::default();
+        let research = thread_env("research_agent", None);
+        threads.observe(TEST_ROOM, "$root", "$root", &research);
+        threads.observe(TEST_ROOM, "$root", "$early", &research);
+        threads.observe(
+            TEST_ROOM,
+            "$root",
+            "$later",
+            &thread_env("writer_agent", None),
+        );
+        // The thread now answers to writer_agent...
+        assert_eq!(
+            threads.route_for(TEST_ROOM, "$root", None).as_deref(),
+            Some("writer_agent")
+        );
+        // ...and an edit of the earlier reply still goes where that reply went.
+        assert_eq!(
+            threads.recipient_of(TEST_ROOM, "$early").as_deref(),
+            Some("research_agent")
+        );
+        assert_eq!(
+            threads
+                .route_for(TEST_ROOM, "$edit", Some("$early"))
+                .as_deref(),
+            Some("research_agent")
+        );
+        // An edit of an event with nothing on record resolves no route. It
+        // never borrows a thread's current agent.
+        assert!(threads
+            .route_for(TEST_ROOM, "$root", Some("$unseen"))
+            .is_none());
+    }
+
+    #[test]
+    fn thread_state_recipients_are_per_room_and_first_observation_wins() {
+        let mut threads = ThreadState::default();
+        threads.observe(TEST_ROOM, "$b", "$b", &thread_env("*", None));
+        // A broadcast is a destination too: its correction is a broadcast.
+        assert_eq!(threads.recipient_of(TEST_ROOM, "$b").as_deref(), Some("*"));
+        assert!(threads.recipient_of(OTHER_ROOM, "$b").is_none());
+        // Seen again (a send's sync round trip, a replayed event): what it
+        // resolved to the first time stands.
+        threads.observe(TEST_ROOM, "$b", "$b", &thread_env("writer_agent", None));
+        assert_eq!(threads.recipient_of(TEST_ROOM, "$b").as_deref(), Some("*"));
+    }
+
+    #[test]
+    fn thread_state_bounds_the_recipients_it_keeps_per_room() {
+        let mut threads = ThreadState::default();
+        let env = thread_env("research_agent", None);
+        threads.observe(OTHER_ROOM, "$quiet", "$quiet", &env);
+        for n in 0..=RECIPIENTS_PER_ROOM {
+            let id = format!("${n}");
+            // Twice, as a send and its sync round trip are: a repeat must
+            // not take a second slot.
+            threads.observe(TEST_ROOM, &id, &id, &env);
+            threads.observe(TEST_ROOM, &id, &id, &env);
+        }
+        // One event past the bound: exactly the oldest is forgotten.
+        assert!(threads.recipient_of(TEST_ROOM, "$0").is_none());
+        assert!(threads.recipient_of(TEST_ROOM, "$1").is_some());
+        let newest = format!("${RECIPIENTS_PER_ROOM}");
+        assert!(threads.recipient_of(TEST_ROOM, &newest).is_some());
+        // A busy room never costs a quiet one its entries.
+        assert!(threads.recipient_of(OTHER_ROOM, "$quiet").is_some());
+    }
+
     #[tokio::test]
     async fn mailbox_deliver_broadcast_skips_only_the_authoring_persona_on_own_events() {
         let registry = Registry::new(
@@ -3545,7 +3717,7 @@ mod tests {
 
     /// The single `read` row for one raw event, or `None` if it is skipped.
     async fn read_row(registry: &Registry, ev: &Value, own: &str) -> Option<Value> {
-        read_messages(std::slice::from_ref(ev), own, registry)
+        read_messages(TEST_ROOM, std::slice::from_ref(ev), own, registry)
             .await
             .unwrap()
             .into_iter()
@@ -5243,6 +5415,244 @@ mod tests {
         assert_eq!(reply["undecryptable"], 1, "{reply}");
     }
 
+    // ---- #308: a human's edit is delivered as a correction -----------------
+
+    use crate::test_support::element_edit;
+
+    /// A daemon hosting two personas in `FAKE_ROOM`, driven through its real
+    /// sync handler: `deliver` hands `on_message` an event exactly as
+    /// matrix-sdk does, so these cover live delivery whole (thread state,
+    /// §5 synthesis, the mailbox write, the §5.1 ack) and not a copy of it.
+    struct EditRoom {
+        hs: FakeHomeserver,
+        client: Client,
+        registry: Arc<Registry>,
+    }
+
+    impl EditRoom {
+        async fn start() -> Self {
+            let hs = FakeHomeserver::start().await;
+            let client = hs.logged_in_client().await;
+            let registry = Registry::new(
+                vec!["research_agent".to_owned(), "writer_agent".to_owned()],
+                Mailbox::open_in_memory().unwrap(),
+            );
+            EditRoom {
+                hs,
+                client,
+                registry,
+            }
+        }
+
+        /// A message from the room's human arrives over sync.
+        async fn deliver(&self, event_id: &str, content: Value) -> Value {
+            use matrix_sdk::event_handler::{Ctx, RawEvent};
+            let event = message_event(event_id, content);
+            let raw = matrix_sdk::ruma::serde::Raw::new(&event).expect("raw event");
+            crate::on_message(
+                serde_json::from_value(event.clone()).expect("an m.room.message"),
+                resolve_room(&self.client, Some(FAKE_ROOM)).expect("joined room"),
+                self.client.clone(),
+                RawEvent(raw.into_json()),
+                Ctx(self.registry.clone()),
+                Ctx(None),
+                Ctx(None),
+                Ctx(crate::UnknownPersonaAck(true)),
+            )
+            .await;
+            event
+        }
+
+        /// What `persona`'s next `check` returns over the socket.
+        async fn check(&self, persona: &str) -> Vec<Value> {
+            let mut conn = AgentConn::open(&self.client, &self.registry, persona).await;
+            conn.send(json!({"op": "check"})).await;
+            let reply = conn.reply().await;
+            assert_eq!(reply["ok"], true, "{reply}");
+            reply["messages"].as_array().expect("messages").clone()
+        }
+
+        /// The `read` row for a page holding only `event`.
+        async fn read_alone(&self, event: &Value) -> Value {
+            read_messages(
+                FAKE_ROOM,
+                std::slice::from_ref(event),
+                FAKE_BOT,
+                &self.registry,
+            )
+            .await
+            .unwrap()
+            .pop()
+            .expect("one row")
+        }
+
+        /// The bodies of the unknown-persona acks posted to the room so far.
+        fn acks(&self) -> Vec<String> {
+            self.hs
+                .requests_matching("PUT", "/send/m.room.message/")
+                .iter()
+                .map(|r| &r.body[envelope::ENVELOPE_KEY])
+                .filter(|env| env["type"] == "ack")
+                .map(|env| env["body"].as_str().unwrap_or_default().to_owned())
+                .collect()
+        }
+    }
+
+    fn text(body: &str) -> Value {
+        json!({"msgtype": "m.text", "body": body})
+    }
+
+    fn text_in_thread(root: &str, body: &str) -> Value {
+        json!({"msgtype": "m.text", "body": body,
+               "m.relates_to": envelope::thread_relation(root, root)})
+    }
+
+    #[tokio::test]
+    async fn an_edit_that_fixes_a_mistyped_address_reaches_that_persona() {
+        let room = EditRoom::start().await;
+        room.deliver("$orig", text("@reserch-agent confirm the list"))
+            .await;
+        assert_eq!(room.acks().len(), 1, "the typo is acked: {:?}", room.acks());
+        for persona in ["research_agent", "writer_agent"] {
+            assert_eq!(room.check(persona).await.len(), 1, "{persona}");
+        }
+
+        // Edited, but still not a persona: the unknown-token policy applies
+        // to the corrected text, ack included.
+        let still_wrong = element_edit("$orig", "@reserch-agnt confirm the list");
+        room.deliver("$edit1", still_wrong).await;
+        let acks = room.acks();
+        assert_eq!(acks.len(), 2, "{acks:?}");
+        assert!(acks[1].contains("\"@reserch-agnt\""), "{acks:?}");
+        for persona in ["research_agent", "writer_agent"] {
+            let got = room.check(persona).await;
+            assert_eq!(got.len(), 1, "{persona}: {got:?}");
+            assert_eq!(got[0]["envelope"]["to"], "*");
+            assert_eq!(got[0]["envelope"]["body"], "@reserch-agnt confirm the list");
+            assert_eq!(got[0]["matrix"]["replaces"], "$orig");
+        }
+
+        // Edited again, to the persona that was meant.
+        let fixed = element_edit("$orig", "@research-agent confirm the list");
+        let fixed = room.deliver("$edit2", fixed).await;
+        assert_eq!(room.acks().len(), 2, "a resolved address is not acked");
+        let got = room.check("research_agent").await;
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0]["event_id"], "$edit2");
+        assert_eq!(got[0]["envelope"]["to"], "research_agent");
+        assert_eq!(got[0]["envelope"]["body"], "confirm the list");
+        assert_eq!(got[0]["matrix"]["replaces"], "$orig");
+        assert!(room.check("writer_agent").await.is_empty());
+
+        let row = room.read_alone(&fixed).await;
+        assert_eq!(row["replaces"], "$orig");
+        assert_eq!(row["envelope"]["to"], "research_agent");
+        assert_eq!(row["envelope"]["body"], "confirm the list");
+    }
+
+    #[tokio::test]
+    async fn an_edit_of_an_earlier_reply_reaches_who_that_reply_reached() {
+        let room = EditRoom::start().await;
+        // The thread opens addressed to research_agent, the human follows up
+        // with no token, and a later reply hands the thread to writer_agent.
+        room.deliver("$root", text("@research-agent check the sources"))
+            .await;
+        room.deliver("$early", text_in_thread("$root", "use the 2024 figures"))
+            .await;
+        room.deliver(
+            "$later",
+            text_in_thread("$root", "@writer-agent start the draft"),
+        )
+        .await;
+        assert_eq!(room.check("research_agent").await.len(), 2);
+        assert_eq!(room.check("writer_agent").await.len(), 1);
+
+        // The human corrects the early reply, with no token.
+        let edit = element_edit("$early", "use the 2025 figures");
+        let edit = room.deliver("$edit", edit).await;
+
+        let got = room.check("research_agent").await;
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0]["event_id"], "$edit");
+        assert_eq!(got[0]["envelope"]["to"], "research_agent");
+        assert_eq!(got[0]["envelope"]["body"], "use the 2025 figures");
+        assert_eq!(got[0]["matrix"]["replaces"], "$early");
+        assert!(room.check("writer_agent").await.is_empty());
+        // The edit moved nothing: the thread still answers to writer_agent.
+        assert_eq!(
+            room.registry
+                .threads
+                .lock()
+                .await
+                .target_for_thread("$root")
+                .as_deref(),
+            Some("writer_agent")
+        );
+
+        // `read` of a page that holds the edit and not its original.
+        let row = room.read_alone(&edit).await;
+        assert_eq!(row["replaces"], "$early");
+        assert_eq!(row["envelope"]["to"], "research_agent");
+        assert_eq!(row["envelope"]["body"], "use the 2025 figures");
+        assert!(row.get("thread_root").is_none(), "{row}");
+    }
+
+    #[tokio::test]
+    async fn an_edit_whose_original_route_is_gone_is_broadcast_with_its_target() {
+        let room = EditRoom::start().await;
+        // This daemon never saw `$early` (it is older than what a restart
+        // replays), but it does know who the thread answers to now.
+        room.deliver(
+            "$later",
+            text_in_thread("$root", "@writer-agent start the draft"),
+        )
+        .await;
+        assert_eq!(room.check("writer_agent").await.len(), 1);
+
+        let edit = element_edit("$early", "use the 2025 figures");
+        let edit = room.deliver("$edit", edit).await;
+
+        for persona in ["research_agent", "writer_agent"] {
+            let got = room.check(persona).await;
+            assert_eq!(got.len(), 1, "{persona}: {got:?}");
+            assert_eq!(got[0]["envelope"]["to"], "*");
+            assert_eq!(got[0]["envelope"]["body"], "use the 2025 figures");
+            assert_eq!(got[0]["matrix"]["replaces"], "$early");
+        }
+        let row = room.read_alone(&edit).await;
+        assert_eq!(row["replaces"], "$early");
+        assert_eq!(row["envelope"]["to"], "*");
+        assert_eq!(row["envelope"]["body"], "use the 2025 figures");
+    }
+
+    #[tokio::test]
+    async fn read_rows_carry_replaces_only_for_a_humans_edit() {
+        let registry = Registry::new(
+            vec!["writer_agent".to_owned()],
+            Mailbox::open_in_memory().unwrap(),
+        );
+        let mut enveloped = element_edit("$orig", "ignored");
+        enveloped[envelope::ENVELOPE_KEY] = json!(env_to("writer_agent", "*"));
+        let events = [
+            message_event("$plain", text("* not an edit")),
+            message_event("$threaded", text_in_thread("$root", "follow-up")),
+            message_event("$enveloped", enveloped),
+            message_event("$edit", element_edit("$orig", "corrected")),
+        ];
+        let rows = read_messages(FAKE_ROOM, &events, FAKE_BOT, &registry)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 4);
+        for row in &rows[..3] {
+            assert!(row.get("replaces").is_none(), "{row}");
+        }
+        // Exactly as before this key existed.
+        assert_eq!(rows[0]["envelope"]["body"], "* not an edit");
+        assert_eq!(rows[2]["envelope"]["body"], "hi");
+        assert_eq!(rows[3]["replaces"], "$orig");
+        assert_eq!(rows[3]["envelope"]["body"], "corrected");
+    }
+
     #[tokio::test]
     async fn advertised_ops_are_all_dispatched() {
         // Every op in `OPS` reaches a real handler: none falls through to
@@ -5791,7 +6201,7 @@ mod tests {
         let mut reply = voice_event("$reply");
         reply["content"][tts::TTS_KEY] =
             json!({"v": 1, "from": "writer_agent", "source_event_id": "$text"});
-        let rows = read_messages(&[reply.clone()], FAKE_BOT, &registry)
+        let rows = read_messages(TEST_ROOM, &[reply.clone()], FAKE_BOT, &registry)
             .await
             .unwrap();
         assert_eq!(rows.len(), 1, "the row itself still reads back");
@@ -5800,7 +6210,7 @@ mod tests {
             "a TTS voice reply was queued for transcription"
         );
         // The same event without the marker is a human's voice note, and is.
-        read_messages(&[voice_event("$human")], FAKE_BOT, &registry)
+        read_messages(TEST_ROOM, &[voice_event("$human")], FAKE_BOT, &registry)
             .await
             .unwrap();
         assert_eq!(rx.try_recv().unwrap().event_id, "$human");
@@ -5889,9 +6299,14 @@ mod tests {
                 },
             )
             .await;
-        let rows = read_messages(&[voice_event("$live")], "@bot:example.org", &registry)
-            .await
-            .unwrap();
+        let rows = read_messages(
+            TEST_ROOM,
+            &[voice_event("$live")],
+            "@bot:example.org",
+            &registry,
+        )
+        .await
+        .unwrap();
         assert_eq!(body_of(&rows[0]), "🎙 (voice note, 0:42) ship it");
         // The attachment is still described from the original event.
         assert!(rows[0].get("attachment").is_some(), "{}", rows[0]);
@@ -5915,7 +6330,7 @@ mod tests {
         let mut ev = voice_event("$tv");
         ev["content"]["m.relates_to"] = json!({"rel_type": "m.thread", "event_id": "$root",
             "is_falling_back": true, "m.in_reply_to": {"event_id": "$prev"}});
-        let rows = read_messages(&[ev, voice_event("$plain")], "", &registry)
+        let rows = read_messages(TEST_ROOM, &[ev, voice_event("$plain")], "", &registry)
             .await
             .unwrap();
         // #232 transcript and #224 thread_root on the same threaded row.
@@ -5942,7 +6357,7 @@ mod tests {
                 },
             )
             .await;
-        let rows = read_messages(&[voice_event("$failed")], "", &registry)
+        let rows = read_messages(TEST_ROOM, &[voice_event("$failed")], "", &registry)
             .await
             .unwrap();
         assert_eq!(body_of(&rows[0]), body);
@@ -5958,7 +6373,9 @@ mod tests {
 
         // First read: every row keeps its file name, and only the two newest
         // are queued. Nothing ran inline.
-        let rows = read_messages(&events, "", &registry).await.unwrap();
+        let rows = read_messages(TEST_ROOM, &events, "", &registry)
+            .await
+            .unwrap();
         assert!(rows
             .iter()
             .all(|r| body_of(r) == "voice-message-recording.ogg"));
@@ -5981,7 +6398,9 @@ mod tests {
         assert_eq!(model_runs(&runs), 2);
 
         // Re-read: the two have transcripts, the next two are queued.
-        let rows = read_messages(&events, "", &registry).await.unwrap();
+        let rows = read_messages(TEST_ROOM, &events, "", &registry)
+            .await
+            .unwrap();
         assert_eq!(body_of(&rows[4]), "🎙 (voice note, 0:42) from the archive");
         assert_eq!(body_of(&rows[3]), "🎙 (voice note, 0:42) from the archive");
         assert_eq!(body_of(&rows[2]), "voice-message-recording.ogg");
@@ -6001,7 +6420,9 @@ mod tests {
         assert_eq!(model_runs(&runs), 4);
 
         // Re-reading transcribed notes runs no model a second time.
-        let _ = read_messages(&events, "", &registry).await.unwrap();
+        let _ = read_messages(TEST_ROOM, &events, "", &registry)
+            .await
+            .unwrap();
         let queued: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
         assert_eq!(
             queued
@@ -6015,7 +6436,9 @@ mod tests {
                 .backfill_one(job, |_| async { Ok(b"last".to_vec()) })
                 .await;
         }
-        let rows = read_messages(&events, "", &registry).await.unwrap();
+        let rows = read_messages(TEST_ROOM, &events, "", &registry)
+            .await
+            .unwrap();
         assert!(rows
             .iter()
             .all(|r| body_of(r).starts_with("🎙 (voice note, 0:42) ")));
@@ -6029,11 +6452,11 @@ mod tests {
         let dir = crate::test_support::tempdir("safehoused-read-voice");
         let (registry, _voice, mut rx) = voice_registry(&dir.join("runs"), 2).await;
         let text = message_event("$t", json!({ "msgtype": "m.text", "body": "hello" }));
-        let with_voice = read_messages(std::slice::from_ref(&text), "", &registry)
+        let with_voice = read_messages(TEST_ROOM, std::slice::from_ref(&text), "", &registry)
             .await
             .unwrap();
         let plain = Registry::new(vec!["writer".into()], Mailbox::open_in_memory().unwrap());
-        let without_voice = read_messages(&[text], "", &plain).await.unwrap();
+        let without_voice = read_messages(TEST_ROOM, &[text], "", &plain).await.unwrap();
         assert_eq!(with_voice, without_voice);
         assert_eq!(body_of(&with_voice[0]), "hello");
         assert!(rx.try_recv().is_err());
@@ -6043,7 +6466,7 @@ mod tests {
     #[tokio::test]
     async fn read_without_transcription_returns_the_filename() {
         let plain = Registry::new(vec!["writer".into()], Mailbox::open_in_memory().unwrap());
-        let rows = read_messages(&[voice_event("$v")], "", &plain)
+        let rows = read_messages(TEST_ROOM, &[voice_event("$v")], "", &plain)
             .await
             .unwrap();
         assert_eq!(body_of(&rows[0]), "voice-message-recording.ogg");

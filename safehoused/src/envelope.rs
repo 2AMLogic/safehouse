@@ -836,14 +836,68 @@ pub fn to_event_content(env: &Envelope, relates_to: Option<Value>) -> Value {
 /// part of a thread, or — per §2 — is itself the first message of one (its
 /// own event id becomes the root once observed).
 pub fn thread_root_from_content(content: &Value) -> Option<String> {
+    relation_target(content, "m.thread")
+}
+
+/// The event `content`'s `m.relates_to` names, when its `rel_type` is
+/// `rel_type`.
+fn relation_target(content: &Value, rel_type: &str) -> Option<String> {
     let relates_to = content.get("m.relates_to")?;
-    if relates_to.get("rel_type").and_then(Value::as_str) != Some("m.thread") {
+    if relates_to.get("rel_type").and_then(Value::as_str) != Some(rel_type) {
         return None;
     }
     relates_to
         .get("event_id")
         .and_then(Value::as_str)
         .map(str::to_owned)
+}
+
+/// The event a human's native Matrix edit replaces (§5.4): the target of an
+/// `m.replace` relation on an event that carries no envelope. `None` for
+/// every other event, an edit that does carry an envelope included: no
+/// socket op creates one, and it is dispatched as its envelope says.
+///
+/// The id is the edit sender's claim. Matrix honours an edit only from the
+/// sender of the original; nothing here checks that.
+pub fn correction_target(content: &Value) -> Option<String> {
+    if content.get(ENVELOPE_KEY).is_some() {
+        return None;
+    }
+    relation_target(content, "m.replace")
+}
+
+/// Read a human's edit as the message it turns its target into (§5.4), in
+/// place, and return the id of the event it replaces. `None`, with `content`
+/// untouched, for anything [`correction_target`] does not call an edit.
+///
+/// An edit's top-level `body` is fallback text for clients that do not
+/// understand edits: the new text behind a `* ` prefix. The replacement
+/// itself is `m.new_content`. Synthesizing from the fallback would run §5 on
+/// `* @persona ...`, which addresses nobody. So `body` is taken from
+/// `m.new_content`, and with it the keys that describe that text: `format`,
+/// `formatted_body` and `m.mentions`. Left as the fallback's they would
+/// contradict the body an agent is given (markup with the `* ` prefix, and
+/// only the mentions the edit added). A key the replacement lacks is removed.
+/// Call this before anything reads `body`: [`from_event_json`] and
+/// [`matrix_meta_from_content`] then need no notion of an edit's two bodies.
+///
+/// An edit whose `m.new_content` has no string `body` keeps its fallback
+/// content whole. It is still an edit, and its target is still returned.
+pub fn apply_correction(content: &mut Value) -> Option<String> {
+    let target = correction_target(content)?;
+    let replacement = content
+        .get("m.new_content")
+        .filter(|new| new.get("body").is_some_and(Value::is_string))
+        .cloned();
+    if let (Some(replacement), Some(map)) = (replacement, content.as_object_mut()) {
+        for key in ["body", "format", "formatted_body", "m.mentions"] {
+            match replacement.get(key) {
+                Some(value) => map.insert(key.to_owned(), value.clone()),
+                None => map.remove(key),
+            };
+        }
+    }
+    Some(target)
 }
 
 /// Daemon-observed Matrix addressing metadata for one event (#194). Not part
@@ -869,6 +923,10 @@ pub struct MatrixMeta {
     /// Thread root event id, set on every event inside an `m.thread`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_root: Option<String>,
+    /// The event a human's edit replaces (§5.4), as the edit claims: see
+    /// [`correction_target`]. Absent on anything that is not such an edit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaces: Option<String>,
     /// Sender's display name in the room, when resolvable from local state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sender_display_name: Option<String>,
@@ -920,8 +978,9 @@ pub fn attachment_from_content(content: &Value) -> Option<Value> {
 }
 
 /// Extract the content-derived part of [`MatrixMeta`] (mentions,
-/// formatted_body, in_reply_to, thread_root) from raw event `content`. The
-/// caller fills in `sender_display_name`/`joined_members` from room state.
+/// formatted_body, in_reply_to, thread_root, replaces) from raw event
+/// `content`. The caller fills in `sender_display_name`/`joined_members`
+/// from room state.
 pub fn matrix_meta_from_content(content: &Value) -> MatrixMeta {
     let mentions = content
         .get("m.mentions")
@@ -957,6 +1016,7 @@ pub fn matrix_meta_from_content(content: &Value) -> MatrixMeta {
         formatted_body,
         in_reply_to,
         thread_root: thread_root_from_content(content),
+        replaces: correction_target(content),
         sender_display_name: None,
         joined_members: None,
         attachment: attachment_from_content(content),
@@ -997,7 +1057,10 @@ pub fn thread_relation(root_event_id: &str, latest_event_id: &str) -> Value {
 /// own thread-tracking state) as "the agent for the thread this event
 /// belongs to" — `None` when the event isn't part of any tracked thread.
 /// Only consulted for human-message synthesis (§5.2); ignored for events that
-/// already carry an envelope.
+/// already carry an envelope. For a human's edit (§5.4) the caller passes
+/// where the event it replaces went instead (`"*"` for a broadcast): a
+/// correction is addressed like the message it corrects, not by whichever
+/// agent the thread answers to now.
 pub fn from_event_json(
     content: &Value,
     sender: &str,
@@ -1166,7 +1229,7 @@ fn html_escape(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::envelope as env;
+    use crate::test_support::{element_edit, envelope as env};
 
     fn personas() -> Vec<String> {
         vec!["research_agent".to_owned(), "writer_agent".to_owned()]
@@ -2379,6 +2442,168 @@ mod tests {
         assert!(matrix_meta_from_content(&enveloped)
             .formatted_body
             .is_none());
+    }
+
+    // ---- §5.4 — a human's edit is a correction of its target (#308) -------
+
+    /// What an edit comes out as once the caller has read it as a correction:
+    /// the event it replaces, the envelope, and any unknown `@token`.
+    /// `original_to` is where the caller found the original went.
+    fn corrected(
+        mut content: Value,
+        original_to: Option<&str>,
+    ) -> (Option<String>, Envelope, Option<String>) {
+        let replaces = apply_correction(&mut content);
+        match from_event_json(&content, "@robb:safehouse.local", &personas(), original_to) {
+            Inbound::Envelope(env, unknown) => (replaces, env, unknown),
+            other => panic!("expected Envelope, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn edit_that_fixes_a_mistyped_address_reaches_the_persona() {
+        // The original was `@reserch-agent confirm the list`: a broadcast and
+        // an unknown-persona ack. The human fixes the typo by editing.
+        let edit = element_edit("$orig", "@research-agent confirm the list");
+        let (replaces, env, unknown) = corrected(edit.clone(), Some("*"));
+        assert_eq!(replaces.as_deref(), Some("$orig"));
+        assert_eq!(env.to, "research_agent");
+        assert_eq!(env.body, "confirm the list");
+        assert_eq!(env.from, "@robb:safehouse.local");
+        assert_eq!(env.kind, "chat");
+        assert!(unknown.is_none());
+
+        let mut content = edit;
+        apply_correction(&mut content);
+        let meta = matrix_meta_from_content(&content);
+        assert_eq!(meta.replaces.as_deref(), Some("$orig"));
+        assert_eq!(
+            serde_json::to_value(&meta).unwrap(),
+            json!({ "replaces": "$orig" })
+        );
+    }
+
+    #[test]
+    fn edit_that_still_names_an_unknown_persona_is_flagged_for_ack() {
+        let edit = element_edit("$orig", "@reserch-agnt confirm the list");
+        let (replaces, env, unknown) = corrected(edit, Some("research_agent"));
+        assert_eq!(replaces.as_deref(), Some("$orig"));
+        // §5.1's unknown-token policy, on the corrected text: a broadcast
+        // that keeps the text as typed, and the token for the visible ack.
+        assert_eq!(env.to, "*");
+        assert_eq!(env.body, "@reserch-agnt confirm the list");
+        assert_eq!(unknown.as_deref(), Some("reserch-agnt"));
+    }
+
+    #[test]
+    fn edit_without_an_address_goes_where_the_original_went() {
+        let edit = element_edit("$early", "use the 2025 figures");
+        for original_to in ["research_agent", "*"] {
+            let (replaces, env, unknown) = corrected(edit.clone(), Some(original_to));
+            assert_eq!(replaces.as_deref(), Some("$early"));
+            assert_eq!(env.to, original_to);
+            assert_eq!(env.body, "use the 2025 figures");
+            assert!(unknown.is_none());
+        }
+        // The original's route is not on record: a broadcast, still marked.
+        let (replaces, env, _) = corrected(edit, None);
+        assert_eq!(replaces.as_deref(), Some("$early"));
+        assert_eq!(env.to, "*");
+        assert_eq!(env.body, "use the 2025 figures");
+    }
+
+    #[test]
+    fn edit_without_usable_new_content_keeps_the_fallback_body() {
+        let relation = json!({ "rel_type": "m.replace", "event_id": "$orig" });
+        for new_content in [
+            None,
+            Some(json!("not an object")),
+            Some(json!({ "msgtype": "m.text" })),
+            Some(json!({ "msgtype": "m.text", "body": 7 })),
+        ] {
+            let mut content = json!({
+                "msgtype": "m.text",
+                "body": "* fixed",
+                "m.relates_to": relation,
+            });
+            if let Some(new_content) = &new_content {
+                content["m.new_content"] = new_content.clone();
+            }
+            let (replaces, env, _) = corrected(content, Some("research_agent"));
+            // Still an edit of `$orig`, routed like one; only the text is
+            // the fallback the event carried.
+            assert_eq!(replaces.as_deref(), Some("$orig"), "{new_content:?}");
+            assert_eq!(env.to, "research_agent", "{new_content:?}");
+            assert_eq!(env.body, "* fixed", "{new_content:?}");
+        }
+    }
+
+    #[test]
+    fn edit_takes_its_markup_and_mentions_from_the_replacement() {
+        // As Element sends it: the fallback's markup carries the `* `, and
+        // its `m.mentions` lists only the users the edit newly mentions.
+        let mut formatted = element_edit("$orig", "bot, now bold");
+        formatted["format"] = json!("org.matrix.custom.html");
+        formatted["formatted_body"] = json!("* bot, now <b>bold</b>");
+        formatted["m.mentions"] = json!({});
+        formatted["m.new_content"]["format"] = json!("org.matrix.custom.html");
+        formatted["m.new_content"]["formatted_body"] = json!("bot, now <b>bold</b>");
+        formatted["m.new_content"]["m.mentions"] = json!({ "user_ids": ["@bot:x"] });
+        apply_correction(&mut formatted);
+        assert_eq!(formatted["body"], "bot, now bold");
+        let meta = matrix_meta_from_content(&formatted);
+        assert_eq!(meta.formatted_body.as_deref(), Some("bot, now <b>bold</b>"));
+        assert_eq!(meta.mentions, vec!["@bot:x"]);
+
+        // A replacement in plain text that mentions nobody leaves neither:
+        // the fallback's would contradict the body the agent is given.
+        let mut plain = element_edit("$orig", "now plain");
+        plain["format"] = json!("org.matrix.custom.html");
+        plain["formatted_body"] = json!("* now <i>plain</i>");
+        plain["m.mentions"] = json!({ "user_ids": ["@bot:x"] });
+        apply_correction(&mut plain);
+        assert_eq!(plain["body"], "now plain");
+        let meta = matrix_meta_from_content(&plain);
+        assert!(meta.formatted_body.is_none());
+        assert!(meta.mentions.is_empty());
+    }
+
+    #[test]
+    fn only_a_human_edit_is_read_as_a_correction() {
+        // An edit that carries an envelope is dispatched as its envelope
+        // says, exactly as before.
+        let mut enveloped = element_edit("$orig", "ignored");
+        enveloped[ENVELOPE_KEY] =
+            serde_json::to_value(env("writer_agent", "*", "chat", "hi")).unwrap();
+        // Not edits at all: a plain message, a thread reply, a reply, and an
+        // `m.replace` that names no event.
+        let plain = json!({ "msgtype": "m.text", "body": "* not an edit" });
+        let threaded = json!({
+            "msgtype": "m.text",
+            "body": "follow-up",
+            "m.relates_to": thread_relation("$root", "$latest"),
+        });
+        let reply = json!({
+            "msgtype": "m.text",
+            "body": "a reply",
+            "m.relates_to": { "m.in_reply_to": { "event_id": "$prev" } },
+        });
+        let no_target = json!({
+            "msgtype": "m.text",
+            "body": "* x",
+            "m.new_content": { "msgtype": "m.text", "body": "x" },
+            "m.relates_to": { "rel_type": "m.replace" },
+        });
+        for content in [enveloped, plain, threaded, reply, no_target] {
+            let mut read = content.clone();
+            assert!(apply_correction(&mut read).is_none(), "{content}");
+            assert_eq!(read, content, "left exactly as it was");
+            assert!(correction_target(&content).is_none(), "{content}");
+            assert!(
+                matrix_meta_from_content(&content).replaces.is_none(),
+                "{content}"
+            );
+        }
     }
 
     // ---- §4a — completion type + completion-v1 meta ----------------------

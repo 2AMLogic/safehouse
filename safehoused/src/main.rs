@@ -885,6 +885,9 @@ async fn reconcile_left_rooms(client: &Client) {
 /// bound rather than full-history replay — a restart re-establishes routing
 /// for recently-active threads without paginating the entire room.
 const THREAD_REPLAY_MAX_EVENTS: usize = 500;
+// #308: everything replayed must fit in the per-room record of where each
+// event went, or a restart would forget the oldest of it as it replayed.
+const _: () = assert!(THREAD_REPLAY_MAX_EVENTS <= rpc::RECIPIENTS_PER_ROOM);
 
 /// Rebuild [`rpc::ThreadState`] from recent history for every joined room,
 /// before the live sync loop can route anything. Best-effort per room: a
@@ -975,16 +978,19 @@ fn replay_thread_events(
         let Some(event_id) = parsed.get("event_id").and_then(Value::as_str) else {
             continue;
         };
-        let content = &parsed["content"];
-        if tts::is_tts_event(content) {
+        let mut content = parsed["content"].clone();
+        if tts::is_tts_event(&content) {
             continue;
         }
+        // #308: an edit is read and routed as `on_message` read and routed
+        // it, so what replay records for it is where it was delivered.
+        let replaces = envelope::apply_correction(&mut content);
         let sender = parsed.get("sender").and_then(Value::as_str).unwrap_or("");
-        let relation_root = envelope::thread_root_from_content(content);
+        let relation_root = envelope::thread_root_from_content(&content);
         let thread_root = relation_root.as_deref().unwrap_or(event_id);
-        let thread_agent = threads.target_for_thread(thread_root);
+        let thread_agent = threads.route_for(room_id, thread_root, replaces.as_deref());
         let env =
-            match envelope::from_event_json(content, sender, personas, thread_agent.as_deref()) {
+            match envelope::from_event_json(&content, sender, personas, thread_agent.as_deref()) {
                 envelope::Inbound::Envelope(env, _unknown) => env,
                 // §7.2: never let an unsupported-version envelope into the index —
                 // the live path drops it, so replay must too.
@@ -1255,6 +1261,16 @@ async fn on_message(
         return;
     }
 
+    // #308: a human's edit. Its top-level `body` is fallback text (the new
+    // text behind `* `); read as written it addressed nobody, got no
+    // unknown-persona ack, and reached every persona as an unlinked
+    // broadcast. From here on `content` is the message the edit turns its
+    // target into, and `replaces` names that target. Before the first read
+    // of `body`, so the log line, §5 synthesis and `matrix` all see the
+    // corrected text. The egress retraction below still sees the edit: the
+    // `m.replace` relation is left in place.
+    let replaces = envelope::apply_correction(&mut content);
+
     // #200: voice notes. An `m.audio` event's Matrix `body` is just a file
     // name, so without this an agent behind the socket receives "Voice
     // message.ogg" and nothing it can act on. When `[transcribe]` is
@@ -1299,11 +1315,16 @@ async fn on_message(
     // explicitly relates to an earlier root via `m.thread`) and, from prior
     // observations, which persona is currently addressed there — used only
     // for human-message synthesis below, ignored for events that already
-    // carry an envelope.
+    // carry an envelope. §5.4: an edit is routed by what it replaces
+    // instead, to wherever that event went (`ThreadState::route_for`).
     let event_id = event.event_id.to_string();
     let relation_root = envelope::thread_root_from_content(&content);
     let thread_root = relation_root.as_deref().unwrap_or(&event_id);
-    let thread_agent = registry.threads.lock().await.target_for_thread(thread_root);
+    let thread_agent = registry.threads.lock().await.route_for(
+        room.room_id().as_str(),
+        thread_root,
+        replaces.as_deref(),
+    );
 
     // §7.2/§9: gate on envelope version. An unsupported `v` is never dispatched
     // or guess-parsed — it is logged and surfaced to the human once per sender.
@@ -2751,6 +2772,53 @@ mod replay_tests {
         // The own event's slot (keyed by sender) is not recorded at all.
         assert!(!threads.inbound_was_voice(ROOM, None, "@safehoused:x"));
         assert!(!threads.inbound_was_voice(ROOM, None, "@peer-bot:y"));
+    }
+
+    #[test]
+    fn replay_restores_where_each_event_went_for_a_later_edit() {
+        // #308: an edit with no `@persona` goes where the message it replaces
+        // went, and after a restart only replay can know where that was. The
+        // thread is handed to writer_agent after `$early`, so the thread's
+        // current agent is the wrong answer for an edit of `$early`.
+        let mut threads = rpc::ThreadState::default();
+        let human = |event_id: &str, content: Value| {
+            json!({
+                "type": "m.room.message",
+                "event_id": event_id,
+                "sender": "@robb:x",
+                "content": content,
+            })
+        };
+        let edit = crate::test_support::element_edit("$early", "use the 2025 figures");
+        let events = vec![
+            human(
+                "$root",
+                json!({"msgtype": "m.text", "body": "@research-agent check the sources"}),
+            ),
+            human_thread_reply("$early", "$root", "use the 2024 figures"),
+            human_thread_reply("$later", "$root", "@writer-agent start the draft"),
+            human("$edit", edit),
+        ];
+        replay_thread_events(&mut threads, &personas(), None, ROOM, &events);
+
+        assert_eq!(
+            threads.target_for_thread("$root").as_deref(),
+            Some("writer_agent")
+        );
+        assert_eq!(
+            threads
+                .route_for(ROOM, "$next-edit", Some("$early"))
+                .as_deref(),
+            Some("research_agent")
+        );
+        // The replayed edit was itself read as a correction, as live
+        // delivery read it: it went to research_agent, not to everyone.
+        assert_eq!(
+            threads.recipient_of(ROOM, "$edit").as_deref(),
+            Some("research_agent")
+        );
+        // Another room's replay answers nothing about this one's events.
+        assert!(threads.recipient_of(OTHER_ROOM, "$early").is_none());
     }
 }
 
