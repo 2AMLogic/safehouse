@@ -283,7 +283,16 @@ impl ThreadState {
     /// `thread_root`) carried `env`. Called for every dispatched envelope —
     /// own, remote, or human-synthesized — so thread state always reflects
     /// what actually round-tripped through the room (D6).
-    pub fn observe(&mut self, room_id: &str, thread_root: &str, event_id: &str, env: &Envelope) {
+    ///
+    /// Returns whether `env` (re-)addressed the thread: `true` when its `to`
+    /// became the thread's §5.2 target.
+    pub fn observe(
+        &mut self,
+        room_id: &str,
+        thread_root: &str,
+        event_id: &str,
+        env: &Envelope,
+    ) -> bool {
         self.latest_in_thread
             .insert(thread_root.to_owned(), event_id.to_owned());
         if let Some(task_id) = &env.task_id {
@@ -293,10 +302,21 @@ impl ThreadState {
         }
         // Only a persona-shaped `to` (never "*", never a Matrix user id) is
         // useful as a §5.2 routing target.
-        if envelope::valid_persona(&env.to) {
+        let addressed = envelope::valid_persona(&env.to);
+        if addressed {
             self.thread_target
                 .insert(thread_root.to_owned(), env.to.clone());
         }
+        addressed
+    }
+
+    /// #302: make `persona` the §5.2 target of the thread rooted at
+    /// `thread_root` without an envelope to observe — the boot replay's
+    /// stand-in for an addressing event whose content has since been
+    /// redacted (see `Mailbox::record_thread_target`).
+    pub fn restore_thread_target(&mut self, thread_root: &str, persona: &str) {
+        self.thread_target
+            .insert(thread_root.to_owned(), persona.to_owned());
     }
 }
 
@@ -621,6 +641,29 @@ impl Registry {
             Some(err) => Err(err),
             None => Ok(()),
         }
+    }
+
+    /// #302: durably note that `event_id` addressed the thread rooted at
+    /// `thread_root` to `persona` — see [`Mailbox::record_thread_target`].
+    pub async fn record_thread_target(
+        &self,
+        room_id: &str,
+        thread_root: &str,
+        persona: &str,
+        event_id: &str,
+    ) -> anyhow::Result<()> {
+        self.mailbox
+            .record_thread_target(room_id, thread_root, persona, event_id)
+            .await
+    }
+
+    /// #302: the thread targets recorded for `room_id`, keyed by the id of
+    /// the event that set each — see [`Mailbox::thread_targets`].
+    pub async fn recorded_thread_targets(
+        &self,
+        room_id: &str,
+    ) -> anyhow::Result<HashMap<String, crate::mailbox::ThreadTarget>> {
+        self.mailbox.thread_targets(room_id).await
     }
 
     /// Unread mailbox envelopes for `persona` — the `check` op / MCP tool.
