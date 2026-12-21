@@ -366,10 +366,24 @@ impl ThreadState {
         event_id: &str,
         env: &Envelope,
     ) -> bool {
+        self.observe_with_recipient(room_id, thread_root, event_id, env, &env.to)
+    }
+
+    /// Replay can resolve an explicit address differently under today's
+    /// persona configuration. Keep the original delivery for later edits,
+    /// while using the replayed envelope to update the current thread.
+    pub fn observe_with_recipient(
+        &mut self,
+        room_id: &str,
+        thread_root: &str,
+        event_id: &str,
+        env: &Envelope,
+        recipient: &str,
+    ) -> bool {
         self.recipients
             .entry(room_id.to_owned())
             .or_default()
-            .record(event_id, &env.to);
+            .record(event_id, recipient);
         self.latest_in_thread
             .insert(thread_root.to_owned(), event_id.to_owned());
         if let Some(task_id) = &env.task_id {

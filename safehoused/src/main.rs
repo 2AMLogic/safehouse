@@ -1277,13 +1277,13 @@ async fn collect_recent_events(room: &Room, max: usize) -> Result<Vec<Value>> {
 /// envelope (skipping unsupported versions, as the live path drops them), then
 /// observe. `events` all come from `room_id`, and every observation is recorded
 /// against it, so a `task_id` replayed from one room never supplies the root
-/// for a send to another. Non-`m.room.message` events are ignored. Factored out of the boot
-/// path so it can be unit-tested without a live homeserver.
+/// for a send to another. A redacted message can also appear in history
+/// in its encrypted wire form.
 ///
 /// A redacted event can lose both its address and its thread relation.
 /// Recover them from a saved thread target or mailbox delivery when possible.
-/// An intact event's explicit address still wins. For a reply without one,
-/// prefer its recorded recipient to an address inferred from thread history.
+/// An intact event's explicit address still sets the current thread target.
+/// For edits of the event itself, its saved delivery takes precedence.
 fn replay_thread_events(
     threads: &mut rpc::ThreadState,
     personas: &[String],
@@ -1298,9 +1298,12 @@ fn replay_thread_events(
     // the gap make their individual threads usable for inference again.
     let mut known_threads = std::collections::HashSet::new();
     for parsed in events {
-        if parsed.get("type").and_then(Value::as_str) != Some("m.room.message") {
-            continue;
-        }
+        let redacted = is_redacted(parsed);
+        let encrypted = match parsed["type"].as_str() {
+            Some("m.room.message") => false,
+            Some("m.room.encrypted") if redacted => true,
+            _ => continue,
+        };
         let Some(event_id) = parsed.get("event_id").and_then(Value::as_str) else {
             continue;
         };
@@ -1314,10 +1317,9 @@ fn replay_thread_events(
         let sender = parsed.get("sender").and_then(Value::as_str).unwrap_or("");
         let relation_root = envelope::thread_root_from_content(&content);
         let thread_root = relation_root.as_deref().unwrap_or(event_id);
-        let saved_target = recorded
-            .get(event_id)
-            .filter(|target| target.persona == "*" || personas.contains(&target.persona));
-        let redacted = is_redacted(parsed);
+        let delivery = recorded.get(event_id);
+        let saved_target =
+            delivery.filter(|target| target.persona == "*" || personas.contains(&target.persona));
         if redacted && saved_target.is_none_or(|t| t.thread_root.is_none() && t.persona != "*") {
             // Older mailbox rows can identify the recipient without the root.
             // Only a surviving thread relation can narrow down the gap then.
@@ -1326,6 +1328,11 @@ fn replay_thread_events(
             } else {
                 known_threads.clear();
             }
+        }
+        // Without a local record, the encrypted event could have been
+        // any event type. Its missing route is the only evidence it adds.
+        if encrypted && delivery.is_none() {
+            continue;
         }
         let thread_agent = if let Some(target) = saved_target {
             Some(target.persona.clone())
@@ -1350,10 +1357,11 @@ fn replay_thread_events(
             }
             _ => thread_root,
         };
-        if threads.observe(room_id, observed_root, event_id, &env) {
+        let recipient = delivery.map_or(env.to.as_str(), |target| target.persona.as_str());
+        if threads.observe_with_recipient(room_id, observed_root, event_id, &env, recipient) {
             known_threads.insert(observed_root.to_owned());
         }
-        if own != Some(sender) {
+        if !encrypted && own != Some(sender) {
             threads.observe_inbound_media(
                 room_id,
                 thread_root,
@@ -2986,14 +2994,14 @@ mod replay_tests {
         );
         // A redacted reply has lost its thread relation too: the record says
         // which thread it re-addressed.
-        assert_eq!(
-            target_after(
-                &[root(), redacted(hand_over())],
-                &[("$reply", "$root", "writer_agent")]
-            )
-            .as_deref(),
-            Some("writer_agent")
-        );
+        for event_type in ["m.room.message", "m.room.encrypted"] {
+            let mut reply = redacted(hand_over());
+            reply["type"] = json!(event_type);
+            assert_eq!(
+                target_after(&[root(), reply], &[("$reply", "$root", "writer_agent")]).as_deref(),
+                Some("writer_agent")
+            );
+        }
         // An explicit address in an intact event wins over an earlier record
         // or a conflicting record for the event itself.
         assert_eq!(
@@ -4095,6 +4103,8 @@ mod catch_up_tests {
         items: Vec<Item>,
         /// The `since` of every `/sync` request, in arrival order.
         syncs: Vec<Option<String>>,
+        /// Serve redacted events in their original encrypted wire form in history.
+        encrypted_redactions: bool,
         /// How long `/messages` takes to answer.
         history_delay: Duration,
         /// Every room the daemon has sent `/join` for, in arrival order.
@@ -4139,6 +4149,9 @@ mod catch_up_tests {
             {
                 for event in &mut history {
                     if event["event_id"] == redaction["redacts"] {
+                        if self.encrypted_redactions {
+                            event["type"] = json!("m.room.encrypted");
+                        }
                         event["content"] = json!({});
                         event["unsigned"] = json!({"redacted_because": redaction});
                     }
@@ -4458,12 +4471,12 @@ mod catch_up_tests {
         /// and recovery steps of `boot` need a real homeserver and are not
         /// part of what is under test.
         async fn start(hs: &Homeserver, dir: &Path) -> Self {
-            Self::start_with(hs, dir, None, None).await
+            Self::start_with(hs, dir, personas(), None, None).await
         }
 
         /// [`Self::start`] for a daemon configured with public-feed egress.
         async fn start_with_egress(hs: &Homeserver, dir: &Path, egress: EgressHandle) -> Self {
-            Self::start_with(hs, dir, egress, None).await
+            Self::start_with(hs, dir, personas(), egress, None).await
         }
 
         /// [`Self::start`] for a daemon whose `invite_allowlist` is `allowlist`.
@@ -4472,12 +4485,13 @@ mod catch_up_tests {
             dir: &Path,
             allowlist: Vec<&str>,
         ) -> Self {
-            Self::start_with(hs, dir, None, Some(allowlist)).await
+            Self::start_with(hs, dir, personas(), None, Some(allowlist)).await
         }
 
         async fn start_with(
             hs: &Homeserver,
             dir: &Path,
+            personas: Vec<String>,
             egress: EgressHandle,
             invite_allowlist: Option<Vec<&str>>,
         ) -> Self {
@@ -4496,7 +4510,7 @@ mod catch_up_tests {
             let catch_up = initial_sync(&client).await.expect("initial sync");
 
             let mailbox = Mailbox::open(&dir.join("mailbox.sqlite3")).expect("mailbox");
-            let registry = Registry::new(personas(), mailbox);
+            let registry = Registry::new(personas, mailbox);
             start_routing(
                 &client,
                 HandlerContexts {
@@ -4727,7 +4741,17 @@ mod catch_up_tests {
 
     #[tokio::test]
     async fn edits_after_restart_use_the_original_delivery_or_broadcast_when_it_is_gone() {
+        check_edits_after_redacted_handoff(false).await;
+    }
+
+    #[tokio::test]
+    async fn edits_after_restart_with_a_redacted_encrypted_handoff() {
+        check_edits_after_redacted_handoff(true).await;
+    }
+
+    async fn check_edits_after_redacted_handoff(encrypted: bool) {
         let hs = Homeserver::start().await;
+        hs.log.lock().unwrap().encrypted_redactions = encrypted;
         let dir = test_support::tempdir("safehoused-catch-up-test");
         let daemon = Daemon::start(&hs, &dir).await;
         hs.post(human("$root", None, "@reviewer_agent review the draft"));
@@ -4837,6 +4861,66 @@ mod catch_up_tests {
             assert_eq!(rows[0]["envelope"], json!(entry.envelope));
             assert_eq!(rows[0]["replaces"], original);
         }
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn edits_after_restart_preserve_a_broadcast_when_a_persona_is_added() {
+        let hs = Homeserver::start().await;
+        let dir = test_support::tempdir("safehoused-catch-up-test");
+        let daemon = Daemon::start(&hs, &dir).await;
+        let body = "@editor_agent look at the list";
+        hs.post(human("$original", None, body));
+        daemon.sync_until_caught_up(&hs).await;
+        for persona in personas() {
+            assert_eq!(daemon.check(&persona).await, [mail("$original", "*", body)]);
+        }
+        drop(daemon);
+
+        let mut configured = personas();
+        configured.push("editor_agent".to_owned());
+        let daemon = Daemon::start_with(&hs, &dir, configured.clone(), None, None).await;
+        let edit = json!({
+            "type": "m.room.message", "event_id": "$edit", "sender": HUMAN,
+            "origin_server_ts": 5,
+            "content": test_support::element_edit("$original", "use the revised list"),
+        });
+        hs.post(edit.clone());
+        daemon.sync_until_caught_up(&hs).await;
+        let rows = rpc::read_messages(ROOM, &[edit], BOT, &daemon.registry)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["event_id"], "$edit");
+        assert_eq!(rows[0]["envelope"]["to"], "*");
+        assert_eq!(rows[0]["replaces"], "$original");
+        for persona in configured {
+            let mail = daemon.registry.check(&persona, true, None).await.unwrap();
+            let [entry] = mail.entries.as_slice() else {
+                panic!(
+                    "expected one correction for {persona}, got {:?}",
+                    mail.entries
+                );
+            };
+            assert_eq!(entry.event_id, "$edit");
+            assert_eq!(entry.envelope.body, "use the revised list");
+            assert_eq!(json!(entry.envelope), rows[0]["envelope"]);
+            assert_eq!(
+                entry.matrix.as_ref().and_then(|m| m.replaces.as_deref()),
+                Some("$original")
+            );
+        }
+        assert_eq!(
+            daemon
+                .registry
+                .threads
+                .lock()
+                .await
+                .target_for_thread("$original")
+                .as_deref(),
+            Some("editor_agent")
+        );
         drop(daemon);
         let _ = std::fs::remove_dir_all(&dir);
     }
