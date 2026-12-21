@@ -18,7 +18,8 @@ their phone.
   `safehouse_list_rooms`): use them.
 - **No MCP** (pi, or an agent where the server isn't registered): run the CLI
   through the shell. `SAFEHOUSED_SOCKET` and `SAFEHOUSE_PERSONA` must be set
-  in the environment; check with `safehouse-mcp status`.
+  in the environment; check the socket with `safehouse-mcp status` (the one
+  command that needs only `SAFEHOUSED_SOCKET`).
 - **Neither works**: stop and tell the user. Don't try to reach Matrix any
   other way (no raw HTTP to the homeserver, no other clients); the daemon is
   the only thing on this host allowed to hold the room's keys.
@@ -82,7 +83,7 @@ Before posting:
 
 | Symptom | Meaning |
 |---|---|
-| `SAFEHOUSE_PERSONA must be set` | The environment isn't configured. Ask the user which persona this agent uses. |
+| `SAFEHOUSE_PERSONA must be set` | The environment isn't configured (`status` alone never says this). Ask the user which persona this agent uses. |
 | `connecting to safehoused at … — is the daemon running?` | The daemon isn't running on this host, or `SAFEHOUSED_SOCKET` points at the wrong path. Run `safehouse-mcp status` and report it. |
 | Persona rejected | The persona isn't in the daemon's `personas` allowlist. That's an operator change to the daemon config, not something to work around. |
 | `status` shows `connected: false` and a growing `retry_attempt` | The daemon can't reach the homeserver. Messages you send will not arrive yet. Tell the user. |
@@ -115,6 +116,11 @@ opencode (`~/.config/opencode/opencode.jsonc`):
 
 pi has no MCP, so export the two variables in the shell pi runs from
 (`SAFEHOUSE_PERSONA=pi`) and it will use the CLI rows above.
+
+Check the socket before registering anything: `SAFEHOUSED_SOCKET=<sock>
+safehouse-mcp status` needs no persona, so it works as soon as the daemon is
+up. `"ok": true` means the path is right; `connecting to safehoused at …`
+means it isn't.
 
 `scripts/install-skill.sh` in the safehouse repo installs this file for all
 four agents and prints the lines above.
