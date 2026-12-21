@@ -186,7 +186,12 @@ keeps that response's timeline events when it resumed from a saved sync position
 `start_routing` runs them through `on_message` / `on_redaction` (whole: threads, §7 addressing,
 mailbox, egress, acks) after the handlers are registered and before the RPC socket and the live
 loop exist. The boot thread replay stops where the batch begins, so each event still meets the
-thread state of its own moment. A first sync with **no** saved position (cold start) is a page of
+thread state of its own moment. Two things keep a redaction sent during the downtime from changing
+that: the mailbox store records which persona each thread last addressed (`thread_targets`: ids and
+a persona name, no content), and the replay uses it for an event whose content history no longer
+has — otherwise an un-tokened reply under a since-redacted `@persona` message would be broadcast;
+and the egress publisher starts only after the batch is routed, so an overdue completion that the
+batch retracts is never published. A first sync with **no** saved position (cold start) is a page of
 room history, not a catch-up, and is still not delivered — that would re-file consumed mail. Not
 covered: events the homeserver dropped from a `limited` timeline (a gap, as in any live sync).
 

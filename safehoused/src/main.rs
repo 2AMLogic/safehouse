@@ -612,12 +612,6 @@ async fn run() -> Result<()> {
         None
     };
 
-    // The background flush task: it polls the durable delay buffer and writes
-    // due, un-retracted rows to the sink. Only spawned when egress is on.
-    if let Some(egress) = egress.clone() {
-        tokio::spawn(egress.run());
-    }
-
     start_routing(
         &client,
         HandlerContexts {
@@ -691,8 +685,9 @@ struct HandlerContexts {
 
 /// Take a booted client to the point where the live sync loop can start:
 /// register the event handlers, reconcile and prune the room list, rebuild
-/// thread state, and then route the warm-start catch-up batch (#302) — the
-/// events `boot`'s own first sync consumed before any of this existed.
+/// thread state, route the warm-start catch-up batch (#302) — the events
+/// `boot`'s own first sync consumed before any of this existed — and only
+/// then start the egress publisher.
 /// Split out of `run()` so the boot-to-sync sequence can be driven against a
 /// controlled homeserver (see `catch_up_tests`).
 async fn start_routing(client: &Client, contexts: HandlerContexts, catch_up: Option<CatchUp>) {
@@ -733,7 +728,10 @@ async fn start_routing(client: &Client, contexts: HandlerContexts, catch_up: Opt
     //
     // #302: the replay stops short of the catch-up batch, which is routed
     // right below — each of its events must meet the thread state as it was
-    // just before that event, exactly as it would have in a live sync.
+    // just before that event, exactly as it would have in a live sync. The
+    // one thing history cannot give back is the addressing of an event that
+    // has been redacted; the replay takes that from the mailbox store's
+    // thread-target record (`replay_thread_events`).
     replay_thread_history(client, &contexts.registry, catch_up.as_ref()).await;
 
     // #302: last, with every handler dependency in place and before the RPC
@@ -742,6 +740,17 @@ async fn start_routing(client: &Client, contexts: HandlerContexts, catch_up: Opt
     // anything newer.
     if let Some(catch_up) = catch_up {
         deliver_catch_up(client, &contexts, &catch_up).await;
+    }
+
+    // The background flush task: it polls the durable delay buffer and writes
+    // due, un-retracted rows to the sink. Only spawned when egress is on —
+    // and only now (#302). A completion whose publish delay ran out while
+    // the daemon was down is due the moment this starts, and the redaction
+    // that retracts it may be sitting in the catch-up batch above: started
+    // any earlier (the history replay alone can outlast a poll interval),
+    // this would publish what its author had already taken back.
+    if let Some(egress) = contexts.egress {
+        tokio::spawn(egress.run());
     }
 }
 
@@ -1123,12 +1132,28 @@ async fn replay_thread_history(client: &Client, registry: &Registry, catch_up: O
                     events.truncate(history_before_catch_up(&events, &batch));
                 }
                 if !events.is_empty() {
+                    // #302: what a redaction has since removed from that
+                    // history. Without it the replay still runs — only a
+                    // thread whose addressing event was redacted is affected.
+                    let recorded = registry
+                        .recorded_thread_targets(room.room_id().as_str())
+                        .await
+                        .unwrap_or_else(|err| {
+                            eprintln!(
+                                "safehoused: reading the recorded thread targets of {} failed \
+                                 (a thread whose addressing message was redacted may be \
+                                 broadcast to): {err:#}",
+                                room.room_id()
+                            );
+                            Default::default()
+                        });
                     replay_thread_events(
                         &mut *registry.threads.lock().await,
                         &registry.personas,
                         client.user_id().map(|id| id.as_str()),
                         room.room_id().as_str(),
                         &events,
+                        &recorded,
                     );
                     println!(
                         "safehoused: replayed {} event(s) of {} history to rebuild thread state",
@@ -1210,12 +1235,21 @@ async fn collect_recent_events(room: &Room, max: usize) -> Result<Vec<Value>> {
 /// against it, so a `task_id` replayed from one room never supplies the root
 /// for a send to another. Non-`m.room.message` events are ignored. Factored out of the boot
 /// path so it can be unit-tested without a live homeserver.
+///
+/// #302: a redacted event has no content left to interpret, so the `to` it
+/// carried is taken from `recorded` — the room's durable thread targets,
+/// keyed by the event that set each (`Mailbox::record_thread_target`) — at
+/// that event's place in the order. A redaction then changes routing across
+/// a restart no more than it does in a running daemon, where thread state
+/// simply outlives it. History stays the authority wherever it still speaks:
+/// an intact event is read as before, and a later one overrides the record.
 fn replay_thread_events(
     threads: &mut rpc::ThreadState,
     personas: &[String],
     own: Option<&str>,
     room_id: &str,
     events: &[Value],
+    recorded: &std::collections::HashMap<String, mailbox::ThreadTarget>,
 ) {
     for parsed in events {
         if parsed.get("type").and_then(Value::as_str) != Some("m.room.message") {
@@ -1249,7 +1283,21 @@ fn replay_thread_events(
                 content["msgtype"] == "m.audio",
             );
         }
+        // A persona since removed from the config is no target, as it would
+        // not be had the event been read.
+        if let Some(target) = recorded.get(event_id).filter(|_| is_redacted(parsed)) {
+            if personas.contains(&target.persona) {
+                threads.restore_thread_target(&target.thread_root, &target.persona);
+            }
+        }
     }
+}
+
+/// Whether a history event has been redacted: the homeserver says so in
+/// `unsigned.redacted_because`, and either way nothing of its content is left.
+fn is_redacted(event: &Value) -> bool {
+    event["unsigned"].get("redacted_because").is_some()
+        || event["content"].as_object().is_none_or(|c| c.is_empty())
 }
 
 /// Cold/warm/recovery boot. The sequence Q-J verified live: build client on an
@@ -1580,9 +1628,9 @@ async fn on_message(
     // Record this event's contribution to thread state (§2 task_id -> root,
     // §5.2 root -> current agent) before dispatching, so a same-tick reply
     // (e.g. this daemon's own subsequent `send`) already sees it.
-    {
+    let addressed_thread = {
         let mut threads = registry.threads.lock().await;
-        threads.observe(room.room_id().as_str(), thread_root, &event_id, &env);
+        let addressed = threads.observe(room.room_id().as_str(), thread_root, &event_id, &env);
         if !own_event {
             threads.observe_inbound_media(
                 room.room_id().as_str(),
@@ -1590,6 +1638,22 @@ async fn on_message(
                 relation_root.is_some(),
                 event.sender.as_str(),
                 content["msgtype"] == "m.audio",
+            );
+        }
+        addressed
+    };
+    // #302: keep who this thread now addresses where a restart can find it
+    // even if this event is later redacted — the boot replay cannot read a
+    // `to` out of content that is gone. Best-effort, like the replay itself:
+    // a failed write costs that one fallback, not this delivery.
+    if addressed_thread {
+        if let Err(err) = registry
+            .record_thread_target(room.room_id().as_str(), thread_root, &env.to, &event_id)
+            .await
+        {
+            eprintln!(
+                "safehoused: recording the thread target of {event_id} in {} failed: {err:#}",
+                room.room_id()
             );
         }
     }
@@ -2714,6 +2778,8 @@ mod config_tests {
 /// production, not here).
 #[cfg(test)]
 mod replay_tests {
+    use std::collections::HashMap;
+
     use serde_json::{json, Value};
 
     use super::*;
@@ -2723,6 +2789,103 @@ mod replay_tests {
 
     fn personas() -> Vec<String> {
         vec!["writer_agent".to_owned(), "research_agent".to_owned()]
+    }
+
+    /// [`super::replay_thread_events`] with nothing recorded (#302): room
+    /// history is all the replay has, as for a store that predates the record.
+    fn replay_thread_events(
+        threads: &mut rpc::ThreadState,
+        personas: &[String],
+        own: Option<&str>,
+        room_id: &str,
+        events: &[Value],
+    ) {
+        super::replay_thread_events(threads, personas, own, room_id, events, &HashMap::new());
+    }
+
+    /// `event` as room history returns it once it has been redacted: no
+    /// content (so no body, no envelope and no thread relation either), and
+    /// the redaction in `unsigned`.
+    fn redacted(mut event: Value) -> Value {
+        event["content"] = json!({});
+        event["unsigned"] = json!({"redacted_because": {
+            "type": "m.room.redaction", "event_id": "$redaction",
+            "sender": "@robb:example.org", "content": {},
+        }});
+        event
+    }
+
+    fn recorded(entries: &[(&str, &str, &str)]) -> HashMap<String, mailbox::ThreadTarget> {
+        entries
+            .iter()
+            .map(|(event_id, thread_root, persona)| {
+                (
+                    (*event_id).to_owned(),
+                    mailbox::ThreadTarget {
+                        thread_root: (*thread_root).to_owned(),
+                        persona: (*persona).to_owned(),
+                    },
+                )
+            })
+            .collect()
+    }
+
+    /// #302: a redaction takes the addressing out of room history, so the
+    /// replay reads it from the durable record instead — at that event's
+    /// place in the order, and only for an event that is in fact redacted.
+    #[test]
+    fn replay_restores_the_target_a_redacted_event_set() {
+        let target_after = |events: &[Value], record: &[(&str, &str, &str)]| {
+            let mut threads = rpc::ThreadState::default();
+            super::replay_thread_events(
+                &mut threads,
+                &personas(),
+                None,
+                ROOM,
+                events,
+                &recorded(record),
+            );
+            threads.target_for_thread("$root")
+        };
+        let root = || agent_event("$root", None, "research_agent", None);
+        let hand_over = || agent_event("$reply", Some("$root"), "writer_agent", None);
+
+        // A redacted root: without the record its thread addresses nobody.
+        assert_eq!(target_after(&[redacted(root())], &[]), None);
+        assert_eq!(
+            target_after(&[redacted(root())], &[("$root", "$root", "research_agent")]).as_deref(),
+            Some("research_agent")
+        );
+        // A redacted reply has lost its thread relation too: the record says
+        // which thread it re-addressed.
+        assert_eq!(
+            target_after(
+                &[root(), redacted(hand_over())],
+                &[("$reply", "$root", "writer_agent")]
+            )
+            .as_deref(),
+            Some("writer_agent")
+        );
+        // History that can still be read stays the authority: a later intact
+        // event overrides the record, and an intact event is never overruled
+        // by a record that disagrees with it.
+        assert_eq!(
+            target_after(
+                &[redacted(root()), hand_over()],
+                &[("$root", "$root", "research_agent")]
+            )
+            .as_deref(),
+            Some("writer_agent")
+        );
+        assert_eq!(
+            target_after(&[root()], &[("$root", "$root", "writer_agent")]).as_deref(),
+            Some("research_agent")
+        );
+        // A persona no longer in the config is not a target.
+        assert_eq!(
+            target_after(&[redacted(root())], &[("$root", "$root", "retired_agent")]),
+            None
+        );
     }
 
     /// A room event carrying an explicit agent envelope of `type: task`.
@@ -3685,6 +3848,30 @@ mod catch_up_tests {
         events: Vec<Value>,
         /// The `since` of every `/sync` request, in arrival order.
         syncs: Vec<Option<String>>,
+        /// How long `/messages` takes to answer.
+        history_delay: Duration,
+    }
+
+    impl RoomLog {
+        /// The room's history as `/messages` serves it, oldest first. An
+        /// event that has since been redacted comes back the way a homeserver
+        /// keeps it: without its content, and with the redaction in
+        /// `unsigned.redacted_because`.
+        fn history(&self) -> Vec<Value> {
+            let mut history = self.events.clone();
+            for redaction in &self.events {
+                if redaction["type"] != "m.room.redaction" {
+                    continue;
+                }
+                for event in &mut history {
+                    if event["event_id"] == redaction["redacts"] {
+                        event["content"] = json!({});
+                        event["unsigned"] = json!({"redacted_because": redaction});
+                    }
+                }
+            }
+            history
+        }
     }
 
     /// One room on a loopback homeserver (the daemon's *outbound* Matrix
@@ -3727,6 +3914,12 @@ mod catch_up_tests {
         /// The `since` of every `/sync` request so far.
         fn syncs(&self) -> Vec<Option<String>> {
             self.log.lock().unwrap().syncs.clone()
+        }
+
+        /// From now on `/messages` — the boot thread replay's read of room
+        /// history — takes `delay` to answer.
+        fn delay_history(&self, delay: Duration) {
+            self.log.lock().unwrap().history_delay = delay;
         }
 
         /// Wait for the daemon to come back for more after an *empty* reply
@@ -3834,9 +4027,14 @@ mod catch_up_tests {
                 }
             }
             // The whole room history, newest first, as the boot thread replay
-            // reads it: the catch-up batch is part of it by then.
+            // reads it: the catch-up batch is part of it by then, and so is
+            // the effect of any redaction in that batch.
             ("GET", p) if p.ends_with("/messages") => {
-                let mut chunk = log.lock().unwrap().events.clone();
+                let (mut chunk, delay) = {
+                    let log = log.lock().unwrap();
+                    (log.history(), log.history_delay)
+                };
+                tokio::time::sleep(delay).await;
                 chunk.reverse();
                 for event in &mut chunk {
                     event["room_id"] = json!(ROOM);
@@ -3875,6 +4073,11 @@ mod catch_up_tests {
         /// and recovery steps of `boot` need a real homeserver and are not
         /// part of what is under test.
         async fn start(hs: &Homeserver, dir: &Path) -> Self {
+            Self::start_with_egress(hs, dir, None).await
+        }
+
+        /// [`Self::start`] for a daemon configured with public-feed egress.
+        async fn start_with_egress(hs: &Homeserver, dir: &Path, egress: EgressHandle) -> Self {
             let client = Client::builder()
                 .homeserver_url(&hs.url)
                 .sqlite_store(dir.join("store"), None)
@@ -3897,7 +4100,7 @@ mod catch_up_tests {
                     registry: registry.clone(),
                     invite_allowlist: Arc::new(None),
                     unknown_persona_ack: UnknownPersonaAck(true),
-                    egress: None,
+                    egress,
                     transcriber: None,
                     alone_watch: None,
                 },
@@ -4038,6 +4241,12 @@ mod catch_up_tests {
     /// whoever the thread addressed *when it was sent* — not to the persona a
     /// later message of the same batch re-addressed it to — and a redaction
     /// is delivered as the notification it would have been (#229).
+    ///
+    /// That redaction deletes the thread's root, the one message that
+    /// addressed the thread before the downtime. By the time the daemon is
+    /// back, room history returns the root without its content, so the reply
+    /// sent before the hand-over can only reach its persona (rather than be
+    /// broadcast to both) because the daemon kept who the thread addressed.
     #[tokio::test]
     async fn catch_up_events_keep_their_order_and_thread_routing() {
         let hs = Homeserver::start().await;
@@ -4085,6 +4294,98 @@ mod catch_up_tests {
                 mail("$r3", "writer_agent", "go ahead"),
                 redaction
             ]
+        );
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The egress publisher starts only once the batch has been routed. A
+    /// completion whose publish delay ran out during the downtime is due the
+    /// moment the publisher runs — and if its author took it back during
+    /// that same downtime, the redaction that retracts it is in the batch.
+    #[tokio::test]
+    async fn a_completion_retracted_during_the_downtime_is_never_published() {
+        let hs = Homeserver::start().await;
+        let dir = test_support::tempdir("safehoused-catch-up-test");
+        let sink = dir.join("sink.jsonl");
+        let open_egress = || {
+            let config = EgressConfig {
+                rooms: vec![ROOM.to_owned()],
+                deny_patterns: vec!["secret".to_owned()],
+                delay_seconds: 0,
+                sink_path: Some(sink.clone()),
+                sink_url: None,
+                sink_url_file: None,
+            };
+            Egress::open(config, &dir.join("egress.sqlite3")).expect("egress")
+        };
+        let published = || -> Vec<String> {
+            std::fs::read_to_string(&sink)
+                .unwrap_or_default()
+                .lines()
+                .map(|line| {
+                    let line: Value = serde_json::from_str(line).expect("sink line");
+                    line["event_id"].as_str().expect("event_id").to_owned()
+                })
+                .collect()
+        };
+
+        // A first run, so the restart below resumes from a saved position.
+        let daemon = Daemon::start(&hs, &dir).await;
+        daemon.sync_until_caught_up(&hs).await;
+        drop(daemon);
+
+        // Two public completions the earlier run left in the delay buffer
+        // (queued the way its `on_message` does), both overdue by now ...
+        {
+            let mut meta = test_support::completion_meta();
+            meta["visibility"] = json!("public");
+            let completion = envelope::Envelope {
+                meta: Some(meta),
+                ..test_support::envelope("writer_agent", "*", "completion", "done")
+            };
+            let egress = open_egress();
+            for event_id in ["$retracted", "$kept"] {
+                let queued = egress.consider(ROOM, event_id, &completion).await;
+                assert!(queued.expect("consider"), "{event_id} must be queued");
+            }
+        }
+        // ... and one of them redacted while the daemon was down.
+        hs.post(json!({
+            "type": "m.room.redaction", "event_id": "$redaction", "sender": HUMAN,
+            "origin_server_ts": 4, "redacts": "$retracted", "content": {"redacts": "$retracted"},
+        }));
+        // Room history slower than the publisher's poll: a publisher already
+        // running during the thread replay would publish both rows before
+        // the batch — and the retraction in it — is routed.
+        hs.delay_history(Duration::from_millis(1500));
+
+        let daemon = Daemon::start_with_egress(&hs, &dir, Some(open_egress())).await;
+        assert_eq!(
+            published(),
+            [] as [&str; 0],
+            "nothing is published before the batch has been routed"
+        );
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while published().is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the publisher never ran");
+        assert_eq!(
+            published(),
+            ["$kept"],
+            "the publisher ran, and only the completion nobody took back went out"
+        );
+        assert_eq!(
+            daemon.check("writer_agent").await,
+            [(
+                "$redaction".to_owned(),
+                "*".to_owned(),
+                format!("redaction: {HUMAN} redacted $retracted in {ROOM}"),
+                Some("$retracted".to_owned()),
+            )]
         );
         drop(daemon);
         let _ = std::fs::remove_dir_all(&dir);
