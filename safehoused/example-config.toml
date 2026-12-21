@@ -59,6 +59,10 @@ password = "change-me"
 # state_dir owner-only itself: it creates the directory 0700 and session.json
 # 0600, and at every boot removes group/other access from existing ones,
 # logging each mode it changes.
+# Only one safehoused may run against a state_dir: the daemon holds a lock
+# on state_dir/safehoused.lock while it runs, and a second start on the same
+# directory exits with an error naming it. The empty lock file is left in
+# place between runs.
 state_dir = "/var/lib/safehoused"
 
 # Passphrase used to encrypt the sqlite store at rest. Distinct from

@@ -293,6 +293,8 @@ pub fn redaction_envelope(sender: &str, room_id: &str, redacts: &str) -> Envelop
         body: format!("redaction: {sender} redacted {redacts} in {room_id}"),
         wake: None,
         meta: None,
+        in_reply_to: None,
+        extra: serde_json::Map::new(),
     }
 }
 
@@ -1002,6 +1004,8 @@ mod tests {
             ),
             wake: None,
             meta: None,
+            in_reply_to: None,
+            extra: serde_json::Map::new(),
         }
     }
 
@@ -1206,6 +1210,124 @@ mod tests {
         assert!(second.is_empty());
 
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// #323: a handoff's logical `in_reply_to` and a nested extension field
+    /// are stored inside the envelope column and survive a store reopen, with
+    /// the event's native reply target still riding beside them in `matrix`.
+    #[tokio::test]
+    async fn check_after_reopen_preserves_envelope_extensions() {
+        let dir = crate::test_support::tempdir("safehoused-mailbox-test");
+        let db_path = dir.join("mailbox.sqlite3");
+        // Exactly what `on_message` hands the mailbox: the envelope as
+        // decoded by `from_event_json`, plus the event's own Matrix metadata.
+        let content = serde_json::json!({
+            "msgtype": "m.text",
+            "body": "x",
+            "m.relates_to": {"m.in_reply_to": {"event_id": "$native"}},
+            crate::envelope::ENVELOPE_KEY: {
+                "v": 1,
+                "from": "writer_agent",
+                "to": "research_agent",
+                "type": "handoff",
+                "task_id": "source_check",
+                "in_reply_to": "request_7",
+                "body": "confirm sources",
+                "x_trace": {"parent": {"id": 7}, "tags": ["a", "b"]},
+            }
+        });
+        let crate::envelope::Inbound::Envelope(env, _) =
+            crate::envelope::from_event_json(&content, "@safehoused-hostb:x", &[], None)
+        else {
+            panic!("expected Envelope");
+        };
+        let matrix = crate::envelope::matrix_meta_from_content(&content);
+        {
+            let mailbox = Mailbox::open(&db_path).unwrap();
+            mailbox
+                .deliver_with_matrix(
+                    "research_agent",
+                    "!room:x",
+                    "$1",
+                    "@safehoused-hostb:x",
+                    &env,
+                    Some(&matrix),
+                )
+                .await
+                .unwrap();
+        }
+
+        let reopened = Mailbox::open(&db_path).unwrap();
+        // Stored at the envelope's top level — no wrapper of the daemon's own.
+        let stored: String = {
+            let conn = reopened.conn.lock().await;
+            conn.query_row("SELECT envelope FROM messages", [], |row| row.get(0))
+                .unwrap()
+        };
+        let stored: serde_json::Value = serde_json::from_str(&stored).unwrap();
+        assert_eq!(
+            stored,
+            serde_json::json!({
+                "v": 1,
+                "from": "writer_agent",
+                "to": "research_agent",
+                "type": "handoff",
+                "task_id": "source_check",
+                "in_reply_to": "request_7",
+                "body": "confirm sources",
+                "x_trace": {"parent": {"id": 7}, "tags": ["a", "b"]},
+            })
+        );
+
+        let got = reopened.check("research_agent", true, None).await.unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].envelope.in_reply_to.as_deref(), Some("request_7"));
+        assert_eq!(
+            got[0].envelope.extra["x_trace"],
+            serde_json::json!({"parent": {"id": 7}, "tags": ["a", "b"]})
+        );
+        assert_eq!(got[0].envelope.kind, "handoff");
+        assert_eq!(got[0].envelope.task_id.as_deref(), Some("source_check"));
+        assert_eq!(
+            got[0]
+                .matrix
+                .as_ref()
+                .and_then(|m| m.in_reply_to.as_deref()),
+            Some("$native")
+        );
+
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// #323: a row written by a daemon older than this change has no
+    /// `in_reply_to` and no extension keys. It still decodes, reads back as
+    /// the plain envelope it always was, and gains no keys on the way out.
+    #[tokio::test]
+    async fn check_reads_an_envelope_stored_before_extensions_existed() {
+        let mailbox = Mailbox::open_in_memory().unwrap();
+        let stored = r#"{"v":1,"from":"writer_agent","to":"research_agent","type":"handoff","task_id":"source_check","body":"confirm sources"}"#;
+        {
+            let conn = mailbox.conn.lock().await;
+            conn.execute(
+                "INSERT INTO messages (persona, room_id, event_id, sender, envelope) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    "research_agent",
+                    "!room:x",
+                    "$old",
+                    "@safehoused-hostb:x",
+                    stored
+                ],
+            )
+            .unwrap();
+        }
+        let got = mailbox.check("research_agent", true, None).await.unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].event_id, "$old");
+        assert_eq!(got[0].envelope.kind, "handoff");
+        assert!(got[0].envelope.in_reply_to.is_none());
+        assert!(got[0].envelope.extra.is_empty());
+        assert_eq!(serde_json::to_string(&got[0].envelope).unwrap(), stored);
     }
 
     #[tokio::test]

@@ -306,6 +306,15 @@ cannot tell which was meant, so it passes the facts through and the agent decide
 only for rows stored before this feature. Agents must not treat the absence of `matrix` as a
 signal; test for the individual keys they need.
 
+**Extension fields on delivered envelopes.** On every agent-facing surface — the live `message`
+event, a `check` entry, a `read` row — `envelope` is the daemon's decoded and normalized copy of
+the wire envelope, not the raw event JSON. The daemon still owns the recognized fields (`v`
+gating, the §9 `type` degrade, §4a `meta`); everything else arrives as the sender wrote it. §3's
+`in_reply_to` is `envelope.in_reply_to`, distinct from `matrix.in_reply_to` above. Any field this
+daemon does not recognize is kept at the envelope's top level, unnamed and unaltered — never
+under a wrapper of the daemon's own — and can never override a recognized field. Rows stored by an
+older daemon carry neither and decode unchanged.
+
 **Thread-routed messages (§5.2).** The synthesized envelope's `task_id` stays `null` — `task_id`
 is a sender-chosen identifier (§2), and inventing one from a thread root would pollute task
 threading. The thread is identified by `matrix.thread_root` instead. To answer inside it, pass that
