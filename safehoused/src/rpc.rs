@@ -1793,11 +1793,9 @@ fn parse_redact(req: &Value) -> Result<RedactRequest> {
 }
 
 /// A validated `check` request (#313). A supplied `peek` must be a boolean and
-/// a supplied `limit` a non-negative integer; a JSON `null` counts as omitted,
-/// as in [`parse_reactions`]. Neither is ever read as "omitted" because it has
-/// the wrong type: an omitted `peek` means a *consuming* read, so taking
-/// `"peek": "true"` for omitted would advance the durable unread cursor and the
-/// persona would miss its mail on the next valid check.
+/// a supplied `limit` a non-negative integer. Defaults apply only when keys
+/// are absent. An omitted `peek` means a consuming read, so confusing an
+/// invalid value with an absent key could advance the durable unread cursor.
 #[derive(Debug, PartialEq)]
 struct CheckRequest {
     peek: bool,
@@ -1807,12 +1805,12 @@ struct CheckRequest {
 
 fn parse_check(req: &Value) -> Result<CheckRequest> {
     let peek = match req.get("peek") {
-        None | Some(Value::Null) => false,
+        None => false,
         Some(Value::Bool(peek)) => *peek,
         Some(_) => anyhow::bail!("check `peek` must be a boolean"),
     };
     let limit = match req.get("limit") {
-        None | Some(Value::Null) => None,
+        None => None,
         Some(limit) => Some(
             limit
                 .as_u64()
@@ -3872,7 +3870,7 @@ mod tests {
     /// "omitted". The default for an omitted `peek` is a *consuming* read, so
     /// a `"peek": "true"` taken as omitted would advance the durable unread
     /// cursor and the agent would miss its handoff on the next valid check.
-    /// After both refusals the same two events must still be unread, a valid
+    /// After each refusal the same two events must still be unread, a valid
     /// peek must return them in order, and a valid consuming call must advance
     /// by exactly the requested amount.
     #[tokio::test]
@@ -3897,34 +3895,37 @@ mod tests {
         .await;
         recv(&mut read).await;
 
-        send(&mut write, json!({"op": "check", "peek": "true"})).await;
-        let reply = recv(&mut read).await;
-        assert_eq!(reply["ok"], false, "{reply}");
-        assert!(
-            reply["error"]
-                .as_str()
-                .unwrap()
-                .contains("check `peek` must be a boolean"),
-            "{reply}"
-        );
+        for (request, expected) in [
+            (
+                json!({"op": "check", "peek": "true"}),
+                "check `peek` must be a boolean",
+            ),
+            (
+                json!({"op": "check", "limit": "1"}),
+                "check `limit` must be a non-negative integer",
+            ),
+            (
+                json!({"op": "check", "peek": null}),
+                "check `peek` must be a boolean",
+            ),
+            (
+                json!({"op": "check", "limit": null}),
+                "check `limit` must be a non-negative integer",
+            ),
+        ] {
+            send(&mut write, request.clone()).await;
+            let reply = recv(&mut read).await;
+            assert_eq!(reply["ok"], false, "{request}: {reply}");
+            assert!(
+                reply["error"].as_str().unwrap().contains(expected),
+                "{request}: {reply}"
+            );
 
-        send(&mut write, json!({"op": "check", "limit": "1"})).await;
-        let reply = recv(&mut read).await;
-        assert_eq!(reply["ok"], false, "{reply}");
-        assert!(
-            reply["error"]
-                .as_str()
-                .unwrap()
-                .contains("check `limit` must be a non-negative integer"),
-            "{reply}"
-        );
-
-        // Neither refusal touched the cursor: a valid peek still sees both,
-        // oldest first.
-        send(&mut write, json!({"op": "check", "peek": true})).await;
-        let reply = recv(&mut read).await;
-        assert_eq!(event_ids(&reply), ["$first", "$second"]);
-        assert_eq!(reply["advanced"], false);
+            send(&mut write, json!({"op": "check", "peek": true})).await;
+            let reply = recv(&mut read).await;
+            assert_eq!(event_ids(&reply), ["$first", "$second"], "{request}");
+            assert_eq!(reply["advanced"], false);
+        }
 
         // A well-formed limit of one consumes exactly one.
         send(&mut write, json!({"op": "check", "limit": 1})).await;
@@ -3977,14 +3978,6 @@ mod tests {
                 limit: None
             }
         );
-        let req = parse_check(&json!({"peek": null, "limit": null})).unwrap();
-        assert_eq!(
-            req,
-            CheckRequest {
-                peek: false,
-                limit: None
-            }
-        );
         let req = parse_check(&json!({"peek": true, "limit": 0})).unwrap();
         assert_eq!(
             req,
@@ -4014,10 +4007,15 @@ mod tests {
     #[test]
     fn parse_check_refuses_malformed_fields() {
         for (req, expected) in [
+            (json!({"peek": null}), "check `peek` must be a boolean"),
             (json!({"peek": "true"}), "check `peek` must be a boolean"),
             (json!({"peek": "false"}), "check `peek` must be a boolean"),
             (json!({"peek": 1}), "check `peek` must be a boolean"),
             (json!({"peek": []}), "check `peek` must be a boolean"),
+            (
+                json!({"limit": null}),
+                "check `limit` must be a non-negative integer",
+            ),
             (
                 json!({"limit": "1"}),
                 "check `limit` must be a non-negative integer",

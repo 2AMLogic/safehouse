@@ -551,7 +551,12 @@ fn handle_tool_call(msg: &Value) -> Result<Value> {
         }
         "safehouse_check" => {
             let mut op = json!({"op": "check"});
-            copy_fields(&args, &mut op, &["peek", "limit"]);
+            // Preserve explicit nulls so daemon_call validates them.
+            for field in ["peek", "limit"] {
+                if let Some(value) = args.get(field) {
+                    op[field] = value.clone();
+                }
+            }
             op
         }
         other => bail!("unknown tool: {other}"),
@@ -646,22 +651,19 @@ fn read_reply(reader: &mut impl BufRead) -> Result<Value> {
 /// shapes, but refusing in the choke point opens no socket, holds against a
 /// daemon that predates the rule, and reaches an MCP client as a tool error
 /// naming the field (the `Err` arm of `handle_tool_call`) instead of a
-/// protocol error. A JSON `null` counts as omitted, as in the daemon.
+/// protocol error. Only absent keys use the daemon's defaults.
 fn validate_check_args(op: &Value) -> Result<()> {
     if op.get("op").and_then(Value::as_str) != Some("check") {
         return Ok(());
     }
     match op.get("peek") {
-        None | Some(Value::Null) | Some(Value::Bool(_)) => {}
+        None | Some(Value::Bool(_)) => {}
         Some(_) => bail!("check `peek` must be a boolean"),
     }
-    match op.get("limit") {
-        None | Some(Value::Null) => {}
-        Some(limit) => {
-            limit
-                .as_u64()
-                .context("check `limit` must be a non-negative integer")?;
-        }
+    if let Some(limit) = op.get("limit") {
+        limit
+            .as_u64()
+            .context("check `limit` must be a non-negative integer")?;
     }
     Ok(())
 }
@@ -966,11 +968,16 @@ mod tests {
     #[test]
     fn check_tool_refuses_malformed_peek_and_limit_as_a_tool_error() {
         for (arguments, expected) in [
+            (json!({"peek": null}), "check `peek` must be a boolean"),
             (json!({"peek": "true"}), "check `peek` must be a boolean"),
             (json!({"peek": 1}), "check `peek` must be a boolean"),
             (
                 json!({"peek": "false", "limit": 5}),
                 "check `peek` must be a boolean",
+            ),
+            (
+                json!({"limit": null}),
+                "check `limit` must be a non-negative integer",
             ),
             (
                 json!({"limit": "1"}),
@@ -1004,15 +1011,12 @@ mod tests {
         validate_check_args(&json!({"op": "send", "to": "x", "body": "peek"})).unwrap();
     }
 
-    /// The shim's rule is the daemon's: omitted and JSON `null` both mean "not
-    /// supplied", every non-negative integer is accepted (the daemon clamps
-    /// it), and any other shape is refused by field.
+    /// The shim accepts omitted fields and non-negative integer limits (the
+    /// daemon clamps oversized values). Invalid types are refused by field.
     #[test]
     fn validate_check_args_matches_the_daemon_rule() {
         for op in [
             json!({"op": "check"}),
-            json!({"op": "check", "peek": null}),
-            json!({"op": "check", "limit": null}),
             json!({"op": "check", "peek": true}),
             json!({"op": "check", "peek": false, "limit": 0}),
             json!({"op": "check", "peek": true, "limit": 1}),
@@ -1022,6 +1026,10 @@ mod tests {
             validate_check_args(&op).unwrap();
         }
         for (op, expected) in [
+            (
+                json!({"op": "check", "peek": null}),
+                "check `peek` must be a boolean",
+            ),
             (
                 json!({"op": "check", "peek": "true"}),
                 "check `peek` must be a boolean",
@@ -1033,6 +1041,10 @@ mod tests {
             (
                 json!({"op": "check", "peek": []}),
                 "check `peek` must be a boolean",
+            ),
+            (
+                json!({"op": "check", "limit": null}),
+                "check `limit` must be a non-negative integer",
             ),
             (json!({"op": "check", "limit": "1"}), "non-negative integer"),
             (json!({"op": "check", "limit": -1}), "non-negative integer"),
