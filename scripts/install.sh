@@ -345,10 +345,22 @@ if [ "$boot_ok" -eq 1 ]; then
 	# Reaching the sync loop is only half the check. The daemon can still fail
 	# on the way out — its final room-key backup flush turns an error into a
 	# failing exit — so ask it to stop and require a clean exit before calling
-	# the host ready.
-	kill -INT "$VERIFY_PID" 2>/dev/null || true
+	# the host ready. The request has to land, too: a daemon that is already
+	# gone when the signal is sent was never asked to stop, so its exit status,
+	# zero included, is not the result of a requested shutdown.
+	signal_ok=1
+	kill -INT "$VERIFY_PID" 2>/dev/null || signal_ok=0
 	verify_rc=0
 	wait "$VERIFY_PID" 2>/dev/null || verify_rc=$?
+	if [ "$signal_ok" -ne 1 ]; then
+		printf '\n%s--- daemon reached the sync loop, then exited on its own with status %s before it was asked to stop ---%s\n' "$C_RED" "$verify_rc" "$C_RESET" >&2
+		sed 's/^/    /' "$VERIFY_LOG" >&2
+		die "boot verification failed at shutdown — service NOT installed. The
+     shutdown request could not be delivered: the daemon booted, then exited
+     on its own (exit status $verify_rc) before it was asked to stop, so no
+     requested shutdown was verified. Its output is shown above. Fix the
+     cause and re-run."
+	fi
 	if [ "$verify_rc" -ne 0 ]; then
 		printf '\n%s--- daemon reached the sync loop, then exited with status %s when asked to stop ---%s\n' "$C_RED" "$verify_rc" "$C_RESET" >&2
 		sed 's/^/    /' "$VERIFY_LOG" >&2

@@ -38,7 +38,9 @@ setup_case() {
 
 	# Stand-in daemon: prints the real boot lines, waits for the installer's
 	# SIGINT, then exits STANDIN_SHUTDOWN_RC — with the daemon's fatal-error
-	# shape on stderr when that is non-zero.
+	# shape on stderr when that is non-zero. If the file STANDIN_EXIT_WHEN
+	# appears first, it ends on its own with exit 0 instead, the way the daemon
+	# would if its sync loop returned: no shutdown was requested.
 	cat >"$dir/standin-daemon" <<'PERL'
 #!/usr/bin/env perl
 use strict;
@@ -48,6 +50,12 @@ $| = 1;
 if (@ARGV && $ARGV[0] eq '--schema-version') { print "1\n"; exit 0; }
 
 my $shutdown_rc = $ENV{STANDIN_SHUTDOWN_RC} // 0;
+my $exit_when = $ENV{STANDIN_EXIT_WHEN} // '';
+if (defined $ENV{STANDIN_PIDFILE}) {
+	open(my $fh, '>', $ENV{STANDIN_PIDFILE}) or die "stand-in: $ENV{STANDIN_PIDFILE}: $!\n";
+	print $fh "$$\n";
+	close($fh);
+}
 $SIG{INT} = sub {
 	print "safehoused: shutdown requested\n";
 	if ($shutdown_rc) {
@@ -60,8 +68,14 @@ $SIG{INT} = sub {
 
 print "safehoused: \@bot:example.org device STANDIN cross-signed; backup Enabled\n";
 print "safehoused: entering sync loop (sync v2); ctrl-c to stop\n";
-# Bounded, so a missed signal can never leave a stand-in running.
-sleep 1 for 1 .. 120;
+# Bounded (120s), so a missed signal can never leave a stand-in running.
+for (1 .. 12000) {
+	if ($exit_when ne '' && -e $exit_when) {
+		print "safehoused: room-key backup flushed; bye\n";
+		exit 0;
+	}
+	select(undef, undef, undef, 0.01);
+}
 print STDERR "stand-in: no SIGINT within 120s\n";
 exit 97;
 PERL
@@ -93,6 +107,41 @@ STUB
 	chmod +x "$dir/stubs/cargo" "$dir/stubs/systemctl" "$dir/stubs/launchctl" "$dir/stubs/loginctl"
 }
 
+# exit_before_shutdown_request NAME — make the case's stand-in end on its own in
+# the gap between the installer seeing the startup line and the installer
+# asking it to stop. The gap is a few shell statements wide, so it is hit with
+# a `grep` wrapper rather than with timing: when the installer's startup probe
+# finds the sync-loop line, the wrapper tells the stand-in to exit and returns
+# only once it is gone.
+exit_before_shutdown_request() {
+	local dir="$T/$1"
+	# The real grep is resolved here, before the stubs directory is on PATH.
+	printf '#!/usr/bin/env bash\nreal_grep=%q\n' "$(command -v grep)" >"$dir/stubs/grep"
+	cat >>"$dir/stubs/grep" <<'STUB'
+here=$(cd "$(dirname "$0")" && pwd)
+rc=0
+"$real_grep" "$@" || rc=$?
+if [ "$rc" -eq 0 ] && [ ! -e "$here/../exit-now" ]; then
+	for arg in "$@"; do
+		[ "$arg" = "entering sync loop" ] || continue
+		: >"$here/../exit-now"
+		pid=$(cat "$here/../standin.pid")
+		# Signal 0 still reaches an exited child until its parent — the
+		# installer's shell — has collected it, so this waits for exactly the
+		# state in which the installer's own signal cannot be delivered.
+		i=0
+		while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 1000 ]; do
+			sleep 0.01
+			i=$((i + 1))
+		done
+		kill -0 "$pid" 2>/dev/null || : >"$here/../standin-gone"
+	done
+fi
+exit "$rc"
+STUB
+	chmod +x "$dir/stubs/grep"
+}
+
 # run_case NAME SHUTDOWN_RC — run the case's installer against a stand-in that
 # exits SHUTDOWN_RC when asked to stop. Sets RC, OUT, ERR, CALLS, CASE_HOME.
 run_case() {
@@ -100,12 +149,27 @@ run_case() {
 	OUT="$dir/stdout" ERR="$dir/stderr" CALLS="$dir/service-calls.log" CASE_HOME="$dir/home"
 	: >"$CALLS"
 	RC=0
-	STANDIN_SHUTDOWN_RC="$2" HOME="$CASE_HOME" TMPDIR="$dir/tmp" PATH="$dir/stubs:$PATH" \
+	STANDIN_SHUTDOWN_RC="$2" STANDIN_PIDFILE="$dir/standin.pid" STANDIN_EXIT_WHEN="$dir/exit-now" \
+		HOME="$CASE_HOME" TMPDIR="$dir/tmp" PATH="$dir/stubs:$PATH" \
 		"$dir/repo/scripts/install.sh" <"$dir/stdin" >"$OUT" 2>"$ERR" || RC=$?
 }
 
 # What the run printed, for a failure message.
 transcript() { printf '\n--- stdout ---\n%s\n--- stderr ---\n%s\n' "$(cat "$OUT")" "$(cat "$ERR")"; }
+
+# The last run stopped at verification: no service registration, no handoff.
+assert_not_installed() {
+	if grep -q "Installing supervised service" "$OUT" || grep -q "loom handoff" "$OUT"; then
+		fail "installer went on to service registration or the loom handoff$(transcript)"
+	fi
+	if [ -e "$CASE_HOME/.config/systemd" ] || [ -e "$CASE_HOME/Library" ]; then
+		fail "a service definition was written after a failed verification"
+	fi
+	# The only service-manager call allowed is the stop that precedes verification.
+	if grep -vE '^(systemctl --user stop |launchctl bootout )' "$CALLS"; then
+		fail "the service manager was asked to do more than the pre-verification stop (calls above)"
+	fi
+}
 
 # --- the daemon boots, then fails its shutdown --------------------------------
 setup_case failed-shutdown
@@ -127,17 +191,39 @@ grep -qF "safehoused: fatal: stand-in room-key backup flush failed" "$ERR" ||
 	fail "the daemon's own error is not shown$(transcript)"
 pass "the failure names the shutdown stage, the exit status, and the daemon's own error"
 
-if grep -q "Installing supervised service" "$OUT" || grep -q "loom handoff" "$OUT"; then
-	fail "installer went on to service registration or the loom handoff$(transcript)"
-fi
-if [ -e "$CASE_HOME/.config/systemd" ] || [ -e "$CASE_HOME/Library" ]; then
-	fail "a service definition was written after a failed verification"
-fi
-# The only service-manager call allowed is the stop that precedes verification.
-if grep -vE '^(systemctl --user stop |launchctl bootout )' "$CALLS"; then
-	fail "the service manager was asked to do more than the pre-verification stop (calls above)"
-fi
+assert_not_installed
 pass "no service is registered and no handoff is printed after a failed shutdown"
+
+# --- the daemon boots, then exits cleanly before it is asked to stop ----------
+setup_case early-clean-exit
+exit_before_shutdown_request early-clean-exit
+run_case early-clean-exit 0
+# Guard the case itself: without this the stand-in would simply take the SIGINT
+# and the run would be a second clean-shutdown case.
+[ -e "$T/early-clean-exit/standin-gone" ] ||
+	fail "test setup: the stand-in was still running when the installer asked it to stop$(transcript)"
+[ "$RC" -ne 0 ] ||
+	fail "installer exited 0 although the daemon exited before it could be asked to stop$(transcript)"
+if grep -q "boot verified" "$OUT"; then
+	fail "installer reported the boot verified without a requested shutdown$(transcript)"
+fi
+pass "a daemon that exits 0 before the shutdown request fails the installer (exit $RC)"
+
+grep -q "boot verification failed at shutdown" "$ERR" ||
+	fail "the failure does not name the verification stage$(transcript)"
+grep -q "shutdown request could not be delivered" "$ERR" ||
+	fail "the failure does not say that the shutdown request failed$(transcript)"
+grep -q "exit status 0" "$ERR" ||
+	fail "the failure does not report the daemon's exit status$(transcript)"
+grep -qF "safehoused: room-key backup flushed; bye" "$ERR" ||
+	fail "the daemon's log is not shown$(transcript)"
+if grep -qF "safehoused: shutdown requested" "$ERR"; then
+	fail "test setup: the stand-in received the shutdown request after all$(transcript)"
+fi
+pass "the failure says the shutdown request failed and shows the daemon's exit status and log"
+
+assert_not_installed
+pass "no service is registered and no handoff is printed after an exit that was not requested"
 
 # --- the daemon boots, then shuts down cleanly --------------------------------
 setup_case clean-shutdown
