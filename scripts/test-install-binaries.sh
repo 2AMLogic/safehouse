@@ -55,7 +55,7 @@ pass "rerun replaces a stale safehouse-mcp and safehoused"
 # stand in for the workspace so each build takes seconds. The installer is the
 # real one, copied in because it finds its checkout from its own location. Each
 # stand-in prints the generation it was built from.
-FIX="$T/checkout"
+FIX="$T/checkout \"A\""
 FIX_INSTALL="$FIX/scripts/install.sh"
 FIX_HOME="$T/fixture-home"
 FIX_BIN="$FIX_HOME/.local/bin"
@@ -93,7 +93,8 @@ pass "with CARGO_TARGET_DIR set, a clean checkout installs the pair Cargo built 
 
 generation two
 in_fixture "$FIX_INSTALL" --binaries-only || fail "installer failed with the default target directory"
-installed_from two "$FIX/target/release" "default target directory"
+installed_from two "$FIX/target/release" "default target directory in a quoted checkout path"
+pass "both installed files match Cargo's output when the checkout path contains double quotes"
 generation three
 in_fixture CARGO_TARGET_DIR="$T/target-three" "$FIX_INSTALL" --binaries-only ||
 	fail "installer failed with CARGO_TARGET_DIR set over a checkout holding an earlier build"

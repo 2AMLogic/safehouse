@@ -125,7 +125,7 @@ covers the direct `rusqlite` dependency used by the mailbox store, D17), so the 
 requirement is a C toolchain: `sudo apt install build-essential`. (macOS ships one via Xcode Command
 Line Tools.) No `libsqlite3-dev` or other system sqlite package is needed.
 
-**Fastest path (recommended): the one-command installer.** On a host that has `git`, `cargo`, and a
+**Fastest path (recommended): the one-command installer.** On a host that has `git`, `cargo`, `jq`, and a
 reachable homeserver, from a checkout of this repo:
 
 ```bash

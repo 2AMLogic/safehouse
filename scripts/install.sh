@@ -113,6 +113,8 @@ step "Checking prerequisites"
 
 command -v cargo >/dev/null 2>&1 ||
 	die "cargo not found — install Rust from https://rustup.rs and re-run."
+command -v jq >/dev/null 2>&1 ||
+	die "jq not found — install it (e.g. 'brew install jq' / 'apt install jq') and re-run."
 [ -f "$REPO_ROOT/Cargo.toml" ] ||
 	die "run this from a safehouse checkout (no Cargo.toml at $REPO_ROOT)."
 [ -f "$REPO_ROOT/safehoused/Cargo.toml" ] ||
@@ -160,11 +162,13 @@ step "Building safehoused + safehouse-mcp (cargo build --release)"
 BUILD_MESSAGES=$(cd "$REPO_ROOT" && cargo build --release -p safehoused -p safehouse-mcp \
 	--message-format=json-render-diagnostics)
 
-# Print the path Cargo reported for the binary named $1. A path Cargo had to
-# JSON-escape does not match or does not exist, so this stops instead of guessing.
+# Print the decoded path from the requested binary's compiler-artifact message.
 built_executable() {
 	local exe
-	exe=$(sed -n 's/.*"executable":"\([^"]*\/'"$1"'\)".*/\1/p' <<<"$BUILD_MESSAGES" | tail -1)
+	exe=$(jq -r --arg bin "$1" '
+		select(.reason == "compiler-artifact" and .target.kind == ["bin"] and .target.name == $bin)
+		| .executable | strings
+	' <<<"$BUILD_MESSAGES") || die "could not decode Cargo build messages."
 	if [ -z "$exe" ] || [ ! -f "$exe" ]; then
 		die "cargo build did not report a usable path for the $1 executable — nothing installed for it."
 	fi
