@@ -404,6 +404,7 @@ one envelope-v1 op, prints the daemon's JSON reply to stdout, and exits — no n
 
 ```bash
 export SAFEHOUSED_SOCKET=/var/lib/safehoused/safehoused.sock
+safehouse-mcp status                           # liveness one-liner (see below) — works before a persona is set
 export SAFEHOUSE_PERSONA=operator   # see the `personas` convention below
 
 safehouse-mcp read --room fleet-ops --limit 20
@@ -411,7 +412,6 @@ safehouse-mcp send --to '*' --body 'status?' --room fleet-ops
 safehouse-mcp check --limit 10                 # peek — never advances a cursor
 safehouse-mcp check --consume                  # advances the operator persona's own cursor
 safehouse-mcp list-rooms
-safehouse-mcp status                           # liveness one-liner — see below
 safehouse-mcp leave --room fleet-ops           # leave AND forget a room (#201)
 safehouse-mcp members --room fleet-ops         # joined + invited members (#250)
 ```
@@ -424,7 +424,11 @@ retrying in Ms"` log line. A quiet-but-healthy daemon shows `last_sync_completed
 low while `last_event_received_secs_ago` climbs (nothing to report, but still syncing); a cut-off
 daemon shows both climbing together with `connected: false` and a growing `retry_attempt`. Unlike
 every other op, `status` requires no `hello` — it's queryable even against a daemon stuck before
-persona auth, which is exactly the scenario a liveness check needs to survive.
+persona auth, which is exactly the scenario a liveness check needs to survive. That holds for the CLI
+too (#300): `safehouse-mcp status` reads only `SAFEHOUSED_SOCKET` and skips the handshake, so it is
+the one subcommand that works before `SAFEHOUSE_PERSONA` is exported — or with a persona the daemon
+no longer allowlists — and the first thing to run after pointing `SAFEHOUSED_SOCKET` at a socket.
+Every other subcommand still requires the persona and an accepted `hello`.
 
 **Room health in `status` (#222):** the `status` reply also carries an additive `rooms` array, one
 entry per joined room: `{"room_id": "!abc:example.org", "joined_member_count": 3}`; `"rooms": []`

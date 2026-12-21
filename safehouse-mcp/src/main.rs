@@ -2,10 +2,12 @@
 //! doubling as a one-shot operator CLI over the same socket path (#33).
 //!
 //! Holds no Matrix keys, no tokens, no crypto: every tool call (or CLI
-//! subcommand) opens the daemon socket, identifies as $SAFEHOUSE_PERSONA
-//! (gated by the daemon's allowlist), performs one op, and closes. The
-//! daemon stamps `from`; this shim cannot impersonate anyone (envelope-v1
-//! §6).
+//! subcommand but `status`) opens the daemon socket, identifies as
+//! $SAFEHOUSE_PERSONA (gated by the daemon's allowlist), performs one op,
+//! and closes. `status` is sent with no handshake (#300): the daemon answers
+//! it before `hello`, so it is the one command that works before a persona is
+//! configured. The daemon stamps `from`; this shim cannot impersonate anyone
+//! (envelope-v1 §6).
 //!
 //! Deliberately dependency-light: hand-rolled JSON-RPC 2.0 over stdio (for
 //! MCP) and hand-rolled argv parsing (for the CLI subcommands below), so the
@@ -175,7 +177,7 @@ fn print_usage(out: &mut impl Write) {
     );
     let _ = writeln!(
         out,
-        "SAFEHOUSE_PERSONA still required — see README \"Scripting the socket\"):"
+        "SAFEHOUSE_PERSONA required for every command but status — see README \"Scripting the socket\"):"
     );
     let _ = writeln!(
         out,
@@ -197,6 +199,10 @@ fn print_usage(out: &mut impl Write) {
     let _ = writeln!(
         out,
         "  safehouse-mcp status   # last_event_received/last_sync_completed/retry state — a one-line liveness check"
+    );
+    let _ = writeln!(
+        out,
+        "                          # needs no SAFEHOUSE_PERSONA: works as soon as SAFEHOUSED_SOCKET is set"
     );
     let _ = writeln!(
         out,
@@ -595,6 +601,11 @@ fn tool_result(op_name: &str, reply: &Value) -> Result<Value> {
 /// lines (inbound room events, no "id") are skipped — polling agents use
 /// safehouse_read instead.
 ///
+/// `status` is the exception (#300): the daemon answers it before `hello`
+/// (#85), so it is sent alone, with no persona read and no handshake —
+/// which is what makes it usable as the setup-time health check the README
+/// documents, before any persona is configured.
+///
 /// This is also the single choke point every outgoing op passes through, so
 /// the secret-shaped-body refusal (#181) lives here rather than in each
 /// subcommand/tool: a `send` carrying a credential is rejected before the
@@ -604,24 +615,30 @@ fn tool_result(op_name: &str, reply: &Value) -> Result<Value> {
 fn daemon_call(mut op: Value) -> Result<Value> {
     guard::check_outbound_op(&op)?;
     let socket = env::var("SAFEHOUSED_SOCKET").context("SAFEHOUSED_SOCKET must be set")?;
-    let persona = env::var("SAFEHOUSE_PERSONA").context("SAFEHOUSE_PERSONA must be set")?;
+    let persona = if op.get("op").and_then(Value::as_str) == Some("status") {
+        None
+    } else {
+        Some(env::var("SAFEHOUSE_PERSONA").context("SAFEHOUSE_PERSONA must be set")?)
+    };
     let stream = UnixStream::connect(&socket).with_context(|| {
         format!("connecting to safehoused at {socket} — is the daemon running?")
     })?;
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut writer = stream;
 
-    let hello = json!({"id": 0, "op": "hello", "persona": persona});
-    writeln!(writer, "{hello}")?;
-    let reply = read_reply(&mut reader)?;
-    if !reply.get("ok").and_then(Value::as_bool).unwrap_or(false) {
-        bail!(
-            "daemon rejected persona {persona:?}: {}",
-            reply
-                .get("error")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown error")
-        );
+    if let Some(persona) = persona {
+        let hello = json!({"id": 0, "op": "hello", "persona": persona});
+        writeln!(writer, "{hello}")?;
+        let reply = read_reply(&mut reader)?;
+        if !reply.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+            bail!(
+                "daemon rejected persona {persona:?}: {}",
+                reply
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown error")
+            );
+        }
     }
 
     op.as_object_mut()
@@ -735,6 +752,12 @@ fn tool_definitions() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{
+        os::unix::net::UnixListener,
+        path::{Path, PathBuf},
+        sync::{Mutex, MutexGuard},
+        thread::JoinHandle,
+    };
 
     fn args(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
@@ -1012,6 +1035,165 @@ mod tests {
     fn status_takes_no_arguments() {
         assert_eq!(build_status_op(&[]).unwrap(), json!({"op": "status"}));
         assert!(build_status_op(&args(&["--bogus"])).is_err());
+    }
+
+    // ---- `status` needs no persona (#300) ---------------------------------
+
+    /// Serializes the tests that touch the process-wide environment
+    /// `daemon_call` reads: the harness runs tests on parallel threads and
+    /// `env` is global.
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    /// The process-wide state one socket test touches: `SAFEHOUSED_SOCKET`
+    /// and `SAFEHOUSE_PERSONA`, plus the fixture's socket file. All of it is
+    /// cleared again on drop, so a failed assertion can't strand any of it
+    /// for the next test.
+    struct SocketEnv {
+        socket: PathBuf,
+        _env: MutexGuard<'static, ()>,
+    }
+
+    impl SocketEnv {
+        fn new(tag: &str, persona: Option<&str>) -> Self {
+            let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let socket =
+                env::temp_dir().join(format!("safehouse-mcp-{tag}-{}.sock", std::process::id()));
+            env::set_var("SAFEHOUSED_SOCKET", &socket);
+            match persona {
+                Some(p) => env::set_var("SAFEHOUSE_PERSONA", p),
+                None => env::remove_var("SAFEHOUSE_PERSONA"),
+            }
+            Self { socket, _env: lock }
+        }
+    }
+
+    impl Drop for SocketEnv {
+        fn drop(&mut self) {
+            env::remove_var("SAFEHOUSED_SOCKET");
+            env::remove_var("SAFEHOUSE_PERSONA");
+            let _ = std::fs::remove_file(&self.socket);
+        }
+    }
+
+    /// A one-shot stand-in for `safehoused` on a temp socket: accepts one
+    /// connection, answers the first `replies.len()` requests with those
+    /// values in order, then closes — so a client that sends more than the
+    /// daemon was told to answer gets no reply and the test sees every
+    /// request it sent.
+    fn spawn_daemon_fixture(socket: &Path, replies: Vec<Value>) -> JoinHandle<Vec<Value>> {
+        let listener = UnixListener::bind(socket).expect("bind fixture socket");
+        std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept fixture connection");
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut writer = stream;
+            let mut seen = Vec::new();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                seen.push(serde_json::from_str(&line).expect("fixture request is json"));
+                match replies.get(seen.len() - 1) {
+                    Some(reply) => writeln!(writer, "{reply}").unwrap(),
+                    None => break,
+                }
+            }
+            seen
+        })
+    }
+
+    /// #300: `status` is the README's setup health check, so it must work on
+    /// a socket with no persona configured yet — the daemon answers it
+    /// before `hello` (#85) and the shim must not put a persona requirement
+    /// in front of that.
+    #[test]
+    fn status_is_the_only_request_and_needs_no_persona() {
+        let env = SocketEnv::new("status-no-persona", None);
+        let daemon = spawn_daemon_fixture(
+            &env.socket,
+            vec![
+                json!({"ok": true, "id": 1, "connected": true, "last_sync_completed_secs_ago": 2}),
+            ],
+        );
+
+        let reply = daemon_call(json!({"op": "status"})).expect("status needs no persona");
+
+        let seen = daemon.join().unwrap();
+        assert_eq!(
+            seen.len(),
+            1,
+            "status must be the only request, got {seen:?}"
+        );
+        assert_eq!(seen[0]["op"], json!("status"));
+        assert_eq!(reply["connected"], json!(true));
+        assert_eq!(reply["last_sync_completed_secs_ago"], json!(2));
+    }
+
+    /// #300: a persona that is configured but no longer allowlisted must not
+    /// get in the way either — `status` skips the handshake rather than risk
+    /// a `hello` the daemon would reject.
+    #[test]
+    fn status_skips_the_handshake_even_with_a_stale_persona() {
+        let env = SocketEnv::new("status-stale-persona", Some("no-longer-allowlisted"));
+        let daemon = spawn_daemon_fixture(
+            &env.socket,
+            vec![json!({"ok": true, "id": 1, "connected": false, "retry_attempt": 3})],
+        );
+
+        let reply =
+            daemon_call(json!({"op": "status"})).expect("a stale persona must not block status");
+
+        let seen = daemon.join().unwrap();
+        assert_eq!(
+            seen.len(),
+            1,
+            "status must be the only request, got {seen:?}"
+        );
+        assert_eq!(seen[0]["op"], json!("status"));
+        assert!(
+            seen[0].get("persona").is_none(),
+            "status carries no persona: {seen:?}"
+        );
+        assert_eq!(reply["retry_attempt"], json!(3));
+    }
+
+    /// #300: the exception is `status` alone. A room read with no persona
+    /// configured still fails before the socket is opened — the path here is
+    /// never bound, so an attempted connect would surface a different error.
+    #[test]
+    fn read_still_requires_a_configured_persona() {
+        let _env = SocketEnv::new("read-no-persona", None);
+
+        let err = daemon_call(json!({"op": "read", "room": "fleet-ops"}))
+            .unwrap_err()
+            .to_string();
+
+        assert!(err.contains("SAFEHOUSE_PERSONA must be set"), "{err}");
+    }
+
+    /// #300: with a persona configured, a room read still goes through the
+    /// handshake — and a daemon that rejects the `hello` never sees the op.
+    #[test]
+    fn read_still_requires_an_accepted_handshake() {
+        let env = SocketEnv::new("read-rejected-hello", Some("stale"));
+        let daemon = spawn_daemon_fixture(
+            &env.socket,
+            vec![json!({"ok": false, "id": 0, "error": "persona \"stale\" not in allowlist"})],
+        );
+
+        let err = daemon_call(json!({"op": "read", "room": "fleet-ops"}))
+            .unwrap_err()
+            .to_string();
+
+        let seen = daemon.join().unwrap();
+        assert!(err.contains("daemon rejected persona"), "{err}");
+        assert_eq!(
+            seen.len(),
+            1,
+            "a rejected hello must end the exchange, got {seen:?}"
+        );
+        assert_eq!(seen[0]["op"], json!("hello"));
+        assert_eq!(seen[0]["persona"], json!("stale"));
     }
 
     #[test]
