@@ -16,6 +16,7 @@ mod rpc;
 mod state_lock;
 #[cfg(test)]
 mod test_support;
+mod timeline;
 mod transcribe;
 mod transcripts;
 mod tts;
@@ -47,10 +48,7 @@ use matrix_sdk::{
             AnySyncTimelineEvent,
         },
         serde::Raw,
-        OwnedRoomId, RoomId,
     },
-    store::StateStoreDataKey,
-    sync::SyncResponse,
     Client, Error as MatrixError, Room, RoomState,
 };
 use serde::{Deserialize, Serialize};
@@ -62,6 +60,7 @@ use crate::{
     mailbox::Mailbox,
     rpc::Registry,
     state_lock::StateDirLock,
+    timeline::{initial_sync, route_response, InitialSync, JoinedRooms},
     transcribe::{TranscribeConfig, Transcriber, Transcription},
     transcripts::{TranscriptStore, VoiceNotes},
     tts::{Synthesizer, TtsConfig},
@@ -625,24 +624,15 @@ async fn run() -> Result<()> {
         None
     };
 
-    start_routing(
-        &client,
-        HandlerContexts {
-            registry: registry.clone(),
-            invite_allowlist: Arc::new(config.invite_allowlist.clone()),
-            unknown_persona_ack: UnknownPersonaAck(config.unknown_persona_ack),
-            egress,
-            transcriber,
-            alone_watch,
-        },
-        catch_up,
-    )
-    .await;
-
-    // #85: cloned before `registry` moves into `rpc::serve` below — the sync
-    // loop needs its own handle to record `last_sync_completed_at` and any
-    // in-progress retry/backoff attempt.
-    let registry_for_sync = registry.clone();
+    let contexts = HandlerContexts {
+        registry: registry.clone(),
+        invite_allowlist: Arc::new(config.invite_allowlist.clone()),
+        unknown_persona_ack: UnknownPersonaAck(config.unknown_persona_ack),
+        egress,
+        transcriber,
+        alone_watch,
+    };
+    let mut joined = start_routing(&client, &contexts, catch_up).await?;
     let rpc = tokio::spawn(rpc::serve(client.clone(), registry, socket_path.clone()));
 
     println!("safehoused: entering sync loop (sync v2); ctrl-c to stop");
@@ -653,7 +643,7 @@ async fn run() -> Result<()> {
     // bounded exponential backoff, reserving a fatal return for genuinely
     // unrecoverable errors (auth/config/unsupported endpoint). ctrl-c / SIGTERM
     // still cancel it mid-backoff via the select! below.
-    let sync = resilient_sync(&client, &registry_for_sync);
+    let sync = resilient_sync(&client, &contexts, &mut joined);
     // SIGTERM is the routine supervised-stop signal (systemd `stop`, launchctl
     // `bootout`, bare `kill`), so it MUST reach the same clean-shutdown path as
     // ctrl-c below — otherwise the default termination action skips both the
@@ -683,10 +673,7 @@ async fn run() -> Result<()> {
     Ok(())
 }
 
-/// Every value the event handlers are handed as context (matrix-sdk resolves
-/// each by type). Gathered in one place so [`start_routing`] can register them
-/// on the client *and* route the warm-start catch-up batch (#302) with exactly
-/// the same values the live handlers get.
+/// Shared by SDK membership handlers and ordered timeline delivery.
 struct HandlerContexts {
     registry: Arc<Registry>,
     invite_allowlist: Arc<Option<Vec<String>>>,
@@ -703,17 +690,15 @@ struct HandlerContexts {
 /// then start the egress publisher.
 /// Split out of `run()` so the boot-to-sync sequence can be driven against a
 /// controlled homeserver (see `catch_up_tests`).
-async fn start_routing(client: &Client, contexts: HandlerContexts, catch_up: Option<CatchUp>) {
+async fn start_routing(
+    client: &Client,
+    contexts: &HandlerContexts,
+    initial: InitialSync,
+) -> Result<JoinedRooms> {
     client.add_event_handler(on_invite);
-    client.add_event_handler(on_message);
     client.add_event_handler(on_member_change);
-    client.add_event_handler(on_redaction);
-    client.add_event_handler(on_undecryptable);
     client.add_event_handler_context(contexts.registry.clone());
     client.add_event_handler_context(contexts.invite_allowlist.clone());
-    client.add_event_handler_context(contexts.unknown_persona_ack);
-    client.add_event_handler_context(contexts.egress.clone());
-    client.add_event_handler_context(contexts.transcriber.clone());
     client.add_event_handler_context(contexts.alone_watch.clone());
 
     // Evict rooms the server no longer considers joined before anything walks
@@ -732,28 +717,19 @@ async fn start_routing(client: &Client, contexts: HandlerContexts, catch_up: Opt
         tokio::spawn(leave::watch_alone_rooms(client.clone(), watch));
     }
 
-    // Rebuild §2/§5.2 thread bookkeeping from durable room history before any
-    // live event can be routed. `ThreadState` is in-memory (D6: rebuildable
-    // from the room, never persisted), so after a restart it starts empty;
-    // without this replay, an un-tokened human thread reply (§5.2) that
-    // predates the restart resolves no target and silently falls through to a
-    // no-wake §5.3 broadcast until some later event re-establishes the thread.
-    //
-    // #302: the replay stops short of the catch-up batch, which is routed
-    // right below — each of its events must meet the thread state as it was
-    // just before that event, exactly as it would have in a live sync. The
-    // one thing history cannot give back is the addressing of an event that
-    // has been redacted; the replay takes that from the mailbox store's
-    // thread-target record (`replay_thread_events`).
-    replay_thread_history(client, &contexts.registry, catch_up.as_ref()).await;
-
-    // #302: last, with every handler dependency in place and before the RPC
-    // socket or the live sync loop exists — so the first `check` after a
-    // restart already holds what arrived during the downtime, ahead of
-    // anything newer.
-    if let Some(catch_up) = catch_up {
-        deliver_catch_up(client, &contexts, &catch_up).await;
-    }
+    // Rebuild thread state and deliver downtime mail before the first RPC
+    // check, or the egress publisher's first opportunity to send.
+    let InitialSync {
+        mut joined,
+        response,
+    } = initial;
+    route_response(client, contexts, response, &mut joined, true).await?;
+    // Reconciliation and the boot sweep may have left rooms omitted by /sync.
+    joined.retain(|id| {
+        client
+            .get_room(id)
+            .is_some_and(|room| room.state() == RoomState::Joined)
+    });
 
     // The background flush task: it polls the durable delay buffer and writes
     // due, un-retracted rows to the sink. Only spawned when egress is on —
@@ -762,115 +738,20 @@ async fn start_routing(client: &Client, contexts: HandlerContexts, catch_up: Opt
     // that retracts it may be sitting in the catch-up batch above: started
     // any earlier (the history replay alone can outlast a poll interval),
     // this would publish what its author had already taken back.
-    if let Some(egress) = contexts.egress {
+    if let Some(egress) = contexts.egress.clone() {
         tokio::spawn(egress.run());
     }
+    Ok(joined)
 }
 
-/// The room events of a warm start's first `/sync` (#302): what was sent
-/// while the daemon was down.
-///
-/// matrix-sdk hands a sync response to the event handlers registered *at
-/// that moment*, and `boot` has to sync before the daemon can register any
-/// (the mailbox, egress and the rest are built from a booted client). The
-/// live loop then resumes from the position that first sync saved, so
-/// without this its events — a handoff sent during the downtime — reached
-/// the room and no mailbox. [`initial_sync`] keeps them, and
-/// [`deliver_catch_up`] routes them once [`start_routing`] is ready to.
-struct CatchUp {
-    /// Each room's timeline events as the SDK decrypted them, in the order
-    /// the SDK itself dispatches a sync response: joined rooms, then left
-    /// ones, each in timeline order.
-    rooms: Vec<(OwnedRoomId, Vec<Raw<AnySyncTimelineEvent>>)>,
-}
-
-impl CatchUp {
-    fn from_response(response: &SyncResponse) -> Self {
-        let joined = response.rooms.joined.iter();
-        let left = response.rooms.left.iter();
-        let timelines = joined
-            .map(|(room_id, update)| (room_id, &update.timeline))
-            .chain(left.map(|(room_id, update)| (room_id, &update.timeline)));
-        Self {
-            rooms: timelines
-                .map(|(room_id, timeline)| {
-                    let events = timeline.events.iter().map(|e| e.raw().clone()).collect();
-                    (room_id.clone(), events)
-                })
-                .collect(),
-        }
-    }
-
-    /// The ids of this batch's events in `room_id`.
-    fn event_ids(&self, room_id: &RoomId) -> std::collections::HashSet<String> {
-        self.rooms
-            .iter()
-            .filter(|(id, _)| id == room_id)
-            .flat_map(|(_, events)| events)
-            .filter_map(|raw| raw.get_field::<String>("event_id").ok().flatten())
-            .collect()
-    }
-}
-
-/// The first `/sync` of a boot. `Some` only when it resumed from a sync
-/// position saved by an earlier run, because only then is the response
-/// exactly what the daemon missed. With nothing saved (a cold start, or a
-/// store that never completed a sync) the same request returns a page of
-/// each room's recent history instead: mail its personas may have consumed
-/// long ago, which must not be filed a second time.
-async fn initial_sync(client: &Client) -> Result<Option<CatchUp>> {
-    let resumes = client
-        .state_store()
-        .get_kv_data(StateStoreDataKey::SyncToken)
-        .await
-        .context("reading the saved sync position")?
-        .is_some();
-    let response = client
-        .sync_once(SyncSettings::default())
-        .await
-        .context("initial sync")?;
-    Ok(resumes.then(|| CatchUp::from_response(&response)))
-}
-
-/// Route the warm-start catch-up batch (#302) through the same handlers a
-/// live sync response reaches, in the same order. Not a second delivery
-/// path: `on_message` and `on_redaction` run whole, so thread bookkeeping,
-/// §7 addressing, the mailbox write, egress, and the acks all behave as they
-/// would have had the daemon been up.
-async fn deliver_catch_up(client: &Client, contexts: &HandlerContexts, catch_up: &CatchUp) {
-    let mut routed = 0usize;
-    for (room_id, events) in &catch_up.rooms {
-        let Some(room) = client.get_room(room_id) else {
-            eprintln!("safehoused: catch-up for {room_id} skipped: the room is not in the store");
-            continue;
-        };
-        for raw in events {
-            if route_catch_up_event(client, &room, contexts, raw).await {
-                routed += 1;
-            }
-        }
-    }
-    if routed > 0 {
-        println!("safehoused: routed {routed} event(s) received while the daemon was down");
-    }
-}
-
-/// Hand one catch-up event to the handler matrix-sdk would have called for
-/// it, and say whether that handler files mail. The match mirrors the SDK's
-/// own: each handler takes the `Original` (unredacted, non-state) form of its
-/// event type, and an event that fails to deserialize as that is skipped.
-///
-/// Driven here: the two handlers that file mail, and `on_undecryptable`, so
-/// that a handoff this daemon could not decrypt is logged rather than
-/// silently absent from the mailbox. Membership changes are not — the boot
-/// sweep (`leave::sweep_alone_rooms`) already covers a room that emptied
-/// during the downtime.
-async fn route_catch_up_event(
+/// Dispatch the same original (non-state, unredacted) event shapes that
+/// the SDK's typed handlers accept, for sync and recovered history alike.
+async fn route_timeline_event(
     client: &Client,
     room: &Room,
     contexts: &HandlerContexts,
     raw: &Raw<AnySyncTimelineEvent>,
-) -> bool {
+) {
     #[derive(Deserialize)]
     struct Shape {
         #[serde(rename = "type")]
@@ -885,15 +766,15 @@ async fn route_catch_up_event(
     }
     let json = raw.json();
     let Ok(shape) = serde_json::from_str::<Shape>(json.get()) else {
-        return false;
+        return;
     };
     if shape.state_key.is_some() || shape.unsigned.redacted_because.is_some() {
-        return false;
+        return;
     }
     match shape.event_type.as_str() {
         "m.room.message" => {
             let Ok(event) = serde_json::from_str::<OriginalSyncRoomMessageEvent>(json.get()) else {
-                return false;
+                return;
             };
             on_message(
                 event,
@@ -906,12 +787,11 @@ async fn route_catch_up_event(
                 Ctx(contexts.unknown_persona_ack),
             )
             .await;
-            true
         }
         "m.room.redaction" => {
             let Ok(event) = serde_json::from_str::<OriginalSyncRoomRedactionEvent>(json.get())
             else {
-                return false;
+                return;
             };
             on_redaction(
                 event,
@@ -921,15 +801,13 @@ async fn route_catch_up_event(
                 Ctx(contexts.registry.clone()),
             )
             .await;
-            true
         }
         "m.room.encrypted" => {
             if let Ok(event) = serde_json::from_str::<OriginalSyncRoomEncryptedEvent>(json.get()) {
                 on_undecryptable(event, room.clone(), Ctx(contexts.registry.clone())).await;
             }
-            false
         }
-        _ => false,
+        _ => {}
     }
 }
 
@@ -1005,7 +883,7 @@ fn disposition_for_http_status(status: Option<u16>) -> SyncDisposition {
 /// `Client` (see `sync_retry_tests`); the live daemon instantiates it via
 /// [`resilient_sync`] with `client.sync(...)`, [`classify_sync_error`], and
 /// `tokio::time::sleep`.
-async fn retry_sync_attempts<A, Fut, E, S, SFut>(
+async fn retry_sync_attempts<A, E, S, SFut>(
     mut attempt: A,
     classify: impl Fn(&E) -> SyncDisposition,
     describe: impl Fn(&E) -> String,
@@ -1019,8 +897,7 @@ async fn retry_sync_attempts<A, Fut, E, S, SFut>(
     mut on_retry: impl FnMut(u32, u64),
 ) -> std::result::Result<(), E>
 where
-    A: FnMut() -> Fut,
-    Fut: std::future::Future<Output = std::result::Result<(), E>>,
+    A: AsyncFnMut() -> std::result::Result<(), E>,
     S: FnMut(u64) -> SFut,
     SFut: std::future::Future<Output = ()>,
 {
@@ -1060,20 +937,24 @@ where
 /// re-enters `client.sync`, which reuses the persisted sync token internally, so
 /// no bespoke checkpointing is needed.
 ///
-/// #85: uses `sync_with_callback` (rather than plain `sync`) so
-/// `registry.record_sync_completed()` fires after every successfully-fetched
-/// sync response — the hook that makes `last_sync_completed_at` and the
-/// `status` op's `connected` field meaningful, not just the existing
-/// retry/backoff log line.
-async fn resilient_sync(client: &Client, registry: &Registry) -> Result<()> {
+/// Record a completed sync only after its room timelines have been routed.
+async fn resilient_sync(
+    client: &Client,
+    contexts: &HandlerContexts,
+    joined: &mut JoinedRooms,
+) -> Result<()> {
+    use futures_util::StreamExt;
+    let registry = &contexts.registry;
     retry_sync_attempts(
-        || async {
-            client
-                .sync_with_callback(SyncSettings::default(), |_response| async {
-                    registry.record_sync_completed();
-                    matrix_sdk::LoopCtrl::Continue
-                })
-                .await
+        async || {
+            let mut stream = Box::pin(client.sync_stream(SyncSettings::default()).await);
+            while let Some(response) = stream.next().await {
+                route_response(client, contexts, response?, joined, false)
+                    .await
+                    .map_err(|err| MatrixError::UnknownError(err.into()))?;
+                registry.record_sync_completed();
+            }
+            Ok(())
         },
         classify_sync_error,
         |err| format!("{err:#}"),
@@ -1128,59 +1009,56 @@ async fn reconcile_left_rooms(client: &Client) {
 /// for recently-active threads without paginating the entire room.
 const THREAD_REPLAY_MAX_EVENTS: usize = 500;
 
-/// Rebuild [`rpc::ThreadState`] from recent history for every joined room,
-/// before the live sync loop can route anything. Best-effort per room: a
-/// pagination failure is logged and skipped rather than aborting boot, since
-/// degraded thread routing (the pre-replay status quo) is strictly better than
-/// refusing to start. See [`replay_thread_events`] for the per-event logic.
-///
-/// #302: with a warm-start `catch_up` batch still to be routed, each room's
-/// replay ends where that batch begins ([`history_before_catch_up`]).
-async fn replay_thread_history(client: &Client, registry: &Registry, catch_up: Option<&CatchUp>) {
-    for room in client.joined_rooms() {
-        match collect_recent_events(&room, THREAD_REPLAY_MAX_EVENTS).await {
-            Ok(mut events) => {
-                if let Some(catch_up) = catch_up {
-                    let batch = catch_up.event_ids(room.room_id());
-                    events.truncate(history_before_catch_up(&events, &batch));
-                }
-                if !events.is_empty() {
-                    // #302: what a redaction has since removed from that
-                    // history. Without it the replay still runs — only a
-                    // thread whose addressing event was redacted is affected.
-                    let recorded = registry
-                        .recorded_thread_targets(room.room_id().as_str())
-                        .await
-                        .unwrap_or_else(|err| {
-                            eprintln!(
-                                "safehoused: reading the recorded thread targets of {} failed \
+/// Seed thread routing from history preceding this room's delivery batch.
+async fn replay_room_history(
+    room: &Room,
+    registry: &Registry,
+    from: Option<String>,
+    batch: &[Raw<AnySyncTimelineEvent>],
+) {
+    match collect_recent_events(room, THREAD_REPLAY_MAX_EVENTS, from).await {
+        Ok(mut events) => {
+            let batch = batch
+                .iter()
+                .filter_map(|raw| raw.get_field::<String>("event_id").ok().flatten())
+                .collect();
+            events.truncate(history_before_catch_up(&events, &batch));
+            if !events.is_empty() {
+                // #302: what a redaction has since removed from that
+                // history. Without it the replay still runs — only a
+                // thread whose addressing event was redacted is affected.
+                let recorded = registry
+                    .recorded_thread_targets(room.room_id().as_str())
+                    .await
+                    .unwrap_or_else(|err| {
+                        eprintln!(
+                            "safehoused: reading the recorded thread targets of {} failed \
                                  (a thread whose addressing message was redacted may be \
                                  broadcast to): {err:#}",
-                                room.room_id()
-                            );
-                            Default::default()
-                        });
-                    replay_thread_events(
-                        &mut *registry.threads.lock().await,
-                        &registry.personas,
-                        client.user_id().map(|id| id.as_str()),
-                        room.room_id().as_str(),
-                        &events,
-                        &recorded,
-                    );
-                    println!(
-                        "safehoused: replayed {} event(s) of {} history to rebuild thread state",
-                        events.len(),
-                        room.room_id()
-                    );
-                }
+                            room.room_id()
+                        );
+                        Default::default()
+                    });
+                replay_thread_events(
+                    &mut *registry.threads.lock().await,
+                    &registry.personas,
+                    room.client().user_id().map(|id| id.as_str()),
+                    room.room_id().as_str(),
+                    &events,
+                    &recorded,
+                );
+                println!(
+                    "safehoused: replayed {} event(s) of {} history to rebuild thread state",
+                    events.len(),
+                    room.room_id()
+                );
             }
-            Err(err) => eprintln!(
-                "safehoused: thread-state replay for {} failed \
-                 (in-thread routing may be degraded until the next live event): {err:#}",
-                room.room_id()
-            ),
         }
+        Err(err) => eprintln!(
+            "safehoused: thread-state replay for {} failed \
+                 (in-thread routing may be degraded until the next live event): {err:#}",
+            room.room_id()
+        ),
     }
 }
 
@@ -1206,16 +1084,19 @@ fn history_before_catch_up(events: &[Value], batch: &std::collections::HashSet<S
         .unwrap_or(events.len())
 }
 
-/// Walk `room` backward from the live edge, collecting up to `max` decrypted
+/// Walk `room` backward from `from` (the live edge when absent), collecting up to `max` decrypted
 /// events as parsed JSON in **chronological** (oldest-first) order — the same
 /// order the live sync path observes them, which [`rpc::ThreadState::observe`]
 /// depends on (it records the *first* root seen for a `task_id` and the
 /// *latest* agent addressed in a thread). Uses the same backward pagination as
 /// the `read` RPC op, continuing via the returned `end` token until `max` is
 /// reached or history is exhausted.
-async fn collect_recent_events(room: &Room, max: usize) -> Result<Vec<Value>> {
+async fn collect_recent_events(
+    room: &Room,
+    max: usize,
+    mut from: Option<String>,
+) -> Result<Vec<Value>> {
     let mut newest_first: Vec<Value> = Vec::new();
-    let mut from: Option<String> = None;
     while newest_first.len() < max {
         let mut options = MessagesOptions::backward();
         options.from = from.clone();
@@ -1317,7 +1198,7 @@ fn is_redacted(event: &Value) -> bool {
 /// encrypted sqlite store, login or restore, wait for the E2EE init tasks
 /// (cross-signing bootstrap via MSC3967), then reconcile recovery state with
 /// the mandatory passphrase.
-async fn boot(config: &Config, secrets: &BootSecrets) -> Result<(Client, Option<CatchUp>)> {
+async fn boot(config: &Config, secrets: &BootSecrets) -> Result<(Client, InitialSync)> {
     let store_dir = config.state_dir.join("store");
     let session_path = config.state_dir.join("session.json");
 
@@ -3939,6 +3820,14 @@ mod catch_up_tests {
         syncs: Vec<Option<String>>,
         /// How long `/messages` takes to answer.
         history_delay: Duration,
+        /// Set to return one transient /sync failure before the next batch.
+        fail_next_sync: bool,
+        /// Optional server-side cap on /messages pages.
+        history_page_size: Option<usize>,
+        history_requests: usize,
+        fail_history: bool,
+        /// Exclude the room from /sync until its first join.
+        before_join: bool,
     }
 
     impl RoomLog {
@@ -4045,8 +3934,11 @@ mod catch_up_tests {
         if fresh.is_empty() && !first_request_here {
             return None;
         }
-        let mut room = json!({"timeline": {"events": fresh, "limited": false}});
-        if since.is_none() {
+        let first_join = since.is_none() || seen == 0;
+        let start = log.events.len().saturating_sub(10).max(seen);
+        let mut room = json!({"timeline": {"events": &log.events[start..], "limited": start > seen,
+            "prev_batch": format!("t{start}")}});
+        if first_join {
             room["state"] = json!({"events": [
                 {
                     "type": "m.room.create", "state_key": "", "sender": BOT,
@@ -4062,7 +3954,7 @@ mod catch_up_tests {
         }
         Some(json!({
             "next_batch": format!("s{}", log.events.len()),
-            "rooms": {"join": {ROOM: room}},
+            "rooms": {"join": if log.before_join { json!({}) } else { json!({ROOM: room}) }},
         }))
     }
 
@@ -4110,25 +4002,47 @@ mod catch_up_tests {
                     .split('&')
                     .find_map(|kv| kv.strip_prefix("since="))
                     .map(str::to_owned);
-                match sync_reply(&log, since) {
-                    Some(reply) => (200, reply),
-                    None => std::future::pending().await,
+                let fail = std::mem::take(&mut log.lock().unwrap().fail_next_sync);
+                if fail {
+                    (503, json!({"errcode": "M_UNKNOWN", "error": "offline"}))
+                } else {
+                    match sync_reply(&log, since) {
+                        Some(reply) => (200, reply),
+                        None => std::future::pending().await,
+                    }
                 }
             }
-            // The whole room history, newest first, as the boot thread replay
-            // reads it: the catch-up batch is part of it by then, and so is
-            // the effect of any redaction in that batch.
+            ("GET", p) if p.ends_with("/messages") && log.lock().unwrap().fail_history => (
+                403,
+                json!({"errcode": "M_FORBIDDEN", "error": "history inaccessible"}),
+            ),
+            // A backward page ending before `from`, with redactions applied.
             ("GET", p) if p.ends_with("/messages") => {
-                let (mut chunk, delay) = {
-                    let log = log.lock().unwrap();
-                    (log.history(), log.history_delay)
+                let param = |name: &str| query.split('&').find_map(|kv| kv.strip_prefix(name));
+                let (mut chunk, delay, from, end) = {
+                    let mut log = log.lock().unwrap();
+                    log.history_requests += 1;
+                    let from = param("from=t").map_or(log.events.len(), |n| n.parse().unwrap());
+                    let limit = param("limit=").unwrap().parse::<usize>().unwrap();
+                    let end =
+                        from.saturating_sub(limit.min(log.history_page_size.unwrap_or(limit)));
+                    (
+                        log.history()[end..from].to_vec(),
+                        log.history_delay,
+                        from,
+                        end,
+                    )
                 };
                 tokio::time::sleep(delay).await;
                 chunk.reverse();
                 for event in &mut chunk {
                     event["room_id"] = json!(ROOM);
                 }
-                (200, json!({"start": "t0", "chunk": chunk}))
+                let mut page = json!({"start": format!("t{from}"), "chunk": chunk});
+                if end > 0 {
+                    page["end"] = json!(format!("t{end}"));
+                }
+                (200, page)
             }
             _ => (
                 404,
@@ -4152,7 +4066,8 @@ mod catch_up_tests {
     /// One run of the daemon on the state in `dir`; dropping it is the stop.
     struct Daemon {
         client: Client,
-        registry: Arc<Registry>,
+        contexts: HandlerContexts,
+        joined: JoinedRooms,
     }
 
     impl Daemon {
@@ -4183,27 +4098,27 @@ mod catch_up_tests {
 
             let mailbox = Mailbox::open(&dir.join("mailbox.sqlite3")).expect("mailbox");
             let registry = Registry::new(personas(), mailbox);
-            start_routing(
-                &client,
-                HandlerContexts {
-                    registry: registry.clone(),
-                    invite_allowlist: Arc::new(None),
-                    unknown_persona_ack: UnknownPersonaAck(true),
-                    egress,
-                    transcriber: None,
-                    alone_watch: None,
-                },
-                catch_up,
-            )
-            .await;
-            Daemon { client, registry }
+            let contexts = HandlerContexts {
+                registry,
+                invite_allowlist: Arc::new(None),
+                unknown_persona_ack: UnknownPersonaAck(true),
+                egress,
+                transcriber: None,
+                alone_watch: None,
+            };
+            let joined = start_routing(&client, &contexts, catch_up).await.unwrap();
+            Daemon {
+                client,
+                contexts,
+                joined,
+            }
         }
 
         /// `run`'s live sync loop, until the daemon has been given everything
         /// in the room and has come back for more.
-        async fn sync_until_caught_up(&self, hs: &Homeserver) {
+        async fn sync_until_caught_up(&mut self, hs: &Homeserver) {
             tokio::select! {
-                result = resilient_sync(&self.client, &self.registry) => {
+                result = resilient_sync(&self.client, &self.contexts, &mut self.joined) => {
                     panic!("the sync loop exited: {result:?}")
                 }
                 () = hs.wait_until_caught_up() => {}
@@ -4214,7 +4129,8 @@ mod catch_up_tests {
         /// body)` of each entry, plus the redaction target when the entry is
         /// a redaction notification.
         async fn check(&self, persona: &str) -> Vec<(String, String, String, Option<String>)> {
-            self.registry
+            self.contexts
+                .registry
                 .check(persona, true, None)
                 .await
                 .expect("check")
@@ -4264,6 +4180,170 @@ mod catch_up_tests {
         })
     }
 
+    async fn busy_room(restart: bool) {
+        let hs = Homeserver::start().await;
+        hs.log.lock().unwrap().history_page_size = Some(4);
+        let dir = test_support::tempdir("safehoused-limited-sync");
+        hs.post(handoff("$old", "reviewer_agent", "before startup"));
+        let mut daemon = Daemon::start(&hs, &dir).await;
+        hs.post(human("$root", None, "@reviewer_agent review this"));
+        daemon.sync_until_caught_up(&hs).await;
+        assert_eq!(daemon.check("reviewer_agent").await.len(), 1);
+
+        let mut expected = Vec::new();
+        for i in 0..25 {
+            let id = format!("$busy{i}");
+            hs.post(if i == 0 {
+                handoff(&id, "reviewer_agent", "reply")
+            } else {
+                human(
+                    &id,
+                    Some("$root"),
+                    if i == 15 {
+                        "@writer_agent take over"
+                    } else {
+                        "reply"
+                    },
+                )
+            });
+            if i < 15 {
+                expected.push(mail(&id, "reviewer_agent", "reply"));
+            }
+        }
+        if restart {
+            drop(daemon);
+            daemon = Daemon::start(&hs, &dir).await;
+        } else {
+            hs.log.lock().unwrap().fail_next_sync = true;
+        }
+        daemon.sync_until_caught_up(&hs).await;
+        assert_eq!(daemon.check("reviewer_agent").await, expected);
+        let writer: Vec<_> = (15..25)
+            .map(|i| {
+                mail(
+                    &format!("$busy{i}"),
+                    "writer_agent",
+                    if i == 15 { "take over" } else { "reply" },
+                )
+            })
+            .collect();
+        assert_eq!(daemon.check("writer_agent").await, writer);
+        assert!(daemon.check("reviewer_agent").await.is_empty());
+        assert_eq!(daemon.contexts.registry.status()["unfilled_sync_gaps"], 0);
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn limited_restart_recovers_mail_before_the_thread_changes_target() {
+        busy_room(true).await;
+    }
+
+    #[tokio::test]
+    async fn limited_live_sync_recovers_mail_after_a_retry() {
+        busy_room(false).await;
+    }
+
+    #[tokio::test]
+    async fn upgrade_with_no_marker_keeps_incremental_mail_and_reports_a_gap() {
+        let hs = Homeserver::start().await;
+        let dir = test_support::tempdir("safehoused-marker-upgrade");
+        let mut daemon = Daemon::start(&hs, &dir).await;
+        hs.post(handoff("$consumed", "writer_agent", "old"));
+        daemon.sync_until_caught_up(&hs).await;
+        assert_eq!(daemon.check("writer_agent").await.len(), 1);
+        drop(daemon);
+        // The pre-upgrade layout has a sync token and read cursors, but no
+        // room positions, including for rooms whose mail was consumed.
+        rusqlite::Connection::open(dir.join("mailbox.sqlite3"))
+            .unwrap()
+            .execute_batch("DROP TABLE routing_positions")
+            .unwrap();
+        for i in 0..25 {
+            hs.post(handoff(&format!("$upgrade{i}"), "writer_agent", "new"));
+        }
+        let daemon = Daemon::start(&hs, &dir).await;
+        let expected: Vec<_> = (15..25)
+            .map(|i| mail(&format!("$upgrade{i}"), "writer_agent", "new"))
+            .collect();
+        assert_eq!(daemon.check("writer_agent").await, expected);
+        assert_eq!(daemon.contexts.registry.status()["unfilled_sync_gaps"], 1);
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn incomplete_gaps_count_once_and_still_deliver_the_response() {
+        let hs = Homeserver::start().await;
+        let dir = test_support::tempdir("safehoused-unfilled-gap");
+        hs.post(handoff("$baseline", "writer_agent", "old"));
+        let mut daemon = Daemon::start(&hs, &dir).await;
+        for gap in 1..=2 {
+            {
+                let mut log = hs.log.lock().unwrap();
+                log.history_page_size = Some(1);
+                log.history_requests = 0;
+                log.fail_history = gap == 2;
+            }
+            for i in 0..25 {
+                hs.post(handoff(
+                    &format!("$gap{gap}-{i}"),
+                    "writer_agent",
+                    "handoff",
+                ));
+            }
+            daemon.sync_until_caught_up(&hs).await;
+            let newest: Vec<_> = (15..25)
+                .map(|i| mail(&format!("$gap{gap}-{i}"), "writer_agent", "handoff"))
+                .collect();
+            assert_eq!(daemon.check("writer_agent").await, newest);
+            assert_eq!(daemon.contexts.registry.status()["unfilled_sync_gaps"], gap);
+            if gap == 1 {
+                assert_eq!(hs.log.lock().unwrap().history_requests, 10);
+            }
+        }
+        // The marker advanced past each incomplete gap. The next limited
+        // timeline can be recovered without refiling any of those messages.
+        {
+            let mut log = hs.log.lock().unwrap();
+            log.fail_history = false;
+            log.history_page_size = None;
+        }
+        for i in 0..11 {
+            hs.post(handoff(&format!("$later{i}"), "writer_agent", "later"));
+        }
+        daemon.sync_until_caught_up(&hs).await;
+        let later: Vec<_> = (0..11)
+            .map(|i| mail(&format!("$later{i}"), "writer_agent", "later"))
+            .collect();
+        assert_eq!(daemon.check("writer_agent").await, later);
+        assert_eq!(daemon.contexts.registry.status()["unfilled_sync_gaps"], 2);
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn first_join_skips_history_then_delivers_new_mail() {
+        let hs = Homeserver::start().await;
+        hs.log.lock().unwrap().before_join = true;
+        let dir = test_support::tempdir("safehoused-first-join");
+        let mut daemon = Daemon::start(&hs, &dir).await;
+        for i in 0..25 {
+            hs.post(handoff(&format!("$old{i}"), "writer_agent", "history"));
+        }
+        hs.log.lock().unwrap().before_join = false;
+        daemon.sync_until_caught_up(&hs).await;
+        hs.post(handoff("$new", "writer_agent", "after joining"));
+        daemon.sync_until_caught_up(&hs).await;
+        assert_eq!(
+            daemon.check("writer_agent").await,
+            [mail("$new", "writer_agent", "after joining")]
+        );
+        assert_eq!(daemon.contexts.registry.status()["unfilled_sync_gaps"], 0);
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// The issue's scenario: a saved sync position, a previously consumed
     /// message, and a direct handoff that exists only in the first response
     /// after the restart — the response after it carries no events.
@@ -4279,7 +4359,7 @@ mod catch_up_tests {
             "reviewer_agent",
             "older than this store",
         ));
-        let daemon = Daemon::start(&hs, &dir).await;
+        let mut daemon = Daemon::start(&hs, &dir).await;
         hs.post(handoff("$consumed", "reviewer_agent", "first handoff"));
         daemon.sync_until_caught_up(&hs).await;
         assert_eq!(
@@ -4293,7 +4373,7 @@ mod catch_up_tests {
         hs.post(handoff("$handoff", "reviewer_agent", "second handoff"));
         let synced_before_restart = hs.syncs().len();
 
-        let daemon = Daemon::start(&hs, &dir).await;
+        let mut daemon = Daemon::start(&hs, &dir).await;
         daemon.sync_until_caught_up(&hs).await;
         assert_eq!(
             hs.syncs()[synced_before_restart..],
@@ -4341,7 +4421,7 @@ mod catch_up_tests {
         let hs = Homeserver::start().await;
         let dir = test_support::tempdir("safehoused-catch-up-test");
 
-        let daemon = Daemon::start(&hs, &dir).await;
+        let mut daemon = Daemon::start(&hs, &dir).await;
         hs.post(human("$root", None, "@reviewer_agent please review"));
         daemon.sync_until_caught_up(&hs).await;
         assert_eq!(
@@ -4360,8 +4440,18 @@ mod catch_up_tests {
             "type": "m.room.redaction", "event_id": "$redaction", "sender": HUMAN,
             "origin_server_ts": 4, "redacts": "$root", "content": {"redacts": "$root"},
         }));
+        // Push all four events, including the redaction, into the history
+        // gap. Reactions count toward the sync limit and generate no mail.
+        for i in 0..10 {
+            hs.post(json!({
+                "type": "m.reaction", "event_id": format!("$reaction{i}"), "sender": HUMAN,
+                "origin_server_ts": 5, "content": {"m.relates_to": {
+                    "rel_type": "m.annotation", "event_id": "$r3", "key": "ok"
+                }},
+            }));
+        }
 
-        let daemon = Daemon::start(&hs, &dir).await;
+        let mut daemon = Daemon::start(&hs, &dir).await;
         daemon.sync_until_caught_up(&hs).await;
         let redaction = (
             "$redaction".to_owned(),
@@ -4420,7 +4510,7 @@ mod catch_up_tests {
         };
 
         // A first run, so the restart below resumes from a saved position.
-        let daemon = Daemon::start(&hs, &dir).await;
+        let mut daemon = Daemon::start(&hs, &dir).await;
         daemon.sync_until_caught_up(&hs).await;
         drop(daemon);
 

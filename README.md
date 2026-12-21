@@ -437,6 +437,10 @@ the one subcommand that works before `SAFEHOUSE_PERSONA` is exported — or with
 no longer allowlists — and the first thing to run after pointing `SAFEHOUSED_SOCKET` at a socket.
 Every other subcommand still requires the persona and an accepted `hello`.
 
+`unfilled_sync_gaps` counts truncated room timelines the daemon could not fully recover since
+startup. When this count increases, the daemon log names the room and the reason. The newest sync
+events still reach the mailbox. Consult room history for earlier mail.
+
 **Room health in `status` (#222):** the `status` reply also carries an additive `rooms` array, one
 entry per joined room: `{"room_id": "!abc:example.org", "joined_member_count": 3}`; `"rooms": []`
 when the daemon has joined none. Values come from the Matrix SDK's local cache only — serving
