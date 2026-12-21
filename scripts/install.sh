@@ -151,11 +151,32 @@ printf '\n'
 # ---------------------------------------------------------------------------
 
 step "Building safehoused + safehouse-mcp (cargo build --release)"
-( cd "$REPO_ROOT" && cargo build --release -p safehoused -p safehouse-mcp )
+# Install what this build produced, from wherever Cargo put it. CARGO_TARGET_DIR,
+# build.target-dir and build.target each move the output away from
+# $REPO_ROOT/target/release, where an earlier build's pair may still be sitting.
+# So ask Cargo rather than assume: its JSON messages (stdout, one object per
+# line) name each binary's "executable", rebuilt or already fresh. Progress and
+# compiler diagnostics still render on stderr.
+BUILD_MESSAGES=$(cd "$REPO_ROOT" && cargo build --release -p safehoused -p safehouse-mcp \
+	--message-format=json-render-diagnostics)
+
+# Print the path Cargo reported for the binary named $1. A path Cargo had to
+# JSON-escape does not match or does not exist, so this stops instead of guessing.
+built_executable() {
+	local exe
+	exe=$(sed -n 's/.*"executable":"\([^"]*\/'"$1"'\)".*/\1/p' <<<"$BUILD_MESSAGES" | tail -1)
+	if [ -z "$exe" ] || [ ! -f "$exe" ]; then
+		die "cargo build did not report a usable path for the $1 executable — nothing installed for it."
+	fi
+	printf '%s\n' "$exe"
+}
+BUILT_BIN=$(built_executable safehoused)
+BUILT_MCP_BIN=$(built_executable safehouse-mcp)
+
 mkdir -p "$BIN_DIR"
-install -m 0755 "$REPO_ROOT/target/release/safehoused" "$BIN"
+install -m 0755 "$BUILT_BIN" "$BIN"
 ok "installed $BIN"
-install -m 0755 "$REPO_ROOT/target/release/safehouse-mcp" "$MCP_BIN"
+install -m 0755 "$BUILT_MCP_BIN" "$MCP_BIN"
 ok "installed $MCP_BIN"
 
 case ":$PATH:" in
