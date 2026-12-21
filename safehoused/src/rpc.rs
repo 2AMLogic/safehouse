@@ -4722,9 +4722,12 @@ mod tests {
     /// connection, canned client-server API answers for the handful of
     /// endpoints `react`/`redact` touch, and a log of every request so a
     /// test can assert what actually went over the wire.
+    #[derive(Clone)]
     struct FakeHomeserver {
         url: String,
         requests: Arc<std::sync::Mutex<Vec<FakeRequest>>>,
+        /// When set, /sync and /messages each serve this one event in FAKE_ROOM.
+        latest_event: Arc<std::sync::Mutex<Option<Value>>>,
     }
 
     #[derive(Clone, Debug)]
@@ -4900,6 +4903,7 @@ mod tests {
         path: &str,
         query: &str,
         body: &Value,
+        latest_event: Option<&Value>,
     ) -> (u16, Value) {
         let not_found = json!({"errcode": "M_NOT_FOUND", "error": "not found"});
         let room_prefix = rooms
@@ -4959,7 +4963,12 @@ mod tests {
                         }),
                     );
                 }
-                (200, json!({"next_batch": "s1", "rooms": {"join": join}}))
+                let mut sync = json!({"next_batch": "s1", "rooms": {"join": join}});
+                if let Some(event) = latest_event {
+                    sync["rooms"]["join"][FAKE_ROOM]["timeline"]["events"] = json!([event]);
+                    sync["next_batch"] = event["event_id"].clone();
+                }
+                (200, sync)
             }
             (m, p) if !room_prefix.is_empty() && p.starts_with(&room_prefix) => {
                 let rest = &p[room_prefix.len()..];
@@ -4976,7 +4985,13 @@ mod tests {
                 } else if m == "PUT" && rest.starts_with("redact/") {
                     (200, json!({"event_id": "$redaction"}))
                 } else if m == "GET" && rest == "messages" {
-                    (200, fake_messages())
+                    if let Some(event) = latest_event
+                        .filter(|_| p == format!("/_matrix/client/v3/rooms/{FAKE_ROOM}/messages"))
+                    {
+                        (200, json!({"start": "t1", "chunk": [event]}))
+                    } else {
+                        (200, fake_messages())
+                    }
                 } else if m == "GET" && rest.starts_with("event/") {
                     match fake_event(&rest["event/".len()..]) {
                         Some(event) => (200, event),
@@ -5022,27 +5037,31 @@ mod tests {
                 .await
                 .expect("bind loopback");
             let url = format!("http://{}", listener.local_addr().unwrap());
-            let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
-            let log = requests.clone();
+            let hs = Self {
+                url,
+                requests: Default::default(),
+                latest_event: Default::default(),
+            };
+            let server = hs.clone();
             tokio::spawn(async move {
                 loop {
                     let Ok((stream, _)) = listener.accept().await else {
                         return;
                     };
-                    let log = log.clone();
+                    let server = server.clone();
                     let barrier = barrier.clone();
                     let held = held.clone();
                     tokio::spawn(async move {
-                        let _ = Self::serve_one(stream, log, rooms, barrier, held).await;
+                        let _ = server.serve_one(stream, rooms, barrier, held).await;
                     });
                 }
             });
-            FakeHomeserver { url, requests }
+            hs
         }
 
         async fn serve_one(
+            &self,
             stream: tokio::net::TcpStream,
-            log: Arc<std::sync::Mutex<Vec<FakeRequest>>>,
             rooms: &[&str],
             barrier: Option<Arc<tokio::sync::Barrier>>,
             held: Option<mpsc::UnboundedSender<HeldSend>>,
@@ -5074,14 +5093,21 @@ mod tests {
             let mut body = vec![0; content_length];
             stream.read_exact(&mut body).await?;
             let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
-            let (mut status, mut reply) = fake_route(rooms, &method, &path, &query, &body);
+            let (mut status, mut reply) = fake_route(
+                rooms,
+                &method,
+                &path,
+                &query,
+                &body,
+                self.latest_event.lock().unwrap().as_ref(),
+            );
             let request = FakeRequest {
                 method,
                 path,
                 query,
                 body,
             };
-            log.lock().unwrap().push(request.clone());
+            self.requests.lock().unwrap().push(request.clone());
             if let Some(barrier) = barrier {
                 if reply["event_id"] == FAKE_TEXT_ID {
                     barrier.wait().await; // The text request has arrived.
@@ -5419,10 +5445,7 @@ mod tests {
 
     use crate::test_support::element_edit;
 
-    /// A daemon hosting two personas in `FAKE_ROOM`, driven through its real
-    /// sync handler: `deliver` hands `on_message` an event exactly as
-    /// matrix-sdk does, so these cover live delivery whole (thread state,
-    /// §5 synthesis, the mailbox write, the §5.1 ack) and not a copy of it.
+    /// Two local personas receiving events through the SDK's sync dispatcher.
     struct EditRoom {
         hs: FakeHomeserver,
         client: Client,
@@ -5437,6 +5460,11 @@ mod tests {
                 vec!["research_agent".to_owned(), "writer_agent".to_owned()],
                 Mailbox::open_in_memory().unwrap(),
             );
+            client.add_event_handler(crate::on_message);
+            client.add_event_handler_context(registry.clone());
+            client.add_event_handler_context(crate::EgressHandle::None);
+            client.add_event_handler_context(crate::TranscribeHandle::None);
+            client.add_event_handler_context(crate::UnknownPersonaAck(true));
             EditRoom {
                 hs,
                 client,
@@ -5445,22 +5473,14 @@ mod tests {
         }
 
         /// A message from the room's human arrives over sync.
-        async fn deliver(&self, event_id: &str, content: Value) -> Value {
-            use matrix_sdk::event_handler::{Ctx, RawEvent};
-            let event = message_event(event_id, content);
-            let raw = matrix_sdk::ruma::serde::Raw::new(&event).expect("raw event");
-            crate::on_message(
-                serde_json::from_value(event.clone()).expect("an m.room.message"),
-                resolve_room(&self.client, Some(FAKE_ROOM)).expect("joined room"),
-                self.client.clone(),
-                RawEvent(raw.into_json()),
-                Ctx(self.registry.clone()),
-                Ctx(None),
-                Ctx(None),
-                Ctx(crate::UnknownPersonaAck(true)),
-            )
-            .await;
-            event
+        async fn deliver(&self, event_id: &str, content: Value) {
+            let mut event = message_event(event_id, content);
+            event["room_id"] = json!(FAKE_ROOM);
+            *self.hs.latest_event.lock().unwrap() = Some(event);
+            self.client
+                .sync_once(matrix_sdk::config::SyncSettings::default())
+                .await
+                .expect("deliver sync event");
         }
 
         /// What `persona`'s next `check` returns over the socket.
@@ -5472,18 +5492,16 @@ mod tests {
             reply["messages"].as_array().expect("messages").clone()
         }
 
-        /// The `read` row for a page holding only `event`.
-        async fn read_alone(&self, event: &Value) -> Value {
-            read_messages(
-                FAKE_ROOM,
-                std::slice::from_ref(event),
-                FAKE_BOT,
-                &self.registry,
-            )
-            .await
-            .unwrap()
-            .pop()
-            .expect("one row")
+        /// Read a history page holding only the most recent event.
+        async fn read_latest(&self) -> Value {
+            let mut conn = AgentConn::open(&self.client, &self.registry, "research_agent").await;
+            conn.send(json!({"op": "read", "room": FAKE_ROOM, "limit": 1}))
+                .await;
+            let reply = conn.reply().await;
+            assert_eq!(reply["ok"], true, "{reply}");
+            let rows = reply["messages"].as_array().unwrap();
+            assert_eq!(rows.len(), 1, "{reply}");
+            rows[0].clone()
         }
 
         /// The bodies of the unknown-persona acks posted to the room so far.
@@ -5534,7 +5552,7 @@ mod tests {
 
         // Edited again, to the persona that was meant.
         let fixed = element_edit("$orig", "@research-agent confirm the list");
-        let fixed = room.deliver("$edit2", fixed).await;
+        room.deliver("$edit2", fixed).await;
         assert_eq!(room.acks().len(), 2, "a resolved address is not acked");
         let got = room.check("research_agent").await;
         assert_eq!(got.len(), 1, "{got:?}");
@@ -5544,10 +5562,47 @@ mod tests {
         assert_eq!(got[0]["matrix"]["replaces"], "$orig");
         assert!(room.check("writer_agent").await.is_empty());
 
-        let row = room.read_alone(&fixed).await;
+        let row = room.read_latest().await;
         assert_eq!(row["replaces"], "$orig");
         assert_eq!(row["envelope"]["to"], "research_agent");
         assert_eq!(row["envelope"]["body"], "confirm the list");
+    }
+
+    #[tokio::test]
+    async fn sync_delivers_edits_with_unusable_replacement_content() {
+        let room = EditRoom::start().await;
+        room.deliver("$orig", text("@research-agent check the figures"))
+            .await;
+        assert_eq!(room.check("research_agent").await.len(), 1);
+        for (id, replacement) in [
+            ("$missing", None),
+            ("$nonobject", Some(json!("invalid"))),
+            ("$no_body", Some(json!({"msgtype": "m.text"}))),
+            (
+                "$numeric_body",
+                Some(json!({"msgtype": "m.text", "body": 42})),
+            ),
+        ] {
+            let mut edit = element_edit("$orig", "use the updated figures");
+            if let Some(replacement) = replacement {
+                edit["m.new_content"] = replacement;
+            } else {
+                edit.as_object_mut().unwrap().remove("m.new_content");
+            }
+            room.deliver(id, edit).await;
+            let got = room.check("research_agent").await;
+            assert_eq!(got.len(), 1, "{id}: {got:?}");
+            assert_eq!(got[0]["event_id"], id);
+            assert_eq!(got[0]["envelope"]["to"], "research_agent");
+            assert_eq!(got[0]["envelope"]["body"], "* use the updated figures");
+            assert_eq!(got[0]["matrix"]["replaces"], "$orig");
+            assert!(room.check("writer_agent").await.is_empty());
+
+            let row = room.read_latest().await;
+            assert_eq!(row["event_id"], id);
+            assert_eq!(row["envelope"], got[0]["envelope"]);
+            assert_eq!(row["replaces"], "$orig");
+        }
     }
 
     #[tokio::test]
@@ -5569,7 +5624,7 @@ mod tests {
 
         // The human corrects the early reply, with no token.
         let edit = element_edit("$early", "use the 2025 figures");
-        let edit = room.deliver("$edit", edit).await;
+        room.deliver("$edit", edit).await;
 
         let got = room.check("research_agent").await;
         assert_eq!(got.len(), 1, "{got:?}");
@@ -5590,7 +5645,7 @@ mod tests {
         );
 
         // `read` of a page that holds the edit and not its original.
-        let row = room.read_alone(&edit).await;
+        let row = room.read_latest().await;
         assert_eq!(row["replaces"], "$early");
         assert_eq!(row["envelope"]["to"], "research_agent");
         assert_eq!(row["envelope"]["body"], "use the 2025 figures");
@@ -5610,7 +5665,7 @@ mod tests {
         assert_eq!(room.check("writer_agent").await.len(), 1);
 
         let edit = element_edit("$early", "use the 2025 figures");
-        let edit = room.deliver("$edit", edit).await;
+        room.deliver("$edit", edit).await;
 
         for persona in ["research_agent", "writer_agent"] {
             let got = room.check(persona).await;
@@ -5619,7 +5674,7 @@ mod tests {
             assert_eq!(got[0]["envelope"]["body"], "use the 2025 figures");
             assert_eq!(got[0]["matrix"]["replaces"], "$early");
         }
-        let row = room.read_alone(&edit).await;
+        let row = room.read_latest().await;
         assert_eq!(row["replaces"], "$early");
         assert_eq!(row["envelope"]["to"], "*");
         assert_eq!(row["envelope"]["body"], "use the 2025 figures");

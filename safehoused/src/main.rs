@@ -43,6 +43,7 @@ use matrix_sdk::{
             message::{MessageType, OriginalSyncRoomMessageEvent, RoomMessageEventContent},
             redaction::OriginalSyncRoomRedactionEvent,
         },
+        serde::Raw,
     },
     Client, Error as MatrixError, Room, RoomState,
 };
@@ -1237,32 +1238,35 @@ async fn on_member_change(
     }
 }
 
-// The arity is matrix-sdk's, not ours: every parameter is an extractor the
-// SDK fills in (the event, the room, the client, the raw JSON, and one `Ctx`
-// per registered context value). Collapsing the `Ctx`es into one struct would
-// buy a smaller signature at the cost of a context type that exists only to
-// satisfy a lint. #200 pushed this from 7 to 8.
-#[allow(clippy::too_many_arguments)]
 async fn on_message(
-    event: OriginalSyncRoomMessageEvent,
+    raw: Raw<OriginalSyncRoomMessageEvent>,
     room: Room,
     client: Client,
-    raw: RawEvent,
     Ctx(registry): Ctx<Arc<Registry>>,
     Ctx(egress): Ctx<EgressHandle>,
     Ctx(transcriber): Ctx<TranscribeHandle>,
     Ctx(UnknownPersonaAck(ack_unknown)): Ctx<UnknownPersonaAck>,
-) {
+) -> Result<()> {
+    let mut content: Value = raw
+        .get_field("content")?
+        .context("missing message content")?;
+    let event = match raw.deserialize() {
+        // Ruma requires a typed replacement payload before it can deserialize
+        // an edit. Validate the event using its outer fallback message as that
+        // payload. Delivery below still sees the actual wire content, including
+        // the original relation and whatever replacement the sender supplied.
+        Err(_) if envelope::correction_target(&content).is_some() => {
+            let mut fallback: Value = serde_json::from_str(raw.json().get())?;
+            fallback["content"]["m.new_content"] = content.clone();
+            serde_json::from_value(fallback)?
+        }
+        result => result?,
+    };
     // #85: any room event is evidence of life — narration chatter, not only
     // completions, is the sensitive liveness signal (it's far more frequent),
     // so this is recorded unconditionally, before any early return below.
     registry.record_event_received();
     let own_event = Some(event.sender.as_ref()) == client.user_id();
-    let mut content: Value = serde_json::from_str(raw.get())
-        .ok()
-        .and_then(|v: Value| v.get("content").cloned())
-        .unwrap_or(Value::Null);
-
     // #277: a daemon-synthesized voice reply — this daemon's own, or a peer
     // safehoused's — is a copy of text that has already been through here.
     // It is never transcribed (that would "deliver" the text a second time
@@ -1271,7 +1275,7 @@ async fn on_message(
     // human-style envelope for it and every local persona would hear the
     // bot's own speech as a message from the bot's account.
     if tts::is_tts_event(&content) {
-        return;
+        return Ok(());
     }
 
     // #308: a human's edit. Its top-level `body` is fallback text (the new
@@ -1361,7 +1365,7 @@ async fn on_message(
             {
                 surface_unsupported_version(&room, &client, event.sender.as_str(), v).await;
             }
-            return;
+            return Ok(());
         }
     };
 
@@ -1485,6 +1489,7 @@ async fn on_message(
         )
         .await;
     }
+    Ok(())
 }
 
 /// #200: post a transcript back into the room as a **threaded notice** under
