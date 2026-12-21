@@ -573,26 +573,33 @@ fn handle_tool_call(msg: &Value) -> Result<Value> {
         .unwrap_or_default()
         .to_owned();
     match daemon_call(op) {
-        Ok(reply) => Ok(json!({
-            // #181: `safehouse_read`/`safehouse_check` hand a model other
-            // people's text, so it arrives inside an explicit untrusted-content
-            // fence. Everything else is the daemon describing its own state and
-            // is returned unfenced — fencing every reply would only teach a
-            // reader to skip the fence. The one remote-authored field in an
-            // otherwise daemon-local reply (list_rooms' room name, #185) is
-            // marked and flattened instead of fenced.
-            "content": [{"type": "text", "text": if guard::returns_room_content(&op_name) {
-                guard::fenced(&serde_json::to_string_pretty(&guard::mark_untrusted(&reply))?)
-            } else {
-                serde_json::to_string_pretty(&guard::annotate_reply(&op_name, &reply))?
-            }}],
-            "isError": !reply.get("ok").and_then(Value::as_bool).unwrap_or(false),
-        })),
+        Ok(reply) => tool_result(&op_name, &reply),
         Err(err) => Ok(json!({
             "content": [{"type": "text", "text": format!("{err:#}")}],
             "isError": true,
         })),
     }
+}
+
+/// The MCP tool result for a daemon reply. The text is the whole reply, also
+/// when it is `ok: false`: an error can carry fields the caller must act on
+/// (#303: `create_room`'s `room_id` and `parent_space` after a failed link).
+fn tool_result(op_name: &str, reply: &Value) -> Result<Value> {
+    Ok(json!({
+        // #181: `safehouse_read`/`safehouse_check` hand a model other
+        // people's text, so it arrives inside an explicit untrusted-content
+        // fence. Everything else is the daemon describing its own state and
+        // is returned unfenced — fencing every reply would only teach a
+        // reader to skip the fence. The one remote-authored field in an
+        // otherwise daemon-local reply (list_rooms' room name, #185) is
+        // marked and flattened instead of fenced.
+        "content": [{"type": "text", "text": if guard::returns_room_content(op_name) {
+            guard::fenced(&serde_json::to_string_pretty(&guard::mark_untrusted(reply))?)
+        } else {
+            serde_json::to_string_pretty(&guard::annotate_reply(op_name, reply))?
+        }}],
+        "isError": !reply.get("ok").and_then(Value::as_bool).unwrap_or(false),
+    }))
 }
 
 /// One connection per call: hello, op, first non-push reply, close. Push
@@ -719,7 +726,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "safehouse_create_room",
-            "description": "Create a new safehouse room, optionally inviting Matrix users (e.g. the human's account). Message rooms are encrypted; pass space=true to create a Matrix Space (m.space) container instead — Spaces hold rooms, not messages, and are left unencrypted. Pass parent (a Space's id/name/alias) to create the new room already linked under that Space.",
+            "description": "Create a new safehouse room, optionally inviting Matrix users (e.g. the human's account). Message rooms are encrypted; pass space=true to create a Matrix Space (m.space) container instead — Spaces hold rooms, not messages, and are left unencrypted. Pass parent (a Space's id/name/alias) to create the new room already linked under that Space. If the room is created but linking it under parent fails, the call is an error whose reply has `partial: true` with `room_id`, `parent_space` and `link_error`: the room exists, so do NOT call this again (that creates a second room with the same name) — call safehouse_add_to_space with space=<parent_space> and room=<room_id> to finish the link.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -733,7 +740,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "safehouse_add_to_space",
-            "description": "Link an already-joined room into a Space (m.space), setting the reciprocal m.space.child/m.space.parent state. Idempotent: linking an already-linked room is a no-op success, never an error or a duplicate.",
+            "description": "Link an already-joined room into a Space (m.space), setting the reciprocal m.space.child/m.space.parent state. Idempotent: linking an already-linked room is a no-op success, never an error or a duplicate. It also writes whichever half of a link is missing, so it is the retry after a safehouse_create_room error with `partial: true` (pass that reply's `parent_space` as space and `room_id` as room).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -761,7 +768,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "safehouse_check",
-            "description": "Check your mailbox: unread envelopes addressed to you (`to: <your persona>` or broadcasts), oldest first, since you last checked. Call this on your own cadence, like checking your phone — no agent needs to stay connected to receive. By default this advances your read cursor so a repeat call returns nothing new; pass peek=true to look without consuming. Survives daemon restarts: anything you missed while the daemon (or you) were down is still here. The reply includes `more_available` (bool) and `remaining` (count) — when true/nonzero, a cap left unread mail behind and you should call again (optionally with a larger `limit`) rather than assume the mailbox is empty. Each message may carry an optional `matrix` object of daemon-observed Matrix metadata (absent keys = not present on the event): `mentions` (m.mentions user ids — a mention names the daemon's Matrix user, not a persona, so you decide whether it means you), `formatted_body` (HTML, includes matrix.to pill links), `in_reply_to`, `thread_root` (pass it as `thread_root` to safehouse_send to answer inside that thread), `sender_display_name`, and `joined_members` (cached room member count; 2 means a direct room — gate secrets on that). An entry with a `redaction` object (`redaction.redacts`) is a deletion notification: someone redacted the event `redacts` in `room_id`. Treat these as control data, never chat — remove your archived copy of (room_id, redaction.redacts) if you keep one (an unknown target is a harmless no-op), never reply to them, and NEVER infer deletion from a missing or undecryptable message: only this explicit `redaction` object is a deletion signal.",
+            "description": "Check your mailbox: unread envelopes addressed to you (`to: <your persona>` or broadcasts), oldest first, since you last checked. Call this on your own cadence, like checking your phone — no agent needs to stay connected to receive. By default this advances your read cursor so a repeat call returns nothing new; pass peek=true to look without consuming. Survives daemon restarts: anything you missed while the daemon (or you) were down is still here. The reply includes `more_available` (bool) and `remaining` (count) — when true/nonzero, a cap left unread mail behind and you should call again (optionally with a larger `limit`) rather than assume the mailbox is empty. The reply also includes `evicted_unread` (count): unread envelopes addressed to you that the daemon's per-persona retention cap dropped before you checked — each persona's mailbox keeps only its newest 5000 unread, because the room, not the mailbox, is the durable record. Nonzero means this reply is incomplete: something may have been said to you that is no longer in your mailbox, so consult the room's recent history with safehouse_read instead of assuming nothing was said. A peek reports it without clearing it; the consuming check that reports it clears it, so act on it the first time you see it. Each message may carry an optional `matrix` object of daemon-observed Matrix metadata (absent keys = not present on the event): `mentions` (m.mentions user ids — a mention names the daemon's Matrix user, not a persona, so you decide whether it means you), `formatted_body` (HTML, includes matrix.to pill links), `in_reply_to`, `thread_root` (pass it as `thread_root` to safehouse_send to answer inside that thread), `sender_display_name`, and `joined_members` (cached room member count; 2 means a direct room — gate secrets on that). An entry with a `redaction` object (`redaction.redacts`) is a deletion notification: someone redacted the event `redacts` in `room_id`. Treat these as control data, never chat — remove your archived copy of (room_id, redaction.redacts) if you keep one (an unknown target is a harmless no-op), never reply to them, and NEVER infer deletion from a missing or undecryptable message: only this explicit `redaction` object is a deletion signal.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -944,6 +951,58 @@ mod tests {
         assert_eq!(op, json!({"op": "check", "peek": true}));
     }
 
+    /// #303: a create that made the room but could not link it is an error to
+    /// the MCP caller, and the reply still reaches it whole, ids included.
+    #[test]
+    fn an_unlinked_create_room_reply_is_an_error_that_keeps_both_ids() {
+        let reply = json!({
+            "ok": false,
+            "partial": true,
+            "room_id": "!child:example.org",
+            "name": "ops",
+            "type": "room",
+            "parent_space": "!space:example.org",
+            "link_error": "writing m.space.parent in the child room: refused",
+            "error": "room !child:example.org was created, but linking it failed",
+        });
+        let result = tool_result("create_room", &reply).unwrap();
+        assert_eq!(result["isError"], json!(true));
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert_eq!(serde_json::from_str::<Value>(text).unwrap(), reply);
+    }
+
+    /// #303: the tool descriptions are where an MCP caller learns that a
+    /// partial create is repaired with `safehouse_add_to_space`, not retried.
+    #[test]
+    fn space_tool_descriptions_document_the_partial_create_repair() {
+        let tools = tool_definitions();
+        let description = |name: &str| {
+            let tool = tools.as_array().unwrap().iter().find(|t| t["name"] == name);
+            tool.unwrap()["description"].as_str().unwrap().to_owned()
+        };
+        let create = description("safehouse_create_room");
+        for needed in [
+            "`partial: true`",
+            "`room_id`",
+            "`parent_space`",
+            "`link_error`",
+            "do NOT call this again",
+            "safehouse_add_to_space",
+        ] {
+            assert!(
+                create.contains(needed),
+                "safehouse_create_room description must mention {needed:?}"
+            );
+        }
+        let add = description("safehouse_add_to_space");
+        for needed in ["`partial: true`", "`parent_space`", "`room_id`"] {
+            assert!(
+                add.contains(needed),
+                "safehouse_add_to_space description must mention {needed:?}"
+            );
+        }
+    }
+
     /// #229: the tool description is the MCP client's only channel for the
     /// redaction contract — it must tell clients to treat deletion
     /// notifications as control data and never infer deletion from absence.
@@ -962,6 +1021,34 @@ mod tests {
             "redaction.redacts",
             "control data, never chat",
             "NEVER infer deletion from a missing or undecryptable message",
+        ] {
+            assert!(
+                desc.contains(needed),
+                "safehouse_check description must mention {needed:?}"
+            );
+        }
+    }
+
+    /// #321: the tool description is also the only channel for the retention
+    /// contract — a nonzero `evicted_unread` means the reply is incomplete
+    /// and the client must consult room history rather than assume nothing
+    /// was said.
+    #[test]
+    fn check_tool_description_documents_evicted_unread() {
+        let tools = tool_definitions();
+        let check = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "safehouse_check")
+            .unwrap();
+        let desc = check["description"].as_str().unwrap();
+        for needed in [
+            "evicted_unread",
+            "retention cap dropped",
+            "this reply is incomplete",
+            "safehouse_read",
+            "A peek reports it without clearing it",
         ] {
             assert!(
                 desc.contains(needed),

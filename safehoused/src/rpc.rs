@@ -1157,8 +1157,20 @@ async fn handle_op(
             if !is_space {
                 room.enable_encryption().await?;
             }
+            let reply = json!({
+                "ok": true,
+                "room_id": room.room_id(),
+                "name": name,
+                "type": if is_space { "space" } else { "room" },
+                "parent_space": parent.as_ref().map(|p| p.room_id().to_string()),
+            });
             if let Some(parent) = &parent {
-                link_room_to_space(client, parent, &room).await?;
+                // #303: from here the room exists, so a failed link must not
+                // answer with a bare error. That reads as "nothing was made",
+                // and retrying the create makes a second room with this name.
+                if let Err(err) = link_room_to_space(client, parent, &room).await {
+                    return Ok(unlinked_room_reply(reply, &err));
+                }
             }
             // Read-your-writes (#58): the SDK stores the new room immediately,
             // but its name (`m.room.name`) and room type (`m.room.create`) only
@@ -1168,13 +1180,7 @@ async fn handle_op(
             // sequence fails. Wait (bounded) for the state to arrive before
             // acknowledging, so a follow-up op can address the room by `name`.
             await_room_name_visible(client, room.room_id(), name).await;
-            Ok(json!({
-                "ok": true,
-                "room_id": room.room_id(),
-                "name": name,
-                "type": if is_space { "space" } else { "room" },
-                "parent_space": parent.as_ref().map(|p| p.room_id().to_string()),
-            }))
+            Ok(reply)
         }
         "invite" => {
             // New-host onboarding (issue #39): validate `user` before
@@ -1351,6 +1357,7 @@ async fn handle_op(
             let result = registry.check(persona, !check.peek, check.limit).await?;
             let more_available = result.more_available;
             let remaining = result.remaining;
+            let evicted_unread = result.evicted_unread;
             let messages: Vec<Value> = result
                 .entries
                 .into_iter()
@@ -1387,6 +1394,13 @@ async fn handle_op(
                 // mailbox is empty.
                 "more_available": more_available,
                 "remaining": remaining,
+                // #321: unread mail the retention cap dropped before this
+                // check — the one truncation `remaining` cannot describe,
+                // since those rows are gone. Nonzero tells the caller its
+                // mailbox is incomplete and the room history is the record.
+                // A peek leaves the count standing; the advancing check
+                // that reports it clears it. Documented in envelope-v1 §7d.
+                "evicted_unread": evicted_unread,
             }))
         }
         other => anyhow::bail!("unknown op {other:?}"),
@@ -2338,6 +2352,32 @@ async fn link_room_to_space(client: &Client, space: &Room, child: &Room) -> Resu
         .await
         .context("writing m.space.parent in the child room")?;
     Ok(())
+}
+
+/// `create_room`'s reply when the room was created and set up but linking it
+/// under its parent Space failed (#303): `created` is the reply a clean create
+/// would have sent, so the caller still gets `room_id` and `parent_space` (the
+/// Space the request resolved to, not yet a confirmed parent).
+///
+/// It stays `ok: false`, because the caller asked for a linked room and does
+/// not have one; `partial` tells it apart from a create that made nothing.
+/// `link_error` names the half that failed. The remedy is `add_to_space` with
+/// the two ids, which repairs a half-written link (`space_child_fully_linked`)
+/// and addresses the room by id, so it needs no sync to have named it first.
+fn unlinked_room_reply(mut created: Value, link_error: &anyhow::Error) -> Value {
+    let link_error = format!("{link_error:#}");
+    let error = format!(
+        "room {room} was created, but linking it under Space {space} failed: {link_error}. \
+         Do not retry create_room, which would make a second room: \
+         retry add_to_space with space={space} and room={room}",
+        room = created["room_id"].as_str().unwrap_or_default(),
+        space = created["parent_space"].as_str().unwrap_or_default(),
+    );
+    created["ok"] = json!(false);
+    created["partial"] = json!(true);
+    created["error"] = json!(error);
+    created["link_error"] = json!(link_error);
+    created
 }
 
 /// Whether `space` and `child` already advertise *both* halves of the
@@ -4044,6 +4084,10 @@ mod tests {
             "#188: one row remains unread beyond the explicit limit of 2"
         );
         assert_eq!(reply["remaining"], 1);
+        assert_eq!(
+            reply["evicted_unread"], 0,
+            "#321: a limit pages the backlog; it reports no loss"
+        );
 
         send(&mut write, json!({"op": "check"})).await;
         let reply = recv(&mut read).await;
@@ -4179,6 +4223,62 @@ mod tests {
         send(&mut write, json!({"op": "check", "peek": true})).await;
         let reply = recv(&mut read).await;
         assert_eq!(event_ids(&reply), ["$second"]);
+    }
+
+    /// #321: a `check` reply reports, beside `remaining`, how many unread
+    /// rows the retention cap evicted before this check — on a peek (which
+    /// never acknowledges it) and on the consuming check that does.
+    #[tokio::test]
+    async fn check_reports_unread_rows_evicted_by_retention_over_the_socket() {
+        let (mut write, mut read, registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
+        for i in 0..10 {
+            registry
+                .mailbox_deliver(
+                    false,
+                    "!room:x",
+                    &format!("$event{i}"),
+                    "@robb:x",
+                    &env_to("@robb:x", "writer_agent"),
+                )
+                .await
+                .unwrap();
+        }
+        registry
+            .mailbox
+            .gc_with_cap("writer_agent", 3)
+            .await
+            .unwrap();
+        send(
+            &mut write,
+            json!({"op": "hello", "persona": "writer_agent"}),
+        )
+        .await;
+        recv(&mut read).await;
+
+        send(&mut write, json!({"op": "check", "peek": true})).await;
+        let reply = recv(&mut read).await;
+        assert_eq!(reply["messages"].as_array().unwrap().len(), 3);
+        assert_eq!(reply["remaining"], 0);
+        assert_eq!(
+            reply["evicted_unread"], 7,
+            "a peek reports the rows the cap dropped before it"
+        );
+
+        send(&mut write, json!({"op": "check"})).await;
+        let reply = recv(&mut read).await;
+        assert_eq!(reply["messages"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            reply["evicted_unread"], 7,
+            "the consuming check reports the loss it acknowledges"
+        );
+
+        send(&mut write, json!({"op": "check"})).await;
+        let reply = recv(&mut read).await;
+        assert!(reply["messages"].as_array().unwrap().is_empty());
+        assert_eq!(
+            reply["evicted_unread"], 0,
+            "an acknowledged loss is not re-reported"
+        );
     }
 
     #[test]
@@ -4853,6 +4953,9 @@ mod tests {
     struct FakeHomeserver {
         url: String,
         requests: Arc<std::sync::Mutex<Vec<FakeRequest>>>,
+        /// #303: the room state a `with_space` homeserver keeps; `None` for
+        /// every other test, which gets the canned `fake_route` answers only.
+        space: Option<Arc<std::sync::Mutex<FakeSpaceState>>>,
     }
 
     #[derive(Clone, Debug)]
@@ -5121,13 +5224,158 @@ mod tests {
         }
     }
 
+    /// #303: the Space a `with_space` homeserver starts joined to, and the id
+    /// it gives the one room `createRoom` makes.
+    const FAKE_SPACE: &str = "!space:example.org";
+    const FAKE_CHILD: &str = "!child:example.org";
+
+    /// What a homeserver has to remember for `create_room` with a `parent`
+    /// (#303): the state it accepted, so a later sync hands it back and a
+    /// test can assert which half of a Space link exists, plus the failures a
+    /// test asks for.
+    #[derive(Default)]
+    struct FakeSpaceState {
+        /// Refuse `createRoom` itself.
+        fail_create: bool,
+        /// How many `m.space.parent` writes (the second half of a link) to
+        /// refuse before accepting one.
+        fail_parent_writes: usize,
+        /// Accepted state: `(room, type, state_key)` to `(event id, content)`.
+        state: std::collections::BTreeMap<(String, String, String), (String, Value)>,
+        next_event: usize,
+    }
+
+    impl FakeSpaceState {
+        /// Joined to `FAKE_SPACE` and nothing else.
+        fn new() -> Self {
+            let mut this = Self::default();
+            this.put(
+                FAKE_SPACE,
+                "m.room.create",
+                "",
+                json!({"room_version": "10", "creator": FAKE_BOT, "type": "m.space"}),
+            );
+            this.put(
+                FAKE_SPACE,
+                "m.room.member",
+                FAKE_BOT,
+                json!({"membership": "join"}),
+            );
+            this
+        }
+
+        fn put(&mut self, room: &str, kind: &str, key: &str, content: Value) -> String {
+            self.next_event += 1;
+            let event_id = format!("$state-{}", self.next_event);
+            self.state.insert(
+                (room.to_owned(), kind.to_owned(), key.to_owned()),
+                (event_id.clone(), content),
+            );
+            event_id
+        }
+
+        fn content(&self, room: &str, kind: &str, key: &str) -> Option<&Value> {
+            self.state
+                .get(&(room.to_owned(), kind.to_owned(), key.to_owned()))
+                .map(|(_, content)| content)
+        }
+
+        /// Every joined room with all of its state, as a sync returns it.
+        /// `next_batch` moves whenever the state does: the SDK discards a
+        /// response whose token it has already seen.
+        fn sync(&self) -> Value {
+            let mut join = serde_json::Map::new();
+            for ((room, kind, key), (event_id, content)) in &self.state {
+                let entry = join.entry(room.clone()).or_insert_with(|| {
+                    json!({
+                        "state": {"events": []},
+                        "timeline": {"events": [], "limited": false},
+                    })
+                });
+                entry["state"]["events"]
+                    .as_array_mut()
+                    .expect("events array")
+                    .push(json!({
+                        "type": kind, "state_key": key, "sender": FAKE_BOT,
+                        "event_id": event_id, "origin_server_ts": 1, "content": content,
+                    }));
+            }
+            json!({
+                "next_batch": format!("s{}", self.next_event),
+                "rooms": {"join": join},
+            })
+        }
+
+        /// The answer for the endpoints this state backs (`createRoom`,
+        /// `sync`, and reading or writing one state event); `None` leaves the
+        /// request to `fake_route`.
+        fn route(&mut self, method: &str, path: &str, body: &Value) -> Option<(u16, Value)> {
+            const ROOMS: &str = "/_matrix/client/v3/rooms/";
+            let refused = |what: &str| {
+                Some((
+                    500,
+                    json!({"errcode": "M_UNKNOWN", "error": format!("{what} refused")}),
+                ))
+            };
+            match (method, path) {
+                ("GET", "/_matrix/client/v3/sync") => Some((200, self.sync())),
+                ("POST", "/_matrix/client/v3/createRoom") => {
+                    if self.fail_create {
+                        return refused("createRoom");
+                    }
+                    let mut create = json!({"room_version": "10", "creator": FAKE_BOT});
+                    if let Some(room_type) = body.pointer("/creation_content/type") {
+                        create["type"] = room_type.clone();
+                    }
+                    self.put(FAKE_CHILD, "m.room.create", "", create);
+                    self.put(
+                        FAKE_CHILD,
+                        "m.room.member",
+                        FAKE_BOT,
+                        json!({"membership": "join"}),
+                    );
+                    self.put(FAKE_CHILD, "m.room.name", "", json!({"name": body["name"]}));
+                    Some((200, json!({"room_id": FAKE_CHILD})))
+                }
+                (_, p) if p.starts_with(ROOMS) => {
+                    let (room, rest) = p[ROOMS.len()..].split_once('/')?;
+                    let state = rest.strip_prefix("state/")?;
+                    let (kind, key) = state.split_once('/').unwrap_or((state, ""));
+                    match method {
+                        "GET" => Some(match self.content(room, kind, key) {
+                            Some(content) => (200, content.clone()),
+                            None => (404, json!({"errcode": "M_NOT_FOUND", "error": "not found"})),
+                        }),
+                        "PUT" if kind == "m.space.parent" && self.fail_parent_writes > 0 => {
+                            self.fail_parent_writes -= 1;
+                            refused("m.space.parent")
+                        }
+                        "PUT" => {
+                            let event_id = self.put(room, kind, key, body.clone());
+                            Some((200, json!({"event_id": event_id})))
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
+        }
+    }
+
     impl FakeHomeserver {
         async fn start() -> Self {
             Self::with_text_send_barrier(None).await
         }
 
         async fn with_text_send_barrier(barrier: Option<Arc<tokio::sync::Barrier>>) -> Self {
-            Self::serving(&[FAKE_ROOM], barrier, None).await
+            Self::serving(&[FAKE_ROOM], barrier, None, None).await
+        }
+
+        /// #303: a homeserver that keeps room state (`FakeSpaceState`), so
+        /// `create_room` and `add_to_space` run against it end to end.
+        async fn with_space(state: FakeSpaceState) -> Self {
+            let space = Arc::new(std::sync::Mutex::new(state));
+            Self::serving(&[FAKE_ROOM], None, None, Some(space)).await
         }
 
         /// #299: a homeserver that answers no text send by itself. Each one
@@ -5137,7 +5385,7 @@ mod tests {
         /// `FAKE_OTHER_ROOM`.
         async fn with_held_text_sends() -> (Self, mpsc::UnboundedReceiver<HeldSend>) {
             let (held, sends) = mpsc::unbounded_channel();
-            let hs = Self::serving(&[FAKE_ROOM, FAKE_OTHER_ROOM], None, Some(held)).await;
+            let hs = Self::serving(&[FAKE_ROOM, FAKE_OTHER_ROOM], None, Some(held), None).await;
             (hs, sends)
         }
 
@@ -5145,6 +5393,7 @@ mod tests {
             rooms: &'static [&'static str],
             barrier: Option<Arc<tokio::sync::Barrier>>,
             held: Option<mpsc::UnboundedSender<HeldSend>>,
+            space: Option<Arc<std::sync::Mutex<FakeSpaceState>>>,
         ) -> Self {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
                 .await
@@ -5152,6 +5401,7 @@ mod tests {
             let url = format!("http://{}", listener.local_addr().unwrap());
             let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
             let log = requests.clone();
+            let served = space.clone();
             tokio::spawn(async move {
                 loop {
                     let Ok((stream, _)) = listener.accept().await else {
@@ -5159,13 +5409,24 @@ mod tests {
                     };
                     let log = log.clone();
                     let barrier = barrier.clone();
+                    let space = served.clone();
                     let held = held.clone();
                     tokio::spawn(async move {
-                        let _ = Self::serve_one(stream, log, rooms, barrier, held).await;
+                        let _ = Self::serve_one(stream, log, rooms, barrier, held, space).await;
                     });
                 }
             });
-            FakeHomeserver { url, requests }
+            FakeHomeserver {
+                url,
+                requests,
+                space,
+            }
+        }
+
+        /// The content of one state event a `with_space` homeserver accepted.
+        fn space_state(&self, room: &str, kind: &str, key: &str) -> Option<Value> {
+            let space = self.space.as_ref().expect("a `with_space` homeserver");
+            space.lock().unwrap().content(room, kind, key).cloned()
         }
 
         async fn serve_one(
@@ -5174,6 +5435,7 @@ mod tests {
             rooms: &[&str],
             barrier: Option<Arc<tokio::sync::Barrier>>,
             held: Option<mpsc::UnboundedSender<HeldSend>>,
+            space: Option<Arc<std::sync::Mutex<FakeSpaceState>>>,
         ) -> std::io::Result<()> {
             use tokio::io::AsyncReadExt;
             let mut stream = BufReader::new(stream);
@@ -5202,7 +5464,12 @@ mod tests {
             let mut body = vec![0; content_length];
             stream.read_exact(&mut body).await?;
             let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
-            let (mut status, mut reply) = fake_route(rooms, &method, &path, &query, &body);
+            let stateful = match &space {
+                Some(space) => space.lock().unwrap().route(&method, &path, &body),
+                None => None,
+            };
+            let (mut status, mut reply) =
+                stateful.unwrap_or_else(|| fake_route(rooms, &method, &path, &query, &body));
             let request = FakeRequest {
                 method,
                 path,
@@ -5238,6 +5505,12 @@ mod tests {
 
         /// A client logged in as `FAKE_BOT` that has synced once, so
         /// `FAKE_ROOM` is a joined room `resolve_room` can find.
+        ///
+        /// Against a `with_space` homeserver (#303) the joined room is
+        /// `FAKE_SPACE` instead, and the client keeps syncing in the
+        /// background as the daemon's sync loop does: `create_room` waits on
+        /// a sync twice (the SDK's `enable_encryption`, and #58's wait for the
+        /// new room's name), and would sit out both timeouts without one.
         async fn logged_in_client(&self) -> Client {
             let client = Client::builder()
                 .homeserver_url(&self.url)
@@ -5257,6 +5530,17 @@ mod tests {
                 .sync_once(matrix_sdk::config::SyncSettings::default())
                 .await
                 .expect("sync once");
+            if self.space.is_some() {
+                let syncing = client.clone();
+                tokio::spawn(async move {
+                    loop {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        let _ = syncing
+                            .sync_once(matrix_sdk::config::SyncSettings::default())
+                            .await;
+                    }
+                });
+            }
             client
         }
 
@@ -5541,6 +5825,149 @@ mod tests {
         assert_eq!(rows.len(), 1, "{reply}");
         assert_eq!(rows[0]["event_id"], FAKE_OTHER_EVENT);
         assert_eq!(reply["undecryptable"], 1, "{reply}");
+    }
+
+    /// `create_room` for a message room under `FAKE_SPACE` (#303).
+    fn create_under_space() -> Value {
+        json!({"op": "create_room", "id": 1, "name": "ops", "parent": FAKE_SPACE})
+    }
+
+    /// The `via` of each half of the `FAKE_SPACE`/`FAKE_CHILD` link the
+    /// homeserver holds: `(m.space.child in the Space, m.space.parent in the
+    /// room)`, `Value::Null` for a half that was never accepted.
+    fn link_halves(hs: &FakeHomeserver) -> (Value, Value) {
+        let via = |half: Option<Value>| half.map_or(Value::Null, |content| content["via"].clone());
+        (
+            via(hs.space_state(FAKE_SPACE, "m.space.child", FAKE_CHILD)),
+            via(hs.space_state(FAKE_CHILD, "m.space.parent", FAKE_SPACE)),
+        )
+    }
+
+    /// #303: the room is created and set up, then the second half of the
+    /// Space link is refused. The reply is still an error, but it carries what
+    /// the caller needs to finish the link with `add_to_space` rather than
+    /// create the room a second time.
+    #[tokio::test]
+    async fn create_room_reports_the_created_room_when_the_space_link_fails() {
+        let hs = FakeHomeserver::with_space(FakeSpaceState {
+            fail_parent_writes: 1,
+            ..FakeSpaceState::new()
+        })
+        .await;
+        let (mut write, mut read) = spawn_live_conn(&hs).await;
+
+        send(&mut write, create_under_space()).await;
+        let failed = recv(&mut read).await;
+        let link_error = failed["link_error"].as_str().unwrap_or_default().to_owned();
+        let error = failed["error"].as_str().unwrap_or_default().to_owned();
+        assert_eq!(
+            failed,
+            json!({
+                "ok": false,
+                "id": 1,
+                "partial": true,
+                "room_id": FAKE_CHILD,
+                "name": "ops",
+                "type": "room",
+                "parent_space": FAKE_SPACE,
+                "link_error": link_error,
+                "error": error,
+            })
+        );
+        assert!(
+            link_error.contains("writing m.space.parent in the child room"),
+            "{failed}"
+        );
+        assert!(
+            error.contains(&link_error)
+                && error.contains("add_to_space")
+                && error.contains(FAKE_CHILD)
+                && error.contains(FAKE_SPACE),
+            "{failed}"
+        );
+        // The room was fully set up, and only the first half of the link landed.
+        assert!(hs
+            .space_state(FAKE_CHILD, "m.room.encryption", "")
+            .is_some());
+        assert_eq!(link_halves(&hs), (json!(["example.org"]), Value::Null));
+
+        // The repair the reply points at, with the ids it returned.
+        send(
+            &mut write,
+            json!({
+                "op": "add_to_space",
+                "id": 2,
+                "space": failed["parent_space"],
+                "room": failed["room_id"],
+            }),
+        )
+        .await;
+        assert_eq!(
+            recv(&mut read).await,
+            json!({
+                "ok": true,
+                "id": 2,
+                "space": FAKE_SPACE,
+                "room": FAKE_CHILD,
+                "already_linked": false,
+            })
+        );
+        assert_eq!(
+            link_halves(&hs),
+            (json!(["example.org"]), json!(["example.org"]))
+        );
+        assert_eq!(
+            hs.space_state(FAKE_CHILD, "m.space.parent", FAKE_SPACE)
+                .unwrap()["canonical"],
+            true
+        );
+        let creates = hs.requests_matching("POST", "/createRoom");
+        assert_eq!(creates.len(), 1, "{creates:?}");
+    }
+
+    /// #303: when the homeserver refuses the room itself there is nothing to
+    /// link or repair, and the reply must not read as though a room existed.
+    #[tokio::test]
+    async fn create_room_that_creates_nothing_reports_no_room() {
+        let hs = FakeHomeserver::with_space(FakeSpaceState {
+            fail_create: true,
+            ..FakeSpaceState::new()
+        })
+        .await;
+        let (mut write, mut read) = spawn_live_conn(&hs).await;
+
+        send(&mut write, create_under_space()).await;
+        let reply = recv(&mut read).await;
+        let error = reply["error"].as_str().unwrap_or_default().to_owned();
+        assert!(!error.is_empty(), "{reply}");
+        assert_eq!(reply, json!({"ok": false, "id": 1, "error": error}));
+        assert_eq!(link_halves(&hs), (Value::Null, Value::Null));
+    }
+
+    /// #303 leaves a create that links cleanly exactly as it was.
+    #[tokio::test]
+    async fn create_room_under_a_space_links_both_halves_and_keeps_its_reply() {
+        let hs = FakeHomeserver::with_space(FakeSpaceState::new()).await;
+        let (mut write, mut read) = spawn_live_conn(&hs).await;
+
+        send(&mut write, create_under_space()).await;
+        assert_eq!(
+            recv(&mut read).await,
+            json!({
+                "ok": true,
+                "id": 1,
+                "room_id": FAKE_CHILD,
+                "name": "ops",
+                "type": "room",
+                "parent_space": FAKE_SPACE,
+            })
+        );
+        assert_eq!(
+            link_halves(&hs),
+            (json!(["example.org"]), json!(["example.org"]))
+        );
+        let creates = hs.requests_matching("POST", "/createRoom");
+        assert_eq!(creates.len(), 1, "{creates:?}");
     }
 
     #[tokio::test]
