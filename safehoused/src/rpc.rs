@@ -288,6 +288,15 @@ impl ThreadState {
         self.recipients.get(room_id)?.to.get(event_id).cloned()
     }
 
+    /// Preserve a known delivery for later edits without observing the
+    /// event's thread, task or media state (e.g. for undecryptable history).
+    pub fn record_recipient(&mut self, room_id: &str, event_id: &str, recipient: &str) {
+        self.recipients
+            .entry(room_id.to_owned())
+            .or_default()
+            .record(event_id, recipient);
+    }
+
     /// Where a human message that names no `@persona` goes, for
     /// `envelope::from_event_json`: the one answer live delivery, startup
     /// replay and `read` all use.
@@ -383,10 +392,7 @@ impl ThreadState {
         recipient: Option<&str>,
     ) -> bool {
         if let Some(recipient) = recipient {
-            self.recipients
-                .entry(room_id.to_owned())
-                .or_default()
-                .record(event_id, recipient);
+            self.record_recipient(room_id, event_id, recipient);
         }
         self.latest_in_thread
             .insert(thread_root.to_owned(), event_id.to_owned());

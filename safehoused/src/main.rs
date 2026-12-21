@@ -1181,6 +1181,10 @@ fn replay_thread_events(
     historical_targets: &mut std::collections::HashMap<String, String>,
 ) {
     for parsed in events {
+        let Some(event_id) = parsed.get("event_id").and_then(Value::as_str) else {
+            continue;
+        };
+        let delivery = recorded.get(event_id);
         let redacted = is_redacted(parsed);
         let encrypted = match parsed["type"].as_str() {
             Some("m.room.message") => false,
@@ -1188,12 +1192,14 @@ fn replay_thread_events(
             Some("m.room.encrypted") => {
                 // Undecryptable history can also hide a handoff.
                 historical_targets.clear();
+                // The saved delivery still tells us where this event went,
+                // even though its encrypted content cannot be replayed.
+                if let Some(target) = delivery {
+                    threads.record_recipient(room_id, event_id, &target.persona);
+                }
                 continue;
             }
             _ => continue,
-        };
-        let Some(event_id) = parsed.get("event_id").and_then(Value::as_str) else {
-            continue;
         };
         let mut content = parsed["content"].clone();
         if tts::is_tts_event(&content) {
@@ -1205,7 +1211,6 @@ fn replay_thread_events(
         let sender = parsed.get("sender").and_then(Value::as_str).unwrap_or("");
         let relation_root = envelope::thread_root_from_content(&content);
         let thread_root = relation_root.as_deref().unwrap_or(event_id);
-        let delivery = recorded.get(event_id);
         let historical_root = if redacted {
             delivery
                 .and_then(|target| target.thread_root.as_deref())
@@ -3318,6 +3323,65 @@ mod replay_tests {
     }
 
     #[test]
+    fn replay_keeps_saved_recipients_across_undecryptable_history() {
+        let mut threads = rpc::ThreadState::default();
+        let mut historical_targets = HashMap::new();
+        let root = agent_event("$root", None, "research_agent", None);
+        let sealed = |event_id: &str| {
+            json!({
+                "type": "m.room.encrypted",
+                "event_id": event_id,
+                "sender": "@robb:x",
+                "content": {"algorithm": "m.megolm.v1.aes-sha2", "ciphertext": "opaque"},
+            })
+        };
+        let mut recorded = recorded(&[
+            ("$root", "$root", "research_agent"),
+            ("$sealed", "$root", "writer_agent"),
+        ]);
+        recorded.insert(
+            "$broadcast".to_owned(),
+            mailbox::ThreadTarget {
+                thread_root: Some("$broadcast".to_owned()),
+                persona: "*".to_owned(),
+                from_thread_targets: false,
+            },
+        );
+        super::replay_thread_events(
+            &mut threads,
+            &personas(),
+            None,
+            ROOM,
+            &[
+                root,
+                sealed("$sealed"),
+                human_thread_reply("$reply", "$root", "next reply"),
+                sealed("$broadcast"),
+                sealed("$unknown"),
+            ],
+            &recorded,
+            &mut historical_targets,
+        );
+
+        assert_eq!(
+            threads.recipient_of(ROOM, "$sealed").as_deref(),
+            Some("writer_agent")
+        );
+        assert_eq!(
+            threads.recipient_of(ROOM, "$broadcast").as_deref(),
+            Some("*")
+        );
+        assert!(threads.recipient_of(ROOM, "$unknown").is_none());
+        assert!(threads.recipient_of(ROOM, "$reply").is_none());
+        assert!(historical_targets.is_empty());
+        assert_eq!(
+            threads.target_for_thread("$root").as_deref(),
+            Some("research_agent")
+        );
+        assert_eq!(threads.latest_in_thread("$root").as_deref(), Some("$reply"));
+    }
+
+    #[test]
     fn replay_restores_where_each_event_went_for_a_later_edit() {
         // #308: an edit with no `@persona` goes where the message it replaces
         // went, and after a restart only replay can know where that was. The
@@ -5088,6 +5152,20 @@ mod catch_up_tests {
 
     #[tokio::test]
     async fn cold_sync_recovers_a_retained_mailbox_recipient_for_edits() {
+        check_cold_sync_recovers_a_recipient(false, 0).await;
+    }
+
+    #[tokio::test]
+    async fn cold_sync_recovers_a_recipient_for_an_undecryptable_edit_target() {
+        check_cold_sync_recovers_a_recipient(true, 0).await;
+    }
+
+    #[tokio::test]
+    async fn startup_history_recovers_a_recipient_for_an_undecryptable_edit_target() {
+        check_cold_sync_recovers_a_recipient(true, 10).await;
+    }
+
+    async fn check_cold_sync_recovers_a_recipient(encrypted: bool, newer_events: usize) {
         let hs = Homeserver::start().await;
         let dir = test_support::tempdir("safehoused-catch-up-test");
         let mut daemon = Daemon::start(&hs, &dir).await;
@@ -5108,10 +5186,39 @@ mod catch_up_tests {
         );
         drop(daemon);
 
+        if encrypted {
+            // The new device no longer has a key for the original event.
+            let mut log = hs.log.lock().unwrap();
+            let Item::Event(original) = &mut log.items[0] else {
+                panic!("expected the original message");
+            };
+            assert_eq!(original["event_id"], "$original");
+            original["type"] = json!("m.room.encrypted");
+            original["content"] = json!({
+                "algorithm": "m.megolm.v1.aes-sha2", "ciphertext": "AwgAEhAAAAAAAAAAAA",
+                "session_id": "unknown-session", "sender_key": "unknown-key",
+                "device_id": "HUMANDEVICE",
+            });
+        }
+        // If the original precedes the initial sync page, /messages must
+        // recover its recipient instead.
+        for i in 0..newer_events {
+            hs.post(human(&format!("$chat{i}"), None, "ordinary chat"));
+        }
+
         // Keep the mailbox, including its cursors, but start a new SDK store.
-        // Both messages now arrive on the initial sync page as history.
+        // All pre-start messages are observed as history.
         std::fs::rename(dir.join("store"), dir.join("previous-store")).unwrap();
         let mut daemon = Daemon::start(&hs, &dir).await;
+        let recorded = daemon
+            .contexts
+            .registry
+            .mailbox
+            .thread_targets(ROOM, &["$original"])
+            .await
+            .unwrap();
+        assert_eq!(recorded["$original"].persona, "writer_agent");
+        assert!(!recorded["$original"].from_thread_targets);
         let edit = json!({
             "type": "m.room.message", "event_id": "$edit", "sender": HUMAN,
             "origin_server_ts": 5,
