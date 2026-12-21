@@ -11,8 +11,10 @@
 //! **This is a derived view, not a second source of truth (D6).** Every row
 //! here is reconstructible from the room: if this database were deleted, a
 //! fresh mailbox would repopulate correctly as the daemon resyncs (matrix-sdk
-//! persists its own sync position, so a restart replays exactly the events
-//! the daemon hadn't processed yet — see `main.rs`'s boot sequence). The one
+//! persists its own sync position, so a restart resumes with exactly the
+//! events the daemon hadn't processed yet; the first of those responses is
+//! consumed by `boot` before any handler exists and is routed here right
+//! after — `main.rs`'s `initial_sync` / `deliver_catch_up`, #302). The one
 //! genuinely new piece of local state is the read cursor: what a given
 //! persona has already consumed. That's what must survive a restart, and
 //! that's what's persisted here (sqlite, in `state_dir`, per D17).

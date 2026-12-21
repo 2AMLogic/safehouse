@@ -178,6 +178,18 @@ check returns nothing. `safehouse_check` supports `peek` (no-advance) and `limit
 supplies it (`safehouse_send`'s new `wake` argument) and round-trips through into `check` output
 unchanged, per D16 (the daemon never acts on it — only optional external wakers would).
 
+**Warm-start catch-up (#302).** `boot` has to sync once before the daemon can register a handler
+(the mailbox and the rest are built from a booted client), and matrix-sdk only hands a sync response
+to the handlers registered at that moment — so everything sent while the daemon was down, which is
+exactly what that first response carries, used to reach the room and no mailbox. `initial_sync` now
+keeps that response's timeline events when it resumed from a saved sync position, and
+`start_routing` runs them through `on_message` / `on_redaction` (whole: threads, §7 addressing,
+mailbox, egress, acks) after the handlers are registered and before the RPC socket and the live
+loop exist. The boot thread replay stops where the batch begins, so each event still meets the
+thread state of its own moment. A first sync with **no** saved position (cold start) is a page of
+room history, not a catch-up, and is still not delivered — that would re-file consumed mail. Not
+covered: events the homeserver dropped from a `limited` timeline (a gap, as in any live sync).
+
 **Redaction notifications (#229).** A synced `m.room.redaction` now also files a durable deletion
 notification into *every* local persona's mailbox — regardless of egress config or room allowlists,
 and including redactions by the daemon's own account — so an archive-keeping client draining its
