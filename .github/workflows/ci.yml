@@ -123,3 +123,15 @@ jobs:
         run: shellcheck scripts/install-skill.sh scripts/test-install-skill.sh
       - name: skill frontmatter, documented commands, installer
         run: scripts/test-install-skill.sh
+
+  host-installer:
+    name: host installer (install.sh --binaries-only)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: shellcheck
+        run: shellcheck scripts/test-install-binaries.sh
+      - name: installer installs safehoused and safehouse-mcp, and replaces a stale pair on rerun
+        run: scripts/test-install-binaries.sh

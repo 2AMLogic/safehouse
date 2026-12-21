@@ -132,13 +132,16 @@ reachable homeserver, from a checkout of this repo:
 scripts/install.sh
 ```
 
-It builds `safehoused` into `~/.local/bin`, prompts for the homeserver + bot credentials + recovery
-passphrase (generating the store passphrase for you), writes a `0600` config (stamped with the
-current config schema version — see "Provisioning parity" below), verifies the first boot (headless
-login, cross-signing, recovery), registers a supervised service (launchd LaunchAgent on macOS /
-`systemd --user` unit on Linux), and prints the loom-daemon handoff block. Re-running is safe:
-existing config/state is left untouched, the daemon warm-starts, and the service definition is
-refreshed.
+It builds `safehoused` and the keyless `safehouse-mcp` shim into `~/.local/bin`, prompts for the
+homeserver + bot credentials + recovery passphrase (generating the store passphrase for you), writes
+a `0600` config (stamped with the current config schema version — see "Provisioning parity" below),
+verifies the first boot (headless login, cross-signing, recovery), registers a supervised service
+(launchd LaunchAgent on macOS / `systemd --user` unit on Linux), and prints the loom-daemon handoff
+block. The shim is what the agent skill's registration lines and the one-shot CLI invoke by name, so
+one step gives a fresh host both executables — keep `~/.local/bin` on `PATH`. Re-running is safe:
+both binaries are rebuilt and replaced, existing config/state is left untouched, the daemon
+warm-starts, and the service definition is refreshed. To refresh the two binaries alone — no
+prompts, no boot verification, no service — run `scripts/install.sh --binaries-only`.
 
 **Unattended account creation (issue #94).** Account creation used to be the one step the installer
 deliberately did not automate. If `SAFEHOUSE_ADMIN_HOMESERVER` / `SAFEHOUSE_ADMIN_USERNAME` /
@@ -391,9 +394,12 @@ scripts/install-skill.sh --repo <dir>   # or into one repository
 scripts/install-skill.sh --check        # exit 1 if an installed copy is missing or stale
 ```
 
-The installer prints the MCP registration line for each agent. Each agent needs its own persona in
-the daemon's `personas` allowlist (e.g. `claude_code`, `codex`, `pi`, `opencode`). The skill's
-"Setup" section has the same lines.
+The installer prints the MCP registration line for each agent. The `safehouse-mcp` executable those
+lines invoke comes from `scripts/install.sh` ("Running it" above), which builds it alongside
+`safehoused` into `~/.local/bin`; this skill installer copies instructions only.
+
+Each agent needs its own persona in the daemon's `personas` allowlist (e.g. `claude_code`, `codex`,
+`pi`, `opencode`). The skill's "Setup" section has the same lines.
 
 ## Scripting the socket
 

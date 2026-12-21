@@ -4,7 +4,8 @@
 #
 # Brings a brand-new host into the safehouse fleet with no manual Matrix steps:
 #
-#   1. Builds `safehoused` from this checked-out repo into ~/.local/bin.
+#   1. Builds `safehoused` and the `safehouse-mcp` agent shim from this checked-out
+#      repo into ~/.local/bin.
 #   2. Writes a 0600 config.toml (prompts for homeserver + bot credentials +
 #      recovery passphrase; generates the store passphrase for you).
 #   3. Verifies the first boot in the foreground — password login, headless
@@ -29,10 +30,16 @@
 # a manual admin action on the server — see the pointer printed near the top of a run, or
 # docs/research/2026-07-26-homeserver.md#creating-a-user-on-an-already-running-server
 #
-# Idempotent: re-running on an already-set-up host leaves the config/state
-# untouched, warm-starts to re-verify, and refreshes the service definition.
+# Idempotent: re-running on an already-set-up host rebuilds and replaces both
+# binaries, leaves the config/state untouched, warm-starts to re-verify, and
+# refreshes the service definition.
 #
 # Usage:  scripts/install.sh [--help]
+#         scripts/install.sh --binaries-only
+#
+#   --binaries-only   Build and install both binaries into ~/.local/bin, then
+#                     stop: no config prompt, no boot verification, no service.
+#                     Safe to use at any time to refresh an installed pair.
 
 set -euo pipefail
 
@@ -72,8 +79,10 @@ usage() {
 	exit 0
 }
 
+BINARIES_ONLY=0
 case "${1:-}" in
 -h | --help) usage ;;
+--binaries-only) BINARIES_ONLY=1 ;;
 "") ;;
 *) die "unknown argument: $1 (try --help)" ;;
 esac
@@ -87,6 +96,7 @@ REPO_ROOT=$(cd "$SCRIPT_DIR/.." && pwd)
 
 BIN_DIR="$HOME/.local/bin"
 BIN="$BIN_DIR/safehoused"
+MCP_BIN="$BIN_DIR/safehouse-mcp"
 CONFIG_DIR="$HOME/.config/safehoused"
 CONFIG="$CONFIG_DIR/config.toml"
 STATE_DIR="$HOME/.local/state/safehoused"
@@ -114,8 +124,8 @@ Linux)
 	command -v systemctl >/dev/null 2>&1 ||
 		die "systemd (systemctl) not found — this installer supervises the
      daemon with 'systemd --user'. On a non-systemd host, build with
-     'cargo build --release -p safehoused' and run it under your own
-     supervisor instead."
+     'cargo build --release -p safehoused -p safehouse-mcp' and run the
+     daemon under your own supervisor instead."
 	ok "Linux host — will supervise via systemd --user"
 	;;
 *) die "unsupported OS '$OS' — only macOS (launchd) and Linux (systemd) are supported." ;;
@@ -137,18 +147,20 @@ fi
 printf '\n'
 
 # ---------------------------------------------------------------------------
-# 1. Build the binary
+# 1. Build the binaries
 # ---------------------------------------------------------------------------
 
-step "Building safehoused (cargo build --release)"
-( cd "$REPO_ROOT" && cargo build --release -p safehoused )
+step "Building safehoused + safehouse-mcp (cargo build --release)"
+( cd "$REPO_ROOT" && cargo build --release -p safehoused -p safehouse-mcp )
 mkdir -p "$BIN_DIR"
 install -m 0755 "$REPO_ROOT/target/release/safehoused" "$BIN"
 ok "installed $BIN"
+install -m 0755 "$REPO_ROOT/target/release/safehouse-mcp" "$MCP_BIN"
+ok "installed $MCP_BIN"
 
 case ":$PATH:" in
 *":$BIN_DIR:"*) ;;
-*) warn "$BIN_DIR is not on your PATH — add it so 'safehoused' is runnable directly." ;;
+*) warn "$BIN_DIR is not on your PATH — add it so 'safehoused' and 'safehouse-mcp' are runnable directly." ;;
 esac
 
 # Single source of truth for the config schema version (issue #101,
@@ -156,6 +168,12 @@ esac
 # hand-duplicating the number here, so this script can never drift from
 # safehoused/src/main.rs::CONFIG_SCHEMA_VERSION.
 CURRENT_SCHEMA_VERSION=$("$BIN" --schema-version)
+
+if [ "$BINARIES_ONLY" = 1 ]; then
+	printf '\n'
+	ok "binaries only — no config written, no boot verification, no service installed"
+	exit 0
+fi
 
 # ---------------------------------------------------------------------------
 # 2. Config
@@ -493,6 +511,13 @@ printf '     (the daemon auto-joins invites; it never provisions rooms itself).\
 printf '  3. Restart loom-daemon so it picks up the new config.\n'
 printf '  4. Verify: send a message to the fleet room and watch it arrive on\n'
 printf '     the human Element client, then have a loom agent read it back.\n'
+
+printf '\n%sAgents on this host:%s the safehouse-mcp shim is installed at\n' "$C_BOLD" "$C_RESET"
+printf '  %s\n' "$MCP_BIN"
+printf '  Register it per agent with scripts/install-skill.sh (prints each line).\n'
+printf '  Each agent needs its own persona in the daemon'"'"'s allowlist (the\n'
+printf '  personas key in %s, read once at boot — add it, then restart the\n' "$CONFIG"
+printf '  service). See README "Agent skill".\n'
 
 printf '\n%s==================================================================%s\n\n' "$C_BOLD" "$C_RESET"
 ok "done"
