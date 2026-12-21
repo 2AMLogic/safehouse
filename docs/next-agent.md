@@ -65,6 +65,12 @@ See `decisions.md` for all nineteen (D1–D19) with rationale. The load-bearing 
    `bundled-sqlite` feature (covers the direct `rusqlite` dep too, via cargo feature unification on
    `libsqlite3-sys`) so a bare Linux toolchain builds standalone — no `libsqlite3-dev` package
    needed. Don't drop back to plain `sqlite` without re-adding that prerequisite to the README.
+10. **One process per `state_dir`, and the daemon enforces it (#309).** `run()` takes an exclusive
+    `flock` on `<state_dir>/safehoused.lock` (`safehoused/src/state_lock.rs`) just before `boot()`
+    and holds it until the process exits; a second start exits non-zero naming the directory.
+    Anything new that opens the store, session, mailbox or socket goes *after* that call.
+    `--print-config` and `--schema-version` take no lock. The file is never unlinked (the lock is
+    on the inode), so one left behind by a crash is not a stale lock.
 
 ## Recommended first moves (in order)
 
@@ -101,7 +107,9 @@ implementation (own events dispatch to non-author personas; see the note in
 make an `m.space` container (left unencrypted — a Space carries only `m.space.child`/`m.space.parent`
 state, not messages, so D5's "encrypt every meaningful message" rationale doesn't apply; message
 rooms are still encrypted), and `parent: "<space id/name/alias>"` to create a room already linked
-under a Space in one call. `add_to_space` links an already-joined room into a Space and is idempotent
+under a Space in one call. If the room is created but a link write then fails (#303), the reply is
+an error that still carries `room_id` and `parent_space` (`partial: true`, plus `link_error`), so the
+caller finishes with `add_to_space` on those ids instead of creating a second room. `add_to_space` links an already-joined room into a Space and is idempotent
 (re-linking is a no-op success — state events are keyed by (type, state_key), never duplicated).
 `list_rooms` now reports `type` (`"space"`/`"room"`) and `parent_space` (the room id of the first
 reciprocal parent from `Room::parent_spaces()`, else null) so a client can render/verify the
@@ -174,7 +182,12 @@ so an agent that was away for N messages — including across a daemon restart m
 oldest first, with none skipped or repeated. Each reply is bounded (#188/#190: at most 200 rows by
 default or an explicit `limit` up to 1000, and ~64 KiB of envelopes), so a large backlog takes several
 calls — the reply's `more_available`/`remaining` say when to call again — and once drained the next
-check returns nothing. `safehouse_check` supports `peek` (no-advance) and `limit`. The envelope's advisory `wake` field is stamped when a sender
+check returns nothing. The one gap those signals cannot describe is mail the per-persona retention
+cap (#60, newest 5,000 unread) evicted before the check: since #321 the reply also carries
+`evicted_unread`, a per-persona count of those rows — nonzero means the mailbox is incomplete and the
+agent should consult room history. A peek reports the count without clearing it; the consuming check
+that advances the cursor reports and clears it. Counting starts at zero on upgrade (only future
+evictions are counted). Contract: envelope-v1 §7d. `safehouse_check` supports `peek` (no-advance) and `limit`. The envelope's advisory `wake` field is stamped when a sender
 supplies it (`safehouse_send`'s new `wake` argument) and round-trips through into `check` output
 unchanged, per D16 (the daemon never acts on it — only optional external wakers would).
 

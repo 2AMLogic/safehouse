@@ -216,6 +216,13 @@ same class of invisible-until-it-bites-you problem, just for the binary instead 
    enabled with your configured passphrase. Subsequent runs warm-start from the session blob in
    `state_dir`.
 
+   **One daemon per `state_dir`.** A running daemon holds an exclusive lock on
+   `<state_dir>/safehoused.lock`, so a second start against the same directory (a manual run
+   while the service is up, a second service entry on the same config) exits at once with
+   `state directory … is already in use` instead of sharing the store. Stop the running daemon
+   first. The kernel releases the lock when its holder exits, crash included; the empty file
+   stays behind and never needs deleting.
+
 4. **Invite the bot to a room.** From any other account on the same homeserver (e.g. your own,
    in Element), create or open a room and invite `@safehouse-bot:<your-server>`. The daemon
    auto-joins invites and starts mirroring room traffic to stdout; local agents allowlisted in
@@ -404,6 +411,7 @@ one envelope-v1 op, prints the daemon's JSON reply to stdout, and exits — no n
 
 ```bash
 export SAFEHOUSED_SOCKET=/var/lib/safehoused/safehoused.sock
+safehouse-mcp status                           # liveness one-liner (see below) — works before a persona is set
 export SAFEHOUSE_PERSONA=operator   # see the `personas` convention below
 
 safehouse-mcp read --room fleet-ops --limit 20
@@ -411,7 +419,6 @@ safehouse-mcp send --to '*' --body 'status?' --room fleet-ops
 safehouse-mcp check --limit 10                 # peek — never advances a cursor
 safehouse-mcp check --consume                  # advances the operator persona's own cursor
 safehouse-mcp list-rooms
-safehouse-mcp status                           # liveness one-liner — see below
 safehouse-mcp leave --room fleet-ops           # leave AND forget a room (#201)
 safehouse-mcp members --room fleet-ops         # joined + invited members (#250)
 ```
@@ -424,7 +431,11 @@ retrying in Ms"` log line. A quiet-but-healthy daemon shows `last_sync_completed
 low while `last_event_received_secs_ago` climbs (nothing to report, but still syncing); a cut-off
 daemon shows both climbing together with `connected: false` and a growing `retry_attempt`. Unlike
 every other op, `status` requires no `hello` — it's queryable even against a daemon stuck before
-persona auth, which is exactly the scenario a liveness check needs to survive.
+persona auth, which is exactly the scenario a liveness check needs to survive. That holds for the CLI
+too (#300): `safehouse-mcp status` reads only `SAFEHOUSED_SOCKET` and skips the handshake, so it is
+the one subcommand that works before `SAFEHOUSE_PERSONA` is exported — or with a persona the daemon
+no longer allowlists — and the first thing to run after pointing `SAFEHOUSED_SOCKET` at a socket.
+Every other subcommand still requires the persona and an accepted `hello`.
 
 **Room health in `status` (#222):** the `status` reply also carries an additive `rooms` array, one
 entry per joined room: `{"room_id": "!abc:example.org", "joined_member_count": 3}`; `"rooms": []`
@@ -514,6 +525,15 @@ events in the batch the daemon could not decrypt and so returned no row for (red
 reactions aside). A daemon older than the field omits it; treat that as unknown, not zero. See
 [envelope-v1 §7a](docs/protocol/envelope-v1.md#7a-matrix--daemon-observed-matrix-metadata-on-check-results).
 
+**Mail `check` no longer holds (#321):** the per-persona mailbox keeps only the newest 5,000 unread
+envelopes per persona (#60) — the room is the durable record. A `check` reply carries `evicted_unread`,
+how many unread envelopes that retention cap dropped before this call and no check has acknowledged
+yet. Nonzero means the reply is incomplete: read the room's recent history (`read`) rather than assume
+nothing was said. A peek reports the count without clearing it; the consuming check that advances the
+cursor reports and clears it. Counting starts at zero on upgrade. A daemon older than the field omits
+it; treat that as unknown, not as zero. See
+[envelope-v1 §7d](docs/protocol/envelope-v1.md#7d-retention-losses--evicted_unread-on-check-results).
+
 **The read-vs-check cursor trap:** `read` is *stateless* — it replays recent room history and
 never touches any persona's mailbox. `check` is *stateful* — it's a specific persona's durable,
 sqlite-backed unread-mail cursor (D16/D17), and by default **consuming** it (a second call
@@ -547,14 +567,34 @@ Where the table allows `room` to be omitted, the daemon selects its sole joined 
 | `react` | `room` (required), `event_id`, `key` | | yes | | [Reactions (#220)](https://github.com/2AMLogic/safehouse/issues/220) |
 | `redact` | `room` (required), `event_id` | `reason` | yes | | [Reactions (#220)](https://github.com/2AMLogic/safehouse/issues/220) |
 | `reactions` | `room` (required), `event_id` | `key`, `limit` | yes | | [envelope-v1 §7c](docs/protocol/envelope-v1.md#7c-reading-reactions--the-reactions-op) (#252) |
-| `create_room` | `name` | `space`, `parent`, `invite` | yes | | [Status](#status) |
+| `create_room` | `name` | `space`, `parent`, `invite` | yes | | [Status](#status), [a created room whose Space link failed](#a-created-room-whose-space-link-failed-303) (#303) |
 | `invite` | `user` | `room` | yes | `invite` | [Unattended host onboarding](#unattended-host-onboarding-issue-94) (#39) |
 | `leave` | `room` (required) | `reason` | yes | `leave` | [Leaving a room (#201)](https://github.com/2AMLogic/safehouse/issues/201) |
 | `add_to_space` | `space` and `room` when multiple rooms are joined | With one joined room, each omitted field selects that room. In all cases `space` must resolve to a Matrix Space. | yes | | [Status](#status) |
 | `list_rooms` | | | yes | `list-rooms` | [Scripting the socket](#scripting-the-socket) |
 | `members` | | `room` | yes | `members` | [Listing room members (#250)](https://github.com/2AMLogic/safehouse/issues/250) |
 | `read` | | `room`, `limit` | yes | `read` | [The read-vs-check cursor trap](#scripting-the-socket), #252 |
-| `check` | | `peek`, `limit` | yes | `check` | [The read-vs-check cursor trap](#scripting-the-socket) |
+| `check` | | `peek`, `limit` | yes | `check` | [The read-vs-check cursor trap](#scripting-the-socket), #321 |
+
+#### A created room whose Space link failed (#303)
+
+`create_room` with `parent` does two things in order: it creates the room and sets it up, then
+writes the two halves of the Space link (`m.space.child` in the Space, `m.space.parent` in the
+room). If a link write fails, the room already exists. The reply is then still an error, but not a
+bare one:
+
+```json
+{"ok": false, "partial": true, "room_id": "!new:example.org", "name": "ops", "type": "room",
+ "parent_space": "!space:example.org", "link_error": "writing m.space.parent in the child room: …",
+ "error": "room !new:example.org was created, but linking it under Space !space:example.org failed: …"}
+```
+
+It carries every field of a successful reply, plus `partial: true` and `link_error`, which names the
+half that failed. `parent_space` is the Space the request resolved to; the room is not linked under
+it yet. **Do not send `create_room` again**: that makes a second room with the same name. Send
+`add_to_space` with `space` set to the returned `parent_space` and `room` set to the returned
+`room_id`. It writes whichever half is missing, and ids resolve at once, with no sync needed first.
+Through `safehouse-mcp` the same reply is the text of a tool result marked `isError`.
 
 ### Shim-side guards
 

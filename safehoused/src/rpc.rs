@@ -45,7 +45,7 @@ use serde_json::{json, Value};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
-    sync::{mpsc, Mutex},
+    sync::{mpsc, watch, Mutex},
     time::timeout,
 };
 
@@ -128,6 +128,10 @@ pub struct Registry {
     /// stream (D6 — one code path) and consulted both when composing outbound
     /// `m.relates_to` and when routing un-tokened human thread replies.
     pub threads: Mutex<ThreadState>,
+    /// #299: the sends currently becoming a task's thread root, so a second
+    /// send for the same task in the same room waits instead of becoming a
+    /// second root. See [`RootClaims`].
+    root_claims: RootClaims,
     /// The durable per-persona mailbox (D16/D17) — populated as the room
     /// stream is dispatched (`mailbox_deliver`), consumed via the `check` op.
     /// Delivery to a live connection above is a low-latency convenience; the
@@ -293,6 +297,99 @@ impl ThreadState {
     }
 }
 
+/// The sends that are in the middle of *becoming* a task's thread root
+/// (#299).
+///
+/// §2 makes the first event seen with a `task_id` in a room that task's root.
+/// A send that finds no root is about to create one, but the root only exists
+/// once Matrix has accepted the event, and the thread-state lock is not held
+/// across that request. Two connections sending for a brand-new task at the
+/// same moment would each find no root and each post a top-level message,
+/// leaving one of them outside the thread for good.
+///
+/// So a send about to become a root first claims its `(room_id, task_id)`
+/// here. A later send for the same pair waits for that claim to be released
+/// and then resolves its thread again: under the new root if the first send
+/// was accepted, or as the root itself if it failed or was cancelled. Only
+/// that pair is held up. Another room, another task, and a send naming an
+/// explicit `thread_root` (#194) never wait.
+///
+/// This covers sends through one daemon. Two daemons starting the same task
+/// at once still post two roots; nothing local can see the other's send
+/// before Matrix has it.
+///
+/// A `std::sync::Mutex`, not the `tokio::sync::Mutex` guarding `threads`:
+/// every critical section is one map operation with no `.await` inside it,
+/// and a claim is released from `Drop`, which cannot await.
+#[derive(Default)]
+struct RootClaims {
+    /// `(room_id, task_id)` -> the far end of the claim held by the send
+    /// establishing that root. An entry exists exactly as long as its claim.
+    in_flight: std::sync::Mutex<HashMap<(String, String), watch::Receiver<()>>>,
+}
+
+impl RootClaims {
+    /// Claim the right to establish `task_id`'s root in `room_id`. `Err`
+    /// means another send already holds it: wait for
+    /// [`RootInFlight::released`], then look the root up again.
+    ///
+    /// Call this while holding the `threads` lock that just showed no root.
+    /// The claimant records its root under that same lock before releasing,
+    /// so a send that sees neither a root nor a claim really is the first.
+    fn claim(&self, room_id: &str, task_id: &str) -> Result<RootClaim<'_>, RootInFlight> {
+        let key = (room_id.to_owned(), task_id.to_owned());
+        let mut in_flight = self.lock();
+        if let Some(held) = in_flight.get(&key) {
+            return Err(RootInFlight(held.clone()));
+        }
+        let (released, held) = watch::channel(());
+        in_flight.insert(key.clone(), held);
+        Ok(RootClaim {
+            claims: self,
+            key,
+            _released: released,
+        })
+    }
+
+    /// The map is consistent after every operation, so a panic elsewhere
+    /// while it was locked leaves nothing to distrust.
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<(String, String), watch::Receiver<()>>> {
+        self.in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// The right to establish one task's thread root in one room (#299), held by
+/// the send doing it. Dropping it releases every send waiting on it, whether
+/// the send was accepted, failed, or had its handler cancelled mid-request.
+struct RootClaim<'a> {
+    claims: &'a RootClaims,
+    key: (String, String),
+    /// Dropped with the claim, which is what wakes the waiting sends.
+    _released: watch::Sender<()>,
+}
+
+impl Drop for RootClaim<'_> {
+    fn drop(&mut self) {
+        // The entry goes first and `_released` after this body, so a send
+        // woken by the release never finds the finished claim still listed.
+        self.claims.lock().remove(&self.key);
+    }
+}
+
+/// Another send's [`RootClaim`] on the pair this send wants (#299).
+struct RootInFlight(watch::Receiver<()>);
+
+impl RootInFlight {
+    /// Wait until that claim is released, however its send ended.
+    async fn released(mut self) {
+        // A claim never publishes a value, so this ends only when the claim
+        // is dropped, which `changed` reports as an error.
+        while self.0.changed().await.is_ok() {}
+    }
+}
+
 struct ConnHandle {
     persona: String,
     tx: mpsc::UnboundedSender<String>,
@@ -306,6 +403,7 @@ impl Registry {
             personas,
             surfaced_unsupported: Mutex::new(HashSet::new()),
             threads: Mutex::default(),
+            root_claims: RootClaims::default(),
             mailbox,
             last_event_received_at: std::sync::Mutex::new(None),
             last_sync_completed_at: std::sync::Mutex::new(None),
@@ -716,25 +814,48 @@ async fn handle_op(
             // `matrix.thread_root` from a `check` entry) takes precedence
             // and threads the send under that event regardless of `task_id`,
             // so an agent can answer inside a human-started thread.
+            //
+            // #299: a send that finds no root for its `task_id` is about to
+            // become one, and holds a claim on that until Matrix has answered
+            // and the root is recorded. A send that finds the claim taken
+            // waits for it and resolves again, so two connections starting a
+            // task at the same moment still end up in one thread.
             let room_id = room.room_id().as_str();
-            let (known_root, relates_to, should_speak) = {
-                let threads = registry.threads.lock().await;
-                let (root, relation) = resolve_send_thread(&threads, room_id, req, &env);
-                // A new inbound turn can arrive while Matrix is accepting the text.
-                // Decide speech from the same snapshot as the rich-reply fallback.
-                let should_speak = match registry.tts.get() {
-                    Some(synth) => tts::should_speak(
-                        synth.when(),
-                        speak,
-                        env.kind == "chat",
-                        threads.inbound_was_voice(room_id, root.as_deref(), &env.to),
-                    ),
-                    None => speak == Some(true),
+            let (known_root, relates_to, should_speak, root_claim) = loop {
+                let in_flight = {
+                    let threads = registry.threads.lock().await;
+                    let (root, relation) = resolve_send_thread(&threads, room_id, req, &env);
+                    // No root with a `task_id` means no explicit `thread_root`
+                    // either: that would have been the root (#194).
+                    let claim = match (&root, &env.task_id) {
+                        (None, Some(task_id)) => Some(registry.root_claims.claim(room_id, task_id)),
+                        _ => None,
+                    };
+                    match claim.transpose() {
+                        Ok(claim) => {
+                            // A new inbound turn can arrive while Matrix is accepting the text.
+                            // Decide speech from the same snapshot as the rich-reply fallback.
+                            let should_speak = match registry.tts.get() {
+                                Some(synth) => tts::should_speak(
+                                    synth.when(),
+                                    speak,
+                                    env.kind == "chat",
+                                    threads.inbound_was_voice(room_id, root.as_deref(), &env.to),
+                                ),
+                                None => speak == Some(true),
+                            };
+                            break (root, relation, should_speak, claim);
+                        }
+                        Err(in_flight) => in_flight,
+                    }
                 };
-                (root, relation, should_speak)
+                // The thread-state lock is released; only this send waits.
+                in_flight.released().await;
             };
 
             let content = envelope::to_event_content(&env, relates_to);
+            // A failure returns here and drops the claim with it, so a
+            // waiting send can become the root instead.
             let response = room
                 .send_raw("m.room.message", content)
                 .await
@@ -754,6 +875,10 @@ async fn handle_op(
                     &env,
                 );
             }
+            // #299: the root is on record, so sends waiting on this one can
+            // find it. Released before any speech below, which can take a
+            // while and has no bearing on the thread.
+            drop(root_claim);
 
             let mut reply = send_reply(
                 &event_id,
@@ -1043,8 +1168,20 @@ async fn handle_op(
             if !is_space {
                 room.enable_encryption().await?;
             }
+            let reply = json!({
+                "ok": true,
+                "room_id": room.room_id(),
+                "name": name,
+                "type": if is_space { "space" } else { "room" },
+                "parent_space": parent.as_ref().map(|p| p.room_id().to_string()),
+            });
             if let Some(parent) = &parent {
-                link_room_to_space(client, parent, &room).await?;
+                // #303: from here the room exists, so a failed link must not
+                // answer with a bare error. That reads as "nothing was made",
+                // and retrying the create makes a second room with this name.
+                if let Err(err) = link_room_to_space(client, parent, &room).await {
+                    return Ok(unlinked_room_reply(reply, &err));
+                }
             }
             // Read-your-writes (#58): the SDK stores the new room immediately,
             // but its name (`m.room.name`) and room type (`m.room.create`) only
@@ -1054,13 +1191,7 @@ async fn handle_op(
             // sequence fails. Wait (bounded) for the state to arrive before
             // acknowledging, so a follow-up op can address the room by `name`.
             await_room_name_visible(client, room.room_id(), name).await;
-            Ok(json!({
-                "ok": true,
-                "room_id": room.room_id(),
-                "name": name,
-                "type": if is_space { "space" } else { "room" },
-                "parent_space": parent.as_ref().map(|p| p.room_id().to_string()),
-            }))
+            Ok(reply)
         }
         "invite" => {
             // New-host onboarding (issue #39): validate `user` before
@@ -1241,6 +1372,7 @@ async fn handle_op(
             let result = registry.check(persona, !peek, limit).await?;
             let more_available = result.more_available;
             let remaining = result.remaining;
+            let evicted_unread = result.evicted_unread;
             let messages: Vec<Value> = result
                 .entries
                 .into_iter()
@@ -1277,6 +1409,13 @@ async fn handle_op(
                 // mailbox is empty.
                 "more_available": more_available,
                 "remaining": remaining,
+                // #321: unread mail the retention cap dropped before this
+                // check — the one truncation `remaining` cannot describe,
+                // since those rows are gone. Nonzero tells the caller its
+                // mailbox is incomplete and the room history is the record.
+                // A peek leaves the count standing; the advancing check
+                // that reports it clears it. Documented in envelope-v1 §7d.
+                "evicted_unread": evicted_unread,
             }))
         }
         other => anyhow::bail!("unknown op {other:?}"),
@@ -1605,6 +1744,8 @@ fn build_send_envelope(persona: &str, req: &Value) -> Result<OutboundSend> {
             body: body.to_owned(),
             wake,
             meta,
+            in_reply_to: None,
+            extra: serde_json::Map::new(),
         },
         degraded_from,
         speak,
@@ -2197,6 +2338,32 @@ async fn link_room_to_space(client: &Client, space: &Room, child: &Room) -> Resu
         .await
         .context("writing m.space.parent in the child room")?;
     Ok(())
+}
+
+/// `create_room`'s reply when the room was created and set up but linking it
+/// under its parent Space failed (#303): `created` is the reply a clean create
+/// would have sent, so the caller still gets `room_id` and `parent_space` (the
+/// Space the request resolved to, not yet a confirmed parent).
+///
+/// It stays `ok: false`, because the caller asked for a linked room and does
+/// not have one; `partial` tells it apart from a create that made nothing.
+/// `link_error` names the half that failed. The remedy is `add_to_space` with
+/// the two ids, which repairs a half-written link (`space_child_fully_linked`)
+/// and addresses the room by id, so it needs no sync to have named it first.
+fn unlinked_room_reply(mut created: Value, link_error: &anyhow::Error) -> Value {
+    let link_error = format!("{link_error:#}");
+    let error = format!(
+        "room {room} was created, but linking it under Space {space} failed: {link_error}. \
+         Do not retry create_room, which would make a second room: \
+         retry add_to_space with space={space} and room={room}",
+        room = created["room_id"].as_str().unwrap_or_default(),
+        space = created["parent_space"].as_str().unwrap_or_default(),
+    );
+    created["ok"] = json!(false);
+    created["partial"] = json!(true);
+    created["error"] = json!(error);
+    created["link_error"] = json!(link_error);
+    created
 }
 
 /// Whether `space` and `child` already advertise *both* halves of the
@@ -3541,6 +3708,70 @@ mod tests {
         }
     }
 
+    /// #323: a history `read` row carries §3's logical `in_reply_to` and a
+    /// nested extension inside `envelope`, while the version gate and the
+    /// §9 type degrade keep their meaning.
+    #[tokio::test]
+    async fn read_row_preserves_envelope_extensions() {
+        let (_w, _r, registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
+        let row = |id: &'static str, env: Value, relates: Option<Value>| {
+            let registry = &registry;
+            async move {
+                let mut content =
+                    json!({"msgtype": "m.text", "body": "x", envelope::ENVELOPE_KEY: env});
+                if let Some(relates) = relates {
+                    content["m.relates_to"] = relates;
+                }
+                let ev = json!({"type": "m.room.message", "event_id": id,
+                                "sender": "@safehoused-hostb:x", "origin_server_ts": 5,
+                                "content": content});
+                read_row(registry, &ev, "@bot:x").await.unwrap()
+            }
+        };
+        let x_trace = json!({"parent": {"id": 7}, "tags": ["a", "b"]});
+
+        // A plain Matrix reply, not a thread: the native pointer is not a
+        // `thread_root`, and the logical target is the envelope's own.
+        let r = row(
+            "$h",
+            json!({"v": 1, "from": "writer_agent", "to": "research_agent", "type": "handoff",
+                   "task_id": "source_check", "in_reply_to": "request_7",
+                   "body": "confirm sources", "x_trace": x_trace}),
+            Some(json!({"m.in_reply_to": {"event_id": "$native"}})),
+        )
+        .await;
+        assert!(r.get("thread_root").is_none());
+        assert_eq!(r["envelope"]["type"], "handoff");
+        assert_eq!(r["envelope"]["task_id"], "source_check");
+        assert_eq!(r["envelope"]["in_reply_to"], "request_7");
+        assert_eq!(r["envelope"]["x_trace"], x_trace);
+
+        // Unsupported `v`: still refused whole — no `envelope` leaks.
+        let r = row(
+            "$u",
+            json!({"v": 2, "from": "writer_agent", "to": "*", "type": "chat",
+                   "body": "x", "in_reply_to": "request_7", "x_trace": x_trace}),
+            Some(json!({"rel_type": "m.thread", "event_id": "$root"})),
+        )
+        .await;
+        assert_eq!(r["unsupported_version"], 2);
+        assert!(r.get("envelope").is_none());
+
+        // Unknown type: degraded to `chat` with `meta` dropped, extensions kept.
+        let r = row(
+            "$d",
+            json!({"v": 1, "from": "writer_agent", "to": "*", "type": "ext_read_probe",
+                   "body": "x", "in_reply_to": "request_7",
+                   "meta": crate::test_support::completion_meta(), "x_trace": x_trace}),
+            None,
+        )
+        .await;
+        assert_eq!(r["envelope"]["type"], "chat");
+        assert!(r["envelope"].get("meta").is_none());
+        assert_eq!(r["envelope"]["in_reply_to"], "request_7");
+        assert_eq!(r["envelope"]["x_trace"], x_trace);
+    }
+
     #[tokio::test]
     async fn read_row_routing_fallback_independent_of_exposed_root() {
         let (_w, _r, registry) =
@@ -3608,6 +3839,58 @@ mod tests {
             json!({"mentions": ["@bot:x"], "thread_root": "$root", "joined_members": 2})
         );
         assert!(msgs[1].as_object().unwrap().get("matrix").is_none());
+    }
+
+    /// #323: over the socket, a `check` entry keeps `in_reply_to` and a
+    /// nested extension inside `envelope`, and the event's native reply
+    /// target stays where it was — `matrix.in_reply_to`, an event id.
+    #[tokio::test]
+    async fn check_keeps_envelope_extensions_and_the_native_reply_apart() {
+        let (mut write, mut read, registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
+        let content = json!({
+            "msgtype": "m.text",
+            "body": "x",
+            "m.relates_to": {"m.in_reply_to": {"event_id": "$native"}},
+            envelope::ENVELOPE_KEY: {
+                "v": 1, "from": "research_agent", "to": "writer_agent", "type": "handoff",
+                "task_id": "source_check", "in_reply_to": "request_7",
+                "body": "confirm sources", "x_trace": {"parent": {"id": 7}, "tags": ["a", "b"]},
+            }
+        });
+        let envelope::Inbound::Envelope(env, _) =
+            envelope::from_event_json(&content, "@safehoused-hostb:x", &[], None)
+        else {
+            panic!("expected Envelope");
+        };
+        registry
+            .mailbox_deliver_with_matrix(
+                false,
+                "!room:x",
+                "$1",
+                "@safehoused-hostb:x",
+                &env,
+                Some(&envelope::matrix_meta_from_content(&content)),
+            )
+            .await
+            .unwrap();
+        send(
+            &mut write,
+            json!({"op": "hello", "persona": "writer_agent"}),
+        )
+        .await;
+        recv(&mut read).await;
+        send(&mut write, json!({"op": "check"})).await;
+        let reply = recv(&mut read).await;
+        let msgs = reply["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0]["envelope"]["type"], "handoff");
+        assert_eq!(msgs[0]["envelope"]["task_id"], "source_check");
+        assert_eq!(msgs[0]["envelope"]["in_reply_to"], "request_7");
+        assert_eq!(
+            msgs[0]["envelope"]["x_trace"],
+            json!({"parent": {"id": 7}, "tags": ["a", "b"]})
+        );
+        assert_eq!(msgs[0]["matrix"]["in_reply_to"], "$native");
     }
 
     // ---- #229: redaction notifications through check ------------------------
@@ -3805,6 +4088,10 @@ mod tests {
             "#188: one row remains unread beyond the explicit limit of 2"
         );
         assert_eq!(reply["remaining"], 1);
+        assert_eq!(
+            reply["evicted_unread"], 0,
+            "#321: a limit pages the backlog; it reports no loss"
+        );
 
         send(&mut write, json!({"op": "check"})).await;
         let reply = recv(&mut read).await;
@@ -3859,6 +4146,62 @@ mod tests {
         assert_eq!(reply["messages"].as_array().unwrap().len(), 10);
         assert_eq!(reply["more_available"], false);
         assert_eq!(reply["remaining"], 0);
+    }
+
+    /// #321: a `check` reply reports, beside `remaining`, how many unread
+    /// rows the retention cap evicted before this check — on a peek (which
+    /// never acknowledges it) and on the consuming check that does.
+    #[tokio::test]
+    async fn check_reports_unread_rows_evicted_by_retention_over_the_socket() {
+        let (mut write, mut read, registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
+        for i in 0..10 {
+            registry
+                .mailbox_deliver(
+                    false,
+                    "!room:x",
+                    &format!("$event{i}"),
+                    "@robb:x",
+                    &env_to("@robb:x", "writer_agent"),
+                )
+                .await
+                .unwrap();
+        }
+        registry
+            .mailbox
+            .gc_with_cap("writer_agent", 3)
+            .await
+            .unwrap();
+        send(
+            &mut write,
+            json!({"op": "hello", "persona": "writer_agent"}),
+        )
+        .await;
+        recv(&mut read).await;
+
+        send(&mut write, json!({"op": "check", "peek": true})).await;
+        let reply = recv(&mut read).await;
+        assert_eq!(reply["messages"].as_array().unwrap().len(), 3);
+        assert_eq!(reply["remaining"], 0);
+        assert_eq!(
+            reply["evicted_unread"], 7,
+            "a peek reports the rows the cap dropped before it"
+        );
+
+        send(&mut write, json!({"op": "check"})).await;
+        let reply = recv(&mut read).await;
+        assert_eq!(reply["messages"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            reply["evicted_unread"], 7,
+            "the consuming check reports the loss it acknowledges"
+        );
+
+        send(&mut write, json!({"op": "check"})).await;
+        let reply = recv(&mut read).await;
+        assert!(reply["messages"].as_array().unwrap().is_empty());
+        assert_eq!(
+            reply["evicted_unread"], 0,
+            "an acknowledged loss is not re-reported"
+        );
     }
 
     #[test]
@@ -4461,6 +4804,9 @@ mod tests {
     struct FakeHomeserver {
         url: String,
         requests: Arc<std::sync::Mutex<Vec<FakeRequest>>>,
+        /// #303: the room state a `with_space` homeserver keeps; `None` for
+        /// every other test, which gets the canned `fake_route` answers only.
+        space: Option<Arc<std::sync::Mutex<FakeSpaceState>>>,
     }
 
     #[derive(Clone, Debug)]
@@ -4473,7 +4819,32 @@ mod tests {
         body: Value,
     }
 
+    /// #299: a text send the homeserver has received and not yet answered.
+    /// The test holding it decides when the daemon hears back, and what.
+    struct HeldSend {
+        request: FakeRequest,
+        answer: tokio::sync::oneshot::Sender<(u16, Value)>,
+    }
+
+    impl HeldSend {
+        /// Accept the event as `event_id`; returns what the daemon submitted.
+        fn accept(self, event_id: &str) -> FakeRequest {
+            let _ = self.answer.send((200, json!({"event_id": event_id})));
+            self.request
+        }
+
+        /// Refuse the event; returns what the daemon submitted.
+        fn refuse(self) -> FakeRequest {
+            let refusal = json!({"errcode": "M_FORBIDDEN", "error": "not allowed"});
+            let _ = self.answer.send((403, refusal));
+            self.request
+        }
+    }
+
     const FAKE_ROOM: &str = "!room:example.org";
+    /// #299: a second joined room, for a homeserver started with
+    /// `FakeHomeserver::with_held_text_sends`.
+    const FAKE_OTHER_ROOM: &str = "!other:example.org";
     const FAKE_BOT: &str = "@bot:example.org";
     /// Events `GET /event` knows, by who sent them and what they are — see
     /// `fake_event`.
@@ -4603,9 +4974,21 @@ mod tests {
         String::from_utf8(out).expect("utf-8 path")
     }
 
-    fn fake_route(method: &str, path: &str, query: &str, body: &Value) -> (u16, Value) {
+    /// The canned answer to one request. `rooms` are the rooms the daemon has
+    /// joined: `/sync` reports each, and each answers the per-room endpoints.
+    fn fake_route(
+        rooms: &[&str],
+        method: &str,
+        path: &str,
+        query: &str,
+        body: &Value,
+    ) -> (u16, Value) {
         let not_found = json!({"errcode": "M_NOT_FOUND", "error": "not found"});
-        let room_prefix = format!("/_matrix/client/v3/rooms/{FAKE_ROOM}/");
+        let room_prefix = rooms
+            .iter()
+            .map(|room| format!("/_matrix/client/v3/rooms/{room}/"))
+            .find(|prefix| path.starts_with(prefix))
+            .unwrap_or_default();
         let relations = format!(
             "/_matrix/client/v1/rooms/{FAKE_ROOM}/relations/{FAKE_OTHER_EVENT}/m.annotation"
         );
@@ -4627,30 +5010,40 @@ mod tests {
                 (200, json!({"m.upload.size": 50 * 1024 * 1024}))
             }
             ("POST", "/_matrix/media/v3/upload") => (200, json!({"content_uri": FAKE_MXC})),
-            ("GET", "/_matrix/client/v3/sync") => (
-                200,
-                json!({
-                    "next_batch": "s1",
-                    "rooms": {"join": {FAKE_ROOM: {
-                        "state": {"events": [
-                            {
-                                "type": "m.room.create", "state_key": "",
-                                "sender": FAKE_BOT, "event_id": "$create",
-                                "origin_server_ts": 1,
-                                "content": {"room_version": "10", "creator": FAKE_BOT},
-                            },
-                            {
-                                "type": "m.room.member", "state_key": FAKE_BOT,
-                                "sender": FAKE_BOT, "event_id": "$join",
-                                "origin_server_ts": 2,
-                                "content": {"membership": "join"},
-                            },
-                        ]},
-                        "timeline": {"events": [], "limited": false},
-                    }}},
-                }),
-            ),
-            (m, p) if p.starts_with(&room_prefix) => {
+            ("GET", "/_matrix/client/v3/sync") => {
+                let mut join = serde_json::Map::new();
+                for (n, room) in rooms.iter().enumerate() {
+                    // Event ids are unique across rooms; the first room keeps
+                    // the bare ones.
+                    let suffix = if n == 0 {
+                        String::new()
+                    } else {
+                        format!("-{n}")
+                    };
+                    join.insert(
+                        (*room).to_owned(),
+                        json!({
+                            "state": {"events": [
+                                {
+                                    "type": "m.room.create", "state_key": "",
+                                    "sender": FAKE_BOT, "event_id": format!("$create{suffix}"),
+                                    "origin_server_ts": 1,
+                                    "content": {"room_version": "10", "creator": FAKE_BOT},
+                                },
+                                {
+                                    "type": "m.room.member", "state_key": FAKE_BOT,
+                                    "sender": FAKE_BOT, "event_id": format!("$join{suffix}"),
+                                    "origin_server_ts": 2,
+                                    "content": {"membership": "join"},
+                                },
+                            ]},
+                            "timeline": {"events": [], "limited": false},
+                        }),
+                    );
+                }
+                (200, json!({"next_batch": "s1", "rooms": {"join": join}}))
+            }
+            (m, p) if !room_prefix.is_empty() && p.starts_with(&room_prefix) => {
                 let rest = &p[room_prefix.len()..];
                 if m == "PUT" && rest.starts_with("send/m.reaction/") {
                     (200, json!({"event_id": FAKE_REACTION_ID}))
@@ -4682,18 +5075,184 @@ mod tests {
         }
     }
 
+    /// #303: the Space a `with_space` homeserver starts joined to, and the id
+    /// it gives the one room `createRoom` makes.
+    const FAKE_SPACE: &str = "!space:example.org";
+    const FAKE_CHILD: &str = "!child:example.org";
+
+    /// What a homeserver has to remember for `create_room` with a `parent`
+    /// (#303): the state it accepted, so a later sync hands it back and a
+    /// test can assert which half of a Space link exists, plus the failures a
+    /// test asks for.
+    #[derive(Default)]
+    struct FakeSpaceState {
+        /// Refuse `createRoom` itself.
+        fail_create: bool,
+        /// How many `m.space.parent` writes (the second half of a link) to
+        /// refuse before accepting one.
+        fail_parent_writes: usize,
+        /// Accepted state: `(room, type, state_key)` to `(event id, content)`.
+        state: std::collections::BTreeMap<(String, String, String), (String, Value)>,
+        next_event: usize,
+    }
+
+    impl FakeSpaceState {
+        /// Joined to `FAKE_SPACE` and nothing else.
+        fn new() -> Self {
+            let mut this = Self::default();
+            this.put(
+                FAKE_SPACE,
+                "m.room.create",
+                "",
+                json!({"room_version": "10", "creator": FAKE_BOT, "type": "m.space"}),
+            );
+            this.put(
+                FAKE_SPACE,
+                "m.room.member",
+                FAKE_BOT,
+                json!({"membership": "join"}),
+            );
+            this
+        }
+
+        fn put(&mut self, room: &str, kind: &str, key: &str, content: Value) -> String {
+            self.next_event += 1;
+            let event_id = format!("$state-{}", self.next_event);
+            self.state.insert(
+                (room.to_owned(), kind.to_owned(), key.to_owned()),
+                (event_id.clone(), content),
+            );
+            event_id
+        }
+
+        fn content(&self, room: &str, kind: &str, key: &str) -> Option<&Value> {
+            self.state
+                .get(&(room.to_owned(), kind.to_owned(), key.to_owned()))
+                .map(|(_, content)| content)
+        }
+
+        /// Every joined room with all of its state, as a sync returns it.
+        /// `next_batch` moves whenever the state does: the SDK discards a
+        /// response whose token it has already seen.
+        fn sync(&self) -> Value {
+            let mut join = serde_json::Map::new();
+            for ((room, kind, key), (event_id, content)) in &self.state {
+                let entry = join.entry(room.clone()).or_insert_with(|| {
+                    json!({
+                        "state": {"events": []},
+                        "timeline": {"events": [], "limited": false},
+                    })
+                });
+                entry["state"]["events"]
+                    .as_array_mut()
+                    .expect("events array")
+                    .push(json!({
+                        "type": kind, "state_key": key, "sender": FAKE_BOT,
+                        "event_id": event_id, "origin_server_ts": 1, "content": content,
+                    }));
+            }
+            json!({
+                "next_batch": format!("s{}", self.next_event),
+                "rooms": {"join": join},
+            })
+        }
+
+        /// The answer for the endpoints this state backs (`createRoom`,
+        /// `sync`, and reading or writing one state event); `None` leaves the
+        /// request to `fake_route`.
+        fn route(&mut self, method: &str, path: &str, body: &Value) -> Option<(u16, Value)> {
+            const ROOMS: &str = "/_matrix/client/v3/rooms/";
+            let refused = |what: &str| {
+                Some((
+                    500,
+                    json!({"errcode": "M_UNKNOWN", "error": format!("{what} refused")}),
+                ))
+            };
+            match (method, path) {
+                ("GET", "/_matrix/client/v3/sync") => Some((200, self.sync())),
+                ("POST", "/_matrix/client/v3/createRoom") => {
+                    if self.fail_create {
+                        return refused("createRoom");
+                    }
+                    let mut create = json!({"room_version": "10", "creator": FAKE_BOT});
+                    if let Some(room_type) = body.pointer("/creation_content/type") {
+                        create["type"] = room_type.clone();
+                    }
+                    self.put(FAKE_CHILD, "m.room.create", "", create);
+                    self.put(
+                        FAKE_CHILD,
+                        "m.room.member",
+                        FAKE_BOT,
+                        json!({"membership": "join"}),
+                    );
+                    self.put(FAKE_CHILD, "m.room.name", "", json!({"name": body["name"]}));
+                    Some((200, json!({"room_id": FAKE_CHILD})))
+                }
+                (_, p) if p.starts_with(ROOMS) => {
+                    let (room, rest) = p[ROOMS.len()..].split_once('/')?;
+                    let state = rest.strip_prefix("state/")?;
+                    let (kind, key) = state.split_once('/').unwrap_or((state, ""));
+                    match method {
+                        "GET" => Some(match self.content(room, kind, key) {
+                            Some(content) => (200, content.clone()),
+                            None => (404, json!({"errcode": "M_NOT_FOUND", "error": "not found"})),
+                        }),
+                        "PUT" if kind == "m.space.parent" && self.fail_parent_writes > 0 => {
+                            self.fail_parent_writes -= 1;
+                            refused("m.space.parent")
+                        }
+                        "PUT" => {
+                            let event_id = self.put(room, kind, key, body.clone());
+                            Some((200, json!({"event_id": event_id})))
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
+        }
+    }
+
     impl FakeHomeserver {
         async fn start() -> Self {
             Self::with_text_send_barrier(None).await
         }
 
         async fn with_text_send_barrier(barrier: Option<Arc<tokio::sync::Barrier>>) -> Self {
+            Self::serving(&[FAKE_ROOM], barrier, None, None).await
+        }
+
+        /// #303: a homeserver that keeps room state (`FakeSpaceState`), so
+        /// `create_room` and `add_to_space` run against it end to end.
+        async fn with_space(state: FakeSpaceState) -> Self {
+            let space = Arc::new(std::sync::Mutex::new(state));
+            Self::serving(&[FAKE_ROOM], None, None, Some(space)).await
+        }
+
+        /// #299: a homeserver that answers no text send by itself. Each one
+        /// arrives on the returned channel as a [`HeldSend`] and stays open
+        /// until the test answers it, so a test can keep one send in flight
+        /// while it starts another. The daemon has joined `FAKE_ROOM` and
+        /// `FAKE_OTHER_ROOM`.
+        async fn with_held_text_sends() -> (Self, mpsc::UnboundedReceiver<HeldSend>) {
+            let (held, sends) = mpsc::unbounded_channel();
+            let hs = Self::serving(&[FAKE_ROOM, FAKE_OTHER_ROOM], None, Some(held), None).await;
+            (hs, sends)
+        }
+
+        async fn serving(
+            rooms: &'static [&'static str],
+            barrier: Option<Arc<tokio::sync::Barrier>>,
+            held: Option<mpsc::UnboundedSender<HeldSend>>,
+            space: Option<Arc<std::sync::Mutex<FakeSpaceState>>>,
+        ) -> Self {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
                 .await
                 .expect("bind loopback");
             let url = format!("http://{}", listener.local_addr().unwrap());
             let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
             let log = requests.clone();
+            let served = space.clone();
             tokio::spawn(async move {
                 loop {
                     let Ok((stream, _)) = listener.accept().await else {
@@ -4701,18 +5260,33 @@ mod tests {
                     };
                     let log = log.clone();
                     let barrier = barrier.clone();
+                    let space = served.clone();
+                    let held = held.clone();
                     tokio::spawn(async move {
-                        let _ = Self::serve_one(stream, log, barrier).await;
+                        let _ = Self::serve_one(stream, log, rooms, barrier, held, space).await;
                     });
                 }
             });
-            FakeHomeserver { url, requests }
+            FakeHomeserver {
+                url,
+                requests,
+                space,
+            }
+        }
+
+        /// The content of one state event a `with_space` homeserver accepted.
+        fn space_state(&self, room: &str, kind: &str, key: &str) -> Option<Value> {
+            let space = self.space.as_ref().expect("a `with_space` homeserver");
+            space.lock().unwrap().content(room, kind, key).cloned()
         }
 
         async fn serve_one(
             stream: tokio::net::TcpStream,
             log: Arc<std::sync::Mutex<Vec<FakeRequest>>>,
+            rooms: &[&str],
             barrier: Option<Arc<tokio::sync::Barrier>>,
+            held: Option<mpsc::UnboundedSender<HeldSend>>,
+            space: Option<Arc<std::sync::Mutex<FakeSpaceState>>>,
         ) -> std::io::Result<()> {
             use tokio::io::AsyncReadExt;
             let mut stream = BufReader::new(stream);
@@ -4741,17 +5315,33 @@ mod tests {
             let mut body = vec![0; content_length];
             stream.read_exact(&mut body).await?;
             let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
-            let (status, reply) = fake_route(&method, &path, &query, &body);
-            log.lock().unwrap().push(FakeRequest {
+            let stateful = match &space {
+                Some(space) => space.lock().unwrap().route(&method, &path, &body),
+                None => None,
+            };
+            let (mut status, mut reply) =
+                stateful.unwrap_or_else(|| fake_route(rooms, &method, &path, &query, &body));
+            let request = FakeRequest {
                 method,
                 path,
                 query,
                 body,
-            });
+            };
+            log.lock().unwrap().push(request.clone());
             if let Some(barrier) = barrier {
                 if reply["event_id"] == FAKE_TEXT_ID {
                     barrier.wait().await; // The text request has arrived.
                     barrier.wait().await; // The test has recorded the next inbound turn.
+                }
+            }
+            if let Some(held) = held {
+                if reply["event_id"] == FAKE_TEXT_ID {
+                    let (answer, answered) = tokio::sync::oneshot::channel();
+                    let _ = held.send(HeldSend { request, answer });
+                    // A test that drops the send unanswered gets the canned reply.
+                    if let Ok(chosen) = answered.await {
+                        (status, reply) = chosen;
+                    }
                 }
             }
             let reply = reply.to_string();
@@ -4766,6 +5356,12 @@ mod tests {
 
         /// A client logged in as `FAKE_BOT` that has synced once, so
         /// `FAKE_ROOM` is a joined room `resolve_room` can find.
+        ///
+        /// Against a `with_space` homeserver (#303) the joined room is
+        /// `FAKE_SPACE` instead, and the client keeps syncing in the
+        /// background as the daemon's sync loop does: `create_room` waits on
+        /// a sync twice (the SDK's `enable_encryption`, and #58's wait for the
+        /// new room's name), and would sit out both timeouts without one.
         async fn logged_in_client(&self) -> Client {
             let client = Client::builder()
                 .homeserver_url(&self.url)
@@ -4785,6 +5381,17 @@ mod tests {
                 .sync_once(matrix_sdk::config::SyncSettings::default())
                 .await
                 .expect("sync once");
+            if self.space.is_some() {
+                let syncing = client.clone();
+                tokio::spawn(async move {
+                    loop {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        let _ = syncing
+                            .sync_once(matrix_sdk::config::SyncSettings::default())
+                            .await;
+                    }
+                });
+            }
             client
         }
 
@@ -5069,6 +5676,149 @@ mod tests {
         assert_eq!(rows.len(), 1, "{reply}");
         assert_eq!(rows[0]["event_id"], FAKE_OTHER_EVENT);
         assert_eq!(reply["undecryptable"], 1, "{reply}");
+    }
+
+    /// `create_room` for a message room under `FAKE_SPACE` (#303).
+    fn create_under_space() -> Value {
+        json!({"op": "create_room", "id": 1, "name": "ops", "parent": FAKE_SPACE})
+    }
+
+    /// The `via` of each half of the `FAKE_SPACE`/`FAKE_CHILD` link the
+    /// homeserver holds: `(m.space.child in the Space, m.space.parent in the
+    /// room)`, `Value::Null` for a half that was never accepted.
+    fn link_halves(hs: &FakeHomeserver) -> (Value, Value) {
+        let via = |half: Option<Value>| half.map_or(Value::Null, |content| content["via"].clone());
+        (
+            via(hs.space_state(FAKE_SPACE, "m.space.child", FAKE_CHILD)),
+            via(hs.space_state(FAKE_CHILD, "m.space.parent", FAKE_SPACE)),
+        )
+    }
+
+    /// #303: the room is created and set up, then the second half of the
+    /// Space link is refused. The reply is still an error, but it carries what
+    /// the caller needs to finish the link with `add_to_space` rather than
+    /// create the room a second time.
+    #[tokio::test]
+    async fn create_room_reports_the_created_room_when_the_space_link_fails() {
+        let hs = FakeHomeserver::with_space(FakeSpaceState {
+            fail_parent_writes: 1,
+            ..FakeSpaceState::new()
+        })
+        .await;
+        let (mut write, mut read) = spawn_live_conn(&hs).await;
+
+        send(&mut write, create_under_space()).await;
+        let failed = recv(&mut read).await;
+        let link_error = failed["link_error"].as_str().unwrap_or_default().to_owned();
+        let error = failed["error"].as_str().unwrap_or_default().to_owned();
+        assert_eq!(
+            failed,
+            json!({
+                "ok": false,
+                "id": 1,
+                "partial": true,
+                "room_id": FAKE_CHILD,
+                "name": "ops",
+                "type": "room",
+                "parent_space": FAKE_SPACE,
+                "link_error": link_error,
+                "error": error,
+            })
+        );
+        assert!(
+            link_error.contains("writing m.space.parent in the child room"),
+            "{failed}"
+        );
+        assert!(
+            error.contains(&link_error)
+                && error.contains("add_to_space")
+                && error.contains(FAKE_CHILD)
+                && error.contains(FAKE_SPACE),
+            "{failed}"
+        );
+        // The room was fully set up, and only the first half of the link landed.
+        assert!(hs
+            .space_state(FAKE_CHILD, "m.room.encryption", "")
+            .is_some());
+        assert_eq!(link_halves(&hs), (json!(["example.org"]), Value::Null));
+
+        // The repair the reply points at, with the ids it returned.
+        send(
+            &mut write,
+            json!({
+                "op": "add_to_space",
+                "id": 2,
+                "space": failed["parent_space"],
+                "room": failed["room_id"],
+            }),
+        )
+        .await;
+        assert_eq!(
+            recv(&mut read).await,
+            json!({
+                "ok": true,
+                "id": 2,
+                "space": FAKE_SPACE,
+                "room": FAKE_CHILD,
+                "already_linked": false,
+            })
+        );
+        assert_eq!(
+            link_halves(&hs),
+            (json!(["example.org"]), json!(["example.org"]))
+        );
+        assert_eq!(
+            hs.space_state(FAKE_CHILD, "m.space.parent", FAKE_SPACE)
+                .unwrap()["canonical"],
+            true
+        );
+        let creates = hs.requests_matching("POST", "/createRoom");
+        assert_eq!(creates.len(), 1, "{creates:?}");
+    }
+
+    /// #303: when the homeserver refuses the room itself there is nothing to
+    /// link or repair, and the reply must not read as though a room existed.
+    #[tokio::test]
+    async fn create_room_that_creates_nothing_reports_no_room() {
+        let hs = FakeHomeserver::with_space(FakeSpaceState {
+            fail_create: true,
+            ..FakeSpaceState::new()
+        })
+        .await;
+        let (mut write, mut read) = spawn_live_conn(&hs).await;
+
+        send(&mut write, create_under_space()).await;
+        let reply = recv(&mut read).await;
+        let error = reply["error"].as_str().unwrap_or_default().to_owned();
+        assert!(!error.is_empty(), "{reply}");
+        assert_eq!(reply, json!({"ok": false, "id": 1, "error": error}));
+        assert_eq!(link_halves(&hs), (Value::Null, Value::Null));
+    }
+
+    /// #303 leaves a create that links cleanly exactly as it was.
+    #[tokio::test]
+    async fn create_room_under_a_space_links_both_halves_and_keeps_its_reply() {
+        let hs = FakeHomeserver::with_space(FakeSpaceState::new()).await;
+        let (mut write, mut read) = spawn_live_conn(&hs).await;
+
+        send(&mut write, create_under_space()).await;
+        assert_eq!(
+            recv(&mut read).await,
+            json!({
+                "ok": true,
+                "id": 1,
+                "room_id": FAKE_CHILD,
+                "name": "ops",
+                "type": "room",
+                "parent_space": FAKE_SPACE,
+            })
+        );
+        assert_eq!(
+            link_halves(&hs),
+            (json!(["example.org"]), json!(["example.org"]))
+        );
+        let creates = hs.requests_matching("POST", "/createRoom");
+        assert_eq!(creates.len(), 1, "{creates:?}");
     }
 
     #[tokio::test]
@@ -5875,5 +6625,294 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(body_of(&rows[0]), "voice-message-recording.ogg");
+    }
+
+    // --- #299: overlapping first sends for one task --------------------------
+
+    #[test]
+    fn a_root_claim_is_exclusive_to_its_room_and_task_until_released() {
+        use futures_util::FutureExt;
+
+        let claims = RootClaims::default();
+        let Ok(first) = claims.claim(TEST_ROOM, "t") else {
+            panic!("nothing else is establishing this root");
+        };
+        let Err(second) = claims.claim(TEST_ROOM, "t") else {
+            panic!("the pair is already claimed");
+        };
+        // Another room and another task are separate roots.
+        let other_room = claims.claim(OTHER_ROOM, "t");
+        let other_task = claims.claim(TEST_ROOM, "u");
+        assert!(other_room.is_ok() && other_task.is_ok());
+
+        let mut released = Box::pin(second.released());
+        assert!(
+            released.as_mut().now_or_never().is_none(),
+            "a send waits for as long as the claim is held"
+        );
+        // Success, failure and cancellation all end the same way: the send
+        // establishing the root drops its claim.
+        drop(first);
+        assert!(released.now_or_never().is_some());
+        assert!(
+            claims.claim(TEST_ROOM, "t").is_ok(),
+            "once released, the pair can be claimed again"
+        );
+
+        drop((other_room, other_task));
+        assert!(claims.lock().is_empty(), "a released claim leaves no entry");
+    }
+
+    /// The task these tests send for. Nothing has recorded a root for it.
+    const NEW_TASK: &str = "chapter_3";
+
+    /// How long a send that must wait is given to reach the homeserver
+    /// anyway. It bounds only how quickly a regression is noticed: a send
+    /// that is correctly waiting never arrives, however long this is.
+    const QUIET: Duration = Duration::from_millis(300);
+
+    /// One agent's connection to the daemon, and the handler serving it.
+    struct AgentConn {
+        write: tokio::net::unix::OwnedWriteHalf,
+        read: BufReader<tokio::net::unix::OwnedReadHalf>,
+        handler: tokio::task::JoinHandle<()>,
+    }
+
+    impl AgentConn {
+        /// Connect as `persona`, the way `serve` accepts a connection: the
+        /// handler gets a clone of the daemon's one `Client` and `Registry`.
+        async fn open(client: &Client, registry: &Arc<Registry>, persona: &str) -> Self {
+            let (server, client_side) = UnixStream::pair().expect("socketpair");
+            let (client, registry) = (client.clone(), registry.clone());
+            let handler = tokio::spawn(async move {
+                let _ = handle_conn(server, client, registry).await;
+            });
+            let (read_half, mut write) = client_side.into_split();
+            let mut read = BufReader::new(read_half);
+            send(&mut write, json!({"op": "hello", "persona": persona})).await;
+            let hello = recv(&mut read).await;
+            assert_eq!(hello["ok"], true, "{hello}");
+            AgentConn {
+                write,
+                read,
+                handler,
+            }
+        }
+
+        async fn send(&mut self, req: Value) {
+            send(&mut self.write, req).await;
+        }
+
+        async fn reply(&mut self) -> Value {
+            recv(&mut self.read).await
+        }
+    }
+
+    /// Two agents connected to one daemon whose homeserver holds every text
+    /// send for the test to answer.
+    async fn two_agents_and_held_sends() -> (
+        AgentConn,
+        AgentConn,
+        mpsc::UnboundedReceiver<HeldSend>,
+        FakeHomeserver,
+    ) {
+        let (hs, sends) = FakeHomeserver::with_held_text_sends().await;
+        let client = hs.logged_in_client().await;
+        let registry = Registry::new(
+            vec!["writer_agent".to_owned(), "research_agent".to_owned()],
+            Mailbox::open_in_memory().unwrap(),
+        );
+        let writer = AgentConn::open(&client, &registry, "writer_agent").await;
+        let researcher = AgentConn::open(&client, &registry, "research_agent").await;
+        (writer, researcher, sends, hs)
+    }
+
+    /// A `send` for `NEW_TASK` in `room` that names no `thread_root`.
+    fn task_send(room: &str, body: &str) -> Value {
+        json!({
+            "op": "send", "room": room, "to": "*", "type": "handoff",
+            "task_id": NEW_TASK, "body": body,
+        })
+    }
+
+    /// The next text send to reach the homeserver, still unanswered.
+    async fn next_held(sends: &mut mpsc::UnboundedReceiver<HeldSend>) -> HeldSend {
+        sends.recv().await.expect("the fake homeserver is running")
+    }
+
+    /// The send just issued waits for the one in flight instead of posting.
+    async fn assert_waits_for_the_send_in_flight(sends: &mut mpsc::UnboundedReceiver<HeldSend>) {
+        if let Ok(Some(early)) = timeout(QUIET, sends.recv()).await {
+            panic!(
+                "a second send for the task reached the homeserver while the first was \
+                 still becoming its root: {}",
+                early.request.body
+            );
+        }
+    }
+
+    /// Run a scenario, failing it instead of hanging if a send never arrives.
+    async fn within_ten_seconds<F: std::future::Future>(scenario: F) -> F::Output {
+        timeout(Duration::from_secs(10), scenario)
+            .await
+            .expect("every send must be answered")
+    }
+
+    #[tokio::test]
+    async fn overlapping_first_sends_for_a_task_share_one_thread() {
+        within_ten_seconds(async {
+            let (mut writer, mut researcher, mut sends, hs) = two_agents_and_held_sends().await;
+
+            writer.send(task_send(FAKE_ROOM, "first")).await;
+            let first = next_held(&mut sends).await;
+            // The first send is at the homeserver, unanswered, when the
+            // second agent starts the same task.
+            researcher.send(task_send(FAKE_ROOM, "second")).await;
+            assert_waits_for_the_send_in_flight(&mut sends).await;
+
+            let first = first.accept("$first");
+            let second = next_held(&mut sends).await.accept("$second");
+            let (first_reply, second_reply) = (writer.reply().await, researcher.reply().await);
+            assert_eq!(first_reply["event_id"], "$first", "{first_reply}");
+            assert_eq!(second_reply["event_id"], "$second", "{second_reply}");
+
+            // Exactly one of the two is top-level; the other is in its thread.
+            assert_eq!(first.body["org.safehouse.envelope"]["body"], "first");
+            assert_eq!(first.body.get("m.relates_to"), None);
+            assert_eq!(second.body["org.safehouse.envelope"]["body"], "second");
+            assert_eq!(
+                second.body["m.relates_to"],
+                envelope::thread_relation("$first", "$first")
+            );
+            assert_eq!(
+                hs.requests_matching("PUT", "/send/m.room.message/").len(),
+                2
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_first_send_lets_the_waiting_send_become_the_root() {
+        within_ten_seconds(async {
+            let (mut writer, mut researcher, mut sends, _hs) = two_agents_and_held_sends().await;
+
+            writer.send(task_send(FAKE_ROOM, "first")).await;
+            let first = next_held(&mut sends).await;
+            researcher.send(task_send(FAKE_ROOM, "second")).await;
+            assert_waits_for_the_send_in_flight(&mut sends).await;
+
+            first.refuse();
+            let failed = writer.reply().await;
+            assert_eq!(failed["ok"], false, "{failed}");
+            assert!(
+                failed["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("sending to room"),
+                "{failed}"
+            );
+
+            // The refused send left no root, so the waiting one becomes it.
+            let second = next_held(&mut sends).await.accept("$second");
+            assert_eq!(second.body.get("m.relates_to"), None);
+            let second_reply = researcher.reply().await;
+            assert_eq!(second_reply["event_id"], "$second", "{second_reply}");
+
+            // And it is the root every later send for the task threads under.
+            writer.send(task_send(FAKE_ROOM, "third")).await;
+            let third = next_held(&mut sends).await.accept("$third");
+            assert_eq!(
+                third.body["m.relates_to"],
+                envelope::thread_relation("$second", "$second")
+            );
+            assert_eq!(writer.reply().await["event_id"], "$third");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_first_send_lets_the_waiting_send_become_the_root() {
+        within_ten_seconds(async {
+            let (mut writer, mut researcher, mut sends, _hs) = two_agents_and_held_sends().await;
+
+            writer.send(task_send(FAKE_ROOM, "first")).await;
+            let first = next_held(&mut sends).await;
+            researcher.send(task_send(FAKE_ROOM, "second")).await;
+            assert_waits_for_the_send_in_flight(&mut sends).await;
+
+            // The first handler goes away mid-send; Matrix never answers it.
+            writer.handler.abort();
+            assert!(writer.handler.await.unwrap_err().is_cancelled());
+
+            let second = next_held(&mut sends).await.accept("$second");
+            assert_eq!(second.body.get("m.relates_to"), None);
+            let second_reply = researcher.reply().await;
+            assert_eq!(second_reply["event_id"], "$second", "{second_reply}");
+            drop(first);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_first_send_holds_up_only_its_own_room_and_task() {
+        within_ten_seconds(async {
+            let (mut writer, mut researcher, mut sends, _hs) = two_agents_and_held_sends().await;
+
+            writer.send(task_send(FAKE_ROOM, "first")).await;
+            let first = next_held(&mut sends).await;
+
+            // The same task id in another room is another thread (§2): it is
+            // sent, and answered, while the first is still held.
+            researcher
+                .send(task_send(FAKE_OTHER_ROOM, "elsewhere"))
+                .await;
+            let elsewhere = next_held(&mut sends).await.accept("$elsewhere");
+            assert!(elsewhere.path.contains(FAKE_OTHER_ROOM), "{elsewhere:?}");
+            assert_eq!(elsewhere.body.get("m.relates_to"), None);
+            let reply = researcher.reply().await;
+            assert_eq!(reply["event_id"], "$elsewhere", "{reply}");
+            assert_eq!(reply["room_id"], FAKE_OTHER_ROOM, "{reply}");
+
+            // So is another task in the same room.
+            let mut other_task = task_send(FAKE_ROOM, "unrelated");
+            other_task["task_id"] = json!("chapter_4");
+            researcher.send(other_task).await;
+            let unrelated = next_held(&mut sends).await.accept("$unrelated");
+            assert_eq!(unrelated.body.get("m.relates_to"), None);
+            assert_eq!(researcher.reply().await["event_id"], "$unrelated");
+
+            // The first is still in flight, and still becomes its task's root.
+            let first = first.accept("$first");
+            assert_eq!(first.body.get("m.relates_to"), None);
+            assert_eq!(writer.reply().await["event_id"], "$first");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_explicit_thread_root_does_not_wait_for_a_first_send() {
+        within_ten_seconds(async {
+            let (mut writer, mut researcher, mut sends, _hs) = two_agents_and_held_sends().await;
+
+            writer.send(task_send(FAKE_ROOM, "first")).await;
+            let first = next_held(&mut sends).await;
+
+            // #194: the caller named the thread, so there is no root to wait
+            // for — the send goes out under that event at once.
+            let mut explicit = task_send(FAKE_ROOM, "in the human's thread");
+            explicit["thread_root"] = json!("$human-thread");
+            researcher.send(explicit).await;
+            let threaded = next_held(&mut sends).await.accept("$threaded");
+            assert_eq!(
+                threaded.body["m.relates_to"],
+                envelope::thread_relation("$human-thread", "$human-thread")
+            );
+            assert_eq!(researcher.reply().await["event_id"], "$threaded");
+
+            first.accept("$first");
+            assert_eq!(writer.reply().await["event_id"], "$first");
+        })
+        .await;
     }
 }
