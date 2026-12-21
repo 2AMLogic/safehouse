@@ -557,7 +557,12 @@ fn handle_tool_call(msg: &Value) -> Result<Value> {
         }
         "safehouse_check" => {
             let mut op = json!({"op": "check"});
-            copy_fields(&args, &mut op, &["peek", "limit"]);
+            // Preserve explicit nulls so daemon_call validates them.
+            for field in ["peek", "limit"] {
+                if let Some(value) = args.get(field) {
+                    op[field] = value.clone();
+                }
+            }
             op
         }
         other => bail!("unknown tool: {other}"),
@@ -611,9 +616,12 @@ fn tool_result(op_name: &str, reply: &Value) -> Result<Value> {
 /// subcommand/tool: a `send` carrying a credential is rejected before the
 /// socket is opened, which is the last moment that value is still only in
 /// this process — past it, it is in the daemon, the homeserver, and every
-/// member's key backup, and nothing sent can be un-sent.
+/// member's key backup, and nothing sent can be un-sent. A malformed `check`
+/// argument is refused here too (#313): it never reaches the daemon, whose
+/// default for an omitted `peek` is a consuming read.
 fn daemon_call(mut op: Value) -> Result<Value> {
     guard::check_outbound_op(&op)?;
+    validate_check_args(&op)?;
     let socket = env::var("SAFEHOUSED_SOCKET").context("SAFEHOUSED_SOCKET must be set")?;
     let persona = if op.get("op").and_then(Value::as_str) == Some("status") {
         None
@@ -659,6 +667,29 @@ fn read_reply(reader: &mut impl BufRead) -> Result<Value> {
             return Ok(value);
         }
     }
+}
+
+/// #313: `check`'s `peek` must be a boolean and its `limit` a non-negative
+/// integer — the types the tool schema advertises, which a client may still
+/// forward wrongly. Refused here rather than sent: the daemon rejects the same
+/// shapes, but refusing in the choke point opens no socket, holds against a
+/// daemon that predates the rule, and reaches an MCP client as a tool error
+/// naming the field (the `Err` arm of `handle_tool_call`) instead of a
+/// protocol error. Only absent keys use the daemon's defaults.
+fn validate_check_args(op: &Value) -> Result<()> {
+    if op.get("op").and_then(Value::as_str) != Some("check") {
+        return Ok(());
+    }
+    match op.get("peek") {
+        None | Some(Value::Bool(_)) => {}
+        Some(_) => bail!("check `peek` must be a boolean"),
+    }
+    if let Some(limit) = op.get("limit") {
+        limit
+            .as_u64()
+            .context("check `limit` must be a non-negative integer")?;
+    }
+    Ok(())
 }
 
 fn copy_fields(from: &Value, to: &mut Value, fields: &[&str]) {
@@ -1030,6 +1061,112 @@ mod tests {
     fn check_parses_limit() {
         let op = build_check_op(&args(&["--limit", "10"])).unwrap();
         assert_eq!(op, json!({"op": "check", "peek": true, "limit": 10}));
+    }
+
+    fn check_tool_call(arguments: Value) -> Value {
+        handle_tool_call(&json!({"params": {"name": "safehouse_check", "arguments": arguments}}))
+            .unwrap()
+    }
+
+    /// #313: the tool schema advertises a boolean `peek` and an integer
+    /// `limit`, but a client may forward anything. A mistyped value must be
+    /// refused in the shim and reach the MCP client as a tool error naming the
+    /// field — not forwarded to the daemon, whose default for an omitted
+    /// `peek` is a consuming read that would advance the persona's unread
+    /// cursor. The refusal fires before `SAFEHOUSED_SOCKET` is read, so this
+    /// needs no daemon and never opens a socket, whatever the environment.
+    #[test]
+    fn check_tool_refuses_malformed_peek_and_limit_as_a_tool_error() {
+        for (arguments, expected) in [
+            (json!({"peek": null}), "check `peek` must be a boolean"),
+            (json!({"peek": "true"}), "check `peek` must be a boolean"),
+            (json!({"peek": 1}), "check `peek` must be a boolean"),
+            (
+                json!({"peek": "false", "limit": 5}),
+                "check `peek` must be a boolean",
+            ),
+            (
+                json!({"limit": null}),
+                "check `limit` must be a non-negative integer",
+            ),
+            (
+                json!({"limit": "1"}),
+                "check `limit` must be a non-negative integer",
+            ),
+            (
+                json!({"limit": -1}),
+                "check `limit` must be a non-negative integer",
+            ),
+            (
+                json!({"limit": 1.5}),
+                "check `limit` must be a non-negative integer",
+            ),
+            (
+                json!({"peek": true, "limit": true}),
+                "check `limit` must be a non-negative integer",
+            ),
+        ] {
+            let reply = check_tool_call(arguments.clone());
+            assert_eq!(reply["isError"], true, "{arguments}: {reply}");
+            let text = reply["content"][0]["text"].as_str().unwrap();
+            assert!(text.contains(expected), "{arguments}: {text}");
+        }
+    }
+
+    /// The validation is scoped to `check`: another op's identically named
+    /// fields are none of its business.
+    #[test]
+    fn check_argument_validation_ignores_other_ops() {
+        validate_check_args(&json!({"op": "read", "limit": "5"})).unwrap();
+        validate_check_args(&json!({"op": "send", "to": "x", "body": "peek"})).unwrap();
+    }
+
+    /// The shim accepts omitted fields and non-negative integer limits (the
+    /// daemon clamps oversized values). Invalid types are refused by field.
+    #[test]
+    fn validate_check_args_matches_the_daemon_rule() {
+        for op in [
+            json!({"op": "check"}),
+            json!({"op": "check", "peek": true}),
+            json!({"op": "check", "peek": false, "limit": 0}),
+            json!({"op": "check", "peek": true, "limit": 1}),
+            json!({"op": "check", "limit": 5000}),
+            json!({"op": "check", "peek": false, "limit": u64::MAX}),
+        ] {
+            validate_check_args(&op).unwrap();
+        }
+        for (op, expected) in [
+            (
+                json!({"op": "check", "peek": null}),
+                "check `peek` must be a boolean",
+            ),
+            (
+                json!({"op": "check", "peek": "true"}),
+                "check `peek` must be a boolean",
+            ),
+            (
+                json!({"op": "check", "peek": 0}),
+                "check `peek` must be a boolean",
+            ),
+            (
+                json!({"op": "check", "peek": []}),
+                "check `peek` must be a boolean",
+            ),
+            (
+                json!({"op": "check", "limit": null}),
+                "check `limit` must be a non-negative integer",
+            ),
+            (json!({"op": "check", "limit": "1"}), "non-negative integer"),
+            (json!({"op": "check", "limit": -1}), "non-negative integer"),
+            (json!({"op": "check", "limit": 2.5}), "non-negative integer"),
+            (
+                json!({"op": "check", "limit": false}),
+                "non-negative integer",
+            ),
+        ] {
+            let err = format!("{:#}", validate_check_args(&op).unwrap_err());
+            assert!(err.contains(expected), "{op}: {err}");
+        }
     }
 
     #[test]
