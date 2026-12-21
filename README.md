@@ -564,7 +564,7 @@ Where the table allows `room` to be omitted, the daemon selects its sole joined 
 | `react` | `room` (required), `event_id`, `key` | | yes | | [Reactions (#220)](https://github.com/2AMLogic/safehouse/issues/220) |
 | `redact` | `room` (required), `event_id` | `reason` | yes | | [Reactions (#220)](https://github.com/2AMLogic/safehouse/issues/220) |
 | `reactions` | `room` (required), `event_id` | `key`, `limit` | yes | | [envelope-v1 §7c](docs/protocol/envelope-v1.md#7c-reading-reactions--the-reactions-op) (#252) |
-| `create_room` | `name` | `space`, `parent`, `invite` | yes | | [Status](#status) |
+| `create_room` | `name` | `space`, `parent`, `invite` | yes | | [Status](#status), [a created room whose Space link failed](#a-created-room-whose-space-link-failed-303) (#303) |
 | `invite` | `user` | `room` | yes | `invite` | [Unattended host onboarding](#unattended-host-onboarding-issue-94) (#39) |
 | `leave` | `room` (required) | `reason` | yes | `leave` | [Leaving a room (#201)](https://github.com/2AMLogic/safehouse/issues/201) |
 | `add_to_space` | `space` and `room` when multiple rooms are joined | With one joined room, each omitted field selects that room. In all cases `space` must resolve to a Matrix Space. | yes | | [Status](#status) |
@@ -572,6 +572,26 @@ Where the table allows `room` to be omitted, the daemon selects its sole joined 
 | `members` | | `room` | yes | `members` | [Listing room members (#250)](https://github.com/2AMLogic/safehouse/issues/250) |
 | `read` | | `room`, `limit` | yes | `read` | [The read-vs-check cursor trap](#scripting-the-socket), #252 |
 | `check` | | `peek`, `limit` | yes | `check` | [The read-vs-check cursor trap](#scripting-the-socket) |
+
+#### A created room whose Space link failed (#303)
+
+`create_room` with `parent` does two things in order: it creates the room and sets it up, then
+writes the two halves of the Space link (`m.space.child` in the Space, `m.space.parent` in the
+room). If a link write fails, the room already exists. The reply is then still an error, but not a
+bare one:
+
+```json
+{"ok": false, "partial": true, "room_id": "!new:example.org", "name": "ops", "type": "room",
+ "parent_space": "!space:example.org", "link_error": "writing m.space.parent in the child room: …",
+ "error": "room !new:example.org was created, but linking it under Space !space:example.org failed: …"}
+```
+
+It carries every field of a successful reply, plus `partial: true` and `link_error`, which names the
+half that failed. `parent_space` is the Space the request resolved to; the room is not linked under
+it yet. **Do not send `create_room` again**: that makes a second room with the same name. Send
+`add_to_space` with `space` set to the returned `parent_space` and `room` set to the returned
+`room_id`. It writes whichever half is missing, and ids resolve at once, with no sync needed first.
+Through `safehouse-mcp` the same reply is the text of a tool result marked `isError`.
 
 ### Shim-side guards
 
