@@ -1528,7 +1528,7 @@ async fn handle_op(
 ///
 /// `room_id` is the room the events came from: where an edit's original
 /// went (#308) is on record per room.
-async fn read_messages(
+pub(super) async fn read_messages(
     room_id: &str,
     events: &[Value],
     own: &str,

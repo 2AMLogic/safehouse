@@ -1252,8 +1252,9 @@ async fn collect_recent_events(room: &Room, max: usize) -> Result<Vec<Value>> {
 /// keyed by the event that set each (`Mailbox::record_thread_target`) — at
 /// that event's place in the order. A redaction then changes routing across
 /// a restart no more than it does in a running daemon, where thread state
-/// simply outlives it. History stays the authority wherever it still speaks:
-/// an intact event is read as before, and a later one overrides the record.
+/// simply outlives it. An intact event's explicit address still wins. For a
+/// reply without one, prefer its recorded recipient because an earlier handoff
+/// may have been redacted since delivery.
 fn replay_thread_events(
     threads: &mut rpc::ThreadState,
     personas: &[String],
@@ -1279,7 +1280,12 @@ fn replay_thread_events(
         let sender = parsed.get("sender").and_then(Value::as_str).unwrap_or("");
         let relation_root = envelope::thread_root_from_content(&content);
         let thread_root = relation_root.as_deref().unwrap_or(event_id);
-        let thread_agent = threads.route_for(room_id, thread_root, replaces.as_deref());
+        let saved_target = recorded
+            .get(event_id)
+            .filter(|target| personas.contains(&target.persona));
+        let thread_agent = saved_target
+            .map(|target| target.persona.clone())
+            .or_else(|| threads.route_for(room_id, thread_root, replaces.as_deref()));
         let mut env =
             match envelope::from_event_json(&content, sender, personas, thread_agent.as_deref()) {
                 envelope::Inbound::Envelope(env, _unknown) => env,
@@ -1289,8 +1295,8 @@ fn replay_thread_events(
             };
         // Observe a redacted addressing event with its recorded root and
         // recipient, so both thread replies and edits of this event can route.
-        let observed_root = match recorded.get(event_id) {
-            Some(target) if is_redacted(parsed) && personas.contains(&target.persona) => {
+        let observed_root = match saved_target {
+            Some(target) if is_redacted(parsed) => {
                 env.to.clone_from(&target.persona);
                 target.thread_root.as_str()
             }
@@ -2893,7 +2899,7 @@ mod replay_tests {
 
     /// #302: a redaction takes the addressing out of room history, so the
     /// replay reads it from the durable record instead — at that event's
-    /// place in the order, and only for an event that is in fact redacted.
+    /// place in the order. Explicit addresses in intact events still win.
     #[test]
     fn replay_restores_the_target_a_redacted_event_set() {
         let target_after = |events: &[Value], record: &[(&str, &str, &str)]| {
@@ -2927,9 +2933,8 @@ mod replay_tests {
             .as_deref(),
             Some("writer_agent")
         );
-        // History that can still be read stays the authority: a later intact
-        // event overrides the record, and an intact event is never overruled
-        // by a record that disagrees with it.
+        // An explicit address in an intact event wins over an earlier record
+        // or a conflicting record for the event itself.
         assert_eq!(
             target_after(
                 &[redacted(root()), hand_over()],
@@ -2940,6 +2945,18 @@ mod replay_tests {
         );
         assert_eq!(
             target_after(&[root()], &[("$root", "$root", "writer_agent")]).as_deref(),
+            Some("research_agent")
+        );
+        assert_eq!(
+            target_after(
+                &[human_thread_reply(
+                    "$reply",
+                    "$root",
+                    "@research-agent review this"
+                )],
+                &[("$reply", "$root", "writer_agent")]
+            )
+            .as_deref(),
             Some("research_agent")
         );
         // A persona no longer in the config is not a target.
@@ -4474,6 +4491,79 @@ mod catch_up_tests {
                 redaction
             ]
         );
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn edit_after_restart_keeps_the_recipient_of_a_reply_to_a_redacted_handoff() {
+        let hs = Homeserver::start().await;
+        let dir = test_support::tempdir("safehoused-catch-up-test");
+        let daemon = Daemon::start(&hs, &dir).await;
+        hs.post(human("$root", None, "@reviewer_agent review the draft"));
+        hs.post(human("$handoff", Some("$root"), "@writer_agent your turn"));
+        hs.post(human("$original", Some("$root"), "use the 2024 figures"));
+        daemon.sync_until_caught_up(&hs).await;
+        assert_eq!(
+            daemon.check("reviewer_agent").await,
+            [mail("$root", "reviewer_agent", "review the draft")]
+        );
+        assert_eq!(
+            daemon.check("writer_agent").await,
+            [
+                mail("$handoff", "writer_agent", "your turn"),
+                mail("$original", "writer_agent", "use the 2024 figures"),
+            ]
+        );
+        drop(daemon);
+
+        // The original is intact, but history no longer says why it went to the writer.
+        hs.post(json!({
+            "type": "m.room.redaction", "event_id": "$redaction", "sender": HUMAN,
+            "origin_server_ts": 4, "redacts": "$handoff", "content": {"redacts": "$handoff"},
+        }));
+        let edit = json!({
+            "type": "m.room.message", "event_id": "$edit", "sender": HUMAN,
+            "origin_server_ts": 5,
+            "content": test_support::element_edit("$original", "use the 2025 figures"),
+        });
+        hs.post(edit.clone());
+
+        let daemon = Daemon::start(&hs, &dir).await;
+        daemon.sync_until_caught_up(&hs).await;
+        let reviewer = daemon
+            .registry
+            .check("reviewer_agent", true, None)
+            .await
+            .unwrap();
+        assert_eq!(reviewer.entries.len(), 1);
+        assert_eq!(reviewer.entries[0].event_id, "$redaction");
+        let writer = daemon
+            .registry
+            .check("writer_agent", true, None)
+            .await
+            .unwrap();
+        assert_eq!(writer.entries.len(), 2);
+        assert_eq!(writer.entries[0].event_id, "$redaction");
+        let correction = &writer.entries[1];
+        assert_eq!(correction.event_id, "$edit");
+        assert_eq!(correction.envelope.to, "writer_agent");
+        assert_eq!(correction.envelope.body, "use the 2025 figures");
+        assert_eq!(
+            correction
+                .matrix
+                .as_ref()
+                .and_then(|m| m.replaces.as_deref()),
+            Some("$original")
+        );
+
+        let rows = rpc::read_messages(ROOM, &[edit], BOT, &daemon.registry)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["event_id"], "$edit");
+        assert_eq!(rows[0]["envelope"], json!(correction.envelope));
+        assert_eq!(rows[0]["replaces"], "$original");
         drop(daemon);
         let _ = std::fs::remove_dir_all(&dir);
     }
