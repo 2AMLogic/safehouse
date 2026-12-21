@@ -71,7 +71,7 @@ done
 awk '/^## / {setup = ($0 == "## Setup (for the human)")} setup' "$agents_skill" >"$T/setup.md"
 for recipe in 'claude mcp add' 'codex mcp add' '.config/opencode/opencode.jsonc' \
     '"command": ["safehouse-mcp"]' '"SAFEHOUSE_PERSONA": "opencode"' 'SAFEHOUSE_PERSONA=pi' 'CLI' \
-    'socket_path' '<state_dir>/safehoused.sock' 'safehouse-mcp status'; do
+    'socket_path' '<state_dir>/safehoused.sock' 'SAFEHOUSED_SOCKET=/path/safehoused.sock safehouse-mcp status'; do
     grep -Fq "$recipe" "$T/setup.md" || fail "Setup is missing: $recipe"
 done
 {
