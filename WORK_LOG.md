@@ -14,6 +14,18 @@ triage agent. Newest first.
 
 ### 2026-12-21
 
+- **PR #338**: docs: correct how the skill says to recover evicted mailbox mail
+- **PR #342**: fix: join invites that arrived before the invite handler existed
+- **PR #316**: fix: deliver messages received in the first sync after a restart
+- **PR #324**: fix: refuse a mistyped check peek or limit instead of reading it as omitted
+- **PR #330**: feat: report unread mail lost to mailbox retention on check replies
+- **PR #312**: fix: return the created room id when create_room's Space link fails
+- **Issue #337** (closed): Clarify how to recover mailbox messages older than the Safehouse read window
+- **Issue #326** (closed): Join rooms the daemon was invited to before it started listening
+- **Issue #302** (closed): Deliver handoffs received in the first sync after a daemon restart
+- **Issue #313** (closed): Validate mailbox check arguments before advancing the unread cursor
+- **Issue #321** (closed): Report unread messages lost to mailbox retention in check replies
+- **Issue #303** (closed): Return the created room ID when linking it to a Space fails
 - **PR #332**: fix: print agent setup from the installed skill
 - **PR #333**: fix: preserve envelope extension fields in agent delivery
 - **PR #329**: chore: replace Loom-branded issue templates with repo-neutral ones
