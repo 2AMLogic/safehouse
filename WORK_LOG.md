@@ -12,6 +12,10 @@ triage agent. Newest first.
 - [2026-08](work_log/WORK_LOG_2026-08.md)
 - [2026-07](work_log/WORK_LOG_2026-07.md)
 
+### 2026-12-21
+
+- **Issue #227** (closed): safehoused: let <font>/<span> with data-mx-color through when rendering outbound Markdown
+
 ### 2026-12-17
 
 - **PR #286**: Bump Repo Skills 0.26.1 -> 0.29.20

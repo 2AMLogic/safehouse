@@ -4,7 +4,7 @@ Prioritized roadmap generated from current GitHub label state, maintained by
 the Guide triage agent. Regenerated whenever label state changes.
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-21T05:57:35Z (snapshot; compare against live labels)_
+_Generated: 2026-12-21T16:02:27Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -40,7 +40,8 @@ _None._
 
 Issues currently being built (`loom:building`).
 
-_None._
+- **#290**: Share one subprocess runner between transcribe.rs and tts.rs: the two copies have already drifted
+- **#291**: Remove root package.json: uncustomized Loom stub whose suite scripts exit 0 without running anything
 
 ## PRs Awaiting Review
 
@@ -65,7 +66,7 @@ Issues carrying `loom:curated`.
 
 ## Proposed (Architect / Hermit)
 
-_None._
+- **#292**: Remove the unencrypted claims-room creator: Loom retired the peer-claim channel it served *(hermit)*
 
 ## Epics
 
@@ -79,11 +80,11 @@ _None._
 | Very important | 0 |
 | Important | 2 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 0 |
+| In Progress (`loom:building`) | 2 |
 | Held, no other bucket | 1 |
 | PRs awaiting review | 0 |
 | Approved PRs awaiting merge | 0 |
 | Curated | 4 |
-| Architect / Hermit proposals | 0 |
+| Architect / Hermit proposals | 1 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->
