@@ -205,8 +205,22 @@ a persona name, no content), and the replay uses it for an event whose content h
 has — otherwise an un-tokened reply under a since-redacted `@persona` message would be broadcast;
 and the egress publisher starts only after the batch is routed, so an overdue completion that the
 batch retracts is never published. A first sync with **no** saved position (cold start) is a page of
-room history, not a catch-up, and is still not delivered — that would re-file consumed mail. Not
-covered: events the homeserver dropped from a `limited` timeline (a gap, as in any live sync).
+room history, not a catch-up, and is still not delivered — that would re-file consumed mail.
+
+**Limited timelines (#325).** Boot and live sync both page backward from a joined room's
+`prev_batch` to its last processed event ID in the mailbox database. Recovered events are
+delivered oldest first, ahead of the response. A room's first timeline establishes its position
+without filing history.
+
+**Membership bounds mail.** The daemon's own `m.room.member` transitions in a timeline decide what
+was sent to it: nothing before a join or between a leave and a rejoin is filed, though it still
+seeds §5.2 thread state. A room joined since the last sync pages back to the join instead of to a
+stored position. A position that cannot be read or saved affects only its room, and is counted in
+`unfilled_sync_gaps`; after a failed save, a restart may redeliver that room's mail.
+
+If ten history pages or a paging error leave the boundary unknown, the
+daemon delivers the response, logs the room ID, and increments `status.unfilled_sync_gaps`.
+The same applies to a truncated response for a previously synced room with no marker after upgrade.
 
 **Redaction notifications (#229).** A synced `m.room.redaction` now also files a durable deletion
 notification into *every* local persona's mailbox — regardless of egress config or room allowlists,

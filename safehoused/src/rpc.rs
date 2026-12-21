@@ -139,7 +139,7 @@ pub struct Registry {
     /// stream is dispatched (`mailbox_deliver`), consumed via the `check` op.
     /// Delivery to a live connection above is a low-latency convenience; the
     /// mailbox is what makes receipt independent of being connected at all.
-    mailbox: Mailbox,
+    pub(super) mailbox: Mailbox,
     /// #85 — liveness/staleness observability, exposed via the `status` RPC
     /// op. `Instant`, not wall-clock time: the daemon only ever reports "how
     /// long ago", never an absolute timestamp, which sidesteps clock-skew
@@ -156,6 +156,8 @@ pub struct Registry {
     /// returning" (nothing completing at all) are distinguishable from each
     /// other, not just from healthy.
     last_sync_completed_at: std::sync::Mutex<Option<Instant>>,
+    /// Limited joined-room timelines that could not be recovered since startup.
+    unfilled_sync_gaps: std::sync::atomic::AtomicU64,
     /// The in-progress sync retry/backoff attempt, if any (#85) — mirrors the
     /// existing `"sync error (attempt N), retrying in Ms"` log line
     /// (`main.rs`'s `retry_sync_attempts`). Cleared back to `None` the moment
@@ -430,6 +432,7 @@ impl Registry {
             mailbox,
             last_event_received_at: std::sync::Mutex::new(None),
             last_sync_completed_at: std::sync::Mutex::new(None),
+            unfilled_sync_gaps: Default::default(),
             retry_state: std::sync::Mutex::new(None),
             voice: std::sync::OnceLock::new(),
             tts: std::sync::OnceLock::new(),
@@ -463,6 +466,12 @@ impl Registry {
         *self.retry_state.lock().unwrap() = None;
     }
 
+    pub fn record_unfilled_sync_gap(&self, room: &RoomId, reason: &anyhow::Error) {
+        self.unfilled_sync_gaps
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        eprintln!("safehoused: unfilled sync gap in {room}: {reason:#}");
+    }
+
     /// Record that the sync loop is about to sleep before retry attempt
     /// `attempt`, backing off for `backoff_secs` (#85) — called alongside the
     /// existing `"sync error (attempt N), retrying in Ms"` log line in
@@ -492,6 +501,7 @@ impl Registry {
             "connected": retry.is_none(),
             "last_event_received_secs_ago": last_event,
             "last_sync_completed_secs_ago": last_sync,
+            "unfilled_sync_gaps": self.unfilled_sync_gaps.load(std::sync::atomic::Ordering::Relaxed),
             "retry_attempt": retry.map(|r| r.attempt),
             "retry_backoff_secs": retry.map(|r| r.backoff_secs),
             // #95: same advertisement as the `hello` reply, on the one op that
