@@ -259,7 +259,9 @@ Synthesized:  { v:1, from:"@robb:safehouse.local", to:"research_agent",
   being corrected. An edit never changes which agent a thread routes to.
 - **If the daemon no longer knows where the original went, the edit is broadcast**, still naming
   what it replaces. The daemon keeps that record in memory for the most recent 1000 events of each
-  room, and rebuilds it at startup from the room's last 500, so this is the edit of an old message.
+  room, and rebuilds it at startup from the room's last 500 events and locally recorded routes.
+  If a redaction hides an earlier handoff and the original recipient cannot be recovered, the edit
+  is broadcast even when the original is still in that history window.
 - The body has no `* ` prefix. An edit whose `m.new_content` has no string `body` keeps its fallback
   body, and is otherwise handled the same way.
 

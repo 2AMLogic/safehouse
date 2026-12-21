@@ -730,8 +730,9 @@ impl Registry {
     pub async fn recorded_thread_targets(
         &self,
         room_id: &str,
+        replay_ids: &[&str],
     ) -> anyhow::Result<HashMap<String, crate::mailbox::ThreadTarget>> {
-        self.mailbox.thread_targets(room_id).await
+        self.mailbox.thread_targets(room_id, replay_ids).await
     }
 
     /// Unread mailbox envelopes for `persona` — the `check` op / MCP tool.
