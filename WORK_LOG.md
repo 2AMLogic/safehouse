@@ -14,6 +14,10 @@ triage agent. Newest first.
 
 ### 2026-12-21
 
+- **PR #296**: fix: bound transcriber diagnostics with a shared speech runner
+- **PR #295**: chore: remove the unused root package.json
+- **Issue #290** (closed): Share one subprocess runner between transcribe.rs and tts.rs: the two copies have already drifted
+- **Issue #291** (closed): Remove root package.json: uncustomized Loom stub whose suite scripts exit 0 without running anything
 - **Issue #227** (closed): safehoused: let <font>/<span> with data-mx-color through when rendering outbound Markdown
 
 ### 2026-12-17

@@ -60,9 +60,32 @@ pass "symlinked target replaced, its target untouched"
 
 # --- repo install, and argument errors ---------------------------------------
 mkdir -p "$T/repo"
-HOME="$T/home2" "$INSTALL" --repo "$T/repo" >/dev/null
-if [ ! -f "$T/repo/.agents/skills/safehouse/SKILL.md" ] || [ ! -f "$T/repo/.claude/skills/safehouse/SKILL.md" ]; then fail "--repo install"; fi
+HOME="$T/home2" "$INSTALL" --repo "$T/repo" >"$T/install.out"
+agents_skill="$T/repo/.agents/skills/safehouse/SKILL.md"
+claude_skill="$T/repo/.claude/skills/safehouse/SKILL.md"
+for skill in "$agents_skill" "$claude_skill"; do
+    cmp -s "$SRC" "$skill" || fail "--repo install: $skill differs or is missing"
+done
 [ ! -e "$T/home2/.agents" ] || fail "--repo also wrote to HOME"
+
+awk '/^## / {setup = ($0 == "## Setup (for the human)")} setup' "$agents_skill" >"$T/setup.md"
+for recipe in 'claude mcp add' 'codex mcp add' '.config/opencode/opencode.jsonc' \
+    '"command": ["safehouse-mcp"]' '"SAFEHOUSE_PERSONA": "opencode"' 'SAFEHOUSE_PERSONA=pi' 'CLI' \
+    'socket_path' '<state_dir>/safehoused.sock' 'SAFEHOUSED_SOCKET=/path/safehoused.sock safehouse-mcp status'; do
+    grep -Fq "$recipe" "$T/setup.md" || fail "Setup is missing: $recipe"
+done
+{
+    printf 'installed %s\n' "$agents_skill" "$claude_skill"
+    echo
+    cat "$T/setup.md"
+} >"$T/expected.out"
+diff -u "$T/expected.out" "$T/install.out" || fail "installer did not print the installed Setup section"
+
+HOME="$T/home2" "$INSTALL" --repo "$T/repo" --check >"$T/check.out"
+printf 'current  %s\n' "$agents_skill" "$claude_skill" >"$T/expected.out"
+diff -u "$T/expected.out" "$T/check.out" || fail "--check should report only copy status"
+pass "--repo prints the installed Setup section; --check prints only copy status"
+
 if "$INSTALL" --repo "$T/nope" 2>/dev/null; then fail "--repo on a missing dir should fail"; fi
 if "$INSTALL" --bogus 2>/dev/null; then fail "unknown flag should fail"; fi
 pass "--repo installs only into the repo; bad arguments fail"
