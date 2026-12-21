@@ -1025,10 +1025,8 @@ async fn boot(config: &Config, secrets: &BootSecrets) -> Result<Client> {
     let store_dir = config.state_dir.join("store");
     let session_path = state_dir::session_path(&config.state_dir);
 
-    // #310: before the store is opened, so nothing the daemon keeps here is
-    // ever created under a directory other users can enter — whatever umask
-    // this process was started under, and whoever made the directory.
-    for line in state_dir::prepare(&config.state_dir)? {
+    // The lock holder tightens existing state before opening the store.
+    for line in state_dir::tighten_existing(&config.state_dir) {
         eprintln!("safehoused: {line}");
     }
 

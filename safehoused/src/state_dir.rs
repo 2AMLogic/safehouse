@@ -19,8 +19,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use anyhow::{Context, Result};
-
 /// Permission bits that give group or other any access.
 const GROUP_OTHER: u32 = 0o077;
 
@@ -29,49 +27,39 @@ pub fn session_path(state_dir: &Path) -> PathBuf {
     state_dir.join("session.json")
 }
 
-/// Make `state_dir` exist and be owner-only, and take group/other access off
-/// an existing session blob. Run at every boot, before the store is opened.
-///
-/// Returns one line for the caller to log per mode that changed or could not
-/// be changed; empty when nothing needed changing. A mode that cannot be
-/// changed (the daemon does not own the path) is reported, not fatal: the
-/// daemon ran with that mode before, and refusing to boot would take down a
-/// host over something its operator has to fix anyway.
-pub fn prepare(state_dir: &Path) -> Result<Vec<String>> {
-    prepare_with(state_dir, &|path, mode| {
+/// Remove group/other access from the existing directory and session blob.
+/// Called after acquiring the state lock and before opening the store.
+/// Returns one log line per mode changed or failed chmod.
+pub fn tighten_existing(state_dir: &Path) -> Vec<String> {
+    tighten_existing_with(state_dir, &|path, mode| {
         fs::set_permissions(path, fs::Permissions::from_mode(mode))
     })
 }
 
-/// [`prepare`] with the `chmod` injected, so the cannot-change path is
-/// testable without a file some other user owns.
-fn prepare_with(
+fn tighten_existing_with(
     state_dir: &Path,
     chmod: &dyn Fn(&Path, u32) -> io::Result<()>,
-) -> Result<Vec<String>> {
-    create_owner_only(state_dir)
-        .with_context(|| format!("creating state_dir {}", state_dir.display()))?;
+) -> Vec<String> {
     let mut notes = Vec::new();
     tighten(state_dir, chmod, &mut notes);
     tighten(&session_path(state_dir), chmod, &mut notes);
-    Ok(notes)
+    notes
 }
 
 /// Create a missing `dir` at 0700. Missing ancestors get the process default
 /// instead: only the configured directory is the daemon's to restrict, and a
 /// shared `socket_path` may sit beside it under the same parent.
-fn create_owner_only(dir: &Path) -> io::Result<()> {
-    match fs::metadata(dir) {
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        // Already there, or unreadable for a reason the store will report.
-        _ => return Ok(()),
+pub(crate) fn create_owner_only(dir: &Path) -> io::Result<()> {
+    if dir.is_dir() {
+        return Ok(());
     }
     if let Some(parent) = dir.parent() {
         fs::create_dir_all(parent)?;
     }
     match fs::DirBuilder::new().mode(0o700).create(dir) {
-        Err(err) if err.kind() != io::ErrorKind::AlreadyExists => Err(err),
-        _ => Ok(()),
+        // A concurrent first start may have created it on the way to the lock.
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists && dir.is_dir() => Ok(()),
+        result => result,
     }
 }
 
@@ -209,10 +197,12 @@ mod tests {
         let parent = scratch.0.join("lib");
         let state = parent.join("safehoused");
 
-        let notes = prepare(&state).unwrap();
+        let _lock = crate::state_lock::StateDirLock::acquire(&state).unwrap();
+        assert_eq!(mode(&state), "700", "mode at first lock acquisition");
+
+        let notes = tighten_existing(&state);
 
         assert_eq!(notes, Vec::<String>::new(), "creating is not a mode change");
-        assert_eq!(mode(&state), "700");
         // Only the configured directory is restricted: an ancestor created on
         // the way keeps the process default, since a shared `socket_path` may
         // sit beside `state_dir` under it.
@@ -229,7 +219,7 @@ mod tests {
         assert!(!session.with_extension("json.tmp").exists());
 
         // The next boot finds nothing to change and says nothing.
-        assert_eq!(prepare(&state).unwrap(), Vec::<String>::new());
+        assert_eq!(tighten_existing(&state), Vec::<String>::new());
         assert_eq!(mode(&state), "700");
         assert_eq!(mode(&session), "600");
     }
@@ -241,7 +231,7 @@ mod tests {
         let state = loose_state(&scratch);
         let session = session_path(&state);
 
-        let notes = prepare(&state).unwrap();
+        let notes = tighten_existing(&state);
 
         assert_eq!(mode(&state), "700");
         assert_eq!(mode(&session), "600");
@@ -264,7 +254,7 @@ mod tests {
         );
 
         // A repeat boot changes nothing and logs nothing.
-        assert_eq!(prepare(&state).unwrap(), Vec::<String>::new());
+        assert_eq!(tighten_existing(&state), Vec::<String>::new());
         assert_eq!(mode(&state), "700");
         assert_eq!(mode(&session), "600");
     }
@@ -274,7 +264,7 @@ mod tests {
         let _umask = Umask022::pin();
         let scratch = Scratch::new();
         let state = scratch.0.join("state");
-        prepare(&state).unwrap();
+        let _lock = crate::state_lock::StateDirLock::acquire(&state).unwrap();
         let session = session_path(&state);
         // An interrupted cold start from before this module existed.
         let tmp = session.with_extension("json.tmp");
@@ -304,7 +294,7 @@ mod tests {
         chmod(&socket, 0o666);
         let state = loose_state(&scratch);
 
-        let notes = prepare(&state).unwrap();
+        let notes = tighten_existing(&state);
         write_session(&session_path(&state), "{\"access_token\":\"t\"}").unwrap();
 
         assert_eq!(notes.len(), 2, "{notes:?}");
@@ -327,7 +317,7 @@ mod tests {
         // What `chmod` answers for a path the daemon's user does not own.
         let not_owner = |_: &Path, _: u32| Err(io::Error::from(io::ErrorKind::PermissionDenied));
 
-        let notes = prepare_with(&state, &not_owner).unwrap();
+        let notes = tighten_existing_with(&state, &not_owner);
 
         assert_eq!(mode(&state), "775");
         assert_eq!(mode(&session), "664");

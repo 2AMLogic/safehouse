@@ -12,6 +12,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::ErrorKind,
     net::TcpListener,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
     sync::atomic::{AtomicU64, Ordering},
@@ -93,6 +94,10 @@ fn safehoused(args: &[&str]) -> Output {
     child.wait_with_output().unwrap()
 }
 
+fn mode(path: &Path) -> u32 {
+    fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
 /// Every entry directly inside `dir`, by file name.
 fn entries(dir: &Path) -> BTreeSet<String> {
     fs::read_dir(dir)
@@ -106,10 +111,15 @@ fn a_start_against_a_held_state_dir_exits_before_touching_anything() {
     let dir = tempdir();
     let state_dir = dir.join("state");
     fs::create_dir_all(&state_dir).unwrap();
+    fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o775)).unwrap();
     // What the running daemon has at the default socket path. A second start
     // used to unlink it and bind its own listener there.
     let socket = state_dir.join("safehoused.sock");
     fs::write(&socket, b"the running daemon's socket").unwrap();
+    // A session from an older daemon. Only the lock holder may tighten it.
+    let session = state_dir.join("session.json");
+    fs::write(&session, b"existing session").unwrap();
+    fs::set_permissions(&session, fs::Permissions::from_mode(0o664)).unwrap();
     // Stands in for the homeserver: any connection at all is a failure.
     let homeserver = TcpListener::bind("127.0.0.1:0").unwrap();
     homeserver.set_nonblocking(true).unwrap();
@@ -148,14 +158,23 @@ fn a_start_against_a_held_state_dir_exits_before_touching_anything() {
     );
     assert_eq!(
         entries(&state_dir),
-        BTreeSet::from(["safehoused.lock".to_owned(), "safehoused.sock".to_owned()]),
-        "no store, session or mailbox is created"
+        BTreeSet::from([
+            "safehoused.lock".to_owned(),
+            "safehoused.sock".to_owned(),
+            "session.json".to_owned(),
+        ]),
+        "no store or mailbox is created"
     );
+
+    assert_eq!(mode(&state_dir), 0o775);
+    assert_eq!(fs::read(&session).unwrap(), b"existing session");
+    assert_eq!(mode(&session), 0o664);
 
     // Control: with the holder gone, the same command is no longer refused.
     // It gets as far as `boot`, which stops at a store with no session.json —
     // a failure that involves no homeserver either, so the test stays offline.
     drop(held);
+    fs::remove_file(&session).unwrap();
     fs::create_dir(state_dir.join("store")).unwrap();
     let out = safehoused(&[config.to_str().unwrap()]);
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -163,6 +182,8 @@ fn a_start_against_a_held_state_dir_exits_before_touching_anything() {
         !stderr.contains("already in use") && stderr.contains("session.json is missing"),
         "once the holder exits, a start gets past the lock: {stderr}"
     );
+
+    assert_eq!(mode(&state_dir), 0o700);
 
     fs::remove_dir_all(&dir).unwrap();
 }
