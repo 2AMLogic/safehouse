@@ -16,7 +16,7 @@
 //! clean up, which is the case supervision exists for.
 
 use std::{
-    fs::{self, File, OpenOptions, TryLockError},
+    fs::{File, OpenOptions, TryLockError},
     os::unix::fs::OpenOptionsExt,
     path::Path,
 };
@@ -37,7 +37,7 @@ pub(crate) struct StateDirLock {
 
 impl StateDirLock {
     /// Take the exclusive lock on `state_dir` without waiting, creating the
-    /// directory first if this is the first start in it.
+    /// directory at 0700 if this is the first start in it.
     ///
     /// When another process holds the lock, the error names the directory and
     /// nothing else has happened: apart from opening the lock file, this
@@ -45,7 +45,7 @@ impl StateDirLock {
     /// for any other reason (a filesystem without `flock`) is an error too,
     /// never a start without the guard.
     pub(crate) fn acquire(state_dir: &Path) -> Result<Self> {
-        fs::create_dir_all(state_dir)
+        crate::state_dir::create_owner_only(state_dir)
             .with_context(|| format!("creating state directory {}", state_dir.display()))?;
         let path = state_dir.join(LOCK_FILE_NAME);
         let file = OpenOptions::new()
@@ -85,7 +85,7 @@ impl Drop for StateDirLock {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::BTreeSet, os::fd::AsRawFd};
+    use std::{collections::BTreeSet, fs, os::fd::AsRawFd};
 
     use super::*;
     use crate::test_support::tempdir;

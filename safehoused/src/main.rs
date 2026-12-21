@@ -13,6 +13,7 @@ mod envelope;
 mod leave;
 mod mailbox;
 mod rpc;
+mod state_dir;
 mod state_lock;
 #[cfg(test)]
 mod test_support;
@@ -1349,11 +1350,14 @@ fn is_redacted(event: &Value) -> bool {
 /// the mandatory passphrase.
 async fn boot(config: &Config, secrets: &BootSecrets) -> Result<(Client, Option<CatchUp>)> {
     let store_dir = config.state_dir.join("store");
-    let session_path = config.state_dir.join("session.json");
+
+    // The lock holder tightens existing state before opening the store.
+    let existing_session =
+        state_dir::prepare_session(&config.state_dir, |line| eprintln!("safehoused: {line}"))?;
 
     // Store and session blob are one unit. A store without its session is
     // undecryptable; refuse to guess (open-questions Q-B).
-    if store_dir.exists() && !session_path.exists() {
+    if store_dir.exists() && existing_session.is_none() {
         bail!(
             "store exists but session.json is missing — the store is undecryptable; \
              wipe {} and cold-start (recovery passphrase will restore keys)",
@@ -1374,8 +1378,8 @@ async fn boot(config: &Config, secrets: &BootSecrets) -> Result<(Client, Option<
         .build()
         .await?;
 
-    if session_path.exists() {
-        let session: MatrixSession = serde_json::from_str(&fs::read_to_string(&session_path)?)?;
+    if let Some(file) = existing_session {
+        let session: MatrixSession = serde_json::from_reader(std::io::BufReader::new(file))?;
         client.restore_session(session).await?;
         println!("safehoused: warm start");
     } else {
@@ -1390,10 +1394,9 @@ async fn boot(config: &Config, secrets: &BootSecrets) -> Result<(Client, Option<
             .matrix_auth()
             .session()
             .context("no session after login")?;
-        fs::create_dir_all(&config.state_dir)?;
-        let tmp = session_path.with_extension("json.tmp");
-        fs::write(&tmp, serde_json::to_string(&session)?)?;
-        fs::rename(&tmp, &session_path)?;
+        let session_path = state_dir::session_path(&config.state_dir);
+        state_dir::write_session(&session_path, &serde_json::to_string(&session)?)
+            .with_context(|| format!("writing {}", session_path.display()))?;
         println!("safehoused: cold start, new device");
     }
 
