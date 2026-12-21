@@ -6,7 +6,7 @@
 #
 # Hermetic: a temp HOME, a temp fake checkout, stub
 # cargo/systemctl/launchctl/loginctl/curl on PATH and a stub daemon standing in
-# for safehoused (no homeserver, no build). Needs jq and python3.
+# for safehoused (no homeserver, no build). Needs jq and Python 3.11+ (tomllib).
 #
 #   scripts/test-install.sh
 set -euo pipefail
@@ -16,20 +16,22 @@ RPC_SRC="$HERE/../safehoused/src/rpc.rs"
 for tool in jq python3; do
 	command -v "$tool" >/dev/null 2>&1 || { echo "FAIL: $tool is required" >&2; exit 1; }
 done
-T=$(mktemp -d)
-trap 'rm -rf "$T"' EXIT
+fixture=$(mktemp -d)
+# A short alias keeps AF_UNIX names within the platform limit. Binaries still
+# live on the caller's executable temp volume, even if /tmp is noexec.
+short_dir=$(mktemp -d /tmp/safehouse.XXXXXX)
+trap 'rm -rf "$fixture" "$short_dir"' EXIT
+T="$short_dir/t"
+ln -s "$fixture" "$T"
 fail() { echo "FAIL: $*" >&2; exit 1; }
 pass() { echo "ok - $*"; }
 
-# --- the daemon line install.sh parses is still the one rpc.rs prints --------
-# The stub daemon below and install.sh's extractor both key on this literal; a
-# rename in rpc.rs must fail here, not on a real host's handoff.
-grep -qF 'safehoused: rpc listening on {}' "$RPC_SRC" ||
-	fail "rpc.rs no longer prints 'safehoused: rpc listening on {}' — install.sh parses that line for the handoff"
-pass "rpc.rs still prints the 'rpc listening on' line install.sh parses"
+# Keep the stub and installer in step with the real daemon's report interface.
+grep -qF 'std::env::var_os("SAFEHOUSED_INSTALL_SOCKET_REPORT")' "$RPC_SRC" ||
+	fail "rpc.rs no longer supports the installer's socket report"
 
 # --- fixture: fake checkout, stubs, stub daemon ------------------------------
-mkdir -p "$T/repo/scripts" "$T/repo/safehoused" "$T/bin" "$T/home"
+mkdir -p "$T/repo/scripts" "$T/repo/safehoused" "$T/bin" "$T/home" "$T/service" "$T/client"
 cp "$INSTALL" "$T/repo/scripts/install.sh"
 : >"$T/repo/Cargo.toml"
 : >"$T/repo/safehoused/Cargo.toml"
@@ -37,19 +39,18 @@ cp "$INSTALL" "$T/repo/scripts/install.sh"
 cat >"$T/stub-daemon" <<'EOF'
 #!/usr/bin/env python3
 # Stand-in for safehoused, driven by test-install.sh. Answers
-# --schema-version; otherwise prints the boot lines install.sh waits on,
-# naming $FAKE_DAEMON_SOCKET as the socket it bound. install.sh starts the
-# daemon with `&` from a non-interactive shell, so SIGINT arrives IGNORED —
+# --schema-version and binds the socket selected by the fixture config.
+# install.sh starts the daemon with `&`, so SIGINT arrives ignored —
 # a shell stub could never react to its kill -INT (bash cannot trap a signal
 # ignored on entry); this one does, like the real daemon. Like the real
-# daemon's spawned rpc task, the listening line lands AFTER the sync-loop
-# line — 1.5s later here, longer than the installer's 1s poll, so an
-# installer that stops waiting at the sync-loop line races ahead of the
-# socket it needs. Never outlives the installer that started it.
+# daemon's spawned RPC task, the listener can become ready after the sync loop.
 import os
+from pathlib import Path
 import signal
+import socket
 import sys
 import time
+import tomllib
 
 if sys.argv[1:2] == ["--schema-version"]:
     print(7)
@@ -58,15 +59,30 @@ signal.signal(signal.SIGINT, lambda *_: sys.exit(0))
 signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
 print("safehoused: device STUB cross-signed; backup Ok(())", flush=True)
 print("safehoused: entering sync loop (sync v2); ctrl-c to stop", flush=True)
-time.sleep(1.5)
-print("safehoused: rpc listening on " + os.environ.get("FAKE_DAEMON_SOCKET", ""), flush=True)
+with open(sys.argv[1], "rb") as config_file:
+    config = tomllib.load(config_file)
+path = Path(config.get("socket_path", Path(config["state_dir"]) / "safehoused.sock"))
+path.parent.mkdir(parents=True, exist_ok=True)
 parent = os.getppid()
-while True:
+with socket.socket(socket.AF_UNIX) as listener:
+    listener.bind(str(path))
     try:
-        os.kill(parent, 0)
-    except OSError:
-        sys.exit(0)
-    time.sleep(1)
+        listener.listen()
+        time.sleep(1.5)
+        print("safehoused: rpc listening on " + str(path), flush=True)
+        report = Path(os.environ["SAFEHOUSED_INSTALL_SOCKET_REPORT"])
+        record = os.fsencode(path) + b"\0"
+        mode = os.environ.get("TEST_REPORT")
+        if mode == "empty":
+            record = b"\0"
+        elif mode == "partial":
+            report.write_bytes(record[:-1])
+            sys.exit(0)
+        report.write_bytes(record)
+        while os.getppid() == parent:
+            time.sleep(0.1)
+    finally:
+        path.unlink()
 EOF
 chmod 0755 "$T/stub-daemon"
 
@@ -83,17 +99,18 @@ done
 printf '#!/usr/bin/env bash\necho Linger=yes\n' >"$T/bin/loginctl"
 printf '#!/usr/bin/env bash\nexit 22\n' >"$T/bin/curl"
 chmod 0755 "$T/bin/"*
+ln -s "$(command -v python3)" "$T/bin/python3"
 
 CONFIG="$T/home/.config/safehoused/config.toml"
 STDIN=$'https://matrix.example.com\nstub-bot\nstub-password\nstub-recovery\n\n'
 
-# run_installer <socket the stub daemon reports> — prints the installer's
+# run_installer [stub report mode] — prints the installer's
 # stdout, or dumps its stderr and returns 1. A watchdog caps the run so a
 # regression can never hang the suite.
 run_installer() {
 	local pid secd=0
-	env -i HOME="$T/home" PATH="$T/bin:/usr/bin:/bin" STUB_DAEMON="$T/stub-daemon" \
-		FAKE_DAEMON_SOCKET="$1" bash "$T/repo/scripts/install.sh" <<<"$STDIN" >"$T/out" 2>"$T/err" &
+	(cd "$T/service" && exec env -i HOME="$T/home" PATH="$T/bin:/usr/bin:/bin" STUB_DAEMON="$T/stub-daemon" \
+		TEST_REPORT="${1:-}" bash "$T/repo/scripts/install.sh") <<<"$STDIN" >"$T/out" 2>"$T/err" &
 	pid=$!
 	while kill -0 "$pid" 2>/dev/null; do
 		if [ "$secd" -ge 120 ]; then
@@ -112,39 +129,65 @@ json_socket() {
 	local frag
 	frag=$(sed -n '/^  "safehouse": {/,/^  }$/p' <<<"$1")
 	[ -n "$frag" ] || fail "no loom JSON block in the handoff"
-	printf '{%s}\n' "$frag" | jq -e -r '.safehouse.socket' 2>/dev/null ||
+	printf '{%s}\n' "$frag" | jq -e -j '.safehouse.socket' 2>/dev/null ||
 		fail "the loom block is not valid JSON with a safehouse.socket: $frag"
 }
 
 # export_socket <shell> <installer stdout> — SAFEHOUSED_SOCKET after the printed
 # export line is evaluated in that shell with an empty environment
 export_socket() {
-	local line
-	line=$(sed -n 's/^[[:space:]]*\(export SAFEHOUSED_SOCKET=.*\)$/\1/p' <<<"$2")
-	[ -n "$line" ] || fail "no 'export SAFEHOUSED_SOCKET=' line in the handoff"
-	env -i "$1" -c "$line
-printf '%s' \"\$SAFEHOUSED_SOCKET\""
+	local command
+	# The quoted value may span lines. The installer ends the export with a
+	# blank line followed by its next heading.
+	command=$(sed -n '/^    export SAFEHOUSED_SOCKET=/,/^Before it works end-to-end:/{ /^Before it works end-to-end:/d; p; }' <<<"$2")
+	[ -n "$command" ] || fail "no 'export SAFEHOUSED_SOCKET=' in the handoff"
+	(cd "$T/client" && env -i "$1" -c "$command
+printf '%s' \"\$SAFEHOUSED_SOCKET\"")
 }
 
 # check_handoff <label> <expected socket> <installer stdout>
 check_handoff() {
-	local got sh
-	got=$(json_socket "$3")
-	[ "$got" = "$2" ] || fail "$1: loom block socket is '$got', want '$2'"
+	local sh
+	json_socket "$3" >"$T/json-path" || fail "$1: invalid JSON handoff"
+	printf '%s' "$2" >"$T/expected"
+	cmp "$T/expected" "$T/json-path" || fail "$1: JSON socket path differs"
 	for sh in /bin/sh bash; do
-		got=$(export_socket "$sh" "$3") || fail "$1: the export line does not evaluate in $sh"
-		[ "$got" = "$2" ] || fail "$1: export evaluates to '$got' in $sh, want '$2'"
+		export_socket "$sh" "$3" >"$T/shell-path" || fail "$1: invalid export in $sh"
+		cmp "$T/expected" "$T/shell-path" || fail "$1: export in $sh differs"
 	done
+
+	# Simulate the service rebinding after verification. A client starting in
+	# another directory must reach it with either handoff.
+	python3 - "$2" "$T/client" "$T/json-path" "$T/shell-path" <<'PYCLIENT'
+import os
+from pathlib import Path
+import socket
+import sys
+
+endpoint, client_dir, *outputs = sys.argv[1:]
+with socket.socket(socket.AF_UNIX) as service:
+    service.bind(endpoint)
+    try:
+        service.listen()
+        os.chdir(client_dir)
+        for output in outputs:
+            with socket.socket(socket.AF_UNIX) as client:
+                client.connect(Path(output).read_bytes())
+            conn, _ = service.accept()
+            conn.close()
+    finally:
+        os.unlink(endpoint)
+PYCLIENT
 }
 
-# scenario <label> <socket the stub daemon reports> — run the installer, check
+# scenario <label> <expected socket> — run the installer, check
 # both handoff values, re-run and check the config survived byte-for-byte
 scenario() {
 	local out
-	out=$(run_installer "$2") || fail "$1: installer run failed (output above)"
+	out=$(run_installer) || fail "$1: installer run failed (output above)"
 	check_handoff "$1" "$2" "$out"
 	cp "$CONFIG" "$T/config.before"
-	out=$(run_installer "$2") || fail "$1: installer re-run failed (output above)"
+	out=$(run_installer) || fail "$1: installer re-run failed (output above)"
 	cmp -s "$CONFIG" "$T/config.before" || fail "$1: re-run modified the existing config"
 	check_handoff "$1 (re-run)" "$2" "$out"
 	pass "$1: JSON + export carry the daemon's socket; re-run left the config intact"
@@ -174,12 +217,35 @@ OVERRIDE="$T/home/agent sock \"end\\point\"/safehoused.sock"
 printf "socket_path = '%s'\n" "$OVERRIDE" >>"$CONFIG"
 scenario "explicit socket_path" "$OVERRIDE"
 
-# --- a daemon that reports no socket stops the installer: no handoff ---------
-if out=$(run_installer "" 2>/dev/null); then
-	fail "installer succeeded although the daemon reported an empty rpc socket"
-fi
-grep -q "loom handoff" <<<"$out" && fail "handoff printed although the daemon reported an empty rpc socket"
-grep -q "rpc socket" "$T/err" || fail "failure did not name the missing rpc socket: $(cat "$T/err")"
-pass "empty daemon rpc socket: installer fails before the handoff"
+# --- embedded and trailing LF must survive the report, JSON and shell ---------
+sed '/^socket_path =/d' "$CONFIG" >"$T/state-config"
+cp "$T/state-config" "$CONFIG"
+printf '%s\n' "socket_path = \"$T/home/agent\\nrpc.sock\\n\"" >>"$CONFIG"
+scenario "newline socket_path" "$T/home/"$'agent\nrpc.sock\n'
+
+expect_rejected() {
+	local label=$1 diagnostic=$2
+	cp "$CONFIG" "$T/config.before"
+	if run_installer "${3:-}" >/dev/null 2>&1; then
+		fail "$label: installer succeeded"
+	fi
+	grep -q "$diagnostic" "$T/err" || fail "$label: wrong diagnostic: $(cat "$T/err")"
+	if grep -Eq 'Installing supervised service|loom handoff|export SAFEHOUSED_SOCKET=' "$T/out"; then
+		fail "$label: installer proceeded to service installation or handoff"
+	fi
+	cmp "$T/config.before" "$CONFIG" || fail "$label: installer modified the config"
+	pass "$label: rejected before service installation or handoff"
+}
+
+# --- relative paths would point a client at its own working directory --------
+cp "$T/state-config" "$CONFIG"
+printf 'socket_path = "agent.sock"\n' >>"$CONFIG"
+expect_rejected "relative socket_path" "absolute path"
+sed 's|^state_dir = .*|state_dir = "relative state"|' "$T/state-config" >"$CONFIG"
+expect_rejected "relative state_dir" "absolute path"
+
+cp "$T/state-config" "$CONFIG"
+expect_rejected "empty report" "empty rpc socket" empty
+expect_rejected "unterminated report" "never reported its rpc socket" partial
 
 echo "all install.sh handoff tests passed"

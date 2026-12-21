@@ -114,7 +114,8 @@ recovery_passphrase = "change-me-as-well"
 # invite/leave — the full list is `ops` in the hello/status reply — see
 # safehoused/src/rpc.rs). AF_UNIX only, by design — never a TCP listener
 # (docs/decisions.md D8). Defaults to "<state_dir>/safehoused.sock" when
-# omitted.
+# omitted. For scripts/install.sh, the resulting socket path must be
+# absolute so clients can connect from any working directory.
 # socket_path = "/var/lib/safehoused/safehoused.sock"
 
 # Invite-acceptance policy (issue #39). By default the daemon accepts EVERY

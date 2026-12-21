@@ -345,24 +345,24 @@ stop_service() {
 step "Verifying boot (login, cross-signing, recovery)"
 stop_service
 
-VERIFY_LOG=$(mktemp "${TMPDIR:-/tmp}/safehoused-verify.XXXXXX")
-trap 'rm -f "$VERIFY_LOG"' EXIT
+VERIFY_DIR=$(mktemp -d "${TMPDIR:-/tmp}/safehoused-verify.XXXXXX")
+VERIFY_LOG="$VERIFY_DIR/boot.log"
+VERIFY_SOCKET="$VERIFY_DIR/socket"
+trap 'rm -f "$VERIFY_LOG" "$VERIFY_SOCKET"; rmdir "$VERIFY_DIR"' EXIT
 
-"$BIN" "$CONFIG" >"$VERIFY_LOG" 2>&1 &
+SAFEHOUSED_INSTALL_SOCKET_REPORT="$VERIFY_SOCKET" "$BIN" "$CONFIG" >"$VERIFY_LOG" 2>&1 &
 VERIFY_PID=$!
 
 boot_ok=0
 rpc_ok=0
 deadline=$((SECONDS + 180))
-# Boot counts as verified only once BOTH lines are out: the sync loop is
-# running AND the rpc listener is bound. The listener is a separate task, so
-# its line can land a moment after the sync-loop line — and it is the line
-# that names the socket every client is handed below (issue #304).
+# The RPC task can bind after the sync loop starts. Read its NUL-terminated
+# report directly so even a trailing newline in the bound name survives.
 while kill -0 "$VERIFY_PID" 2>/dev/null; do
 	if grep -q "entering sync loop" "$VERIFY_LOG"; then
 		boot_ok=1
 	fi
-	if grep -q "^safehoused: rpc listening on " "$VERIFY_LOG"; then
+	if [ -f "$VERIFY_SOCKET" ] && IFS= read -r -d '' SOCKET_PATH <"$VERIFY_SOCKET"; then
 		rpc_ok=1
 	fi
 	if [ "$boot_ok" -eq 1 ] && [ "$rpc_ok" -eq 1 ]; then
@@ -379,14 +379,14 @@ if [ "$boot_ok" -eq 1 ] && [ "$rpc_ok" -eq 1 ]; then
 	grep "cross-signed" "$VERIFY_LOG" | sed 's/^/    /' || true
 	kill -INT "$VERIFY_PID" 2>/dev/null || true
 	wait "$VERIFY_PID" 2>/dev/null || true
-	# The socket the daemon just bound for THIS config — an explicit
-	# socket_path, else <state_dir>/safehoused.sock — is the only trustworthy
-	# client endpoint; the installer's own defaults are not.
-	SOCKET_PATH=$(sed -n 's/^safehoused: rpc listening on //p' "$VERIFY_LOG" | tail -n 1)
 	if [ -z "$SOCKET_PATH" ]; then
 		sed 's/^/    /' "$VERIFY_LOG" >&2
 		die "daemon reported an empty rpc socket path — service NOT installed."
 	fi
+	case "$SOCKET_PATH" in
+	/*) ;;
+	*) die "relative rpc socket path — use an absolute path for socket_path (or for state_dir if socket_path is unset) in $CONFIG and re-run." ;;
+	esac
 	ok "boot verified (device cross-signed, recovery enabled)"
 else
 	# Failed or timed out — reproduce the daemon's own error and stop.
