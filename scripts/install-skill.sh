@@ -62,14 +62,10 @@ for t in "${targets[@]}"; do
     echo "installed $t"
 done
 
-cat <<'EOF'
-
-Next, per agent (one persona each, [a-z0-9_], listed in the daemon's `personas`):
-  Claude Code  claude mcp add --scope user safehouse -e SAFEHOUSED_SOCKET=<sock> -e SAFEHOUSE_PERSONA=claude_code -- safehouse-mcp
-  Codex        codex mcp add safehouse --env SAFEHOUSED_SOCKET=<sock> --env SAFEHOUSE_PERSONA=codex -- safehouse-mcp
-  opencode     "mcp": {"safehouse": {"type": "local", "command": ["safehouse-mcp"],
-                 "environment": {"SAFEHOUSED_SOCKET": "<sock>", "SAFEHOUSE_PERSONA": "opencode"}}}
-  pi           no MCP: export SAFEHOUSED_SOCKET=<sock> SAFEHOUSE_PERSONA=pi where pi runs; it uses the CLI
-<sock> is <state_dir>/safehoused.sock from the daemon config. Check it before registering a persona:
-  SAFEHOUSED_SOCKET=<sock> safehouse-mcp status
-EOF
+echo
+awk '
+    setup && /^## / { exit }
+    /^## Setup( |$)/ { setup = 1 }
+    setup { print }
+    END { if (!setup) exit 1 }
+' "${targets[0]}" || { echo "install-skill: could not print the installed Setup section" >&2; exit 1; }
