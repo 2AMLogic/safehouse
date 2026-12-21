@@ -438,7 +438,7 @@ no longer allowlists — and the first thing to run after pointing `SAFEHOUSED_S
 Every other subcommand still requires the persona and an accepted `hello`.
 
 `unfilled_sync_gaps` counts truncated room timelines the daemon could not fully recover since
-startup. When this count increases, the daemon log names the room and the reason. The newest sync
+startup, including failures to read or save a room's routing position. When this count increases, the daemon log names the room and the reason. The newest sync
 events still reach the mailbox. Consult room history for earlier mail.
 
 **Room health in `status` (#222):** the `status` reply also carries an additive `rooms` array, one

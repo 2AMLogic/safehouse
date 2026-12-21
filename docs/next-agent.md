@@ -210,7 +210,15 @@ room history, not a catch-up, and is still not delivered — that would re-file 
 **Limited timelines (#325).** Boot and live sync both page backward from a joined room's
 `prev_batch` to its last processed event ID in the mailbox database. Recovered events are
 delivered oldest first, ahead of the response. A room's first timeline establishes its position
-without filing history. If ten history pages or a paging error leave the boundary unknown, the
+without filing history.
+
+**Membership bounds mail.** The daemon's own `m.room.member` transitions in a timeline decide what
+was sent to it: nothing before a join or between a leave and a rejoin is filed, though it still
+seeds §5.2 thread state. A room joined since the last sync pages back to the join instead of to a
+stored position. A position that cannot be read or saved affects only its room, and is counted in
+`unfilled_sync_gaps`; after a failed save, a restart may redeliver that room's mail.
+
+If ten history pages or a paging error leave the boundary unknown, the
 daemon delivers the response, logs the room ID, and increments `status.unfilled_sync_gaps`.
 The same applies to a truncated response for a previously synced room with no marker after upgrade.
 
