@@ -216,6 +216,13 @@ same class of invisible-until-it-bites-you problem, just for the binary instead 
    enabled with your configured passphrase. Subsequent runs warm-start from the session blob in
    `state_dir`.
 
+   **One daemon per `state_dir`.** A running daemon holds an exclusive lock on
+   `<state_dir>/safehoused.lock`, so a second start against the same directory (a manual run
+   while the service is up, a second service entry on the same config) exits at once with
+   `state directory … is already in use` instead of sharing the store. Stop the running daemon
+   first. The kernel releases the lock when its holder exits, crash included; the empty file
+   stays behind and never needs deleting.
+
 4. **Invite the bot to a room.** From any other account on the same homeserver (e.g. your own,
    in Element), create or open a room and invite `@safehouse-bot:<your-server>`. The daemon
    auto-joins invites and starts mirroring room traffic to stdout; local agents allowlisted in

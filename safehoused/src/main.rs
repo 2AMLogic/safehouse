@@ -13,6 +13,7 @@ mod envelope;
 mod leave;
 mod mailbox;
 mod rpc;
+mod state_lock;
 #[cfg(test)]
 mod test_support;
 mod transcribe;
@@ -53,6 +54,7 @@ use crate::{
     leave::AloneWatch,
     mailbox::Mailbox,
     rpc::Registry,
+    state_lock::StateDirLock,
     transcribe::{TranscribeConfig, Transcriber, Transcription},
     transcripts::{TranscriptStore, VoiceNotes},
     tts::{Synthesizer, TtsConfig},
@@ -515,6 +517,17 @@ async fn run() -> Result<()> {
         .map(|cfg| egress::resolve_sink_url(cfg, &config_dir))
         .transpose()
         .map_err(|err| anyhow::anyhow!("invalid egress config: {err}"))?;
+    // #309: one process per state directory. Taken after the checks above,
+    // which only read the config and its secret files, and before `boot()`:
+    // a second start on a held directory exits here, with the session, the
+    // store, the mailbox, the socket and the homeserver all untouched.
+    // `--schema-version` and `--print-config` return from `main()` before
+    // this and take no lock.
+    let state_lock = StateDirLock::acquire(&config.state_dir)?;
+    // Held until the process exits, so never dropped: a guard that unlocked
+    // when `run()` returns would release while the runtime is still tearing
+    // down tasks that hold the store. The kernel releases it at exit.
+    std::mem::forget(state_lock);
     let client = boot(&config, &secrets).await?;
 
     for persona in &config.personas {
