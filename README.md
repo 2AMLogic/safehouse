@@ -519,7 +519,11 @@ never touches any persona's mailbox. `check` is *stateful* — it's a specific p
 sqlite-backed unread-mail cursor (D16/D17), and by default **consuming** it (a second call
 returns nothing new). For scripted/operator access, prefer `read`; that's why this CLI's `check`
 defaults to peek-only (`--consume` opts in to advancing the cursor) — a bare `check` from a
-script or a curious human should never silently eat a real agent's unread mail.
+script or a curious human should never silently eat a real agent's unread mail. Over the socket
+and the MCP tool, a supplied `peek` must be a boolean and a supplied `limit` a non-negative
+integer; anything else (`"peek": "true"`, `"limit": "1"`) is rejected with a field-specific error
+and leaves the cursor where it was (#313) — it is never read as "omitted", whose default is a
+consuming read.
 
 **Which persona to use:** don't borrow a real fleet agent's identity for ad hoc scripting — that
 persona's mailbox cursor and room presence are supposed to reflect what that agent has actually

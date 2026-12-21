@@ -94,6 +94,10 @@ const MAX_REACTION_KEY_BYTES: usize = 16;
 const DEFAULT_REACTIONS_LIMIT: u64 = 50;
 const MAX_REACTIONS_LIMIT: u64 = 100;
 
+/// The most rows an explicit `check` `limit` ever asks the mailbox for; an
+/// unset `limit` is bounded by `mailbox::DEFAULT_CHECK_LIMIT` instead (#188).
+const MAX_CHECK_LIMIT: u64 = 1000;
+
 /// The relations API page size the `reactions` op asks for, and the most
 /// annotations it reads for one call before it stops and reports
 /// `truncated` (#252). The ceiling keeps one request from walking an unbounded
@@ -1213,17 +1217,13 @@ async fn handle_op(
             // is to advance the cursor past everything returned. An unset
             // `limit` no longer means unbounded (#188) — `Mailbox::check`
             // applies `DEFAULT_CHECK_LIMIT` itself; an explicit `limit` is
-            // still honored, only clamped to a 1000-row ceiling here. Either
-            // way `Mailbox::check` also bounds the reply by
-            // `DEFAULT_CHECK_BYTE_BUDGET` (#190), so large envelopes may come
-            // back in fewer rows than `limit` — reported via
+            // still honored, only clamped to a 1000-row ceiling in
+            // `parse_check`. Either way `Mailbox::check` also bounds the reply
+            // by `DEFAULT_CHECK_BYTE_BUDGET` (#190), so large envelopes may
+            // come back in fewer rows than `limit` — reported via
             // `more_available`/`remaining` like any other truncation.
-            let peek = req.get("peek").and_then(Value::as_bool).unwrap_or(false);
-            let limit = req
-                .get("limit")
-                .and_then(Value::as_u64)
-                .map(|l| l.min(1000) as u32);
-            let result = registry.check(persona, !peek, limit).await?;
+            let check = parse_check(req)?;
+            let result = registry.check(persona, !check.peek, check.limit).await?;
             let more_available = result.more_available;
             let remaining = result.remaining;
             let messages: Vec<Value> = result
@@ -1254,7 +1254,7 @@ async fn handle_op(
                 .collect();
             Ok(json!({
                 "ok": true,
-                "advanced": !peek,
+                "advanced": !check.peek,
                 "messages": messages,
                 // #188: tells a context-bounded caller whether a cap (default
                 // or explicit `limit`) left unread mail behind, so it can
@@ -1790,6 +1790,37 @@ fn parse_redact(req: &Value) -> Result<RedactRequest> {
         Some(_) => anyhow::bail!("redact `reason` must be a string"),
     };
     Ok(RedactRequest { event_id, reason })
+}
+
+/// A validated `check` request (#313). A supplied `peek` must be a boolean and
+/// a supplied `limit` a non-negative integer; a JSON `null` counts as omitted,
+/// as in [`parse_reactions`]. Neither is ever read as "omitted" because it has
+/// the wrong type: an omitted `peek` means a *consuming* read, so taking
+/// `"peek": "true"` for omitted would advance the durable unread cursor and the
+/// persona would miss its mail on the next valid check.
+#[derive(Debug, PartialEq)]
+struct CheckRequest {
+    peek: bool,
+    /// The most rows to return, already clamped to [`MAX_CHECK_LIMIT`].
+    limit: Option<u32>,
+}
+
+fn parse_check(req: &Value) -> Result<CheckRequest> {
+    let peek = match req.get("peek") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(peek)) => *peek,
+        Some(_) => anyhow::bail!("check `peek` must be a boolean"),
+    };
+    let limit = match req.get("limit") {
+        None | Some(Value::Null) => None,
+        Some(limit) => Some(
+            limit
+                .as_u64()
+                .context("check `limit` must be a non-negative integer")?
+                .min(MAX_CHECK_LIMIT) as u32,
+        ),
+    };
+    Ok(CheckRequest { peek, limit })
 }
 
 /// A validated `reactions` request (#252).
@@ -3828,6 +3859,84 @@ mod tests {
         assert_eq!(reply["remaining"], 0);
     }
 
+    fn event_ids(reply: &Value) -> Vec<&str> {
+        reply["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["event_id"].as_str().unwrap())
+            .collect()
+    }
+
+    /// #313: a mistyped `peek` or `limit` must be refused, never read as
+    /// "omitted". The default for an omitted `peek` is a *consuming* read, so
+    /// a `"peek": "true"` taken as omitted would advance the durable unread
+    /// cursor and the agent would miss its handoff on the next valid check.
+    /// After both refusals the same two events must still be unread, a valid
+    /// peek must return them in order, and a valid consuming call must advance
+    /// by exactly the requested amount.
+    #[tokio::test]
+    async fn check_refuses_malformed_peek_and_limit_without_advancing_the_cursor() {
+        let (mut write, mut read, registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
+        for id in ["$first", "$second"] {
+            registry
+                .mailbox_deliver(
+                    false,
+                    "!room:x",
+                    id,
+                    "@robb:x",
+                    &env_to("@robb:x", "writer_agent"),
+                )
+                .await
+                .unwrap();
+        }
+        send(
+            &mut write,
+            json!({"op": "hello", "persona": "writer_agent"}),
+        )
+        .await;
+        recv(&mut read).await;
+
+        send(&mut write, json!({"op": "check", "peek": "true"})).await;
+        let reply = recv(&mut read).await;
+        assert_eq!(reply["ok"], false, "{reply}");
+        assert!(
+            reply["error"]
+                .as_str()
+                .unwrap()
+                .contains("check `peek` must be a boolean"),
+            "{reply}"
+        );
+
+        send(&mut write, json!({"op": "check", "limit": "1"})).await;
+        let reply = recv(&mut read).await;
+        assert_eq!(reply["ok"], false, "{reply}");
+        assert!(
+            reply["error"]
+                .as_str()
+                .unwrap()
+                .contains("check `limit` must be a non-negative integer"),
+            "{reply}"
+        );
+
+        // Neither refusal touched the cursor: a valid peek still sees both,
+        // oldest first.
+        send(&mut write, json!({"op": "check", "peek": true})).await;
+        let reply = recv(&mut read).await;
+        assert_eq!(event_ids(&reply), ["$first", "$second"]);
+        assert_eq!(reply["advanced"], false);
+
+        // A well-formed limit of one consumes exactly one.
+        send(&mut write, json!({"op": "check", "limit": 1})).await;
+        let reply = recv(&mut read).await;
+        assert_eq!(event_ids(&reply), ["$first"]);
+        assert_eq!(reply["advanced"], true);
+
+        send(&mut write, json!({"op": "check", "peek": true})).await;
+        let reply = recv(&mut read).await;
+        assert_eq!(event_ids(&reply), ["$second"]);
+    }
+
     #[test]
     fn read_undecryptable_counts_only_hidden_messages() {
         let sealed = |id: &str| {
@@ -3854,6 +3963,81 @@ mod tests {
         ];
         assert_eq!(read_undecryptable(&events), 2);
         assert_eq!(read_undecryptable(&events[..1]), 0);
+    }
+
+    // ---- check argument validation (#313) ----
+
+    #[test]
+    fn parse_check_defaults_and_clamps() {
+        let req = parse_check(&json!({})).unwrap();
+        assert_eq!(
+            req,
+            CheckRequest {
+                peek: false,
+                limit: None
+            }
+        );
+        let req = parse_check(&json!({"peek": null, "limit": null})).unwrap();
+        assert_eq!(
+            req,
+            CheckRequest {
+                peek: false,
+                limit: None
+            }
+        );
+        let req = parse_check(&json!({"peek": true, "limit": 0})).unwrap();
+        assert_eq!(
+            req,
+            CheckRequest {
+                peek: true,
+                limit: Some(0)
+            }
+        );
+        let req = parse_check(&json!({"peek": false, "limit": 7})).unwrap();
+        assert_eq!(
+            req,
+            CheckRequest {
+                peek: false,
+                limit: Some(7)
+            }
+        );
+        let req = parse_check(&json!({"limit": MAX_CHECK_LIMIT})).unwrap();
+        assert_eq!(req.limit, Some(1000));
+        let req = parse_check(&json!({"limit": u64::MAX})).unwrap();
+        assert_eq!(
+            req.limit,
+            Some(1000),
+            "an oversized limit is clamped, not refused"
+        );
+    }
+
+    #[test]
+    fn parse_check_refuses_malformed_fields() {
+        for (req, expected) in [
+            (json!({"peek": "true"}), "check `peek` must be a boolean"),
+            (json!({"peek": "false"}), "check `peek` must be a boolean"),
+            (json!({"peek": 1}), "check `peek` must be a boolean"),
+            (json!({"peek": []}), "check `peek` must be a boolean"),
+            (
+                json!({"limit": "1"}),
+                "check `limit` must be a non-negative integer",
+            ),
+            (
+                json!({"limit": -1}),
+                "check `limit` must be a non-negative integer",
+            ),
+            (
+                json!({"limit": 1.5}),
+                "check `limit` must be a non-negative integer",
+            ),
+            (
+                json!({"limit": true}),
+                "check `limit` must be a non-negative integer",
+            ),
+        ] {
+            let err = format!("{:#}", parse_check(&req).unwrap_err());
+            assert!(err.contains(expected), "{req}: {err}");
+        }
     }
 
     // ---- reactions (#252) ----
