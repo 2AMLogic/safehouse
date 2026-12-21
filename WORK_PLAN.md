@@ -4,7 +4,7 @@ Prioritized roadmap generated from current GitHub label state, maintained by
 the Guide triage agent. Regenerated whenever label state changes.
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-11T22:27:29Z (snapshot; compare against live labels)_
+_Generated: 2026-12-21T05:57:35Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -59,7 +59,6 @@ _None._
 Issues carrying `loom:curated`.
 
 - **#195**: Run safehoused against a federated homeserver (matrix.org or an org's server) *(curated)* *(held)*
-- **#227**: safehoused: let <font>/<span> with data-mx-color through when rendering outbound Markdown *(curated)* *(held)*
 - **#235**: provision-host: default admin-room command templates are ignored by Tuwunel v1.8.2 (missing !admin prefix) *(curated)* *(held)*
 - **#274**: provision-host prints the new bot password on stdout, and the provisioning script tees it: deliver it without the terminal *(curated)* *(held)*
 - **#278**: Live-verify outbound TTS voice replies (#277) with piper on a fleet host *(curated)* *(held)*
@@ -84,7 +83,7 @@ _None._
 | Held, no other bucket | 1 |
 | PRs awaiting review | 0 |
 | Approved PRs awaiting merge | 0 |
-| Curated | 5 |
+| Curated | 4 |
 | Architect / Hermit proposals | 0 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->
