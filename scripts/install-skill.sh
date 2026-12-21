@@ -70,6 +70,6 @@ Next, per agent (one persona each, [a-z0-9_], listed in the daemon's `personas`)
   opencode     "mcp": {"safehouse": {"type": "local", "command": ["safehouse-mcp"],
                  "environment": {"SAFEHOUSED_SOCKET": "<sock>", "SAFEHOUSE_PERSONA": "opencode"}}}
   pi           no MCP: export SAFEHOUSED_SOCKET=<sock> SAFEHOUSE_PERSONA=pi where pi runs; it uses the CLI
-<sock> is <state_dir>/safehoused.sock from the daemon config. Check it before registering anything:
-  SAFEHOUSED_SOCKET=<sock> safehouse-mcp status     (needs no persona)
+<sock> is <state_dir>/safehoused.sock from the daemon config. Check it before registering a persona:
+  SAFEHOUSED_SOCKET=<sock> safehouse-mcp status
 EOF

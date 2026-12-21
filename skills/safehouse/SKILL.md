@@ -117,10 +117,10 @@ opencode (`~/.config/opencode/opencode.jsonc`):
 pi has no MCP, so export the two variables in the shell pi runs from
 (`SAFEHOUSE_PERSONA=pi`) and it will use the CLI rows above.
 
-Check the socket before registering anything: `SAFEHOUSED_SOCKET=<sock>
-safehouse-mcp status` needs no persona, so it works as soon as the daemon is
-up. `"ok": true` means the path is right; `connecting to safehoused at …`
-means it isn't.
+Check the socket before registering a persona. Run
+`SAFEHOUSED_SOCKET=/path/safehoused.sock safehouse-mcp status` with the socket
+path from the daemon config. A reply with `"ok": true` confirms the daemon
+answered. If the connection fails, check the socket path and that the daemon is running.
 
 `scripts/install-skill.sh` in the safehouse repo installs this file for all
 four agents and prints the lines above.
