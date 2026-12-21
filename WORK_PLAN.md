@@ -4,7 +4,7 @@ Prioritized roadmap generated from current GitHub label state, maintained by
 the Guide triage agent. Regenerated whenever label state changes.
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-21T20:27:56Z (snapshot; compare against live labels)_
+_Generated: 2026-12-21T21:45:30Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -51,19 +51,12 @@ Issues currently being built (`loom:building`).
 - **#310**: Keep the daemon's state directory and session token owner-only on every boot
 - **#311**: Require a clean verification exit before reporting a host ready
 - **#325**: Deliver the mail a truncated sync response leaves out
-- **#326**: Join rooms the daemon was invited to before it started listening
-- **#335**: Intermittent lock reacquisition failure in parallel state_lock tests
-- **#337**: Clarify how to recover mailbox messages older than the Safehouse read window
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
-- **#319**: fix: keep state_dir and the session token owner-only at every boot
-- **#334**: fix: deliver a human's edited message as a correction of its target
-- **#338**: docs: correct how the skill says to recover evicted mailbox mail
-- **#339**: fix: unlock the state directory lock explicitly when its guard drops
-- **#340**: fix: recover mailbox events omitted from limited sync timelines
+_None._
 
 ## Approved (Awaiting Merge)
 
@@ -71,6 +64,7 @@ PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-me
 
 - **#306**: feat: install safehouse-mcp alongside safehoused in the host installer — closes #298 *(held: champion merge-risk hold)*
 - **#317**: fix(install): hand off the socket path the daemon actually bound — closes #304 *(held: champion merge-risk hold)*
+- **#319**: fix: keep state_dir and the session token owner-only at every boot — closes #310
 - **#320**: fix: fail host install when the daemon exits non-zero at shutdown — closes #311 *(held: champion merge-risk hold)*
 
 ## Proposed
@@ -82,8 +76,6 @@ Issues carrying `loom:curated`.
 - **#274**: provision-host prints the new bot password on stdout, and the provisioning script tees it: deliver it without the terminal *(curated)* *(held)*
 - **#278**: Live-verify outbound TTS voice replies (#277) with piper on a fleet host *(curated)* *(held)*
 - **#308**: Deliver a human's edited message as a correction, not a new broadcast *(curated)*
-- **#335**: Intermittent lock reacquisition failure in parallel state_lock tests *(curated)*
-- **#337**: Clarify how to recover mailbox messages older than the Safehouse read window *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -105,11 +97,11 @@ _None._
 | Very important | 1 |
 | Important | 5 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 9 |
+| In Progress (`loom:building`) | 6 |
 | Held, no other bucket | 1 |
-| PRs awaiting review | 5 |
-| Approved PRs awaiting merge | 3 |
-| Curated | 7 |
+| PRs awaiting review | 0 |
+| Approved PRs awaiting merge | 4 |
+| Curated | 5 |
 | Architect / Hermit proposals | 5 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->
