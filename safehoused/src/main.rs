@@ -13,6 +13,7 @@ mod envelope;
 mod leave;
 mod mailbox;
 mod rpc;
+mod state_dir;
 #[cfg(test)]
 mod test_support;
 mod transcribe;
@@ -1009,7 +1010,14 @@ fn replay_thread_events(
 /// the mandatory passphrase.
 async fn boot(config: &Config, secrets: &BootSecrets) -> Result<Client> {
     let store_dir = config.state_dir.join("store");
-    let session_path = config.state_dir.join("session.json");
+    let session_path = state_dir::session_path(&config.state_dir);
+
+    // #310: before the store is opened, so nothing the daemon keeps here is
+    // ever created under a directory other users can enter — whatever umask
+    // this process was started under, and whoever made the directory.
+    for line in state_dir::prepare(&config.state_dir)? {
+        eprintln!("safehoused: {line}");
+    }
 
     // Store and session blob are one unit. A store without its session is
     // undecryptable; refuse to guess (open-questions Q-B).
@@ -1050,10 +1058,8 @@ async fn boot(config: &Config, secrets: &BootSecrets) -> Result<Client> {
             .matrix_auth()
             .session()
             .context("no session after login")?;
-        fs::create_dir_all(&config.state_dir)?;
-        let tmp = session_path.with_extension("json.tmp");
-        fs::write(&tmp, serde_json::to_string(&session)?)?;
-        fs::rename(&tmp, &session_path)?;
+        state_dir::write_session(&session_path, &serde_json::to_string(&session)?)
+            .with_context(|| format!("writing {}", session_path.display()))?;
         println!("safehoused: cold start, new device");
     }
 

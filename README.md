@@ -203,7 +203,12 @@ same class of invisible-until-it-bites-you problem, just for the binary instead 
    key-name filter can catch a secret inside a URL's query string.
 
    **`config.toml` is not the only secret on disk:** `<state_dir>/session.json` holds the
-   device's live Matrix access token in cleartext. Keep `state_dir` owner-only as well.
+   device's live Matrix access token in cleartext. The daemon keeps both owner-only itself: at
+   every boot it creates `state_dir` at `0700` and `session.json` at `0600`, removes group/other
+   access from existing ones, and logs each mode it changes (or cannot change, when it does not
+   own the path). So the default socket inside `state_dir` is reachable only by the daemon's own
+   user; a socket other users must reach goes outside it via `socket_path`, whose mode the
+   daemon never touches.
 
 3. **Run the daemon:**
 
