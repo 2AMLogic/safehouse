@@ -1238,6 +1238,29 @@ async fn on_member_change(
     }
 }
 
+/// The live `{"event":"message"}` line pushed to every connected agent for
+/// one dispatched room event. The `envelope` is the daemon's decoded and
+/// normalized one — §3's `in_reply_to` and any extension fields included
+/// (#323) — so a connected agent sees exactly what a later `check` or `read`
+/// would hand it. The event's native Matrix metadata is not here; it rides
+/// only on `check` entries (§7a).
+fn message_event(
+    room_id: &str,
+    room_name: Option<String>,
+    sender: &str,
+    event_id: &str,
+    env: &envelope::Envelope,
+) -> Value {
+    json!({
+        "event": "message",
+        "room_id": room_id,
+        "room_name": room_name,
+        "sender": sender,
+        "event_id": event_id,
+        "envelope": env,
+    })
+}
+
 async fn on_message(
     raw: Raw<OriginalSyncRoomMessageEvent>,
     room: Room,
@@ -1386,14 +1409,13 @@ async fn on_message(
         }
     }
 
-    let push = json!({
-        "event": "message",
-        "room_id": room.room_id(),
-        "room_name": room.name(),
-        "sender": event.sender,
-        "event_id": event.event_id,
-        "envelope": env,
-    });
+    let push = message_event(
+        room.room_id().as_str(),
+        room.name(),
+        event.sender.as_str(),
+        event.event_id.as_str(),
+        &env,
+    );
     // §7 refined: own events still dispatch to local agents, skipping only the
     // authoring persona — that's how same-host agent-to-agent traffic flows
     // while staying loop-free.
@@ -1525,6 +1547,8 @@ async fn post_transcript_notice(
         body: format!("🎙 transcript: {transcript}"),
         wake: None,
         meta: None,
+        in_reply_to: None,
+        extra: serde_json::Map::new(),
     };
     let mut content =
         envelope::to_event_content(&env, Some(envelope::thread_relation(thread_root, event_id)));
@@ -1750,6 +1774,8 @@ async fn surface_unsupported_version(room: &Room, client: &Client, sender: &str,
         ),
         wake: None,
         meta: None,
+        in_reply_to: None,
+        extra: serde_json::Map::new(),
     };
     let content = envelope::to_event_content(&env, None);
     if let Err(err) = room.send_raw("m.room.message", content).await {
@@ -2655,6 +2681,56 @@ mod replay_tests {
         assert_eq!(
             threads.target_for_thread("$root").as_deref(),
             Some("writer_agent")
+        );
+    }
+
+    /// #323: the live `message` event carries the envelope the daemon decoded
+    /// — logical `in_reply_to` and a nested extension field included, at the
+    /// envelope's top level — and nothing of the Matrix reply pointer.
+    #[test]
+    fn live_message_event_preserves_envelope_extensions() {
+        let content = json!({
+            "msgtype": "m.text",
+            "body": "rendered text agents never read",
+            "m.relates_to": {"m.in_reply_to": {"event_id": "$native"}},
+            envelope::ENVELOPE_KEY: {
+                "v": 1,
+                "from": "writer_agent",
+                "to": "research_agent",
+                "type": "handoff",
+                "task_id": "source_check",
+                "in_reply_to": "request_7",
+                "body": "Need the source list confirmed.",
+                "x_trace": {"parent": {"id": 7}, "tags": ["a", "b"]},
+            }
+        });
+        let envelope::Inbound::Envelope(env, _) =
+            envelope::from_event_json(&content, "@safehoused-hostb:x", &personas(), None)
+        else {
+            panic!("expected Envelope");
+        };
+        let push = message_event(
+            ROOM,
+            Some("Fleet".to_owned()),
+            "@safehoused-hostb:x",
+            "$live",
+            &env,
+        );
+        assert_eq!(push["event"], "message");
+        assert_eq!(push["room_id"], ROOM);
+        assert_eq!(push["room_name"], "Fleet");
+        assert_eq!(push["sender"], "@safehoused-hostb:x");
+        assert_eq!(push["event_id"], "$live");
+        assert_eq!(push["envelope"], content[envelope::ENVELOPE_KEY]);
+        assert_eq!(push["envelope"]["in_reply_to"], "request_7");
+        assert_eq!(
+            push["envelope"]["x_trace"],
+            json!({"parent": {"id": 7}, "tags": ["a", "b"]})
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&push.to_string()).unwrap(),
+            push,
+            "the line an agent receives is the same event"
         );
     }
 

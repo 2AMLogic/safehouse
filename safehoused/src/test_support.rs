@@ -8,7 +8,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 use crate::envelope::Envelope;
 
@@ -71,6 +71,8 @@ pub(crate) fn envelope(from: &str, to: &str, kind: &str, body: &str) -> Envelope
         body: body.to_owned(),
         wake: None,
         meta: None,
+        in_reply_to: None,
+        extra: Map::new(),
     }
 }
 

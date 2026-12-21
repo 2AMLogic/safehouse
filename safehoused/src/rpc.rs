@@ -1816,6 +1816,8 @@ fn build_send_envelope(persona: &str, req: &Value) -> Result<OutboundSend> {
             body: body.to_owned(),
             wake,
             meta,
+            in_reply_to: None,
+            extra: serde_json::Map::new(),
         },
         degraded_from,
         speak,
@@ -3805,6 +3807,70 @@ mod tests {
         }
     }
 
+    /// #323: a history `read` row carries §3's logical `in_reply_to` and a
+    /// nested extension inside `envelope`, while the version gate and the
+    /// §9 type degrade keep their meaning.
+    #[tokio::test]
+    async fn read_row_preserves_envelope_extensions() {
+        let (_w, _r, registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
+        let row = |id: &'static str, env: Value, relates: Option<Value>| {
+            let registry = &registry;
+            async move {
+                let mut content =
+                    json!({"msgtype": "m.text", "body": "x", envelope::ENVELOPE_KEY: env});
+                if let Some(relates) = relates {
+                    content["m.relates_to"] = relates;
+                }
+                let ev = json!({"type": "m.room.message", "event_id": id,
+                                "sender": "@safehoused-hostb:x", "origin_server_ts": 5,
+                                "content": content});
+                read_row(registry, &ev, "@bot:x").await.unwrap()
+            }
+        };
+        let x_trace = json!({"parent": {"id": 7}, "tags": ["a", "b"]});
+
+        // A plain Matrix reply, not a thread: the native pointer is not a
+        // `thread_root`, and the logical target is the envelope's own.
+        let r = row(
+            "$h",
+            json!({"v": 1, "from": "writer_agent", "to": "research_agent", "type": "handoff",
+                   "task_id": "source_check", "in_reply_to": "request_7",
+                   "body": "confirm sources", "x_trace": x_trace}),
+            Some(json!({"m.in_reply_to": {"event_id": "$native"}})),
+        )
+        .await;
+        assert!(r.get("thread_root").is_none());
+        assert_eq!(r["envelope"]["type"], "handoff");
+        assert_eq!(r["envelope"]["task_id"], "source_check");
+        assert_eq!(r["envelope"]["in_reply_to"], "request_7");
+        assert_eq!(r["envelope"]["x_trace"], x_trace);
+
+        // Unsupported `v`: still refused whole — no `envelope` leaks.
+        let r = row(
+            "$u",
+            json!({"v": 2, "from": "writer_agent", "to": "*", "type": "chat",
+                   "body": "x", "in_reply_to": "request_7", "x_trace": x_trace}),
+            Some(json!({"rel_type": "m.thread", "event_id": "$root"})),
+        )
+        .await;
+        assert_eq!(r["unsupported_version"], 2);
+        assert!(r.get("envelope").is_none());
+
+        // Unknown type: degraded to `chat` with `meta` dropped, extensions kept.
+        let r = row(
+            "$d",
+            json!({"v": 1, "from": "writer_agent", "to": "*", "type": "ext_read_probe",
+                   "body": "x", "in_reply_to": "request_7",
+                   "meta": crate::test_support::completion_meta(), "x_trace": x_trace}),
+            None,
+        )
+        .await;
+        assert_eq!(r["envelope"]["type"], "chat");
+        assert!(r["envelope"].get("meta").is_none());
+        assert_eq!(r["envelope"]["in_reply_to"], "request_7");
+        assert_eq!(r["envelope"]["x_trace"], x_trace);
+    }
+
     #[tokio::test]
     async fn read_row_routing_fallback_independent_of_exposed_root() {
         let (_w, _r, registry) =
@@ -3872,6 +3938,58 @@ mod tests {
             json!({"mentions": ["@bot:x"], "thread_root": "$root", "joined_members": 2})
         );
         assert!(msgs[1].as_object().unwrap().get("matrix").is_none());
+    }
+
+    /// #323: over the socket, a `check` entry keeps `in_reply_to` and a
+    /// nested extension inside `envelope`, and the event's native reply
+    /// target stays where it was — `matrix.in_reply_to`, an event id.
+    #[tokio::test]
+    async fn check_keeps_envelope_extensions_and_the_native_reply_apart() {
+        let (mut write, mut read, registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
+        let content = json!({
+            "msgtype": "m.text",
+            "body": "x",
+            "m.relates_to": {"m.in_reply_to": {"event_id": "$native"}},
+            envelope::ENVELOPE_KEY: {
+                "v": 1, "from": "research_agent", "to": "writer_agent", "type": "handoff",
+                "task_id": "source_check", "in_reply_to": "request_7",
+                "body": "confirm sources", "x_trace": {"parent": {"id": 7}, "tags": ["a", "b"]},
+            }
+        });
+        let envelope::Inbound::Envelope(env, _) =
+            envelope::from_event_json(&content, "@safehoused-hostb:x", &[], None)
+        else {
+            panic!("expected Envelope");
+        };
+        registry
+            .mailbox_deliver_with_matrix(
+                false,
+                "!room:x",
+                "$1",
+                "@safehoused-hostb:x",
+                &env,
+                Some(&envelope::matrix_meta_from_content(&content)),
+            )
+            .await
+            .unwrap();
+        send(
+            &mut write,
+            json!({"op": "hello", "persona": "writer_agent"}),
+        )
+        .await;
+        recv(&mut read).await;
+        send(&mut write, json!({"op": "check"})).await;
+        let reply = recv(&mut read).await;
+        let msgs = reply["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0]["envelope"]["type"], "handoff");
+        assert_eq!(msgs[0]["envelope"]["task_id"], "source_check");
+        assert_eq!(msgs[0]["envelope"]["in_reply_to"], "request_7");
+        assert_eq!(
+            msgs[0]["envelope"]["x_trace"],
+            json!({"parent": {"id": 7}, "tags": ["a", "b"]})
+        );
+        assert_eq!(msgs[0]["matrix"]["in_reply_to"], "$native");
     }
 
     // ---- #229: redaction notifications through check ------------------------

@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 use std::sync::{Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 pub const ENVELOPE_KEY: &str = "org.safehouse.envelope";
 /// Every `type` this daemon understands (§4). Additive — a new type does not
@@ -36,6 +36,12 @@ pub const DAEMON_PERSONA: &str = "safehouse";
 pub const SUPPORTED_VERSION: u32 = 1;
 
 /// The result of interpreting an inbound room event (§7 dispatch).
+///
+/// `Envelope` is large next to `UnsupportedVersion` — it carries the whole
+/// decoded message, extension fields included — but the value is moved once
+/// per event and immediately matched, so boxing it would only add an
+/// allocation to the hot ingest path.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug)]
 pub enum Inbound {
     /// A supported-version envelope, or one synthesized for a human message
@@ -74,6 +80,24 @@ pub struct Envelope {
     /// `body` stays required human-legible prose regardless (§8).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meta: Option<Value>,
+    /// §3: the `task_id`-scoped **logical** reply target — a sender-chosen
+    /// string, opaque to the daemon. Distinct from Matrix's native reply
+    /// pointer, which is an event id and rides outside the envelope (see
+    /// [`MatrixMeta::in_reply_to`]). Routes nothing here; carried through
+    /// untouched so an agent can match a handoff to the request it answers
+    /// (#323).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_reply_to: Option<String>,
+    /// §9: every field the envelope carried that this build does not
+    /// recognize. A peer on a newer build may add fields without a `v` bump;
+    /// they are kept here verbatim and re-emitted at the envelope's top level
+    /// on every agent-facing surface, so an agent receives the shape the
+    /// sender wrote (#323). Populated only by decoding an inbound envelope —
+    /// a key naming a recognized field never lands here, so an extension can
+    /// never override the daemon's own stamping and normalization of
+    /// `from`/`type`/`meta`.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
 
 /// The strict `completion-v1` payload carried in [`Envelope::meta`] when
@@ -741,6 +765,8 @@ pub fn image_caption(from: &str, to: Option<&str>, caption: Option<&str>) -> (St
         body: caption.unwrap_or("").to_owned(),
         wake: None,
         meta: None,
+        in_reply_to: None,
+        extra: Map::new(),
     };
     let (plain, html) = render(&env);
     if caption.is_some() {
@@ -1148,6 +1174,8 @@ fn synthesize_for_human(
                         body: stripped,
                         wake: None,
                         meta: None,
+                        in_reply_to: None,
+                        extra: Map::new(),
                     },
                     None,
                 );
@@ -1174,6 +1202,8 @@ fn synthesize_for_human(
                 body: body.to_owned(),
                 wake: None,
                 meta: None,
+                in_reply_to: None,
+                extra: Map::new(),
             },
             None,
         );
@@ -1192,6 +1222,8 @@ fn broadcast(sender: &str, body: &str) -> Envelope {
         body: body.to_owned(),
         wake: None,
         meta: None,
+        in_reply_to: None,
+        extra: Map::new(),
     }
 }
 
@@ -1217,6 +1249,8 @@ pub fn unknown_persona_ack(to: &str, token: &str, personas: &[String]) -> Envelo
         body: format!("Unknown persona \"@{token}\" — known personas: {known}"),
         wake: None,
         meta: None,
+        in_reply_to: None,
+        extra: Map::new(),
     }
 }
 
@@ -2029,6 +2063,163 @@ mod tests {
             Inbound::Envelope(env, _unknown) => {
                 assert_eq!(env.body, "");
                 assert_eq!(env.to, "*");
+            }
+            other => panic!("expected Envelope, got {other:?}"),
+        }
+    }
+
+    // ---- #323 — extension fields survive agent-facing delivery -----------
+
+    /// A v1 `handoff` from a peer on a newer build: §3's logical
+    /// `in_reply_to`, plus a nested extension object this build has never
+    /// heard of. Its Matrix event carries a *different* native reply target.
+    fn handoff_with_extensions(v: u64) -> Value {
+        json!({
+            "msgtype": "m.text",
+            "body": "writer-agent → research-agent · handoff\nconfirm sources",
+            "m.relates_to": {"m.in_reply_to": {"event_id": "$native_reply_target"}},
+            ENVELOPE_KEY: {
+                "v": v,
+                "from": "writer_agent",
+                "to": "research_agent",
+                "type": "handoff",
+                "task_id": "source_check",
+                "in_reply_to": "request_7",
+                "body": "Need the source list confirmed.",
+                "x_trace": {
+                    "parent": {"id": 7, "label": "nested"},
+                    "tags": ["a", "b"],
+                    "ok": true,
+                    "none": null,
+                    "ratio": 1.5,
+                    "big": u64::MAX,
+                }
+            }
+        })
+    }
+
+    /// #323: decoding keeps `in_reply_to` and the nested extension, of every
+    /// JSON shape, and re-serializes to exactly what the sender wrote — so
+    /// the live event, the mailbox row and the `read` row all carry them.
+    #[test]
+    fn from_event_json_preserves_in_reply_to_and_nested_extension() {
+        let content = handoff_with_extensions(1);
+        let raw = content[ENVELOPE_KEY].clone();
+        match from_event_json(&content, "@safehoused-hostb:server", &personas(), None) {
+            Inbound::Envelope(env, unknown) => {
+                assert!(unknown.is_none(), "agent traffic never yields a token");
+                assert_eq!(env.kind, "handoff");
+                assert_eq!(env.task_id.as_deref(), Some("source_check"));
+                assert_eq!(env.in_reply_to.as_deref(), Some("request_7"));
+                assert_eq!(env.extra["x_trace"], raw["x_trace"]);
+                assert_eq!(serde_json::to_value(&env).unwrap(), raw);
+                assert_eq!(to_event_content(&env, None)[ENVELOPE_KEY], raw);
+
+                // The native reply pointer keeps its own meaning, outside the
+                // envelope: an event id, not the logical target.
+                let matrix = matrix_meta_from_content(&content);
+                assert_eq!(matrix.in_reply_to.as_deref(), Some("$native_reply_target"));
+            }
+            other => panic!("expected Envelope, got {other:?}"),
+        }
+    }
+
+    /// An extension can never stand in for a recognized field: every §3 key
+    /// is consumed by its own field and none of them lands in `extra`.
+    #[test]
+    fn recognized_fields_never_land_in_extensions() {
+        let content = json!({
+            "msgtype": "m.notice",
+            "body": "x",
+            ENVELOPE_KEY: {
+                "v": 1,
+                "from": "writer_agent",
+                "to": "research_agent",
+                "type": "task",
+                "task_id": "source_check",
+                "body": "go",
+                "wake": true,
+                "in_reply_to": "request_7",
+            }
+        });
+        let raw = content[ENVELOPE_KEY].clone();
+        match from_event_json(&content, "@safehoused-hostb:server", &personas(), None) {
+            Inbound::Envelope(env, _unknown) => {
+                assert!(env.extra.is_empty(), "{:?}", env.extra);
+                assert_eq!(env.in_reply_to.as_deref(), Some("request_7"));
+                assert_eq!(env.wake, Some(true));
+                assert_eq!(serde_json::to_value(&env).unwrap(), raw);
+            }
+            other => panic!("expected Envelope, got {other:?}"),
+        }
+    }
+
+    /// Regression for #95's degrade under #323: the daemon still owns
+    /// `type` and `meta` — an unknown type becomes `chat` and its `meta` is
+    /// dropped — while the fields it does not understand survive intact.
+    #[test]
+    fn extensions_survive_the_type_degrade_without_overriding_it() {
+        let content = json!({
+            "msgtype": "m.text",
+            "body": "x",
+            ENVELOPE_KEY: {
+                "v": 1,
+                "from": "builder_agent",
+                "to": "*",
+                "type": "ext_degrade_probe",
+                "in_reply_to": "request_7",
+                "body": "3 PRs merged, 1 blocked.",
+                "meta": crate::test_support::completion_meta(),
+                "x_ext": {"deep": [1, {"k": "v"}]},
+            }
+        });
+        let raw = content[ENVELOPE_KEY].clone();
+        let env = ingest(&content);
+        assert_eq!(env.kind, "chat");
+        assert!(env.meta.is_none(), "`meta` belongs to the discarded type");
+        assert_eq!(env.in_reply_to.as_deref(), Some("request_7"));
+        assert_eq!(env.extra["x_ext"], raw["x_ext"]);
+        let out = serde_json::to_value(&env).unwrap();
+        assert_eq!(out["type"], "chat");
+        assert!(out.get("meta").is_none());
+        assert_eq!(out["x_ext"], raw["x_ext"]);
+    }
+
+    /// Regression for the §7.2/§9 version gate (#6): a future `v` is still
+    /// refused outright — extensions are not a licence to guess-parse.
+    #[test]
+    fn unsupported_version_with_extensions_is_still_refused() {
+        let content = handoff_with_extensions(2);
+        match from_event_json(&content, "@safehoused-hostb:server", &personas(), None) {
+            Inbound::UnsupportedVersion(v) => assert_eq!(v, 2),
+            other => panic!("expected UnsupportedVersion(2), got {other:?}"),
+        }
+    }
+
+    /// An envelope a pre-#323 daemon stored — no `in_reply_to`, no unknown
+    /// keys — decodes as before, and nothing new is invented on the way out.
+    #[test]
+    fn pre_change_envelope_decodes_without_extensions() {
+        let stored = r#"{"v":1,"from":"writer_agent","to":"research_agent","type":"handoff","task_id":"source_check","body":"confirm sources"}"#;
+        let env: Envelope = serde_json::from_str(stored).unwrap();
+        assert!(env.in_reply_to.is_none());
+        assert!(env.extra.is_empty());
+        assert_eq!(serde_json::to_string(&env).unwrap(), stored);
+    }
+
+    /// §5: a synthesized human envelope carries nothing it did not read.
+    #[test]
+    fn synthesized_envelopes_carry_no_extensions() {
+        let content = json!({ "msgtype": "m.text", "body": "hmm" });
+        match from_event_json(&content, "@robb:safehouse.local", &[], None) {
+            Inbound::Envelope(env, _unknown) => {
+                assert!(env.in_reply_to.is_none());
+                assert!(env.extra.is_empty());
+                assert_eq!(
+                    serde_json::to_value(&env).unwrap(),
+                    json!({"v": 1, "from": "@robb:safehouse.local", "to": "*", "type": "chat",
+                           "body": "hmm"})
+                );
             }
             other => panic!("expected Envelope, got {other:?}"),
         }
