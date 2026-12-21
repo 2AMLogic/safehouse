@@ -14,6 +14,18 @@ triage agent. Newest first.
 
 ### 2026-12-21
 
+- **PR #332**: fix: print agent setup from the installed skill
+- **PR #333**: fix: preserve envelope extension fields in agent delivery
+- **PR #329**: chore: replace Loom-branded issue templates with repo-neutral ones
+- **PR #318**: fix: refuse a second safehoused start on a held state directory
+- **PR #305**: fix: send status without a persona handshake in the MCP shim CLI
+- **PR #307**: fix: keep overlapping first sends for a task in one room thread
+- **Issue #315** (closed): Print agent registration instructions from the skill’s Setup section
+- **Issue #323** (closed): Preserve envelope extension fields when delivering room events to agents
+- **Issue #328** (closed): Replace the stale Loom-branded issue templates: the form says 'task for Loom' and questions go to Loom's Discussions
+- **Issue #309** (closed): Refuse to start a second safehoused on the same state directory
+- **Issue #300** (closed): Make safehouse-mcp status usable before a persona is configured
+- **Issue #299** (closed): Keep concurrent sends for a new task in one room thread
 - **PR #296**: fix: bound transcriber diagnostics with a shared speech runner
 - **PR #295**: chore: remove the unused root package.json
 - **Issue #290** (closed): Share one subprocess runner between transcribe.rs and tts.rs: the two copies have already drifted
