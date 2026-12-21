@@ -14,6 +14,30 @@ triage agent. Newest first.
 
 ### 2026-12-21
 
+- **PR #338**: docs: correct how the skill says to recover evicted mailbox mail
+- **PR #342**: fix: join invites that arrived before the invite handler existed
+- **PR #316**: fix: deliver messages received in the first sync after a restart
+- **PR #324**: fix: refuse a mistyped check peek or limit instead of reading it as omitted
+- **PR #330**: feat: report unread mail lost to mailbox retention on check replies
+- **PR #312**: fix: return the created room id when create_room's Space link fails
+- **Issue #337** (closed): Clarify how to recover mailbox messages older than the Safehouse read window
+- **Issue #326** (closed): Join rooms the daemon was invited to before it started listening
+- **Issue #302** (closed): Deliver handoffs received in the first sync after a daemon restart
+- **Issue #313** (closed): Validate mailbox check arguments before advancing the unread cursor
+- **Issue #321** (closed): Report unread messages lost to mailbox retention in check replies
+- **Issue #303** (closed): Return the created room ID when linking it to a Space fails
+- **PR #332**: fix: print agent setup from the installed skill
+- **PR #333**: fix: preserve envelope extension fields in agent delivery
+- **PR #329**: chore: replace Loom-branded issue templates with repo-neutral ones
+- **PR #318**: fix: refuse a second safehoused start on a held state directory
+- **PR #305**: fix: send status without a persona handshake in the MCP shim CLI
+- **PR #307**: fix: keep overlapping first sends for a task in one room thread
+- **Issue #315** (closed): Print agent registration instructions from the skill’s Setup section
+- **Issue #323** (closed): Preserve envelope extension fields when delivering room events to agents
+- **Issue #328** (closed): Replace the stale Loom-branded issue templates: the form says 'task for Loom' and questions go to Loom's Discussions
+- **Issue #309** (closed): Refuse to start a second safehoused on the same state directory
+- **Issue #300** (closed): Make safehouse-mcp status usable before a persona is configured
+- **Issue #299** (closed): Keep concurrent sends for a new task in one room thread
 - **PR #296**: fix: bound transcriber diagnostics with a shared speech runner
 - **PR #295**: chore: remove the unused root package.json
 - **Issue #290** (closed): Share one subprocess runner between transcribe.rs and tts.rs: the two copies have already drifted
