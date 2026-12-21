@@ -85,7 +85,7 @@ impl Drop for StateDirLock {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
+    use std::{collections::BTreeSet, os::fd::AsRawFd};
 
     use super::*;
     use crate::test_support::tempdir;
@@ -168,6 +168,17 @@ mod tests {
         // the supervised restart would be refused.
         let dir = tempdir("safehoused-state-lock-test");
         let held = StateDirLock::acquire(&dir).unwrap();
+        // The daemon forgets the guard and relies on the kernel closing its
+        // descriptor at exit. Explicit unlock on drop would mask a descriptor
+        // inherited across exec, so check close-on-exec before dropping it.
+        // SAFETY: held owns the open descriptor; F_GETFD only reads its flags.
+        let flags = unsafe { libc::fcntl(held.file.as_raw_fd(), libc::F_GETFD) };
+        assert_ne!(flags, -1, "reading the lock descriptor flags");
+        assert_ne!(
+            flags & libc::FD_CLOEXEC,
+            0,
+            "the lock descriptor must close on exec"
+        );
         let mut child = std::process::Command::new("/bin/sh")
             .args(["-c", "exec sleep 30"])
             .spawn()
