@@ -51,20 +51,15 @@
 //! 2s grace, so a wrapper's `piper`/`ffmpeg` children stop with it and no
 //! engine keeps a core busy beside the next synthesis.
 
-use std::{process::Stdio, sync::Arc, time::Duration};
+use std::sync::Arc;
 
 use anyhow::Result;
 use pulldown_cmark::{Event, Options, Parser, TagEnd};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::{
-    io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _},
-    process::Command,
-    sync::Mutex,
-    time::timeout,
-};
+use tokio::sync::Mutex;
 
-use crate::transcribe::{AbortOnDrop, Running};
+use crate::transcribe::{exit_message, run_subprocess, RunError};
 
 /// The content key every daemon-synthesized voice message carries, so every
 /// safehoused that sees it knows it is output, not input. See the module
@@ -477,133 +472,61 @@ impl Synthesizer {
         if text.is_empty() {
             return Err("nothing to speak: the body has no text".to_owned());
         }
-        let bound = Duration::from_secs(self.config.timeout_seconds);
-        let argv = &self.config.command;
-        let program = argv
-            .first()
-            .cloned()
+        let (program, args) = self
+            .config
+            .command
+            .split_first()
             .ok_or_else(|| "tts.command is empty".to_owned())?;
-
-        // Single-flight, with a bounded wait like the transcriber's: a
-        // backlog must degrade to "text only" rather than pile up.
-        let slot = timeout(bound, Arc::clone(&self.slot).lock_owned())
-            .await
-            .map_err(|_| {
-                format!(
-                    "another synthesis still held the single-flight slot after {}s",
-                    self.config.timeout_seconds
-                )
-            })?;
-
-        let mut child = Command::new(&program)
-            .args(&argv[1..])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            // Its own process group, so stopping it reaches a wrapper's
-            // piper/ffmpeg children too. See `transcribe::Running`.
-            .process_group(0)
-            // Backstop only: `Running` stops the whole group; this kills the
-            // direct child if that ever cannot run (no runtime).
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|e| format!("could not run {program}: {e}"))?;
-        let pgid = child
-            .id()
-            .and_then(|id| libc::pid_t::try_from(id).ok())
-            .ok_or_else(|| format!("{program} has no pid"))?;
-        let (stdin, stdout, stderr) =
-            (child.stdin.take(), child.stdout.take(), child.stderr.take());
-        // From here on, however this function ends, the whole group is
-        // stopped unless the synthesizer was seen to exit by itself.
-        let mut running = Running::new(child, pgid, Some(slot));
-        let (Some(mut stdin), Some(stdout), Some(stderr)) = (stdin, stdout, stderr) else {
-            return Err(format!("{program} has no stdio pipes"));
-        };
-        let text = text.to_owned();
-        let writer = tokio::spawn(async move {
-            let _ = stdin.write_all(text.as_bytes()).await;
-            let _ = stdin.shutdown().await;
-        });
-        let _writer = AbortOnDrop(writer);
-
-        // Read at most one byte over the cap: enough to know it was exceeded,
-        // never enough to buffer a runaway. Once the cap is read the pipe
-        // closes, and a writer that keeps going fails on it.
-        let cap = self.config.max_bytes.saturating_add(1);
-        let collect = async {
-            let child = running.child_mut();
-            let (status, out, err) = tokio::join!(
-                child.wait(),
-                read_capped(stdout, cap),
-                read_diagnostic(stderr)
-            );
-            Ok::<_, std::io::Error>((status?, out?, err?))
-        };
-        let (status, stdout, stderr) = match timeout(bound, collect).await {
-            Err(_) => {
-                return Err(format!(
-                    "{program} exceeded the {}s tts.timeout_seconds cap (killed)",
-                    self.config.timeout_seconds
-                ));
+        let seconds = self.config.timeout_seconds;
+        // Read one byte past max_bytes to distinguish an exact fit from overflow.
+        let limit = self.config.max_bytes.saturating_add(1);
+        let output = run_subprocess(
+            program,
+            args,
+            text.as_bytes(),
+            seconds,
+            &self.slot,
+            Some(limit),
+        )
+        .await
+        .map_err(|err| match err {
+            RunError::SlotTimeout => {
+                format!("another synthesis still held the single-flight slot after {seconds}s")
             }
-            Ok(Err(e)) => return Err(format!("{program} failed: {e}")),
-            Ok(Ok(output)) => output,
-        };
-        // It exited by itself and has been reaped: nothing left to stop.
-        running.exited();
+            RunError::TimedOut => {
+                format!("{program} exceeded the {seconds}s tts.timeout_seconds cap (killed)")
+            }
+            RunError::Failed(message) => message,
+        })?;
 
         // The size is checked before the exit status: a writer cut off at the
         // cap dies of SIGPIPE, and the size is the real reason.
-        if stdout.len() as u64 > self.config.max_bytes {
+        if output.stdout.len() as u64 > self.config.max_bytes {
             return Err(format!(
                 "{program} produced {} bytes, over the {} byte tts.max_bytes cap",
-                stdout.len(),
+                output.stdout.len(),
                 self.config.max_bytes
             ));
         }
-        if !status.success() {
-            let stderr = String::from_utf8_lossy(&stderr);
-            let detail = stderr.lines().next().unwrap_or("").trim().to_owned();
-            return Err(format!(
-                "{program} exited with {status}{}",
-                if detail.is_empty() {
-                    String::new()
-                } else {
-                    format!(": {detail}")
-                }
-            ));
+        if !output.status.success() {
+            return Err(exit_message(program, &output));
         }
-        if stdout.is_empty() {
+        if output.stdout.is_empty() {
             return Err(format!("{program} produced no audio"));
         }
-        Ok(stdout)
+        Ok(output.stdout)
     }
-}
-
-/// Read a child's stdout pipe to the end, but no more than `cap` bytes.
-async fn read_capped(pipe: impl AsyncRead + Unpin, cap: u64) -> std::io::Result<Vec<u8>> {
-    let mut buf = Vec::new();
-    pipe.take(cap).read_to_end(&mut buf).await?;
-    Ok(buf)
-}
-
-// A broken engine can write diagnostics faster than the timeout can stop it.
-// Keep a prefix for the error reply and drain the rest so the child can exit.
-const DIAGNOSTIC_BYTES: u64 = 1024;
-
-async fn read_diagnostic(mut pipe: impl AsyncRead + Unpin) -> std::io::Result<Vec<u8>> {
-    let prefix = read_capped(&mut pipe, DIAGNOSTIC_BYTES).await?;
-    tokio::io::copy(&mut pipe, &mut tokio::io::sink()).await?;
-    Ok(prefix)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use serde_json::json;
-    use tokio::sync::OwnedMutexGuard;
+    use tokio::{sync::OwnedMutexGuard, time::timeout};
 
     use super::*;
+    use crate::transcribe::DIAGNOSTIC_BYTES;
 
     fn cfg(command: &[&str]) -> TtsConfig {
         TtsConfig {
