@@ -562,26 +562,33 @@ fn handle_tool_call(msg: &Value) -> Result<Value> {
         .unwrap_or_default()
         .to_owned();
     match daemon_call(op) {
-        Ok(reply) => Ok(json!({
-            // #181: `safehouse_read`/`safehouse_check` hand a model other
-            // people's text, so it arrives inside an explicit untrusted-content
-            // fence. Everything else is the daemon describing its own state and
-            // is returned unfenced — fencing every reply would only teach a
-            // reader to skip the fence. The one remote-authored field in an
-            // otherwise daemon-local reply (list_rooms' room name, #185) is
-            // marked and flattened instead of fenced.
-            "content": [{"type": "text", "text": if guard::returns_room_content(&op_name) {
-                guard::fenced(&serde_json::to_string_pretty(&guard::mark_untrusted(&reply))?)
-            } else {
-                serde_json::to_string_pretty(&guard::annotate_reply(&op_name, &reply))?
-            }}],
-            "isError": !reply.get("ok").and_then(Value::as_bool).unwrap_or(false),
-        })),
+        Ok(reply) => tool_result(&op_name, &reply),
         Err(err) => Ok(json!({
             "content": [{"type": "text", "text": format!("{err:#}")}],
             "isError": true,
         })),
     }
+}
+
+/// The MCP tool result for a daemon reply. The text is the whole reply, also
+/// when it is `ok: false`: an error can carry fields the caller must act on
+/// (#303: `create_room`'s `room_id` and `parent_space` after a failed link).
+fn tool_result(op_name: &str, reply: &Value) -> Result<Value> {
+    Ok(json!({
+        // #181: `safehouse_read`/`safehouse_check` hand a model other
+        // people's text, so it arrives inside an explicit untrusted-content
+        // fence. Everything else is the daemon describing its own state and
+        // is returned unfenced — fencing every reply would only teach a
+        // reader to skip the fence. The one remote-authored field in an
+        // otherwise daemon-local reply (list_rooms' room name, #185) is
+        // marked and flattened instead of fenced.
+        "content": [{"type": "text", "text": if guard::returns_room_content(op_name) {
+            guard::fenced(&serde_json::to_string_pretty(&guard::mark_untrusted(reply))?)
+        } else {
+            serde_json::to_string_pretty(&guard::annotate_reply(op_name, reply))?
+        }}],
+        "isError": !reply.get("ok").and_then(Value::as_bool).unwrap_or(false),
+    }))
 }
 
 /// One connection per call: hello, op, first non-push reply, close. Push
@@ -671,7 +678,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "safehouse_create_room",
-            "description": "Create a new safehouse room, optionally inviting Matrix users (e.g. the human's account). Message rooms are encrypted; pass space=true to create a Matrix Space (m.space) container instead — Spaces hold rooms, not messages, and are left unencrypted. Pass parent (a Space's id/name/alias) to create the new room already linked under that Space.",
+            "description": "Create a new safehouse room, optionally inviting Matrix users (e.g. the human's account). Message rooms are encrypted; pass space=true to create a Matrix Space (m.space) container instead — Spaces hold rooms, not messages, and are left unencrypted. Pass parent (a Space's id/name/alias) to create the new room already linked under that Space. If the room is created but linking it under parent fails, the call is an error whose reply has `partial: true` with `room_id`, `parent_space` and `link_error`: the room exists, so do NOT call this again (that creates a second room with the same name) — call safehouse_add_to_space with space=<parent_space> and room=<room_id> to finish the link.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -685,7 +692,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "safehouse_add_to_space",
-            "description": "Link an already-joined room into a Space (m.space), setting the reciprocal m.space.child/m.space.parent state. Idempotent: linking an already-linked room is a no-op success, never an error or a duplicate.",
+            "description": "Link an already-joined room into a Space (m.space), setting the reciprocal m.space.child/m.space.parent state. Idempotent: linking an already-linked room is a no-op success, never an error or a duplicate. It also writes whichever half of a link is missing, so it is the retry after a safehouse_create_room error with `partial: true` (pass that reply's `parent_space` as space and `room_id` as room).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -888,6 +895,58 @@ mod tests {
     fn check_explicit_peek_flag_stays_peek_true() {
         let op = build_check_op(&args(&["--peek"])).unwrap();
         assert_eq!(op, json!({"op": "check", "peek": true}));
+    }
+
+    /// #303: a create that made the room but could not link it is an error to
+    /// the MCP caller, and the reply still reaches it whole, ids included.
+    #[test]
+    fn an_unlinked_create_room_reply_is_an_error_that_keeps_both_ids() {
+        let reply = json!({
+            "ok": false,
+            "partial": true,
+            "room_id": "!child:example.org",
+            "name": "ops",
+            "type": "room",
+            "parent_space": "!space:example.org",
+            "link_error": "writing m.space.parent in the child room: refused",
+            "error": "room !child:example.org was created, but linking it failed",
+        });
+        let result = tool_result("create_room", &reply).unwrap();
+        assert_eq!(result["isError"], json!(true));
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert_eq!(serde_json::from_str::<Value>(text).unwrap(), reply);
+    }
+
+    /// #303: the tool descriptions are where an MCP caller learns that a
+    /// partial create is repaired with `safehouse_add_to_space`, not retried.
+    #[test]
+    fn space_tool_descriptions_document_the_partial_create_repair() {
+        let tools = tool_definitions();
+        let description = |name: &str| {
+            let tool = tools.as_array().unwrap().iter().find(|t| t["name"] == name);
+            tool.unwrap()["description"].as_str().unwrap().to_owned()
+        };
+        let create = description("safehouse_create_room");
+        for needed in [
+            "`partial: true`",
+            "`room_id`",
+            "`parent_space`",
+            "`link_error`",
+            "do NOT call this again",
+            "safehouse_add_to_space",
+        ] {
+            assert!(
+                create.contains(needed),
+                "safehouse_create_room description must mention {needed:?}"
+            );
+        }
+        let add = description("safehouse_add_to_space");
+        for needed in ["`partial: true`", "`parent_space`", "`room_id`"] {
+            assert!(
+                add.contains(needed),
+                "safehouse_add_to_space description must mention {needed:?}"
+            );
+        }
     }
 
     /// #229: the tool description is the MCP client's only channel for the

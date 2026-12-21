@@ -101,7 +101,9 @@ implementation (own events dispatch to non-author personas; see the note in
 make an `m.space` container (left unencrypted — a Space carries only `m.space.child`/`m.space.parent`
 state, not messages, so D5's "encrypt every meaningful message" rationale doesn't apply; message
 rooms are still encrypted), and `parent: "<space id/name/alias>"` to create a room already linked
-under a Space in one call. `add_to_space` links an already-joined room into a Space and is idempotent
+under a Space in one call. If the room is created but a link write then fails (#303), the reply is
+an error that still carries `room_id` and `parent_space` (`partial: true`, plus `link_error`), so the
+caller finishes with `add_to_space` on those ids instead of creating a second room. `add_to_space` links an already-joined room into a Space and is idempotent
 (re-linking is a no-op success — state events are keyed by (type, state_key), never duplicated).
 `list_rooms` now reports `type` (`"space"`/`"room"`) and `parent_space` (the room id of the first
 reciprocal parent from `Room::parent_spaces()`, else null) so a client can render/verify the
