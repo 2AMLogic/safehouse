@@ -1069,22 +1069,10 @@ async fn replay_room_history(
             if !events.is_empty() {
                 // Recover saved routing evidence for events in this replay,
                 // including original recipients that history cannot establish.
-                let replay_ids: Vec<_> = events
-                    .iter()
-                    .filter_map(|event| event["event_id"].as_str())
-                    .collect();
+                let replay_ids = events.iter().filter_map(|event| event["event_id"].as_str());
                 let recorded = registry
-                    .recorded_thread_targets(room.room_id().as_str(), &replay_ids)
-                    .await
-                    .unwrap_or_else(|err| {
-                        eprintln!(
-                            "safehoused: reading the recorded thread targets of {} failed \
-                                 (a thread whose addressing message was redacted may be \
-                                 broadcast to): {err:#}",
-                            room.room_id()
-                        );
-                        Default::default()
-                    });
+                    .recorded_thread_targets(room.room_id().as_str(), replay_ids)
+                    .await;
                 replay_thread_events(
                     &mut *registry.threads.lock().await,
                     &registry.personas,
@@ -1218,8 +1206,6 @@ fn replay_thread_events(
         let relation_root = envelope::thread_root_from_content(&content);
         let thread_root = relation_root.as_deref().unwrap_or(event_id);
         let delivery = recorded.get(event_id);
-        let saved_target =
-            delivery.filter(|target| target.persona == "*" || personas.contains(&target.persona));
         let historical_root = if redacted {
             delivery
                 .and_then(|target| target.thread_root.as_deref())
@@ -1282,10 +1268,12 @@ fn replay_thread_events(
         if let (Some(root), Some(to)) = (historical_root, addressed_persona) {
             historical_targets.insert(root.to_owned(), to.to_owned());
         }
-        // Redaction is the one case where a saved route can also restore
-        // ordinary thread state, since history has lost the addressing.
-        let observed_root = match saved_target {
-            Some(target) if redacted => {
+        // A retained mailbox recipient can be an implicit reply to an old
+        // address. Only the thread-target record restores ordinary routing.
+        let observed_root = match delivery {
+            Some(target)
+                if redacted && target.from_thread_targets && personas.contains(&target.persona) =>
+            {
                 env.to.clone_from(&target.persona);
                 target.thread_root.as_deref().unwrap_or(thread_root)
             }
@@ -2907,6 +2895,7 @@ mod replay_tests {
                     mailbox::ThreadTarget {
                         thread_root: Some((*thread_root).to_owned()),
                         persona: (*persona).to_owned(),
+                        from_thread_targets: true,
                     },
                 )
             })
@@ -5098,6 +5087,63 @@ mod catch_up_tests {
     }
 
     #[tokio::test]
+    async fn cold_sync_recovers_a_retained_mailbox_recipient_for_edits() {
+        let hs = Homeserver::start().await;
+        let dir = test_support::tempdir("safehoused-catch-up-test");
+        let mut daemon = Daemon::start(&hs, &dir).await;
+        hs.post(human("$original", None, "@writer_agent check the draft"));
+        hs.post(human(
+            "$handoff",
+            Some("$original"),
+            "@reviewer_agent follow up",
+        ));
+        daemon.sync_until_caught_up(&hs).await;
+        assert_eq!(
+            daemon.check("writer_agent").await,
+            [mail("$original", "writer_agent", "check the draft")]
+        );
+        assert_eq!(
+            daemon.check("reviewer_agent").await,
+            [mail("$handoff", "reviewer_agent", "follow up")]
+        );
+        drop(daemon);
+
+        // Keep the mailbox, including its cursors, but start a new SDK store.
+        // Both messages now arrive on the initial sync page as history.
+        std::fs::rename(dir.join("store"), dir.join("previous-store")).unwrap();
+        let mut daemon = Daemon::start(&hs, &dir).await;
+        let edit = json!({
+            "type": "m.room.message", "event_id": "$edit", "sender": HUMAN,
+            "origin_server_ts": 5,
+            "content": test_support::element_edit("$original", "check the final draft"),
+        });
+        hs.post(edit.clone());
+        daemon.sync_until_caught_up(&hs).await;
+
+        let registry = &daemon.contexts.registry;
+        let received = registry.check("writer_agent", true, None).await.unwrap();
+        let [entry] = received.entries.as_slice() else {
+            panic!("expected one correction, got {:?}", received.entries);
+        };
+        assert_eq!(entry.event_id, "$edit");
+        assert_eq!(entry.envelope.to, "writer_agent");
+        assert_eq!(entry.envelope.body, "check the final draft");
+        assert_eq!(
+            entry.matrix.as_ref().and_then(|m| m.replaces.as_deref()),
+            Some("$original")
+        );
+        assert!(daemon.check("reviewer_agent").await.is_empty());
+        let rows = rpc::read_messages(ROOM, &[edit], BOT, registry)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["envelope"], json!(entry.envelope));
+        assert_eq!(rows[0]["replaces"], "$original");
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn edits_after_restart_use_the_original_delivery_or_broadcast_when_it_is_gone() {
         check_edits_after_redacted_handoff(false).await;
     }
@@ -5263,7 +5309,8 @@ mod catch_up_tests {
         let recorded = daemon
             .contexts
             .registry
-            .recorded_thread_targets(ROOM, &["$original"])
+            .mailbox
+            .thread_targets(ROOM, &["$original"])
             .await
             .unwrap();
         assert_eq!(
@@ -5334,6 +5381,7 @@ mod catch_up_tests {
         let mut daemon = Daemon::start(&hs, &dir).await;
         hs.post(human("$root", None, "@writer_agent start the draft"));
         hs.post(human("$handoff", Some("$root"), "@editor_agent take over"));
+        hs.post(human("$first", Some("$root"), "first reply"));
         hs.post(human("$previous", Some("$root"), "previous reply"));
         daemon.sync_until_caught_up(&hs).await;
         assert_eq!(
@@ -5341,6 +5389,7 @@ mod catch_up_tests {
             [
                 mail("$root", "writer_agent", "start the draft"),
                 mail("$handoff", "*", "@editor_agent take over"),
+                mail("$first", "writer_agent", "first reply"),
                 mail("$previous", "writer_agent", "previous reply"),
             ]
         );
@@ -5350,9 +5399,31 @@ mod catch_up_tests {
         );
         drop(daemon);
 
+        // Only the second reply is the saved thread target. The retained
+        // mailbox row for the redacted first reply still names its recipient.
+        hs.post(json!({
+            "type": "m.room.redaction", "event_id": "$redaction", "sender": HUMAN,
+            "origin_server_ts": 4, "redacts": "$first", "content": {"redacts": "$first"},
+        }));
         let mut configured = personas();
         configured.push("editor_agent".to_owned());
-        let mut daemon = Daemon::start_with(&hs, &dir, configured, None, None).await;
+        let mut daemon = Daemon::start_with(&hs, &dir, configured.clone(), None, None).await;
+        for persona in &configured {
+            let notifications = daemon.check(persona).await;
+            assert_eq!(notifications.len(), 1);
+            assert_eq!(notifications[0].3.as_deref(), Some("$first"));
+        }
+        assert_eq!(
+            daemon
+                .contexts
+                .registry
+                .threads
+                .lock()
+                .await
+                .recipient_of(ROOM, "$first")
+                .as_deref(),
+            Some("writer_agent")
+        );
         hs.post(human("$reply", Some("$root"), "next reply"));
         daemon.sync_until_caught_up(&hs).await;
         assert_eq!(

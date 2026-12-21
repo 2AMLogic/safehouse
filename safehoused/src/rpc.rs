@@ -751,14 +751,23 @@ impl Registry {
             .await
     }
 
-    /// #302: the thread targets recorded for `room_id`, keyed by the id of
-    /// the event that set each — see [`Mailbox::thread_targets`].
-    pub async fn recorded_thread_targets(
+    /// Best-effort recovery of saved routes for a page of room history.
+    pub async fn recorded_thread_targets<'a>(
         &self,
         room_id: &str,
-        replay_ids: &[&str],
-    ) -> anyhow::Result<HashMap<String, crate::mailbox::ThreadTarget>> {
-        self.mailbox.thread_targets(room_id, replay_ids).await
+        replay_ids: impl Iterator<Item = &'a str>,
+    ) -> HashMap<String, crate::mailbox::ThreadTarget> {
+        let replay_ids: Vec<_> = replay_ids.collect();
+        if replay_ids.is_empty() {
+            return HashMap::new();
+        }
+        self.mailbox
+            .thread_targets(room_id, &replay_ids)
+            .await
+            .unwrap_or_else(|err| {
+                eprintln!("safehoused: reading the recorded routes of {room_id} failed: {err:#}");
+                HashMap::new()
+            })
     }
 
     /// Unread mailbox envelopes for `persona` — the `check` op / MCP tool.

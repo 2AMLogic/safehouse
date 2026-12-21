@@ -356,6 +356,9 @@ const MAX_THREAD_TARGETS_PER_ROOM: i64 = crate::THREAD_REPLAY_MAX_EVENTS as i64;
 pub struct ThreadTarget {
     pub thread_root: Option<String>,
     pub persona: String,
+    /// Only the thread_targets row can restore §5.2 routing after redaction.
+    /// A mailbox row records who received this event, including an implicit reply.
+    pub from_thread_targets: bool,
 }
 
 impl Mailbox {
@@ -611,6 +614,7 @@ impl Mailbox {
                     ThreadTarget {
                         thread_root: row.get(1)?,
                         persona: row.get(2)?,
+                        from_thread_targets: true,
                     },
                 ))
             })
@@ -634,6 +638,7 @@ impl Mailbox {
                     Ok(ThreadTarget {
                         thread_root: row.get(0)?,
                         persona: row.get(1)?,
+                        from_thread_targets: false,
                     })
                 })
                 .optional()
@@ -1705,6 +1710,7 @@ mod tests {
         let target = |root: &str, persona: &str| ThreadTarget {
             thread_root: Some(root.to_owned()),
             persona: persona.to_owned(),
+            from_thread_targets: true,
         };
         assert_eq!(
             reopened.thread_targets("!room:x", &[]).await.unwrap(),
