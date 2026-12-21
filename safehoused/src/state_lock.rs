@@ -32,7 +32,7 @@ const LOCK_FILE_NAME: &str = "safehoused.lock";
 /// An acquired lock on a state directory. Dropping it releases the lock; so
 /// does the process exiting.
 pub(crate) struct StateDirLock {
-    _file: File,
+    file: File,
 }
 
 impl StateDirLock {
@@ -56,7 +56,7 @@ impl StateDirLock {
             .open(&path)
             .with_context(|| format!("opening lock file {}", path.display()))?;
         match file.try_lock() {
-            Ok(()) => Ok(Self { _file: file }),
+            Ok(()) => Ok(Self { file }),
             Err(TryLockError::WouldBlock) => bail!(
                 "state directory {} is already in use by another safehoused process \
                  (it holds the lock on {}) — only one process may hold the encrypted \
@@ -71,9 +71,21 @@ impl StateDirLock {
     }
 }
 
+impl Drop for StateDirLock {
+    /// Release the lock here, not when the last copy of its descriptor
+    /// closes. A spawn hands the child a copy of every descriptor in this
+    /// process, and the close-on-exec flag closes that copy only at `execve`;
+    /// until then it keeps this lock's open file description alive, and with
+    /// it the `flock`, after the guard itself is dropped (#335). `LOCK_UN`
+    /// releases the lock on the description, which every copy shares.
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
+    use std::{collections::BTreeSet, os::fd::AsRawFd};
 
     use super::*;
     use crate::test_support::tempdir;
@@ -156,6 +168,17 @@ mod tests {
         // the supervised restart would be refused.
         let dir = tempdir("safehoused-state-lock-test");
         let held = StateDirLock::acquire(&dir).unwrap();
+        // The daemon forgets the guard and relies on the kernel closing its
+        // descriptor at exit. Explicit unlock on drop would mask a descriptor
+        // inherited across exec, so check close-on-exec before dropping it.
+        // SAFETY: held owns the open descriptor; F_GETFD only reads its flags.
+        let flags = unsafe { libc::fcntl(held.file.as_raw_fd(), libc::F_GETFD) };
+        assert_ne!(flags, -1, "reading the lock descriptor flags");
+        assert_ne!(
+            flags & libc::FD_CLOEXEC,
+            0,
+            "the lock descriptor must close on exec"
+        );
         let mut child = std::process::Command::new("/bin/sh")
             .args(["-c", "exec sleep 30"])
             .spawn()
@@ -166,6 +189,35 @@ mod tests {
         child.kill().unwrap();
         child.wait().unwrap();
         free.expect("the lock is free while the former holder's child still runs");
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn dropping_the_lock_releases_it_while_a_copy_of_its_descriptor_is_open() {
+        // A spawned child gets a copy of every descriptor in this process,
+        // and the close-on-exec flag closes the copy only when it execs. In
+        // between, the copy keeps the lock's open file description alive
+        // after the holder is dropped, and a lock that waited for the last
+        // copy to close outlived the `StateDirLock` that owned it. That is
+        // the intermittent failure of `a_second_acquisition_…` whenever
+        // `a_child_process_…` spawned its child in the wrong microseconds
+        // (#335). A duplicate is what `fork` hands the child; it is held
+        // open here for good, where the real one is closed by `execve`
+        // within microseconds.
+        let dir = tempdir("safehoused-state-lock-test");
+        let held = StateDirLock::acquire(&dir).unwrap();
+        let copy = held.file.try_clone().unwrap();
+
+        drop(held);
+        let again = StateDirLock::acquire(&dir)
+            .expect("the lock goes with its holder, not with the last copy of its descriptor");
+        assert!(
+            StateDirLock::acquire(&dir).is_err(),
+            "and is exclusive again"
+        );
+        drop(again);
+        drop(copy);
 
         fs::remove_dir_all(&dir).unwrap();
     }
