@@ -14,6 +14,12 @@ triage agent. Newest first.
 
 ### 2026-12-21
 
+- **PR #340**: fix: recover mailbox events omitted from limited sync timelines
+- **PR #319**: fix: keep state_dir and the session token owner-only at every boot
+- **PR #339**: fix: unlock the state directory lock explicitly when its guard drops
+- **Issue #325** (closed): Deliver the mail a truncated sync response leaves out
+- **Issue #310** (closed): Keep the daemon's state directory and session token owner-only on every boot
+- **Issue #335** (closed): Intermittent lock reacquisition failure in parallel state_lock tests
 - **PR #338**: docs: correct how the skill says to recover evicted mailbox mail
 - **PR #342**: fix: join invites that arrived before the invite handler existed
 - **PR #316**: fix: deliver messages received in the first sync after a restart
