@@ -11,11 +11,20 @@
 //! **This is a derived view, not a second source of truth (D6).** Every row
 //! here is reconstructible from the room: if this database were deleted, a
 //! fresh mailbox would repopulate correctly as the daemon resyncs (matrix-sdk
-//! persists its own sync position, so a restart replays exactly the events
-//! the daemon hadn't processed yet — see `main.rs`'s boot sequence). The one
+//! persists its own sync position, so a restart resumes with exactly the
+//! events the daemon hadn't processed yet; the first of those responses is
+//! consumed by `boot` before any handler exists and is routed here right
+//! after — `main.rs`'s `initial_sync` / `deliver_catch_up`, #302). The one
 //! genuinely new piece of local state is the read cursor: what a given
 //! persona has already consumed. That's what must survive a restart, and
 //! that's what's persisted here (sqlite, in `state_dir`, per D17).
+//!
+//! **Thread targets (#302)** are the one other thing kept here, and only
+//! because a redaction takes them out of the room: which persona a thread
+//! last addressed (§5.2), with the id of the event that said so and nothing
+//! of its content. The boot thread replay reads the room first and falls
+//! back to this record only for an event whose content has been redacted
+//! (see [`Mailbox::record_thread_target`]).
 //!
 //! **Storage is bounded, not unbounded (#60).** Being a derived/rebuildable
 //! view (above) means it is always safe for `safehoused` to be *lossy* about
@@ -335,6 +344,20 @@ pub fn redaction_envelope(sender: &str, room_id: &str, redacts: &str) -> Envelop
     }
 }
 
+/// Cap on the thread targets kept per room (#302). The boot thread replay
+/// that consults them reads at most this many events of a room's history
+/// (`THREAD_REPLAY_MAX_EVENTS`), and each row names a distinct event, so a
+/// row older than the newest this-many can never be looked up again.
+const MAX_THREAD_TARGETS_PER_ROOM: i64 = crate::THREAD_REPLAY_MAX_EVENTS as i64;
+
+/// The persona a thread was last addressed to (§5.2), as recorded when the
+/// addressing event was routed (#302) — see [`Mailbox::record_thread_target`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadTarget {
+    pub thread_root: String,
+    pub persona: String,
+}
+
 impl Mailbox {
     /// Open (creating if needed) the durable mailbox store at `path`.
     pub fn open(path: &Path) -> Result<Self> {
@@ -372,6 +395,13 @@ impl Mailbox {
             CREATE TABLE IF NOT EXISTS cursors (
                 persona TEXT PRIMARY KEY,
                 seq     INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS thread_targets (
+                room_id     TEXT NOT NULL,
+                thread_root TEXT NOT NULL,
+                persona     TEXT NOT NULL,
+                event_id    TEXT NOT NULL,
+                PRIMARY KEY (room_id, thread_root)
             );
             CREATE TABLE IF NOT EXISTS evicted (
                 persona TEXT PRIMARY KEY,
@@ -479,6 +509,72 @@ impl Mailbox {
         gc_persona(&conn, persona, MAX_UNCONSUMED_PER_PERSONA)
             .context("garbage-collecting mailbox after delivery")?;
         Ok(())
+    }
+
+    /// #302: record that `event_id` addressed the thread rooted at
+    /// `thread_root` to `persona` — the thread's §5.2 target from then on.
+    /// One row per thread, replaced by each later event that re-addresses
+    /// it, so the row always names the *latest* such event.
+    ///
+    /// Thread state is rebuilt from room history at boot (D6), and this is
+    /// not a second copy of it: it exists for the one case the room cannot
+    /// answer. Redacting an event removes its content, and with it the
+    /// `@persona` token or envelope `to` that addressed the thread; after a
+    /// restart an un-tokened reply in that thread would be broadcast instead
+    /// of reaching the persona it was meant for. Only ids and the persona
+    /// name are kept — never the redacted body.
+    ///
+    /// Bounded per room at [`MAX_THREAD_TARGETS_PER_ROOM`], oldest first.
+    pub async fn record_thread_target(
+        &self,
+        room_id: &str,
+        thread_root: &str,
+        persona: &str,
+        event_id: &str,
+    ) -> Result<()> {
+        let conn = self.conn.lock().await;
+        // `OR REPLACE` gives the row a fresh rowid, so rowid order is the
+        // order in which threads were last (re-)addressed.
+        conn.execute(
+            "INSERT OR REPLACE INTO thread_targets (room_id, thread_root, persona, event_id) \
+             VALUES (?1, ?2, ?3, ?4)",
+            params![room_id, thread_root, persona, event_id],
+        )
+        .context("recording thread target")?;
+        conn.execute(
+            "DELETE FROM thread_targets WHERE room_id = ?1 AND rowid NOT IN ( \
+                 SELECT rowid FROM thread_targets WHERE room_id = ?1 \
+                 ORDER BY rowid DESC LIMIT ?2 \
+             )",
+            params![room_id, MAX_THREAD_TARGETS_PER_ROOM],
+        )
+        .context("capping recorded thread targets")?;
+        Ok(())
+    }
+
+    /// #302: the thread targets recorded for `room_id`, keyed by the id of
+    /// the event that set each one (see [`Self::record_thread_target`]).
+    pub async fn thread_targets(
+        &self,
+        room_id: &str,
+    ) -> Result<std::collections::HashMap<String, ThreadTarget>> {
+        let conn = self.conn.lock().await;
+        let mut stmt = conn
+            .prepare("SELECT event_id, thread_root, persona FROM thread_targets WHERE room_id = ?1")
+            .context("preparing thread target query")?;
+        let rows = stmt
+            .query_map(params![room_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    ThreadTarget {
+                        thread_root: row.get(1)?,
+                        persona: row.get(2)?,
+                    },
+                ))
+            })
+            .context("reading thread targets")?;
+        rows.collect::<rusqlite::Result<_>>()
+            .context("reading thread target row")
     }
 
     /// #229: record one redaction notification in `persona`'s mailbox.
@@ -1514,6 +1610,77 @@ mod tests {
         assert!(second.is_empty());
 
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// #302: the record names, per thread, the latest event that addressed
+    /// it and the persona it addressed — and survives a restart, which is
+    /// the whole point of keeping it.
+    #[tokio::test]
+    async fn thread_targets_keep_the_latest_per_thread_across_a_reopen() {
+        let dir = crate::test_support::tempdir("safehoused-mailbox-test");
+        let db_path = dir.join("mailbox.sqlite3");
+        {
+            let mailbox = Mailbox::open(&db_path).unwrap();
+            for (room, root, persona, event) in [
+                ("!room:x", "$root", "reviewer_agent", "$root"),
+                ("!room:x", "$other", "reviewer_agent", "$other"),
+                ("!room:x", "$root", "writer_agent", "$reply"),
+                ("!elsewhere:x", "$root", "reviewer_agent", "$root"),
+            ] {
+                mailbox
+                    .record_thread_target(room, root, persona, event)
+                    .await
+                    .unwrap();
+            }
+        }
+        let reopened = Mailbox::open(&db_path).unwrap();
+        let target = |root: &str, persona: &str| ThreadTarget {
+            thread_root: root.to_owned(),
+            persona: persona.to_owned(),
+        };
+        assert_eq!(
+            reopened.thread_targets("!room:x").await.unwrap(),
+            std::collections::HashMap::from([
+                ("$reply".to_owned(), target("$root", "writer_agent")),
+                ("$other".to_owned(), target("$other", "reviewer_agent")),
+            ]),
+            "`$root`'s own row was replaced when `$reply` re-addressed the thread"
+        );
+        assert_eq!(
+            reopened.thread_targets("!elsewhere:x").await.unwrap(),
+            std::collections::HashMap::from([(
+                "$root".to_owned(),
+                target("$root", "reviewer_agent")
+            )]),
+            "a room's targets are its own"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn thread_targets_are_capped_per_room_oldest_first() {
+        let mailbox = Mailbox::open_in_memory().unwrap();
+        let cap = MAX_THREAD_TARGETS_PER_ROOM as usize;
+        for i in 0..cap + 3 {
+            let id = format!("$root{i}");
+            mailbox
+                .record_thread_target("!room:x", &id, "writer_agent", &id)
+                .await
+                .unwrap();
+        }
+        mailbox
+            .record_thread_target("!elsewhere:x", "$root0", "writer_agent", "$root0")
+            .await
+            .unwrap();
+        let kept = mailbox.thread_targets("!room:x").await.unwrap();
+        assert_eq!(kept.len(), cap);
+        assert!(!kept.contains_key("$root2"), "the oldest rows are dropped");
+        assert!(kept.contains_key("$root3"));
+        assert_eq!(
+            mailbox.thread_targets("!elsewhere:x").await.unwrap().len(),
+            1,
+            "another room's rows do not count toward the cap"
+        );
     }
 
     /// #323: a handoff's logical `in_reply_to` and a nested extension field
