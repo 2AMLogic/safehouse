@@ -65,6 +65,12 @@ See `decisions.md` for all nineteen (D1–D19) with rationale. The load-bearing 
    `bundled-sqlite` feature (covers the direct `rusqlite` dep too, via cargo feature unification on
    `libsqlite3-sys`) so a bare Linux toolchain builds standalone — no `libsqlite3-dev` package
    needed. Don't drop back to plain `sqlite` without re-adding that prerequisite to the README.
+10. **One process per `state_dir`, and the daemon enforces it (#309).** `run()` takes an exclusive
+    `flock` on `<state_dir>/safehoused.lock` (`safehoused/src/state_lock.rs`) just before `boot()`
+    and holds it until the process exits; a second start exits non-zero naming the directory.
+    Anything new that opens the store, session, mailbox or socket goes *after* that call.
+    `--print-config` and `--schema-version` take no lock. The file is never unlinked (the lock is
+    on the inode), so one left behind by a crash is not a stale lock.
 
 ## Recommended first moves (in order)
 
