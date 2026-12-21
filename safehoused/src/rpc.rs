@@ -139,7 +139,7 @@ pub struct Registry {
     /// stream is dispatched (`mailbox_deliver`), consumed via the `check` op.
     /// Delivery to a live connection above is a low-latency convenience; the
     /// mailbox is what makes receipt independent of being connected at all.
-    mailbox: Mailbox,
+    pub(super) mailbox: Mailbox,
     /// #85 — liveness/staleness observability, exposed via the `status` RPC
     /// op. `Instant`, not wall-clock time: the daemon only ever reports "how
     /// long ago", never an absolute timestamp, which sidesteps clock-skew
@@ -156,6 +156,8 @@ pub struct Registry {
     /// returning" (nothing completing at all) are distinguishable from each
     /// other, not just from healthy.
     last_sync_completed_at: std::sync::Mutex<Option<Instant>>,
+    /// Limited joined-room timelines that could not be recovered since startup.
+    unfilled_sync_gaps: std::sync::atomic::AtomicU64,
     /// The in-progress sync retry/backoff attempt, if any (#85) — mirrors the
     /// existing `"sync error (attempt N), retrying in Ms"` log line
     /// (`main.rs`'s `retry_sync_attempts`). Cleared back to `None` the moment
@@ -514,6 +516,7 @@ impl Registry {
             mailbox,
             last_event_received_at: std::sync::Mutex::new(None),
             last_sync_completed_at: std::sync::Mutex::new(None),
+            unfilled_sync_gaps: Default::default(),
             retry_state: std::sync::Mutex::new(None),
             voice: std::sync::OnceLock::new(),
             tts: std::sync::OnceLock::new(),
@@ -547,6 +550,12 @@ impl Registry {
         *self.retry_state.lock().unwrap() = None;
     }
 
+    pub fn record_unfilled_sync_gap(&self, room: &RoomId, reason: &anyhow::Error) {
+        self.unfilled_sync_gaps
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        eprintln!("safehoused: unfilled sync gap in {room}: {reason:#}");
+    }
+
     /// Record that the sync loop is about to sleep before retry attempt
     /// `attempt`, backing off for `backoff_secs` (#85) — called alongside the
     /// existing `"sync error (attempt N), retrying in Ms"` log line in
@@ -576,6 +585,7 @@ impl Registry {
             "connected": retry.is_none(),
             "last_event_received_secs_ago": last_event,
             "last_sync_completed_secs_ago": last_sync,
+            "unfilled_sync_gaps": self.unfilled_sync_gaps.load(std::sync::atomic::Ordering::Relaxed),
             "retry_attempt": retry.map(|r| r.attempt),
             "retry_backoff_secs": retry.map(|r| r.backoff_secs),
             // #95: same advertisement as the `hello` reply, on the one op that
@@ -6075,11 +6085,12 @@ mod tests {
 
     use crate::test_support::element_edit;
 
-    /// Two local personas receiving events through the SDK's sync dispatcher.
+    /// Two local personas receiving events through the daemon's timeline router.
     struct EditRoom {
         hs: FakeHomeserver,
         client: Client,
-        registry: Arc<Registry>,
+        contexts: crate::HandlerContexts,
+        rooms: crate::timeline::RoomTracking,
     }
 
     impl EditRoom {
@@ -6090,32 +6101,52 @@ mod tests {
                 vec!["research_agent".to_owned(), "writer_agent".to_owned()],
                 Mailbox::open_in_memory().unwrap(),
             );
-            client.add_event_handler(crate::on_message);
-            client.add_event_handler_context(registry.clone());
-            client.add_event_handler_context(crate::EgressHandle::None);
-            client.add_event_handler_context(crate::TranscribeHandle::None);
-            client.add_event_handler_context(crate::UnknownPersonaAck(true));
+            let contexts = crate::HandlerContexts {
+                registry,
+                invite_allowlist: Arc::new(None),
+                unknown_persona_ack: crate::UnknownPersonaAck(true),
+                egress: None,
+                transcriber: None,
+                alone_watch: None,
+            };
+            let mut rooms = crate::timeline::RoomTracking::default();
+            rooms.joined.extend(
+                client
+                    .joined_rooms()
+                    .iter()
+                    .map(|room| room.room_id().to_owned()),
+            );
             EditRoom {
                 hs,
                 client,
-                registry,
+                contexts,
+                rooms,
             }
         }
 
         /// A message from the room's human arrives over sync.
-        async fn deliver(&self, event_id: &str, content: Value) {
+        async fn deliver(&mut self, event_id: &str, content: Value) {
             let mut event = message_event(event_id, content);
             event["room_id"] = json!(FAKE_ROOM);
             *self.hs.latest_event.lock().unwrap() = Some(event);
-            self.client
+            let response = self
+                .client
                 .sync_once(matrix_sdk::config::SyncSettings::default())
                 .await
                 .expect("deliver sync event");
+            crate::timeline::route_response(
+                &self.client,
+                &self.contexts,
+                response,
+                &mut self.rooms,
+                crate::timeline::Pass::Live,
+            )
+            .await;
         }
 
         /// What `persona`'s next `check` returns over the socket.
         async fn check(&self, persona: &str) -> Vec<Value> {
-            let mut conn = AgentConn::open(&self.client, &self.registry, persona).await;
+            let mut conn = AgentConn::open(&self.client, &self.contexts.registry, persona).await;
             conn.send(json!({"op": "check"})).await;
             let reply = conn.reply().await;
             assert_eq!(reply["ok"], true, "{reply}");
@@ -6124,7 +6155,8 @@ mod tests {
 
         /// Read a history page holding only the most recent event.
         async fn read_latest(&self) -> Value {
-            let mut conn = AgentConn::open(&self.client, &self.registry, "research_agent").await;
+            let mut conn =
+                AgentConn::open(&self.client, &self.contexts.registry, "research_agent").await;
             conn.send(json!({"op": "read", "room": FAKE_ROOM, "limit": 1}))
                 .await;
             let reply = conn.reply().await;
@@ -6157,7 +6189,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_edit_that_fixes_a_mistyped_address_reaches_that_persona() {
-        let room = EditRoom::start().await;
+        let mut room = EditRoom::start().await;
         room.deliver("$orig", text("@reserch-agent confirm the list"))
             .await;
         assert_eq!(room.acks().len(), 1, "the typo is acked: {:?}", room.acks());
@@ -6200,7 +6232,7 @@ mod tests {
 
     #[tokio::test]
     async fn sync_delivers_edits_with_unusable_replacement_content() {
-        let room = EditRoom::start().await;
+        let mut room = EditRoom::start().await;
         room.deliver("$orig", text("@research-agent check the figures"))
             .await;
         assert_eq!(room.check("research_agent").await.len(), 1);
@@ -6237,7 +6269,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_edit_of_an_earlier_reply_reaches_who_that_reply_reached() {
-        let room = EditRoom::start().await;
+        let mut room = EditRoom::start().await;
         // The thread opens addressed to research_agent, the human follows up
         // with no token, and a later reply hands the thread to writer_agent.
         room.deliver("$root", text("@research-agent check the sources"))
@@ -6265,7 +6297,8 @@ mod tests {
         assert!(room.check("writer_agent").await.is_empty());
         // The edit moved nothing: the thread still answers to writer_agent.
         assert_eq!(
-            room.registry
+            room.contexts
+                .registry
                 .threads
                 .lock()
                 .await
@@ -6284,7 +6317,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_edit_whose_original_route_is_gone_is_broadcast_with_its_target() {
-        let room = EditRoom::start().await;
+        let mut room = EditRoom::start().await;
         // This daemon never saw `$early` (it is older than what a restart
         // replays), but it does know who the thread answers to now.
         room.deliver(

@@ -203,7 +203,13 @@ same class of invisible-until-it-bites-you problem, just for the binary instead 
    key-name filter can catch a secret inside a URL's query string.
 
    **`config.toml` is not the only secret on disk:** `<state_dir>/session.json` holds the
-   device's live Matrix access token in cleartext. Keep `state_dir` owner-only as well.
+   device's live Matrix access token in cleartext. The daemon keeps both owner-only itself: at
+   every boot it creates `state_dir` at `0700` and `session.json` at `0600`, removes group/other
+   access from existing ones, and logs each mode it changes (or cannot change, when it does not
+   own the path). An existing `session.json` must be a regular file. The default socket inside
+   `state_dir` is reachable only by the daemon's user. For access by other users, configure
+   `socket_path` outside that directory. Permission repair skips the socket. The RPC listener
+   recreates it on startup, so a mode set on the old socket can be lost.
 
 3. **Run the daemon:**
 
@@ -436,6 +442,10 @@ too (#300): `safehouse-mcp status` reads only `SAFEHOUSED_SOCKET` and skips the 
 the one subcommand that works before `SAFEHOUSE_PERSONA` is exported — or with a persona the daemon
 no longer allowlists — and the first thing to run after pointing `SAFEHOUSED_SOCKET` at a socket.
 Every other subcommand still requires the persona and an accepted `hello`.
+
+`unfilled_sync_gaps` counts truncated room timelines the daemon could not fully recover since
+startup, including failures to read or save a room's routing position. When this count increases, the daemon log names the room and the reason. The newest sync
+events still reach the mailbox. Consult room history for earlier mail.
 
 **Room health in `status` (#222):** the `status` reply also carries an additive `rooms` array, one
 entry per joined room: `{"room_id": "!abc:example.org", "joined_member_count": 3}`; `"rooms": []`

@@ -14,12 +14,12 @@
 //! persists its own sync position, so a restart resumes with exactly the
 //! events the daemon hadn't processed yet; the first of those responses is
 //! consumed by `boot` before any handler exists and is routed here right
-//! after — `main.rs`'s `initial_sync` / `deliver_catch_up`, #302). The one
-//! genuinely new piece of local state is the read cursor: what a given
-//! persona has already consumed. That's what must survive a restart, and
-//! that's what's persisted here (sqlite, in `state_dir`, per D17).
+//! after). Alongside each persona's read cursor, `routing_positions` keeps
+//! the newest timeline event ID processed in each room. When /sync skips
+//! older events, that ID bounds how far back to read without refiling
+//! consumed mail (`timeline.rs`, #325).
 //!
-//! **Thread targets (#302)** are the one other thing kept here, and only
+//! **Thread targets (#302)** are also kept here, and only
 //! because a redaction takes them out of the room: which persona a thread
 //! last addressed (§5.2), with the id of the event that said so and nothing
 //! of its content. The boot thread replay reads the room first and falls
@@ -397,6 +397,10 @@ impl Mailbox {
                 persona TEXT PRIMARY KEY,
                 seq     INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS routing_positions (
+                room_id TEXT PRIMARY KEY,
+                event_id TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS thread_targets (
                 room_id     TEXT NOT NULL,
                 thread_root TEXT NOT NULL,
@@ -509,6 +513,38 @@ impl Mailbox {
         .context("inserting mailbox row")?;
         gc_persona(&conn, persona, MAX_UNCONSUMED_PER_PERSONA)
             .context("garbage-collecting mailbox after delivery")?;
+        Ok(())
+    }
+
+    /// Last timeline event processed in this room, including non-mail events.
+    pub async fn routing_position(&self, room_id: &str) -> Result<Option<String>> {
+        self.conn
+            .lock()
+            .await
+            .query_row(
+                "SELECT event_id FROM routing_positions WHERE room_id = ?1",
+                [room_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .context("reading room routing position")
+    }
+
+    /// A leave (or a first appearance with an empty timeline) clears any
+    /// marker from a previous membership.
+    pub async fn set_routing_position(&self, room_id: &str, event_id: Option<&str>) -> Result<()> {
+        let conn = self.conn.lock().await;
+        if let Some(id) = event_id {
+            conn.execute(
+                "INSERT OR REPLACE INTO routing_positions (room_id, event_id) VALUES (?1, ?2)",
+                params![room_id, id],
+            )?;
+        } else {
+            conn.execute(
+                "DELETE FROM routing_positions WHERE room_id = ?1",
+                [room_id],
+            )?;
+        }
         Ok(())
     }
 

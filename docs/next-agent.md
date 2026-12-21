@@ -205,8 +205,22 @@ a persona name, no content), and the replay uses it for an event whose content h
 has — otherwise an un-tokened reply under a since-redacted `@persona` message would be broadcast;
 and the egress publisher starts only after the batch is routed, so an overdue completion that the
 batch retracts is never published. A first sync with **no** saved position (cold start) is a page of
-room history, not a catch-up, and is still not delivered — that would re-file consumed mail. Not
-covered: events the homeserver dropped from a `limited` timeline (a gap, as in any live sync).
+room history, not a catch-up, and is still not delivered — that would re-file consumed mail.
+
+**Limited timelines (#325).** Boot and live sync both page backward from a joined room's
+`prev_batch` to its last processed event ID in the mailbox database. Recovered events are
+delivered oldest first, ahead of the response. A room's first timeline establishes its position
+without filing history.
+
+**Membership bounds mail.** The daemon's own `m.room.member` transitions in a timeline decide what
+was sent to it: nothing before a join or between a leave and a rejoin is filed, though it still
+seeds §5.2 thread state. A room joined since the last sync pages back to the join instead of to a
+stored position. A position that cannot be read or saved affects only its room, and is counted in
+`unfilled_sync_gaps`; after a failed save, a restart may redeliver that room's mail.
+
+If ten history pages or a paging error leave the boundary unknown, the
+daemon delivers the response, logs the room ID, and increments `status.unfilled_sync_gaps`.
+The same applies to a truncated response for a previously synced room with no marker after upgrade.
 
 **Redaction notifications (#229).** A synced `m.room.redaction` now also files a durable deletion
 notification into *every* local persona's mailbox — regardless of egress config or room allowlists,
@@ -311,6 +325,14 @@ whether Element X displays a nonzero duration for a playable Opus reply. Schema 
   the access token in cleartext, so it is a secret on disk too. Still open: Matrix access-token
   auth instead of a password (Ask 1b on #215). It needs a spike first, because the cold start
   relies on `AuthData::Password` for the headless cross-signing bootstrap (D10).
+- **Owner-only state (#310, `safehoused/src/state_dir.rs`):** the daemon no longer depends on who
+  created `state_dir`. At every boot, before the store is opened, it creates the directory `0700`,
+  removes group/other access from an existing one and from an existing `session.json`, and logs
+  one line per mode it changed. A mode it cannot change (it does not own the path) is a warning
+  and the boot continues. A cold start writes `session.json` through a temp file created `0600`
+  before the token goes in. Deliberately **not** a process `umask`: that would also change a
+  shared `socket_path` and the egress `sink_path` file. The store, mailbox and egress databases
+  rely on the directory's mode, so a `mailbox_path` configured outside `state_dir` is not covered.
 - **EC2 homeserver backups (#23, done 2026-07-29):** DLM policy `policy-08f914ca7a876a175`
   (us-west-2) snapshots the homeserver root volume daily at 09:00 UTC, 7-day retention, targeted
   by the volume tag `Backup=safehouse-homeserver`. Restore path live-tested once: volume from

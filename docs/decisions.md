@@ -355,8 +355,8 @@ allowlist; the daemon keeps a mailbox for each.
 
 **Consistency with D6 (room = source of truth):** the mailbox is a **derived view** over the
 daemon's synced room timeline plus per-persona local read-state — it is **rebuildable from the room**
-on restart, so it is a cache/index, not a second source of truth. The only genuinely new state is the
-read cursor (what persona X has already consumed): local delivery bookkeeping, not message content.
+on restart. Local delivery positions consist of each persona's read cursor (what it has consumed)
+and each room's latest processed event ID (where to stop recovering a truncated sync, #325).
 
 **Requirements:**
 - **Durable across daemon restarts** — an agent that checks in after a reboot still gets exactly what

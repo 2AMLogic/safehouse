@@ -3,7 +3,7 @@
 //! in exactly one place instead of drifting between per-module copies (#105).
 
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -30,9 +30,16 @@ use crate::envelope::Envelope;
 /// `"safehoused-mailbox-test"` / `"safehoused-egress-test"`) so directories
 /// from different test suites remain easy to tell apart on disk.
 pub(crate) fn tempdir(prefix: &str) -> PathBuf {
+    let root = std::env::temp_dir();
+    std::fs::create_dir_all(&root).unwrap();
+    tempdir_in(&root, prefix)
+}
+
+/// Like `tempdir`, with an explicit parent for path-length-limited fixtures.
+pub(crate) fn tempdir_in(root: &Path, prefix: &str) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
+    let dir = root.join(format!(
         "{prefix}-{}-{}-{}",
         std::process::id(),
         SystemTime::now()
@@ -41,11 +48,8 @@ pub(crate) fn tempdir(prefix: &str) -> PathBuf {
             .as_nanos(),
         seq
     ));
-    assert!(
-        !dir.exists(),
-        "tempdir collision: {dir:?} already exists (uniqueness invariant violated)"
-    );
-    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir(&dir)
+        .unwrap_or_else(|err| panic!("create scratch directory {dir:?}: {err}"));
     dir
 }
 
