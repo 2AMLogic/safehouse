@@ -328,12 +328,16 @@ mod tests {
     #[test]
     fn a_shared_socket_outside_state_dir_keeps_its_mode() {
         let _umask = Umask022::pin();
-        let scratch = Scratch::new();
+        // A long TMPDIR can exceed the Unix socket address limit before bind().
+        let scratch = Scratch(crate::test_support::tempdir_in(
+            Path::new("/tmp"),
+            "sh-sock",
+        ));
         // The operator's `socket_path`, deliberately reachable by other users.
         let shared = scratch.0.join("run");
         fs::create_dir(&shared).unwrap();
         chmod(&shared, 0o755);
-        let socket = shared.join("safehoused.sock");
+        let socket = shared.join("sock");
         let _listener = UnixListener::bind(&socket).unwrap();
         chmod(&socket, 0o666);
         let state = loose_state(&scratch);
