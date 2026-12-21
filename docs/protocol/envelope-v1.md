@@ -385,8 +385,9 @@ connected sockets and **not** returned by `read` — `read` reflects current roo
 redacted event is indistinguishable from an undecryptable one, which is exactly why absence must
 never be read as deletion. They obey the mailbox's ordering (oldest first, interleaved with
 ordinary mail by arrival), peek/consume cursor semantics, row and byte caps (`more_available` /
-`remaining` report truncation as usual — the metadata counts toward the byte budget), restart
-durability, and per-persona retention bounds.
+`remaining` report truncation as usual — the metadata counts toward the byte budget; an eviction by
+the retention cap is reported as `evicted_unread`, §7d), restart durability, and per-persona
+retention bounds.
 
 **Compatibility.** Existing mailbox databases are upgraded in place (a nullable `redacts` column
 and a per-persona uniqueness index over redaction rows are added at open); ordinary rows are
@@ -443,6 +444,51 @@ with `🤖`) reads the claims back here to see who was first.
   must not miss a claim treats `undecryptable > 0` as "there may be one I can't see".
 - **`truncated`** is `true` when more matching reactions exist than `limit` allowed, or when the
   1000-annotation scan stopped before the relations ran out.
+
+### 7d. Retention losses — `evicted_unread` on `check` results
+
+The per-persona mailbox is a derived view with bounded storage (#60): it keeps at most the newest
+5,000 unread rows per persona, and a delivery that pushes past that evicts the oldest unread rows.
+Until #321 that loss was visible only in the daemon's log, so a returning agent draining a truncated
+backlog got exactly the reply it would have got had those rows never existed — a missed handoff was
+undetectable from the mailbox itself, and `more_available` / `remaining` could not describe it, since
+they count only rows still stored.
+
+Every `check` reply — the socket op, the `safehouse_check` MCP tool and `safehouse-mcp check` —
+therefore carries one more field beside them:
+
+```jsonc
+{
+  "ok": true,
+  "advanced": false,
+  "messages": [ /* … */ ],
+  "more_available": false,
+  "remaining": 0,
+  "evicted_unread": 7    // unread rows the retention cap dropped, not yet acknowledged
+}
+```
+
+- **`evicted_unread`** is a per-persona count of unread rows the retention cap evicted since the
+  last consuming check that reported a loss. Only the over-cap eviction counts: rows deleted because
+  the persona's cursor already covered them were read and are not a loss, and a `limit` that merely
+  pages a backlog drops nothing, so both report `0`.
+- **A peek reports the count and leaves it standing.** Repeated peeks report the same number.
+- **A consuming check that advances the cursor reports the count and clears it**, in the same
+  transaction as the cursor advance. So the reply that carries a nonzero count is the one clearing
+  it: a client that only peeks keeps being told, and a client that consumes must act on the count the
+  first time it sees it. A consuming check with nothing new to return advances nothing and clears
+  nothing.
+- **The count is recorded atomically with the eviction**, per persona, and survives a daemon restart.
+  One persona's count is neither reported nor cleared by another persona's check.
+- **Nonzero means the reply is incomplete.** Mail may exist in the room that is no longer in the
+  mailbox. The client should consult room history (`read`) rather than conclude nothing was said;
+  the room, not the mailbox, is the durable record (D17). `remaining` is unaffected.
+
+**Compatibility.** The count lives in an `evicted` table created when the store is opened. On upgrade
+every persona starts at `0` and only evictions after the upgrade are counted — rows the cap dropped
+before then are not reconstructed. A daemon older than this field omits the key; a client should
+treat a missing key as unknown, not as `0`. Purely additive: `messages`, `advanced`, `more_available`
+and `remaining` are unchanged.
 
 ## 8. Rendering rules
 

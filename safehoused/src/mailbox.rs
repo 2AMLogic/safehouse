@@ -40,7 +40,11 @@
 //!    at [`MAX_UNCONSUMED_PER_PERSONA`], dropping the oldest excess. A
 //!    persona with a live, regularly-advancing cursor never approaches the
 //!    cap in practice, so this only bites a mailbox nobody has ever consumed
-//!    from.
+//!    from. An eviction is a real loss to a returning agent, though — the
+//!    room is the durable record, but the agent has no way to know it should
+//!    look there — so every over-cap drop is counted per persona in the
+//!    `evicted` table and reported on `check` replies as `evicted_unread`
+//!    (#321); see [`Mailbox::check_bounded`] for the peek/consume rules.
 //!
 //! **Redaction notifications (#229).** Besides ordinary mail, the mailbox
 //! carries durable deletion signals: every observed `m.room.redaction` is
@@ -163,6 +167,13 @@ fn is_ephemeral_body(body: &str) -> bool {
 ///    no-op for a live consumer — it only bites a mailbox nobody has ever
 ///    drained.
 ///
+/// Step 2 is the one lossy operation on unread mail, so the number of rows
+/// it drops is added to `persona`'s pending count in the `evicted` table
+/// (#321) — in the same transaction as the delete, so an eviction can never
+/// happen uncounted — and surfaced as `evicted_unread` by [`Mailbox::check`]
+/// until a consuming check acknowledges it. Rows dropped by step 1 were
+/// already read and are not a loss.
+///
 /// Any rows actually dropped are logged (`safehoused: mailbox GC …`) so the
 /// bounded-retention behavior is observable in operation, not just inferred
 /// from a static row count.
@@ -177,14 +188,17 @@ fn gc_persona(conn: &Connection, persona: &str, cap: i64) -> Result<()> {
         .context("reading mailbox cursor for gc")?
         .unwrap_or(0);
 
-    let consumed_dropped = conn
+    let tx = conn
+        .unchecked_transaction()
+        .context("beginning mailbox gc transaction")?;
+    let consumed_dropped = tx
         .execute(
             "DELETE FROM messages WHERE persona = ?1 AND seq <= ?2",
             params![persona, cursor],
         )
         .context("dropping consumed mailbox rows")?;
 
-    let capped_dropped = conn
+    let capped_dropped = tx
         .execute(
             "DELETE FROM messages WHERE persona = ?1 AND seq NOT IN ( \
                  SELECT seq FROM messages WHERE persona = ?1 ORDER BY seq DESC LIMIT ?2 \
@@ -192,6 +206,16 @@ fn gc_persona(conn: &Connection, persona: &str, cap: i64) -> Result<()> {
             params![persona, cap],
         )
         .context("capping unconsumed mailbox backlog")?;
+
+    if capped_dropped > 0 {
+        tx.execute(
+            "INSERT INTO evicted (persona, unread) VALUES (?1, ?2) \
+             ON CONFLICT(persona) DO UPDATE SET unread = unread + excluded.unread",
+            params![persona, capped_dropped as i64],
+        )
+        .context("counting evicted unread mailbox rows")?;
+    }
+    tx.commit().context("committing mailbox gc")?;
 
     if consumed_dropped > 0 || capped_dropped > 0 {
         println!(
@@ -251,6 +275,19 @@ pub struct MailboxCheckResult {
     /// `false`. Lets a caller decide how much bigger a follow-up `limit`
     /// needs to be instead of only learning that *some* backlog remains.
     pub remaining: i64,
+    /// #321: unread rows the per-persona retention cap
+    /// ([`MAX_UNCONSUMED_PER_PERSONA`]) evicted before this call and that no
+    /// check of this persona has acknowledged yet. Nonzero means this reply
+    /// is incomplete — mail reached the room that is no longer in the
+    /// mailbox — so the caller should consult room history rather than
+    /// conclude nothing was said. Counted atomically with the eviction,
+    /// per persona, durable across restarts, and independent of `remaining`
+    /// (which only counts rows still stored). A peek reports it and leaves
+    /// it standing; a consuming check that advances the cursor reports it
+    /// and clears it in the same transaction, so this value is what the
+    /// caller is being told now. Never counts rows dropped because the
+    /// cursor already covered them, nor rows a `limit` merely paged past.
+    pub evicted_unread: i64,
 }
 
 impl std::ops::Deref for MailboxCheckResult {
@@ -334,9 +371,20 @@ impl Mailbox {
                 persona TEXT PRIMARY KEY,
                 seq     INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS evicted (
+                persona TEXT PRIMARY KEY,
+                unread  INTEGER NOT NULL
+            );
             ",
         )
         .context("creating mailbox schema")?;
+        // #321: `evicted` is the per-persona count of unread rows the
+        // retention cap has dropped and no advancing check has acknowledged
+        // (no row = 0). `IF NOT EXISTS` is the whole upgrade: a store from
+        // before this feature gains an empty table, so every persona starts
+        // at zero and only evictions after the upgrade are counted — rows the
+        // cap dropped before then cannot be reconstructed and are not
+        // reported.
         // #194: `CREATE TABLE IF NOT EXISTS` won't add a column to a mailbox
         // store created before it existed, so add the nullable `matrix`
         // column explicitly when missing. Old rows read back as NULL.
@@ -492,6 +540,12 @@ impl Mailbox {
     /// Independently of the row cap, the reply is also bounded by
     /// [`DEFAULT_CHECK_BYTE_BUDGET`] (#190), so a backlog of large envelopes
     /// may come back in fewer rows than `limit`; see [`Self::check_bounded`].
+    ///
+    /// The reply also carries `evicted_unread` (#321): unread rows the
+    /// retention cap dropped before this call, which no cap on *this* reply
+    /// can bring back. A peek reports that count and leaves it standing; a
+    /// call that advances the cursor reports it and clears it, so a client
+    /// that only peeks keeps being told until it consumes something.
     pub async fn check(
         &self,
         persona: &str,
@@ -525,6 +579,19 @@ impl Mailbox {
             )
             .optional()
             .context("reading mailbox cursor")?
+            .unwrap_or(0);
+        // #321: read before anything is acknowledged, so the value reported
+        // is the one this call is clearing (when it clears it at all). No
+        // row means nothing has been evicted — or the last advancing check
+        // already acknowledged it.
+        let evicted_unread: i64 = conn
+            .query_row(
+                "SELECT unread FROM evicted WHERE persona = ?1",
+                params![persona],
+                |row| row.get(0),
+            )
+            .optional()
+            .context("reading evicted unread count")?
             .unwrap_or(0);
 
         let cap: i64 = limit
@@ -606,18 +673,38 @@ impl Mailbox {
             .context("counting remaining unread mailbox rows")?;
 
         if advance && max_seq > cursor {
-            conn.execute(
+            // #321: advancing the cursor acknowledges the eviction count this
+            // reply reports — same transaction, so a restart can never land
+            // between "mail consumed" and "loss acknowledged" either way.
+            let tx = conn
+                .unchecked_transaction()
+                .context("beginning mailbox cursor transaction")?;
+            tx.execute(
                 "INSERT INTO cursors (persona, seq) VALUES (?1, ?2) \
                  ON CONFLICT(persona) DO UPDATE SET seq = excluded.seq",
                 params![persona, max_seq],
             )
             .context("advancing mailbox cursor")?;
+            tx.execute("DELETE FROM evicted WHERE persona = ?1", params![persona])
+                .context("acknowledging evicted unread count")?;
+            tx.commit().context("committing mailbox cursor")?;
         }
         Ok(MailboxCheckResult {
             entries,
             more_available: remaining > 0,
             remaining,
+            evicted_unread,
         })
+    }
+
+    /// [`gc_persona`] at an arbitrary cap — tests only. The production path
+    /// always runs it from `deliver*` at [`MAX_UNCONSUMED_PER_PERSONA`],
+    /// which is far too large to reach from a unit test, so this is how the
+    /// retention and eviction-count tests exercise the mechanism itself.
+    #[cfg(test)]
+    pub(crate) async fn gc_with_cap(&self, persona: &str, cap: i64) -> Result<()> {
+        let conn = self.conn.lock().await;
+        gc_persona(&conn, persona, cap)
     }
 }
 
@@ -1168,6 +1255,223 @@ mod tests {
         // A fresh check confirms nothing was skipped or duplicated by gc.
         let after = mailbox.check("writer_agent", true, None).await.unwrap();
         assert!(after.is_empty());
+    }
+
+    // ---- #321: reporting unread rows lost to the retention cap -------------
+
+    /// #321: the ten-message retention fixture, on disk. Ten deliveries, the
+    /// backlog capped at three (seven unread rows evicted), and the store
+    /// reopened before any check — a returning agent must be told what its
+    /// reply no longer contains.
+    #[tokio::test]
+    async fn check_reports_unread_rows_evicted_by_retention_after_a_reopen() {
+        let dir = crate::test_support::tempdir("safehoused-mailbox-test");
+        let db_path = dir.join("mailbox.sqlite3");
+        {
+            let mailbox = Mailbox::open(&db_path).unwrap();
+            for i in 0..10 {
+                mailbox
+                    .deliver(
+                        "writer_agent",
+                        "!room:x",
+                        &format!("$event{i}"),
+                        "@robb:x",
+                        &env("@robb:x", "writer_agent", &format!("msg {i}")),
+                    )
+                    .await
+                    .unwrap();
+            }
+            mailbox.gc_with_cap("writer_agent", 3).await.unwrap();
+        }
+        let reopened = Mailbox::open(&db_path).unwrap();
+
+        // Two peeks each report the loss; neither acknowledges it.
+        for _ in 0..2 {
+            let peek = reopened.check("writer_agent", false, None).await.unwrap();
+            let bodies: Vec<_> = peek.iter().map(|e| e.envelope.body.clone()).collect();
+            assert_eq!(bodies, vec!["msg 7", "msg 8", "msg 9"]);
+            assert_eq!(
+                peek.evicted_unread, 7,
+                "a peek must report the evicted rows"
+            );
+        }
+
+        // A consuming check reports the loss it is acknowledging.
+        let one = reopened.check("writer_agent", true, Some(1)).await.unwrap();
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].envelope.body, "msg 7");
+        assert_eq!(one.remaining, 2);
+        assert_eq!(one.evicted_unread, 7);
+
+        // The cursor advanced, so the loss is acknowledged: the next check,
+        // peek or consume, has nothing left to report.
+        let peek = reopened.check("writer_agent", false, None).await.unwrap();
+        assert_eq!(
+            peek.evicted_unread, 0,
+            "the advancing check cleared the count"
+        );
+        let rest = reopened.check("writer_agent", true, None).await.unwrap();
+        let bodies: Vec<_> = rest.iter().map(|e| e.envelope.body.clone()).collect();
+        assert_eq!(bodies, vec!["msg 8", "msg 9"]);
+        assert_eq!(rest.evicted_unread, 0);
+        assert_eq!(rest.remaining, 0);
+
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// #321: the count is per persona — a second persona's own lossless
+    /// mailbox neither reports nor clears the first persona's loss.
+    #[tokio::test]
+    async fn evicted_unread_is_per_persona() {
+        let mailbox = Mailbox::open_in_memory().unwrap();
+        let bodies: Vec<String> = (0..10).map(|i| format!("msg {i}")).collect();
+        deliver_bodies(&mailbox, "writer_agent", &bodies).await;
+        mailbox.gc_with_cap("writer_agent", 3).await.unwrap();
+        mailbox
+            .deliver(
+                "research_agent",
+                "!room:x",
+                "$r1",
+                "@robb:x",
+                &env("@robb:x", "research_agent", "for research"),
+            )
+            .await
+            .unwrap();
+
+        let research = mailbox.check("research_agent", true, None).await.unwrap();
+        assert_eq!(research.len(), 1);
+        assert_eq!(
+            research.evicted_unread, 0,
+            "a persona with no evictions reports none"
+        );
+
+        let writer = mailbox.check("writer_agent", false, None).await.unwrap();
+        assert_eq!(
+            writer.evicted_unread, 7,
+            "another persona's consuming check must not acknowledge this one's loss"
+        );
+    }
+
+    /// #321: only the over-cap delete is a loss. Sweeping rows the cursor
+    /// already covers, and a `limit` that merely pages a backlog, each
+    /// report zero — neither dropped anything the persona had not read.
+    #[tokio::test]
+    async fn consumed_row_cleanup_and_pagination_report_no_loss() {
+        let mailbox = Mailbox::open_in_memory().unwrap();
+        deliver_bodies(
+            &mailbox,
+            "writer_agent",
+            &["msg 0".to_owned(), "msg 1".to_owned(), "msg 2".to_owned()],
+        )
+        .await;
+        mailbox.check("writer_agent", true, None).await.unwrap();
+        // The next delivery's gc pass sweeps the three now-consumed rows.
+        mailbox
+            .deliver(
+                "writer_agent",
+                "!room:x",
+                "$event3",
+                "@robb:x",
+                &env("@robb:x", "writer_agent", "msg 3"),
+            )
+            .await
+            .unwrap();
+        let after_gc = mailbox.check("writer_agent", true, None).await.unwrap();
+        assert_eq!(after_gc.len(), 1);
+        assert_eq!(
+            after_gc.evicted_unread, 0,
+            "dropping already-consumed rows is not a loss"
+        );
+
+        // Paging a backlog by `limit` leaves rows unread, not evicted.
+        let bodies: Vec<String> = (0..5).map(|i| format!("paged {i}")).collect();
+        deliver_bodies(&mailbox, "writer_agent", &bodies).await;
+        let page = mailbox.check("writer_agent", true, Some(2)).await.unwrap();
+        assert_eq!(page.len(), 2);
+        assert!(page.more_available);
+        assert_eq!(page.remaining, 3);
+        assert_eq!(
+            page.evicted_unread, 0,
+            "a limit pages the backlog; it drops nothing"
+        );
+    }
+
+    /// #321: the count is initialized to zero on upgrade and only future
+    /// evictions are counted — a store from before this feature has no
+    /// `evicted` table, and whatever the cap dropped before the upgrade is
+    /// not reconstructed.
+    #[tokio::test]
+    async fn upgrade_initializes_the_eviction_count_to_zero_and_counts_only_future_evictions() {
+        let dir = crate::test_support::tempdir("safehoused-mailbox-test");
+        let db_path = dir.join("mailbox.sqlite3");
+        {
+            // The schema exactly as #229 left it — no `evicted` table — with
+            // the tail of a backlog whose first seven rows the cap dropped
+            // before the upgrade.
+            let old = Connection::open(&db_path).unwrap();
+            old.execute_batch(
+                "CREATE TABLE messages (
+                    seq       INTEGER PRIMARY KEY AUTOINCREMENT,
+                    persona   TEXT NOT NULL,
+                    room_id   TEXT NOT NULL,
+                    event_id  TEXT NOT NULL,
+                    sender    TEXT NOT NULL,
+                    envelope  TEXT NOT NULL,
+                    matrix    TEXT,
+                    redacts   TEXT
+                );
+                CREATE INDEX idx_messages_persona_seq ON messages(persona, seq);
+                CREATE TABLE cursors (
+                    persona TEXT PRIMARY KEY,
+                    seq     INTEGER NOT NULL
+                );
+                CREATE UNIQUE INDEX idx_messages_persona_redaction \
+                    ON messages(persona, event_id) WHERE redacts IS NOT NULL;",
+            )
+            .unwrap();
+            for i in 7..10 {
+                old.execute(
+                    "INSERT INTO messages (persona, room_id, event_id, sender, envelope) \
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![
+                        "writer_agent",
+                        "!room:x",
+                        format!("$event{i}"),
+                        "@robb:x",
+                        serde_json::to_string(&env("@robb:x", "writer_agent", &format!("msg {i}")))
+                            .unwrap()
+                    ],
+                )
+                .unwrap();
+            }
+        }
+
+        let reopened = Mailbox::open(&db_path).unwrap();
+        let peek = reopened.check("writer_agent", false, None).await.unwrap();
+        assert_eq!(peek.len(), 3);
+        assert_eq!(
+            peek.evicted_unread, 0,
+            "counting begins at the upgrade; earlier evictions stay unreported"
+        );
+
+        // An eviction after the upgrade is counted from there.
+        deliver_bodies(
+            &reopened,
+            "writer_agent",
+            &[
+                "msg 10".to_owned(),
+                "msg 11".to_owned(),
+                "msg 12".to_owned(),
+                "msg 13".to_owned(),
+            ],
+        )
+        .await;
+        reopened.gc_with_cap("writer_agent", 2).await.unwrap();
+        let peek = reopened.check("writer_agent", false, None).await.unwrap();
+        assert_eq!(peek.len(), 2);
+        assert_eq!(peek.evicted_unread, 5);
+
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[tokio::test]

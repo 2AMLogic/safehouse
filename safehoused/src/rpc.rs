@@ -1351,6 +1351,7 @@ async fn handle_op(
             let result = registry.check(persona, !peek, limit).await?;
             let more_available = result.more_available;
             let remaining = result.remaining;
+            let evicted_unread = result.evicted_unread;
             let messages: Vec<Value> = result
                 .entries
                 .into_iter()
@@ -1387,6 +1388,13 @@ async fn handle_op(
                 // mailbox is empty.
                 "more_available": more_available,
                 "remaining": remaining,
+                // #321: unread mail the retention cap dropped before this
+                // check — the one truncation `remaining` cannot describe,
+                // since those rows are gone. Nonzero tells the caller its
+                // mailbox is incomplete and the room history is the record.
+                // A peek leaves the count standing; the advancing check
+                // that reports it clears it. Documented in envelope-v1 §7d.
+                "evicted_unread": evicted_unread,
             }))
         }
         other => anyhow::bail!("unknown op {other:?}"),
@@ -3897,6 +3905,10 @@ mod tests {
             "#188: one row remains unread beyond the explicit limit of 2"
         );
         assert_eq!(reply["remaining"], 1);
+        assert_eq!(
+            reply["evicted_unread"], 0,
+            "#321: a limit pages the backlog; it reports no loss"
+        );
 
         send(&mut write, json!({"op": "check"})).await;
         let reply = recv(&mut read).await;
@@ -3951,6 +3963,62 @@ mod tests {
         assert_eq!(reply["messages"].as_array().unwrap().len(), 10);
         assert_eq!(reply["more_available"], false);
         assert_eq!(reply["remaining"], 0);
+    }
+
+    /// #321: a `check` reply reports, beside `remaining`, how many unread
+    /// rows the retention cap evicted before this check — on a peek (which
+    /// never acknowledges it) and on the consuming check that does.
+    #[tokio::test]
+    async fn check_reports_unread_rows_evicted_by_retention_over_the_socket() {
+        let (mut write, mut read, registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
+        for i in 0..10 {
+            registry
+                .mailbox_deliver(
+                    false,
+                    "!room:x",
+                    &format!("$event{i}"),
+                    "@robb:x",
+                    &env_to("@robb:x", "writer_agent"),
+                )
+                .await
+                .unwrap();
+        }
+        registry
+            .mailbox
+            .gc_with_cap("writer_agent", 3)
+            .await
+            .unwrap();
+        send(
+            &mut write,
+            json!({"op": "hello", "persona": "writer_agent"}),
+        )
+        .await;
+        recv(&mut read).await;
+
+        send(&mut write, json!({"op": "check", "peek": true})).await;
+        let reply = recv(&mut read).await;
+        assert_eq!(reply["messages"].as_array().unwrap().len(), 3);
+        assert_eq!(reply["remaining"], 0);
+        assert_eq!(
+            reply["evicted_unread"], 7,
+            "a peek reports the rows the cap dropped before it"
+        );
+
+        send(&mut write, json!({"op": "check"})).await;
+        let reply = recv(&mut read).await;
+        assert_eq!(reply["messages"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            reply["evicted_unread"], 7,
+            "the consuming check reports the loss it acknowledges"
+        );
+
+        send(&mut write, json!({"op": "check"})).await;
+        let reply = recv(&mut read).await;
+        assert!(reply["messages"].as_array().unwrap().is_empty());
+        assert_eq!(
+            reply["evicted_unread"], 0,
+            "an acknowledged loss is not re-reported"
+        );
     }
 
     #[test]

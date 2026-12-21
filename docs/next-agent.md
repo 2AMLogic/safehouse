@@ -174,7 +174,12 @@ so an agent that was away for N messages — including across a daemon restart m
 oldest first, with none skipped or repeated. Each reply is bounded (#188/#190: at most 200 rows by
 default or an explicit `limit` up to 1000, and ~64 KiB of envelopes), so a large backlog takes several
 calls — the reply's `more_available`/`remaining` say when to call again — and once drained the next
-check returns nothing. `safehouse_check` supports `peek` (no-advance) and `limit`. The envelope's advisory `wake` field is stamped when a sender
+check returns nothing. The one gap those signals cannot describe is mail the per-persona retention
+cap (#60, newest 5,000 unread) evicted before the check: since #321 the reply also carries
+`evicted_unread`, a per-persona count of those rows — nonzero means the mailbox is incomplete and the
+agent should consult room history. A peek reports the count without clearing it; the consuming check
+that advances the cursor reports and clears it. Counting starts at zero on upgrade (only future
+evictions are counted). Contract: envelope-v1 §7d. `safehouse_check` supports `peek` (no-advance) and `limit`. The envelope's advisory `wake` field is stamped when a sender
 supplies it (`safehouse_send`'s new `wake` argument) and round-trips through into `check` output
 unchanged, per D16 (the daemon never acts on it — only optional external wakers would).
 
