@@ -47,7 +47,7 @@ use matrix_sdk::{
             AnySyncTimelineEvent,
         },
         serde::Raw,
-        OwnedRoomId, RoomId,
+        OwnedRoomId, RoomId, UserId,
     },
     store::StateStoreDataKey,
     sync::SyncResponse,
@@ -161,7 +161,7 @@ struct Config {
     #[serde(default)]
     mailbox_path: Option<PathBuf>,
     /// Invite-acceptance policy (issue #39). `None` (the default) preserves
-    /// the daemon's existing accept-any behavior — see `on_invite`'s doc
+    /// the daemon's existing accept-any behavior — see `accept_invite`'s doc
     /// comment for the rationale. When set, only invites whose sender is a
     /// full Matrix user id (`@user:server`) in this list are joined; every
     /// other invite is declined (logged, not joined).
@@ -697,10 +697,11 @@ struct HandlerContexts {
 }
 
 /// Take a booted client to the point where the live sync loop can start:
-/// register the event handlers, reconcile and prune the room list, rebuild
-/// thread state, route the warm-start catch-up batch (#302) — the events
-/// `boot`'s own first sync consumed before any of this existed — and only
-/// then start the egress publisher.
+/// register the event handlers, reconcile and prune the room list, join the
+/// invites the store already holds (#326), rebuild thread state, route the
+/// warm-start catch-up batch (#302) — the events `boot`'s own first sync
+/// consumed before any of this existed — and only then start the egress
+/// publisher.
 /// Split out of `run()` so the boot-to-sync sequence can be driven against a
 /// controlled homeserver (see `catch_up_tests`).
 async fn start_routing(client: &Client, contexts: HandlerContexts, catch_up: Option<CatchUp>) {
@@ -720,6 +721,10 @@ async fn start_routing(client: &Client, contexts: HandlerContexts, catch_up: Opt
     // the store's room list — otherwise the stale entries below would also be
     // thread-replayed (403 noise) and stay addressable over RPC (#57).
     reconcile_left_rooms(client).await;
+
+    // #326: an invite that reached no handler is joined here, before the
+    // loop starts — a room joined now is thread-replayed like any other.
+    join_pending_invites(client, &contexts.invite_allowlist).await;
 
     // #201: the one-time boot check, before the thread replay below — a room
     // that emptied while this daemon was down is left here rather than having
@@ -1122,6 +1127,31 @@ async fn reconcile_left_rooms(client: &Client) {
     }
 }
 
+/// Join the invites the store already holds (#326). matrix-sdk hands a sync
+/// response to the handlers registered at that moment, and `boot`'s first
+/// sync runs before [`on_invite`] exists, so an invite in that response —
+/// sent by `scripts/provision-host.sh` before a cold start, or while the
+/// daemon was down — is stored as invited and never joined: the homeserver
+/// offers it in one sync window only. The store keeps the inviter with the
+/// invite, so the decision is the handler's own ([`accept_invite`]) and the
+/// allowlist costs no request. A join that failed on an earlier run is
+/// retried here, at every start; one that fails now is left for the next.
+async fn join_pending_invites(client: &Client, invite_allowlist: &Option<Vec<String>>) {
+    for room in client.invited_rooms() {
+        let inviter = match room.invite_details().await {
+            Ok(invite) => invite.inviter_id,
+            Err(err) => {
+                eprintln!(
+                    "safehoused: pending invite to {} skipped: {err:#}",
+                    room.room_id()
+                );
+                continue;
+            }
+        };
+        accept_invite(&room, &inviter, invite_allowlist).await;
+    }
+}
+
 /// How far back to walk each room's history on boot when rebuilding thread
 /// bookkeeping (§2/§5.2). Only currently-open threads matter, so this is a
 /// bound rather than full-history replay — a restart re-establishes routing
@@ -1428,6 +1458,34 @@ async fn boot(config: &Config, secrets: &BootSecrets) -> Result<(Client, Option<
 /// controls and is accepted. When `invite_allowlist` (issue #39) is
 /// configured, only invites from a sender in that list are joined — an
 /// explicit opt-in tightening of this default, not a change to it.
+///
+/// The one place that decision is made, for an invite arriving live
+/// ([`on_invite`]) and one the store already holds ([`join_pending_invites`])
+/// alike, so the two cannot drift.
+async fn accept_invite(room: &Room, inviter: &UserId, invite_allowlist: &Option<Vec<String>>) {
+    if let Some(allowlist) = invite_allowlist.as_ref() {
+        if !allowlist.iter().any(|u| u == inviter.as_str()) {
+            println!(
+                "safehoused: declining invite to {} from {} (not in invite_allowlist)",
+                room.room_id(),
+                inviter
+            );
+            return;
+        }
+    }
+    println!(
+        "safehoused: invited to {} by {}, joining",
+        room.room_id(),
+        inviter
+    );
+    if let Err(err) = room.join().await {
+        eprintln!("safehoused: joining {} failed: {err:#}", room.room_id());
+    }
+}
+
+/// A live invite: the stripped `m.room.member` event saying the daemon's own
+/// user was invited, in a room the store holds as invited. The decision from
+/// there is [`accept_invite`]'s.
 async fn on_invite(
     event: StrippedRoomMemberEvent,
     room: Room,
@@ -1443,24 +1501,7 @@ async fn on_invite(
     if event.state_key != own_user || room.state() != RoomState::Invited {
         return;
     }
-    if let Some(allowlist) = invite_allowlist.as_ref() {
-        if !allowlist.iter().any(|u| u == event.sender.as_str()) {
-            println!(
-                "safehoused: declining invite to {} from {} (not in invite_allowlist)",
-                room.room_id(),
-                event.sender
-            );
-            return;
-        }
-    }
-    println!(
-        "safehoused: invited to {} by {}, joining",
-        room.room_id(),
-        event.sender
-    );
-    if let Err(err) = room.join().await {
-        eprintln!("safehoused: joining {} failed: {err:#}", room.room_id());
-    }
+    accept_invite(&room, &event.sender, &invite_allowlist).await;
 }
 
 /// Membership changes in rooms the daemon is already **joined** to (#201).
@@ -3916,6 +3957,8 @@ mod live_transcript_tests {
 /// [`start_routing`], [`resilient_sync`], in the order `boot` and `run` call
 /// them — against a controlled homeserver, across a real restart on one
 /// on-disk store, so they fail if that first response misses the mailbox.
+/// #326: that first response is also the only one an invite appears in, so
+/// the same harness covers the invites [`start_routing`] finds in the store.
 #[cfg(test)]
 mod catch_up_tests {
     use std::path::Path;
@@ -3929,29 +3972,65 @@ mod catch_up_tests {
     /// Another host's daemon: its agents' envelopes arrive under this sender.
     const PEER: &str = "@peer-host:example.org";
     const HUMAN: &str = "@robb:example.org";
+    /// A room [`BOT`] is invited to rather than already in (#326).
+    const INVITED_ROOM: &str = "!new-room:example.org";
+    /// A second room, invited to live.
+    const OTHER_ROOM: &str = "!other:example.org";
+    /// The sender of an invite.
+    const INVITER: &str = "@ops:example.org";
+    /// An inviter no allowlist names.
+    const STRANGER: &str = "@stranger:example.org";
 
     #[derive(Default)]
     struct RoomLog {
-        /// Every timeline event ever sent to [`ROOM`], oldest first. The sync
-        /// token `s<n>` means "has been given the first `n`".
-        events: Vec<Value>,
+        /// Everything the homeserver has to tell the account, oldest first:
+        /// the timeline events of [`ROOM`] and the invites addressed to it.
+        /// The sync token `s<n>` means "has been given the first `n`".
+        items: Vec<Item>,
         /// The `since` of every `/sync` request, in arrival order.
         syncs: Vec<Option<String>>,
         /// How long `/messages` takes to answer.
         history_delay: Duration,
+        /// Every room the daemon has sent `/join` for, in arrival order.
+        joins: Vec<String>,
+        /// Whether `/join` is refused, as it is for an invite the server has
+        /// revoked.
+        refuse_joins: bool,
+    }
+
+    enum Item {
+        /// An event in [`ROOM`]'s timeline.
+        Event(Value),
+        /// An invite to `room` from `inviter`.
+        Invite { room: String, inviter: String },
+    }
+
+    impl Item {
+        /// The timeline event this item is, if it is one.
+        fn event(&self) -> Option<&Value> {
+            match self {
+                Item::Event(event) => Some(event),
+                Item::Invite { .. } => None,
+            }
+        }
     }
 
     impl RoomLog {
+        /// [`ROOM`]'s timeline events, oldest first.
+        fn events(&self) -> impl Iterator<Item = &'_ Value> {
+            self.items.iter().filter_map(Item::event)
+        }
+
         /// The room's history as `/messages` serves it, oldest first. An
         /// event that has since been redacted comes back the way a homeserver
         /// keeps it: without its content, and with the redaction in
         /// `unsigned.redacted_because`.
         fn history(&self) -> Vec<Value> {
-            let mut history = self.events.clone();
-            for redaction in &self.events {
-                if redaction["type"] != "m.room.redaction" {
-                    continue;
-                }
+            let mut history: Vec<Value> = self.events().cloned().collect();
+            for redaction in self
+                .events()
+                .filter(|event| event["type"] == "m.room.redaction")
+            {
                 for event in &mut history {
                     if event["event_id"] == redaction["redacts"] {
                         event["content"] = json!({});
@@ -3965,9 +4044,10 @@ mod catch_up_tests {
 
     /// One room on a loopback homeserver (the daemon's *outbound* Matrix
     /// client talking to its homeserver — the agent socket stays AF_UNIX,
-    /// D8) that keeps receiving messages whether or not a daemon is running,
-    /// and answers `/sync` the way a real one does: everything after `since`,
-    /// one empty reply when there is nothing new, then a held long poll.
+    /// D8) that keeps receiving messages and invites whether or not a daemon
+    /// is running, and answers `/sync` the way a real one does: everything
+    /// after `since`, one empty reply when there is nothing new, then a long
+    /// poll. A `/join` is recorded and answered.
     struct Homeserver {
         url: String,
         log: Arc<std::sync::Mutex<RoomLog>>,
@@ -3997,7 +4077,31 @@ mod catch_up_tests {
 
         /// A message lands in the room, running daemon or not.
         fn post(&self, event: Value) {
-            self.log.lock().unwrap().events.push(event);
+            self.log.lock().unwrap().items.push(Item::Event(event));
+        }
+
+        /// An invite to `room` from `inviter` reaches the account, running
+        /// daemon or not.
+        fn invite(&self, room: &str, inviter: &str) {
+            self.log.lock().unwrap().items.push(Item::Invite {
+                room: room.to_owned(),
+                inviter: inviter.to_owned(),
+            });
+        }
+
+        /// Every room the daemon has sent `/join` for, in arrival order.
+        fn joins(&self) -> Vec<String> {
+            self.log.lock().unwrap().joins.clone()
+        }
+
+        /// From now on `/join` is refused.
+        fn refuse_joins(&self) {
+            self.log.lock().unwrap().refuse_joins = true;
+        }
+
+        /// From now on `/join` succeeds.
+        fn allow_joins(&self) {
+            self.log.lock().unwrap().refuse_joins = false;
         }
 
         /// The `since` of every `/sync` request so far.
@@ -4011,6 +4115,18 @@ mod catch_up_tests {
             self.log.lock().unwrap().history_delay = delay;
         }
 
+        /// Wait for the daemon to have sent `/join` for `count` rooms. A live
+        /// invite is joined by a handler the sync loop does not wait for.
+        async fn wait_for_joins(&self, count: usize) {
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while self.joins().len() < count {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("the daemon never joined");
+        }
+
         /// Wait for the daemon to come back for more after an *empty* reply
         /// at the room's current end: its second request from that position
         /// is only sent once every earlier response, the empty one included,
@@ -4018,7 +4134,7 @@ mod catch_up_tests {
         async fn wait_until_caught_up(&self) {
             let caught_up = || {
                 let log = self.log.lock().unwrap();
-                let end = Some(format!("s{}", log.events.len()));
+                let end = Some(format!("s{}", log.items.len()));
                 log.syncs.iter().filter(|since| **since == end).count() >= 2
             };
             tokio::time::timeout(Duration::from_secs(30), async {
@@ -4031,21 +4147,27 @@ mod catch_up_tests {
         }
     }
 
-    /// `/sync`: everything after `since`. With nothing new, the first request
-    /// from a position gets an empty reply; `None` for a later one, which is
-    /// held like a long poll with nothing to report.
-    fn sync_reply(log: &std::sync::Mutex<RoomLog>, since: Option<String>) -> Option<Value> {
+    /// How long a `/sync` with nothing to report is held, standing in for a
+    /// long poll's timeout: after this it gets the same empty reply, which is
+    /// what a restart's first sync waits on when nothing arrived meanwhile.
+    const LONG_POLL: Duration = Duration::from_secs(2);
+
+    /// `/sync`: everything after `since`, and whether the request found
+    /// nothing new and is not the first from that position — a long poll,
+    /// which the caller holds for [`LONG_POLL`].
+    ///
+    /// An invite is in exactly the response whose window contains it, as
+    /// tuwunel offers it: never again in a later one.
+    fn sync_reply(log: &std::sync::Mutex<RoomLog>, since: Option<String>) -> (Value, bool) {
         let mut log = log.lock().unwrap();
         log.syncs.push(since.clone());
         let seen = since
             .as_deref()
             .map_or(0, |s| s[1..].parse::<usize>().expect("sync token"));
-        let fresh = &log.events[seen..];
+        let fresh = &log.items[seen..];
         let first_request_here = log.syncs.iter().filter(|s| **s == since).count() == 1;
-        if fresh.is_empty() && !first_request_here {
-            return None;
-        }
-        let mut room = json!({"timeline": {"events": fresh, "limited": false}});
+        let events: Vec<Value> = fresh.iter().filter_map(Item::event).cloned().collect();
+        let mut room = json!({"timeline": {"events": events, "limited": false}});
         if since.is_none() {
             room["state"] = json!({"events": [
                 {
@@ -4060,10 +4182,46 @@ mod catch_up_tests {
                 },
             ]});
         }
-        Some(json!({
-            "next_batch": format!("s{}", log.events.len()),
-            "rooms": {"join": {ROOM: room}},
-        }))
+        let mut rooms = json!({"join": {ROOM: room}});
+        let invites: Vec<(&str, &str)> = fresh
+            .iter()
+            .filter_map(|item| match item {
+                Item::Invite { room, inviter } => Some((room.as_str(), inviter.as_str())),
+                Item::Event(_) => None,
+            })
+            .collect();
+        if !invites.is_empty() {
+            rooms["invite"] = json!(invites
+                .into_iter()
+                .map(|(room, inviter)| (room, invite_state(inviter)))
+                .collect::<std::collections::BTreeMap<_, _>>());
+        }
+        (
+            json!({
+                "next_batch": format!("s{}", log.items.len()),
+                "rooms": rooms,
+            }),
+            fresh.is_empty() && !first_request_here,
+        )
+    }
+
+    /// The `invite_state` of an invite to [`BOT`] from `inviter`, as a
+    /// homeserver sends it: the stripped `m.room.member` event that carries
+    /// the inviter as its sender.
+    fn invite_state(inviter: &str) -> Value {
+        json!({"invite_state": {"events": [
+            {
+                "type": "m.room.member", "state_key": BOT, "sender": inviter,
+                "content": {"membership": "invite"},
+            },
+        ]}})
+    }
+
+    /// The room id of a `/rooms/{room_id}/<verb>` path.
+    fn room_of<'a>(path: &'a str, verb: &str) -> &'a str {
+        path.strip_prefix("/_matrix/client/v3/rooms/")
+            .and_then(|rest| rest.strip_suffix(verb))
+            .expect("room path")
     }
 
     async fn serve_one(
@@ -4104,24 +4262,56 @@ mod catch_up_tests {
                 json!({"one_time_key_counts": {"signed_curve25519": 50}}),
             ),
             ("POST", "/_matrix/client/v3/keys/query") => (200, json!({"device_keys": {}})),
-            ("GET", "/_matrix/client/v3/joined_rooms") => (200, json!({"joined_rooms": [ROOM]})),
+            ("GET", "/_matrix/client/v3/joined_rooms") => {
+                let log = log.lock().unwrap();
+                let mut joined = vec![ROOM.to_owned()];
+                for room in &log.joins {
+                    if !joined.contains(room) {
+                        joined.push(room.clone());
+                    }
+                }
+                (200, json!({"joined_rooms": joined}))
+            }
+            // `/join`: recorded, so a test sees exactly when the daemon
+            // accepted an invite.
+            ("POST", p) if p.starts_with("/_matrix/client/v3/rooms/") && p.ends_with("/join") => {
+                let room = room_of(p, "/join").to_owned();
+                let mut log = log.lock().unwrap();
+                log.joins.push(room.clone());
+                if log.refuse_joins {
+                    (
+                        403,
+                        json!({"errcode": "M_FORBIDDEN", "error": "invite revoked"}),
+                    )
+                } else {
+                    (200, json!({"room_id": room}))
+                }
+            }
             ("GET", "/_matrix/client/v3/sync") => {
                 let since = query
                     .split('&')
                     .find_map(|kv| kv.strip_prefix("since="))
                     .map(str::to_owned);
-                match sync_reply(&log, since) {
-                    Some(reply) => (200, reply),
-                    None => std::future::pending().await,
+                let (reply, held) = sync_reply(&log, since);
+                if held {
+                    // A long poll: held until its timeout, or until the client
+                    // goes away — a daemon that is dropped never reads it.
+                    let mut closed = [0u8; 1];
+                    tokio::select! {
+                        () = tokio::time::sleep(LONG_POLL) => {}
+                        _ = stream.read(&mut closed) => return Ok(()),
+                    }
                 }
+                (200, reply)
             }
             // The whole room history, newest first, as the boot thread replay
             // reads it: the catch-up batch is part of it by then, and so is
-            // the effect of any redaction in that batch.
+            // the effect of any redaction in that batch. Another room has none.
             ("GET", p) if p.ends_with("/messages") => {
                 let (mut chunk, delay) = {
                     let log = log.lock().unwrap();
-                    (log.history(), log.history_delay)
+                    let history = (room_of(p, "/messages") == ROOM).then(|| log.history());
+                    (history.unwrap_or_default(), log.history_delay)
                 };
                 tokio::time::sleep(delay).await;
                 chunk.reverse();
@@ -4162,11 +4352,29 @@ mod catch_up_tests {
         /// and recovery steps of `boot` need a real homeserver and are not
         /// part of what is under test.
         async fn start(hs: &Homeserver, dir: &Path) -> Self {
-            Self::start_with_egress(hs, dir, None).await
+            Self::start_with(hs, dir, None, None).await
         }
 
         /// [`Self::start`] for a daemon configured with public-feed egress.
         async fn start_with_egress(hs: &Homeserver, dir: &Path, egress: EgressHandle) -> Self {
+            Self::start_with(hs, dir, egress, None).await
+        }
+
+        /// [`Self::start`] for a daemon whose `invite_allowlist` is `allowlist`.
+        async fn start_with_invite_allowlist(
+            hs: &Homeserver,
+            dir: &Path,
+            allowlist: Vec<&str>,
+        ) -> Self {
+            Self::start_with(hs, dir, None, Some(allowlist)).await
+        }
+
+        async fn start_with(
+            hs: &Homeserver,
+            dir: &Path,
+            egress: EgressHandle,
+            invite_allowlist: Option<Vec<&str>>,
+        ) -> Self {
             let client = Client::builder()
                 .homeserver_url(&hs.url)
                 .sqlite_store(dir.join("store"), None)
@@ -4187,7 +4395,9 @@ mod catch_up_tests {
                 &client,
                 HandlerContexts {
                     registry: registry.clone(),
-                    invite_allowlist: Arc::new(None),
+                    invite_allowlist: Arc::new(
+                        invite_allowlist.map(|list| list.into_iter().map(str::to_owned).collect()),
+                    ),
                     unknown_persona_ack: UnknownPersonaAck(true),
                     egress,
                     transcriber: None,
@@ -4475,6 +4685,173 @@ mod catch_up_tests {
                 format!("redaction: {HUMAN} redacted $retracted in {ROOM}"),
                 Some("$retracted".to_owned()),
             )]
+        );
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #326, cold start. `scripts/provision-host.sh` sends the fleet-room
+    /// invite before the daemon's first boot, so it is in the first sync's
+    /// response — which `boot` runs before `on_invite` exists — and in no
+    /// later one.
+    #[tokio::test]
+    async fn an_invite_in_the_first_sync_of_a_cold_start_is_joined_before_the_sync_loop() {
+        let hs = Homeserver::start().await;
+        let dir = test_support::tempdir("safehoused-pending-invite-test");
+
+        hs.invite(INVITED_ROOM, INVITER);
+        let daemon = Daemon::start(&hs, &dir).await;
+        assert_eq!(
+            hs.joins(),
+            [INVITED_ROOM],
+            "joined before the live loop, which never sees the invite"
+        );
+        daemon.sync_until_caught_up(&hs).await;
+        assert_eq!(hs.joins(), [INVITED_ROOM], "joined once");
+        drop(daemon);
+
+        // The next boot finds the room joined in the store, not invited.
+        let daemon = Daemon::start(&hs, &dir).await;
+        daemon.sync_until_caught_up(&hs).await;
+        assert_eq!(
+            hs.joins(),
+            [INVITED_ROOM],
+            "not joined again at the next boot"
+        );
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #326, warm start: the invite is in the first response after the
+    /// restart, and in no later one.
+    #[tokio::test]
+    async fn an_invite_sent_while_the_daemon_was_stopped_is_joined_before_the_sync_loop() {
+        let hs = Homeserver::start().await;
+        let dir = test_support::tempdir("safehoused-pending-invite-test");
+
+        let daemon = Daemon::start(&hs, &dir).await;
+        daemon.sync_until_caught_up(&hs).await;
+        drop(daemon);
+
+        // The daemon is down when the invite is sent.
+        hs.invite(INVITED_ROOM, INVITER);
+        let synced_before_restart = hs.syncs().len();
+
+        let daemon = Daemon::start(&hs, &dir).await;
+        assert_eq!(
+            hs.joins(),
+            [INVITED_ROOM],
+            "joined before the live sync loop"
+        );
+        daemon.sync_until_caught_up(&hs).await;
+        assert_eq!(
+            hs.syncs()[synced_before_restart..],
+            [
+                // The restart's first sync resumes from the saved position
+                // and is the only response that ever carries the invite ...
+                Some("s0".to_owned()),
+                // ... the live loop's first response is empty, and its next
+                // request is the held long poll.
+                Some("s1".to_owned()),
+                Some("s1".to_owned()),
+            ],
+            "{:?}",
+            hs.syncs()
+        );
+        assert_eq!(hs.joins(), [INVITED_ROOM], "joined once");
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #326: `invite_allowlist` is enforced for a stored invite exactly as
+    /// `on_invite` enforces it for a live one. A declined invite stays
+    /// pending: once its sender is allowlisted, the next start joins it.
+    #[tokio::test]
+    async fn an_invite_from_outside_the_allowlist_is_declined_at_boot_and_live() {
+        let hs = Homeserver::start().await;
+        let dir = test_support::tempdir("safehoused-pending-invite-test");
+
+        hs.invite(INVITED_ROOM, STRANGER);
+        let daemon = Daemon::start_with_invite_allowlist(&hs, &dir, vec![INVITER]).await;
+        assert_eq!(
+            hs.joins(),
+            [] as [String; 0],
+            "declined at boot: no join is sent"
+        );
+        // The same sender, live: the handler declines too.
+        hs.invite(OTHER_ROOM, STRANGER);
+        daemon.sync_until_caught_up(&hs).await;
+        assert_eq!(
+            hs.joins(),
+            [] as [String; 0],
+            "declined live: no join is sent"
+        );
+        drop(daemon);
+
+        let daemon = Daemon::start_with_invite_allowlist(&hs, &dir, vec![INVITER, STRANGER]).await;
+        let mut joins = hs.joins();
+        joins.sort();
+        assert_eq!(
+            joins,
+            [INVITED_ROOM, OTHER_ROOM],
+            "both invites were still pending, and the next start joins them"
+        );
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #326: an invite that arrives in a later response is still joined by
+    /// `on_invite` — once.
+    #[tokio::test]
+    async fn an_invite_that_arrives_in_a_later_response_is_joined_once() {
+        let hs = Homeserver::start().await;
+        let dir = test_support::tempdir("safehoused-pending-invite-test");
+
+        let daemon = Daemon::start(&hs, &dir).await;
+        daemon.sync_until_caught_up(&hs).await;
+
+        hs.invite(INVITED_ROOM, INVITER);
+        daemon.sync_until_caught_up(&hs).await;
+        hs.wait_for_joins(1).await;
+        assert_eq!(hs.joins(), [INVITED_ROOM], "joined by the live handler");
+        drop(daemon);
+
+        let daemon = Daemon::start(&hs, &dir).await;
+        daemon.sync_until_caught_up(&hs).await;
+        assert_eq!(
+            hs.joins(),
+            [INVITED_ROOM],
+            "not joined again at the next boot"
+        );
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #326: a join that failed on an earlier run is not retried while the
+    /// daemon keeps running, but at the next start.
+    #[tokio::test]
+    async fn an_invite_whose_join_failed_is_joined_again_at_the_next_start() {
+        let hs = Homeserver::start().await;
+        let dir = test_support::tempdir("safehoused-pending-invite-test");
+
+        hs.invite(INVITED_ROOM, INVITER);
+        hs.refuse_joins();
+        let daemon = Daemon::start(&hs, &dir).await;
+        assert_eq!(hs.joins(), [INVITED_ROOM], "the first start tried");
+        daemon.sync_until_caught_up(&hs).await;
+        assert_eq!(
+            hs.joins(),
+            [INVITED_ROOM],
+            "not retried while the daemon keeps running"
+        );
+        drop(daemon);
+
+        hs.allow_joins();
+        let daemon = Daemon::start(&hs, &dir).await;
+        assert_eq!(
+            hs.joins(),
+            [INVITED_ROOM, INVITED_ROOM],
+            "the next start tried again, and joined"
         );
         drop(daemon);
         let _ = std::fs::remove_dir_all(&dir);
