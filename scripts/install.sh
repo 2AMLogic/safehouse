@@ -90,7 +90,6 @@ BIN="$BIN_DIR/safehoused"
 CONFIG_DIR="$HOME/.config/safehoused"
 CONFIG="$CONFIG_DIR/config.toml"
 STATE_DIR="$HOME/.local/state/safehoused"
-SOCKET_PATH="$STATE_DIR/safehoused.sock"
 SERVICE_LABEL="com.safehouse.safehoused"
 
 OS=$(uname -s)
@@ -172,6 +171,33 @@ toml_escape() {
 	s=${s//\\/\\\\}
 	s=${s//\"/\\\"}
 	printf '%s' "$s"
+}
+
+# JSON string-body escaper (RFC 8259 §7): backslash, double-quote and every
+# C0 control. Same shape as toml_escape — pure bash, no subprocess.
+json_escape() {
+	local s=$1 i raw esc
+	s=${s//\\/\\\\}
+	s=${s//\"/\\\"}
+	s=${s//$'\n'/\\n}
+	s=${s//$'\r'/\\r}
+	s=${s//$'\t'/\\t}
+	for ((i = 1; i < 32; i++)); do
+		case $i in 9 | 10 | 13) continue ;; esac
+		printf -v raw '\\x%02x' "$i"
+		printf -v raw '%b' "$raw"
+		printf -v esc '\\u%04x' "$i"
+		s=${s//"$raw"/$esc}
+	done
+	printf '%s' "$s"
+}
+
+# POSIX single-quote escaper for a shell value: ' becomes '\'' and the whole
+# is wrapped in '...'. Evaluates back to the exact string in sh, bash and zsh.
+shell_quote() {
+	local s=$1
+	s=${s//\'/\'\\\'\'}
+	printf "'%s'" "$s"
 }
 
 gen_passphrase() {
@@ -326,10 +352,20 @@ trap 'rm -f "$VERIFY_LOG"' EXIT
 VERIFY_PID=$!
 
 boot_ok=0
+rpc_ok=0
 deadline=$((SECONDS + 180))
+# Boot counts as verified only once BOTH lines are out: the sync loop is
+# running AND the rpc listener is bound. The listener is a separate task, so
+# its line can land a moment after the sync-loop line — and it is the line
+# that names the socket every client is handed below (issue #304).
 while kill -0 "$VERIFY_PID" 2>/dev/null; do
 	if grep -q "entering sync loop" "$VERIFY_LOG"; then
 		boot_ok=1
+	fi
+	if grep -q "^safehoused: rpc listening on " "$VERIFY_LOG"; then
+		rpc_ok=1
+	fi
+	if [ "$boot_ok" -eq 1 ] && [ "$rpc_ok" -eq 1 ]; then
 		break
 	fi
 	if [ "$SECONDS" -gt "$deadline" ]; then
@@ -338,20 +374,36 @@ while kill -0 "$VERIFY_PID" 2>/dev/null; do
 	sleep 1
 done
 
-if [ "$boot_ok" -eq 1 ]; then
+if [ "$boot_ok" -eq 1 ] && [ "$rpc_ok" -eq 1 ]; then
 	# Show the load-bearing "device ... cross-signed; backup ..." line.
 	grep "cross-signed" "$VERIFY_LOG" | sed 's/^/    /' || true
 	kill -INT "$VERIFY_PID" 2>/dev/null || true
 	wait "$VERIFY_PID" 2>/dev/null || true
+	# The socket the daemon just bound for THIS config — an explicit
+	# socket_path, else <state_dir>/safehoused.sock — is the only trustworthy
+	# client endpoint; the installer's own defaults are not.
+	SOCKET_PATH=$(sed -n 's/^safehoused: rpc listening on //p' "$VERIFY_LOG" | tail -n 1)
+	if [ -z "$SOCKET_PATH" ]; then
+		sed 's/^/    /' "$VERIFY_LOG" >&2
+		die "daemon reported an empty rpc socket path — service NOT installed."
+	fi
 	ok "boot verified (device cross-signed, recovery enabled)"
 else
 	# Failed or timed out — reproduce the daemon's own error and stop.
+	running=0
 	if kill -0 "$VERIFY_PID" 2>/dev/null; then
+		running=1
 		kill -INT "$VERIFY_PID" 2>/dev/null || true
 		wait "$VERIFY_PID" 2>/dev/null || true
-		printf '\n%s--- daemon did not reach the sync loop within 180s ---%s\n' "$C_RED" "$C_RESET" >&2
+	fi
+	if [ "$boot_ok" -eq 0 ]; then
+		if [ "$running" -eq 1 ]; then
+			printf '\n%s--- daemon did not reach the sync loop within 180s ---%s\n' "$C_RED" "$C_RESET" >&2
+		else
+			printf '\n%s--- daemon exited before boot completed ---%s\n' "$C_RED" "$C_RESET" >&2
+		fi
 	else
-		printf '\n%s--- daemon exited before boot completed ---%s\n' "$C_RED" "$C_RESET" >&2
+		printf '\n%s--- daemon reached the sync loop but never reported its rpc socket ---%s\n' "$C_RED" "$C_RESET" >&2
 	fi
 	sed 's/^/    /' "$VERIFY_LOG" >&2
 	die "boot verification failed — service NOT installed. Fix the config
@@ -472,7 +524,7 @@ printf 'Wire loom-daemon at this host by adding to its .loom/config.json:\n\n'
 cat <<-JSON
 	  "safehouse": {
 	    "enabled": true,
-	    "socket": "$SOCKET_PATH",
+	    "socket": "$(json_escape "$SOCKET_PATH")",
 	    "room": "$FLEET_ROOM",
 	    "persona": "loom_daemon"
 	  }
@@ -482,7 +534,7 @@ printf '\nEquivalently, loom resolves the socket from (first match wins):\n'
 # shellcheck disable=SC2016  # literal env-var names, must not expand
 printf '    config safehouse.socket  ->  $LOOM_SAFEHOUSE_SOCKET  ->  $SAFEHOUSED_SOCKET\n'
 printf 'so you can instead export:\n\n'
-printf '    export SAFEHOUSED_SOCKET=%s\n' "$SOCKET_PATH"
+printf '    export SAFEHOUSED_SOCKET=%s\n' "$(shell_quote "$SOCKET_PATH")"
 
 printf '\n%sBefore it works end-to-end:%s\n' "$C_BOLD" "$C_RESET"
 printf '  1. The persona allowlist already includes "loom_daemon" in your\n'
