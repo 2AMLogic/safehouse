@@ -531,6 +531,15 @@ events in the batch the daemon could not decrypt and so returned no row for (red
 reactions aside). A daemon older than the field omits it; treat that as unknown, not zero. See
 [envelope-v1 §7a](docs/protocol/envelope-v1.md#7a-matrix--daemon-observed-matrix-metadata-on-check-results).
 
+**Mail `check` no longer holds (#321):** the per-persona mailbox keeps only the newest 5,000 unread
+envelopes per persona (#60) — the room is the durable record. A `check` reply carries `evicted_unread`,
+how many unread envelopes that retention cap dropped before this call and no check has acknowledged
+yet. Nonzero means the reply is incomplete: read the room's recent history (`read`) rather than assume
+nothing was said. A peek reports the count without clearing it; the consuming check that advances the
+cursor reports and clears it. Counting starts at zero on upgrade. A daemon older than the field omits
+it; treat that as unknown, not as zero. See
+[envelope-v1 §7d](docs/protocol/envelope-v1.md#7d-retention-losses--evicted_unread-on-check-results).
+
 **The read-vs-check cursor trap:** `read` is *stateless* — it replays recent room history and
 never touches any persona's mailbox. `check` is *stateful* — it's a specific persona's durable,
 sqlite-backed unread-mail cursor (D16/D17), and by default **consuming** it (a second call
@@ -571,7 +580,7 @@ Where the table allows `room` to be omitted, the daemon selects its sole joined 
 | `list_rooms` | | | yes | `list-rooms` | [Scripting the socket](#scripting-the-socket) |
 | `members` | | `room` | yes | `members` | [Listing room members (#250)](https://github.com/2AMLogic/safehouse/issues/250) |
 | `read` | | `room`, `limit` | yes | `read` | [The read-vs-check cursor trap](#scripting-the-socket), #252 |
-| `check` | | `peek`, `limit` | yes | `check` | [The read-vs-check cursor trap](#scripting-the-socket) |
+| `check` | | `peek`, `limit` | yes | `check` | [The read-vs-check cursor trap](#scripting-the-socket), #321 |
 
 #### A created room whose Space link failed (#303)
 
