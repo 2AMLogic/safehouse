@@ -94,3 +94,16 @@ pub(crate) fn completion_meta() -> Value {
         "completed_at": "2026-07-29T10:05:00Z",
     })
 }
+
+/// The `content` of an edit as Element sends it (#308): the corrected text
+/// behind a `* ` prefix at the top level, for clients that do not understand
+/// edits, the real replacement in `m.new_content`, and an `m.replace`
+/// relation naming the event it replaces.
+pub(crate) fn element_edit(target: &str, new_body: &str) -> Value {
+    json!({
+        "msgtype": "m.text",
+        "body": format!("* {new_body}"),
+        "m.new_content": { "msgtype": "m.text", "body": new_body },
+        "m.relates_to": { "rel_type": "m.replace", "event_id": target },
+    })
+}

@@ -154,11 +154,24 @@ pub async fn route_response(
         } else {
             sent_while_member(&batch.events, own, previously_joined || is_joined)
         };
+        // Snapshot saved routes for the history on this sync page before
+        // filing any new mail, which can collect consumed delivery rows.
+        let history_ids: Vec<_> = batch
+            .events
+            .iter()
+            .zip(&deliverable)
+            .filter(|(_, deliver)| !**deliver)
+            .filter_map(|(event, _)| event_id(event))
+            .collect();
+        let recorded = contexts
+            .registry
+            .recorded_thread_targets(id.as_str(), history_ids.iter().map(String::as_str))
+            .await;
         for (event, deliver) in batch.events.iter().zip(deliverable) {
             if deliver {
                 route_timeline_event(client, &room, contexts, event).await;
             } else {
-                observe_thread(&room, contexts, event).await;
+                observe_thread(&room, contexts, event, &recorded).await;
             }
         }
         let latest = batch.events.iter().rev().find_map(event_id);
@@ -186,7 +199,12 @@ pub async fn route_response(
 }
 
 /// Seed §5.2 thread routing from an event that is not mail for this daemon.
-async fn observe_thread(room: &Room, contexts: &HandlerContexts, event: &Event) {
+async fn observe_thread(
+    room: &Room,
+    contexts: &HandlerContexts,
+    event: &Event,
+    recorded: &HashMap<String, crate::mailbox::ThreadTarget>,
+) {
     let Ok(parsed) = event.deserialize_as_unchecked::<serde_json::Value>() else {
         return;
     };
@@ -196,7 +214,7 @@ async fn observe_thread(room: &Room, contexts: &HandlerContexts, event: &Event) 
         room.client().user_id().map(|id| id.as_str()),
         room.room_id().as_str(),
         &[parsed],
-        &Default::default(),
+        recorded,
     );
 }
 

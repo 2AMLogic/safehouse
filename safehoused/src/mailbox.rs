@@ -350,12 +350,15 @@ pub fn redaction_envelope(sender: &str, room_id: &str, redacts: &str) -> Envelop
 /// row older than the newest this-many can never be looked up again.
 const MAX_THREAD_TARGETS_PER_ROOM: i64 = crate::THREAD_REPLAY_MAX_EVENTS as i64;
 
-/// The persona a thread was last addressed to (§5.2), as recorded when the
-/// addressing event was routed (#302) — see [`Mailbox::record_thread_target`].
+/// The route saved for an event by the thread-target record or a mailbox
+/// delivery. A delivery predating Matrix metadata has only its recipient.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreadTarget {
-    pub thread_root: String,
+    pub thread_root: Option<String>,
     pub persona: String,
+    /// Only the thread_targets row can restore §5.2 routing after redaction.
+    /// A mailbox row records who received this event, including an implicit reply.
+    pub from_thread_targets: bool,
 }
 
 impl Mailbox {
@@ -392,6 +395,7 @@ impl Mailbox {
                 redacts   TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_messages_persona_seq ON messages(persona, seq);
+            CREATE INDEX IF NOT EXISTS idx_messages_room_event ON messages(room_id, event_id);
             CREATE TABLE IF NOT EXISTS cursors (
                 persona TEXT PRIMARY KEY,
                 seq     INTEGER NOT NULL
@@ -590,9 +594,14 @@ impl Mailbox {
 
     /// #302: the thread targets recorded for `room_id`, keyed by the id of
     /// the event that set each one (see [`Self::record_thread_target`]).
+    /// For the bounded set of events being replayed, a retained delivery
+    /// also records the original recipient and root, even after the thread
+    /// was handed off again. Read the envelope's `to` so a broadcast stays
+    /// a broadcast regardless of which persona's mailbox still holds it.
     pub async fn thread_targets(
         &self,
         room_id: &str,
+        replay_ids: &[&str],
     ) -> Result<std::collections::HashMap<String, ThreadTarget>> {
         let conn = self.conn.lock().await;
         let mut stmt = conn
@@ -605,12 +614,40 @@ impl Mailbox {
                     ThreadTarget {
                         thread_root: row.get(1)?,
                         persona: row.get(2)?,
+                        from_thread_targets: true,
                     },
                 ))
             })
             .context("reading thread targets")?;
-        rows.collect::<rusqlite::Result<_>>()
-            .context("reading thread target row")
+        let mut targets = rows
+            .collect::<rusqlite::Result<std::collections::HashMap<_, _>>>()
+            .context("reading thread target row")?;
+        let mut delivery = conn.prepare(
+            "SELECT CASE WHEN matrix IS NOT NULL THEN \
+                        COALESCE(json_extract(matrix, '$.thread_root'), event_id) END, \
+                    json_extract(envelope, '$.to') FROM messages \
+             WHERE room_id = ?1 AND event_id = ?2 AND redacts IS NULL \
+             ORDER BY seq LIMIT 1",
+        )?;
+        for &id in replay_ids {
+            if targets.contains_key(id) {
+                continue;
+            }
+            if let Some(target) = delivery
+                .query_row(params![room_id, id], |row| {
+                    Ok(ThreadTarget {
+                        thread_root: row.get(0)?,
+                        persona: row.get(1)?,
+                        from_thread_targets: false,
+                    })
+                })
+                .optional()
+                .context("reading original delivery for replay")?
+            {
+                targets.insert(id.to_owned(), target);
+            }
+        }
+        Ok(targets)
     }
 
     /// #229: record one redaction notification in `persona`'s mailbox.
@@ -1671,11 +1708,12 @@ mod tests {
         }
         let reopened = Mailbox::open(&db_path).unwrap();
         let target = |root: &str, persona: &str| ThreadTarget {
-            thread_root: root.to_owned(),
+            thread_root: Some(root.to_owned()),
             persona: persona.to_owned(),
+            from_thread_targets: true,
         };
         assert_eq!(
-            reopened.thread_targets("!room:x").await.unwrap(),
+            reopened.thread_targets("!room:x", &[]).await.unwrap(),
             std::collections::HashMap::from([
                 ("$reply".to_owned(), target("$root", "writer_agent")),
                 ("$other".to_owned(), target("$other", "reviewer_agent")),
@@ -1683,7 +1721,7 @@ mod tests {
             "`$root`'s own row was replaced when `$reply` re-addressed the thread"
         );
         assert_eq!(
-            reopened.thread_targets("!elsewhere:x").await.unwrap(),
+            reopened.thread_targets("!elsewhere:x", &[]).await.unwrap(),
             std::collections::HashMap::from([(
                 "$root".to_owned(),
                 target("$root", "reviewer_agent")
@@ -1691,6 +1729,32 @@ mod tests {
             "a room's targets are its own"
         );
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn replay_recovers_a_broadcast_from_a_retained_delivery_without_matrix_metadata() {
+        let mailbox = Mailbox::open_in_memory().unwrap();
+        mailbox
+            .deliver(
+                "writer_agent",
+                "!room:x",
+                "$event",
+                "@human:x",
+                &env("@human:x", "*", "hello"),
+            )
+            .await
+            .unwrap();
+        let routes = mailbox
+            .thread_targets("!room:x", &["$event"])
+            .await
+            .unwrap();
+        assert_eq!(routes["$event"].persona, "*");
+        assert_eq!(routes["$event"].thread_root, None);
+        assert!(mailbox
+            .thread_targets("!other:x", &["$event"])
+            .await
+            .unwrap()
+            .is_empty());
     }
 
     #[tokio::test]
@@ -1708,12 +1772,16 @@ mod tests {
             .record_thread_target("!elsewhere:x", "$root0", "writer_agent", "$root0")
             .await
             .unwrap();
-        let kept = mailbox.thread_targets("!room:x").await.unwrap();
+        let kept = mailbox.thread_targets("!room:x", &[]).await.unwrap();
         assert_eq!(kept.len(), cap);
         assert!(!kept.contains_key("$root2"), "the oldest rows are dropped");
         assert!(kept.contains_key("$root3"));
         assert_eq!(
-            mailbox.thread_targets("!elsewhere:x").await.unwrap().len(),
+            mailbox
+                .thread_targets("!elsewhere:x", &[])
+                .await
+                .unwrap()
+                .len(),
             1,
             "another room's rows do not count toward the cap"
         );
