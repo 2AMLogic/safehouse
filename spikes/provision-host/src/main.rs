@@ -14,14 +14,15 @@
 //!
 //! This binary is the admin-room half of onboarding only: it logs in as the
 //! already-provisioned `@safehouse-admin` server-admin bot (credentials read
-//! from the environment at runtime), posts the create-user (or deactivate)
-//! command into the admin room, and does a best-effort wait for a reply
-//! before printing the minted credential. It does **not** invite the new bot
-//! into the fleet room — that is a *different* actor (an already-onboarded
-//! host's own daemon, over its unix socket, which is the identity that is
-//! actually a member of the fleet room) and is the second step `scripts/
-//! provision-host.sh` performs via `safehouse-mcp invite` (README "Running
-//! it" > step 4, "Onboarding a new fleet host into an existing room").
+//! from the environment at runtime, never baked in), posts the create-user
+//! (or deactivate) command into the admin room, and does a best-effort wait
+//! for a reply before printing the minted credential. It does **not** invite
+//! the new bot into the fleet room — that is a *different* actor (an
+//! already-onboarded host's own daemon, over its unix socket, which is the
+//! identity that is actually a member of the fleet room) and is the second
+//! step `scripts/provision-host.sh` performs via `safehouse-mcp invite`
+//! (README "Running it" > step 4, "Onboarding a new fleet host into an
+//! existing room").
 //!
 //! Two modes, selected by the first CLI argument:
 //!
@@ -44,8 +45,8 @@
 //! calling script) can verify with `!admin users list` before trusting the
 //! printed credential.
 //!
-//! Each run logs in with a fresh session using matrix-sdk's default
-//! in-memory store.
+//! Deliberately NOT a persistent session: a fresh login every run,
+//! matrix-sdk's default in-memory store, nothing written to disk.
 //!
 //! Run via `scripts/provision-host.sh` / `scripts/deprovision-host.sh`, not
 //! directly — see those scripts and the README's operator-setup section for
