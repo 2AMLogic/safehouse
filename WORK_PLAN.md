@@ -4,7 +4,7 @@ Prioritized roadmap generated from current GitHub label state, maintained by
 the Guide triage agent. Regenerated whenever label state changes.
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-21T21:45:30Z (snapshot; compare against live labels)_
+_Generated: 2026-12-22T01:32:23Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -17,7 +17,7 @@ Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human 
 
 `loom:very-important` (one counts per workspace); every stage takes these first.
 
-- **#325**: Deliver the mail a truncated sync response leaves out
+_None._
 
 ## Important
 
@@ -25,8 +25,6 @@ Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human 
 
 - **#235**: provision-host: default admin-room command templates are ignored by Tuwunel v1.8.2 (missing !admin prefix) *(held)*
 - **#274**: provision-host prints the new bot password on stdout, and the provisioning script tees it: deliver it without the terminal *(held)*
-- **#308**: Deliver a human's edited message as a correction, not a new broadcast
-- **#310**: Keep the daemon's state directory and session token owner-only on every boot
 - **#311**: Require a clean verification exit before reporting a host ready
 
 ## Ready
@@ -47,10 +45,7 @@ Issues currently being built (`loom:building`).
 
 - **#298**: Install safehouse-mcp alongside the daemon on new agent hosts
 - **#304**: Print the daemon’s configured socket path in the installer handoff
-- **#308**: Deliver a human's edited message as a correction, not a new broadcast
-- **#310**: Keep the daemon's state directory and session token owner-only on every boot
 - **#311**: Require a clean verification exit before reporting a host ready
-- **#325**: Deliver the mail a truncated sync response leaves out
 
 ## PRs Awaiting Review
 
@@ -64,7 +59,6 @@ PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-me
 
 - **#306**: feat: install safehouse-mcp alongside safehoused in the host installer — closes #298 *(held: champion merge-risk hold)*
 - **#317**: fix(install): hand off the socket path the daemon actually bound — closes #304 *(held: champion merge-risk hold)*
-- **#319**: fix: keep state_dir and the session token owner-only at every boot — closes #310
 - **#320**: fix: fail host install when the daemon exits non-zero at shutdown — closes #311 *(held: champion merge-risk hold)*
 
 ## Proposed
@@ -75,11 +69,10 @@ Issues carrying `loom:curated`.
 - **#235**: provision-host: default admin-room command templates are ignored by Tuwunel v1.8.2 (missing !admin prefix) *(curated)* *(held)*
 - **#274**: provision-host prints the new bot password on stdout, and the provisioning script tees it: deliver it without the terminal *(curated)* *(held)*
 - **#278**: Live-verify outbound TTS voice replies (#277) with piper on a fleet host *(curated)* *(held)*
-- **#308**: Deliver a human's edited message as a correction, not a new broadcast *(curated)*
 
 ## Proposed (Architect / Hermit)
 
-- **#322**: Show the original recipient when reading a thread after a handoff *(architect)* *(held)*
+- **#322**: Show the original recipient when reading a thread after a handoff *(architect)*
 - **#292**: Remove the unencrypted claims-room creator: Loom retired the peer-claim channel it served *(hermit)* *(held)*
 - **#297**: Remove the issue-status sections from docs/ROADMAP.md: WORK_PLAN.md already generates that state, and the hand copy is stale again *(hermit)* *(held)*
 - **#301**: room-cutover: drop the duplicate-burst lever Loom deleted, and keep the rollout plan in the runbook only *(hermit)* *(held)*
@@ -94,14 +87,14 @@ _None._
 | Bucket | Count |
 |------|-------|
 | Operator merge-risk holds | 3 |
-| Very important | 1 |
-| Important | 5 |
+| Very important | 0 |
+| Important | 3 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 6 |
+| In Progress (`loom:building`) | 3 |
 | Held, no other bucket | 1 |
 | PRs awaiting review | 0 |
-| Approved PRs awaiting merge | 4 |
-| Curated | 5 |
+| Approved PRs awaiting merge | 3 |
+| Curated | 4 |
 | Architect / Hermit proposals | 5 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->

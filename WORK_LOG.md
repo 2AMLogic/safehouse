@@ -12,6 +12,11 @@ triage agent. Newest first.
 - [2026-08](work_log/WORK_LOG_2026-08.md)
 - [2026-07](work_log/WORK_LOG_2026-07.md)
 
+### 2026-12-22
+
+- **PR #334**: fix: deliver a human's edited message as a correction of its target
+- **Issue #308** (closed): Deliver a human's edited message as a correction, not a new broadcast
+
 ### 2026-12-21
 
 - **PR #340**: fix: recover mailbox events omitted from limited sync timelines
