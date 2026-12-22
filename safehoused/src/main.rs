@@ -144,10 +144,6 @@ struct Config {
     recovery_passphrase: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     recovery_passphrase_file: Option<PathBuf>,
-    /// The reset path orphans every room key in backup. Off unless explicitly
-    /// enabled by the operator.
-    #[serde(default)]
-    recovery_reset_allowed: bool,
     /// Personas allowed to attach over the unix socket (§6). Empty = no
     /// agents can connect; the daemon still mirrors the room to stdout.
     #[serde(default)]
@@ -1344,15 +1340,8 @@ async fn boot(config: &Config, secrets: &BootSecrets) -> Result<(Client, Initial
             recovery
                 .recover(&secrets.recovery_passphrase)
                 .await
-                .context(
-                    "recovery failed — wrong passphrase? \
-                     (recovery_reset_allowed is the destructive way out and orphans \
-                     every backed-up room key)",
-                )?;
+                .context("recovery failed — check the configured recovery passphrase and retry")?;
         }
-    }
-    if config.recovery_reset_allowed {
-        println!("safehoused: warning: recovery_reset_allowed=true (destructive path armed)");
     }
 
     let device = client
