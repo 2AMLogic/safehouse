@@ -140,18 +140,15 @@ pub async fn route_response(
             }
         }
         // A room first seen now has no thread state yet.
-        let mut historical_targets =
-            if (at_boot || !previously_joined) && room.state() == RoomState::Joined {
-                replay_room_history(
-                    &room,
-                    &contexts.registry,
-                    batch.before.clone(),
-                    &batch.events,
-                )
-                .await
-            } else {
-                HashMap::new()
-            };
+        if (at_boot || !previously_joined) && room.state() == RoomState::Joined {
+            replay_room_history(
+                &room,
+                &contexts.registry,
+                batch.before.clone(),
+                &batch.events,
+            )
+            .await;
+        }
         let deliverable = if pass == Pass::ColdBoot {
             vec![false; batch.events.len()]
         } else {
@@ -173,11 +170,8 @@ pub async fn route_response(
         for (event, deliver) in batch.events.iter().zip(deliverable) {
             if deliver {
                 route_timeline_event(client, &room, contexts, event).await;
-                // Delivered events may change the historical handoff. Do
-                // not infer recipients of subsequent non-mail from before it.
-                historical_targets.clear();
             } else {
-                observe_thread(&room, contexts, event, &recorded, &mut historical_targets).await;
+                observe_thread(&room, contexts, event, &recorded).await;
             }
         }
         let latest = batch.events.iter().rev().find_map(event_id);
@@ -210,7 +204,6 @@ async fn observe_thread(
     contexts: &HandlerContexts,
     event: &Event,
     recorded: &HashMap<String, crate::mailbox::ThreadTarget>,
-    historical_targets: &mut HashMap<String, String>,
 ) {
     let Ok(parsed) = event.deserialize_as_unchecked::<serde_json::Value>() else {
         return;
@@ -222,7 +215,6 @@ async fn observe_thread(
         room.room_id().as_str(),
         &[parsed],
         recorded,
-        historical_targets,
     );
 }
 

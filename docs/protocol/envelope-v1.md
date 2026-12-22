@@ -260,10 +260,11 @@ Synthesized:  { v:1, from:"@robb:safehouse.local", to:"research_agent",
 - **If the daemon no longer knows where the original went, the edit is broadcast**, still naming
   what it replaces. The daemon keeps that record in memory for the most recent 1000 events of each
   room, and rebuilds it at startup from the room's last 500 events and locally recorded routes.
-  A redaction can hide a handoff. A human handoff that was broadcast can also start directing
-  replies to a newly configured persona after a restart. Its saved recipient applies only to
-  the handoff itself. If the original recipient cannot be recovered,
-  the edit is broadcast even when the original is still in that history window.
+  Replay uses a saved route for the original event or a recipient established by that event
+  alone, such as its carried envelope's `to`. A thread address recovered at startup can route
+  future replies, but a past reply may have arrived while that history was unavailable.
+  If the original recipient cannot be recovered, the edit is broadcast even when the
+  original is still in that history window.
 - The body has no `* ` prefix. An edit whose `m.new_content` has no string `body` keeps its fallback
   body, and is otherwise handled the same way.
 
