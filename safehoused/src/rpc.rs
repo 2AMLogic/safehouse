@@ -111,6 +111,13 @@ const MAX_REACTIONS_SCANNED: usize = 1000;
 /// that clients are expected to match on.
 const NOT_OWN_REACTION: &str = "not_own_reaction";
 
+/// The `routing` value on a `read` row for a human's thread reply that names
+/// no `@persona` and that no record places (#322). The row is presented as a
+/// broadcast, and this key says the daemon does not know that it was one.
+/// The only value; absent from every other row. Documented in envelope-v1
+/// §7a.
+const ROUTING_UNRESOLVED: &str = "unresolved";
+
 use crate::{
     envelope::{self, Envelope},
     mailbox::{Mailbox, MailboxCheckResult},
@@ -298,15 +305,16 @@ impl ThreadState {
     }
 
     /// Where a human message that names no `@persona` goes, for
-    /// `envelope::from_event_json`: the one answer live delivery, startup
-    /// replay and `read` all use.
+    /// `envelope::from_event_json`: the one answer live delivery and startup
+    /// replay use.
     ///
     /// Ordinarily that is the agent of the thread it sits in (§5.2).
     /// `replaces` is `Some` for a human's edit, which instead goes where the
     /// event it replaces went (§5.4), and nowhere in particular when that is
     /// not on record. An edit never takes the thread's current agent: after
     /// a thread changes hands that is a different persona from the one
-    /// holding the message being corrected.
+    /// holding the message being corrected. `read` presents a reply by where
+    /// it actually went (`read_recipient`), never by this rule.
     pub fn route_for(
         &self,
         room_id: &str,
@@ -1569,7 +1577,8 @@ async fn handle_op(
 /// bounded background backfill and keeps its file name for this read.
 ///
 /// `room_id` is the room the events came from: where an edit's original
-/// went (#308) is on record per room.
+/// went (#308), and where a reply without an `@persona` went when the daemon
+/// delivered it (#322), are on record per room.
 pub(super) async fn read_messages(
     room_id: &str,
     events: &[Value],
@@ -1631,15 +1640,9 @@ pub(super) async fn read_messages(
         if let Some(body) = event_id.and_then(|id| transcripts.get(id)) {
             transcribe::apply_body(&mut content, body);
         }
-        // §5.2: resolve the thread agent the same way the live
-        // dispatch path does, so a replayed thread reply synthesizes
-        // the same envelope it would have gotten in real time.
-        //
         // #224: a top-level `thread_root` is emitted only when the event
-        // carries an `m.thread` relation with a string root id; the event-id
-        // fallback below is for thread-agent lookup only and is never
-        // exposed, so a thread root / main-timeline event never looks
-        // threaded.
+        // carries an `m.thread` relation with a string root id, so a thread
+        // root / main-timeline event never looks threaded.
         let relation_root = envelope::thread_root_from_content(&content);
         if let Some(root) = &relation_root {
             obj.insert("thread_root".into(), json!(root));
@@ -1647,28 +1650,47 @@ pub(super) async fn read_messages(
         // #308: a top-level `replaces` names the event a human's edit
         // replaces, so a client holding that event can supersede its copy.
         // Absent on every other row. The envelope below is addressed from
-        // the same record live delivery used (`route_for`), which is why an
-        // edit read on a page without its original still names the same
-        // recipient.
+        // the same record live delivery used, which is why an edit read on
+        // a page without its original still names the same recipient.
         if let Some(original) = &replaces {
             obj.insert("replaces".into(), json!(original));
         }
-        let routing_root = relation_root.or_else(|| event_id.map(str::to_owned));
-        let thread_agent = match &routing_root {
-            Some(root) => {
-                let threads = registry.threads.lock().await;
-                threads.route_for(room_id, root, replaces.as_deref())
-            }
-            None => None,
-        };
         // §7.2: never hand an agent a guessed envelope for a version we
         // don't support — mark it so the agent can surface, not act.
-        match envelope::from_event_json(
-            &content,
-            &sender,
-            &registry.personas,
-            thread_agent.as_deref(),
-        ) {
+        let (mut inbound, addressing) =
+            envelope::from_event_json_with_addressing(&content, &sender, &registry.personas, None);
+        // §5.2 / #322: a human reply that names no `@persona` went to whoever
+        // its thread answered to *when it arrived*, which after a handoff is
+        // not whoever answers to it now. Live delivery resolved it then;
+        // here only the record of that resolution says what it was. An edit
+        // (§5.4) is placed by where the event it replaces went.
+        if let (envelope::Inbound::Envelope(env, _), envelope::Addressing::HumanImplicit) =
+            (&mut inbound, addressing)
+        {
+            let route = match &replaces {
+                Some(original) => registry
+                    .threads
+                    .lock()
+                    .await
+                    .recipient_of(room_id, original),
+                None => match event_id {
+                    Some(id) => read_recipient(registry, room_id, id).await,
+                    None => None,
+                },
+            };
+            match route {
+                Some(to) => env.to = to,
+                // A reply in a thread that nothing on record places: neither
+                // a broadcast nor the thread's current agent. On the main
+                // timeline §5.3 settles it, and an edit is a broadcast once
+                // its original's route is gone (#308).
+                None if relation_root.is_some() && replaces.is_none() => {
+                    obj.insert("routing".into(), json!(ROUTING_UNRESOLVED));
+                }
+                None => {}
+            }
+        }
+        match inbound {
             envelope::Inbound::Envelope(env, _unknown_persona) => {
                 obj.insert("envelope".into(), serde_json::to_value(env)?);
             }
@@ -1679,6 +1701,33 @@ pub(super) async fn read_messages(
         messages.push(message);
     }
     Ok(messages)
+}
+
+/// #322: where the daemon sent `event_id` in `room_id` when it observed it,
+/// for a `read` row of a human reply that names no `@persona`.
+///
+/// First the record live delivery keeps of where each recent event went
+/// (#308), which a restart rebuilds from history and locally saved routes.
+/// Failing that, a delivery the mailbox still holds for the event: the
+/// recipient it was filed under, whatever the thread answers to now. `None`
+/// when neither is retained, and then the reply's recipient is not
+/// established at all — room history alone is no proof of where a past
+/// reply went, since it may have arrived while that history was unavailable
+/// to the daemon (§5.4).
+async fn read_recipient(registry: &Registry, room_id: &str, event_id: &str) -> Option<String> {
+    if let Some(to) = registry
+        .threads
+        .lock()
+        .await
+        .recipient_of(room_id, event_id)
+    {
+        return Some(to);
+    }
+    registry
+        .recorded_thread_targets(room_id, std::iter::once(event_id))
+        .await
+        .get(event_id)
+        .map(|target| target.persona.clone())
 }
 
 /// How many of `read`'s timeline events stayed encrypted (#252). The
@@ -4016,32 +4065,235 @@ mod tests {
         assert_eq!(r["envelope"]["x_trace"], x_trace);
     }
 
+    /// A raw human message event: `root: None` is main-timeline, `Some(root)`
+    /// threads it under `root`.
+    fn human_message(event_id: &str, root: Option<&str>, body: &str) -> Value {
+        let mut content = json!({"msgtype": "m.text", "body": body});
+        if let Some(root) = root {
+            content["m.relates_to"] = envelope::thread_relation(root, root);
+        }
+        json!({"type": "m.room.message", "event_id": event_id, "sender": "@h:x",
+            "origin_server_ts": 5, "content": content})
+    }
+
+    /// #322: history is read event by event. A thread's current agent routes
+    /// a *new* reply, so after a handoff it is the wrong recipient for an
+    /// earlier one: the row names the agent that held the thread when the
+    /// reply arrived, as the recipient's mailbox entry does.
     #[tokio::test]
-    async fn read_row_routing_fallback_independent_of_exposed_root() {
+    async fn read_row_keeps_the_recipient_a_reply_had_before_a_handoff() {
         let (_w, _r, registry) =
             spawn_conn(vec!["writer_agent".to_owned(), "research_agent".to_owned()]).await;
-        let env = thread_env("research_agent", None);
-        registry
-            .threads
-            .lock()
-            .await
-            .observe(TEST_ROOM, "$root", "$root", &env);
-        // The root event itself: routed via its own id, but no thread_root key.
-        let ev = json!({"type": "m.room.message", "event_id": "$root", "sender": "@h:x",
-            "content": {"msgtype": "m.text", "body": "start"}});
-        let r = read_row(&registry, &ev, "@bot:x").await.unwrap();
+        // What each event's live delivery leaves behind.
+        let delivered = |event_id: &'static str, to: &'static str| {
+            let registry = &registry;
+            async move {
+                registry.threads.lock().await.observe(
+                    TEST_ROOM,
+                    "$root",
+                    event_id,
+                    &env_to("@h:x", to),
+                );
+            }
+        };
+        // The thread opens addressed to research_agent, which receives an
+        // un-tokened reply; a later reply hands it to writer_agent.
+        delivered("$root", "research_agent").await;
+        delivered("$early", "research_agent").await;
+        delivered("$later", "writer_agent").await;
+        assert_eq!(
+            registry
+                .threads
+                .lock()
+                .await
+                .target_for_thread("$root")
+                .as_deref(),
+            Some("writer_agent")
+        );
+
+        // The root event itself says where it went, and has no thread_root
+        // key.
+        let r = read_row(
+            &registry,
+            &human_message("$root", None, "@research-agent check the sources"),
+            "@bot:x",
+        )
+        .await
+        .unwrap();
         assert!(r.get("thread_root").is_none());
         assert_eq!(r["envelope"]["to"], "research_agent");
-        // A thread reply routes to the same agent and exposes the root.
-        let ev = json!({"type": "m.room.message", "event_id": "$r1", "sender": "@h:x",
-            "content": {"msgtype": "m.text", "body": "yes",
-                "m.relates_to": {"rel_type": "m.thread", "event_id": "$root"}}});
-        let r = read_row(&registry, &ev, "@bot:x").await.unwrap();
+        assert_eq!(r["envelope"]["body"], "check the sources");
+
+        // A page holding only the middle reply, without the root or the
+        // handoff that followed it.
+        let r = read_row(
+            &registry,
+            &human_message("$early", Some("$root"), "yes"),
+            "@bot:x",
+        )
+        .await
+        .unwrap();
+        assert_eq!(r["event_id"], "$early");
         assert_eq!(r["thread_root"], "$root");
         assert_eq!(r["envelope"]["to"], "research_agent");
+        assert!(r.get("routing").is_none(), "{r}");
+
+        // A reply that arrives after the handoff went to the new holder.
+        delivered("$after", "writer_agent").await;
+        let r = read_row(
+            &registry,
+            &human_message("$after", Some("$root"), "and this"),
+            "@bot:x",
+        )
+        .await
+        .unwrap();
+        assert_eq!(r["envelope"]["to"], "writer_agent");
+        assert!(r.get("routing").is_none(), "{r}");
+
         // Non-message events are skipped.
         let ev = json!({"type": "m.reaction", "event_id": "$z", "content": {}});
         assert!(read_row(&registry, &ev, "@bot:x").await.is_none());
+    }
+
+    /// #322: an event that says where it went needs no record — an explicit
+    /// `@persona`, a carried envelope — and neither does an unaddressed
+    /// main-timeline message, which §5.3 makes a broadcast wherever it sits.
+    /// A thread reply that names nobody and has no record is the one case
+    /// the daemon cannot place: a broadcast on its face, marked unresolved.
+    #[tokio::test]
+    async fn read_row_marks_only_an_unplaced_thread_reply_unresolved() {
+        let (_w, _r, registry) =
+            spawn_conn(vec!["writer_agent".to_owned(), "research_agent".to_owned()]).await;
+        // A later reply addressed the thread to writer_agent, which is no
+        // evidence of where anything earlier went — not even for the root,
+        // an unaddressed main-timeline message (§5.3) that became one.
+        registry.threads.lock().await.observe(
+            TEST_ROOM,
+            "$root",
+            "$reply",
+            &thread_env("writer_agent", None),
+        );
+
+        let r = read_row(
+            &registry,
+            &human_message("$root", None, "hmm, the timeline looks off"),
+            "@bot:x",
+        )
+        .await
+        .unwrap();
+        assert!(r.get("thread_root").is_none());
+        assert_eq!(r["envelope"]["to"], "*");
+        assert!(r.get("routing").is_none(), "{r}");
+
+        let r = read_row(
+            &registry,
+            &human_message("$addressed", Some("$root"), "@research-agent look"),
+            "@bot:x",
+        )
+        .await
+        .unwrap();
+        assert_eq!(r["envelope"]["to"], "research_agent");
+        assert_eq!(r["envelope"]["body"], "look");
+        assert!(r.get("routing").is_none(), "{r}");
+
+        // A typo'd address was a broadcast when it was delivered, ack and all.
+        let r = read_row(
+            &registry,
+            &human_message("$typo", Some("$root"), "@reserch-agent look"),
+            "@bot:x",
+        )
+        .await
+        .unwrap();
+        assert_eq!(r["envelope"]["to"], "*");
+        assert!(r.get("routing").is_none(), "{r}");
+
+        let mut carried = human_message("$agent", Some("$root"), "rendered text");
+        carried["content"][envelope::ENVELOPE_KEY] =
+            json!(env_to("writer_agent", "research_agent"));
+        let r = read_row(&registry, &carried, "@bot:x").await.unwrap();
+        assert_eq!(r["envelope"]["to"], "research_agent");
+        assert!(r.get("routing").is_none(), "{r}");
+
+        let r = read_row(
+            &registry,
+            &human_message("$unplaced", Some("$root"), "yes"),
+            "@bot:x",
+        )
+        .await
+        .unwrap();
+        assert_eq!(r["envelope"]["to"], "*");
+        assert_eq!(r["envelope"]["body"], "yes");
+        assert_eq!(r["routing"], "unresolved");
+        // The reply that did the addressing is placed by its own record.
+        let r = read_row(
+            &registry,
+            &human_message("$reply", Some("$root"), "yes"),
+            "@bot:x",
+        )
+        .await
+        .unwrap();
+        assert_eq!(r["envelope"]["to"], "writer_agent");
+        assert!(r.get("routing").is_none(), "{r}");
+    }
+
+    /// #322: outside the in-memory record, a delivery the mailbox still
+    /// holds for the reply places it. Once that is collected the recipient
+    /// is no longer established, and the row says so rather than naming
+    /// whoever the thread answers to now.
+    #[tokio::test]
+    async fn read_row_recovers_a_reply_recipient_while_its_delivery_is_retained() {
+        let registry = Registry::new(
+            vec!["writer_agent".to_owned(), "research_agent".to_owned()],
+            Mailbox::open_in_memory().unwrap(),
+        );
+        // After a restart the thread answers to writer_agent; the reply's
+        // delivery to research_agent is still on file.
+        registry.threads.lock().await.observe(
+            TEST_ROOM,
+            "$root",
+            "$root",
+            &thread_env("writer_agent", None),
+        );
+        registry
+            .mailbox_deliver(
+                false,
+                TEST_ROOM,
+                "$early",
+                "@h:x",
+                &env_to("@h:x", "research_agent"),
+            )
+            .await
+            .unwrap();
+        let early = human_message("$early", Some("$root"), "use the 2024 figures");
+        let r = read_row(&registry, &early, "@bot:x").await.unwrap();
+        assert_eq!(r["envelope"]["to"], "research_agent");
+        assert!(r.get("routing").is_none(), "{r}");
+        assert!(
+            registry
+                .threads
+                .lock()
+                .await
+                .recipient_of(TEST_ROOM, "$early")
+                .is_none(),
+            "a read must not write the record back"
+        );
+
+        // The recipient consumes the reply, and its next delivery collects
+        // the row: nothing on record places the reply any more.
+        registry.check("research_agent", true, None).await.unwrap();
+        registry
+            .mailbox_deliver(
+                false,
+                TEST_ROOM,
+                "$next",
+                "@h:x",
+                &env_to("@h:x", "research_agent"),
+            )
+            .await
+            .unwrap();
+        let r = read_row(&registry, &early, "@bot:x").await.unwrap();
+        assert_eq!(r["envelope"]["to"], "*");
+        assert_eq!(r["routing"], "unresolved");
     }
 
     #[tokio::test]

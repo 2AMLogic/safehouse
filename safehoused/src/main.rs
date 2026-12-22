@@ -5680,6 +5680,126 @@ mod catch_up_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The single `read` row for `event`, as the `read` op builds it.
+    async fn read_one(daemon: &Daemon, event: &Value) -> Value {
+        let rows = rpc::read_messages(
+            ROOM,
+            std::slice::from_ref(event),
+            BOT,
+            &daemon.contexts.registry,
+        )
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), 1);
+        rows[0].clone()
+    }
+
+    /// #322: room history and the mailbox name the same recipient for a
+    /// thread reply. The thread's agent routes the *next* reply; where an
+    /// earlier one went is on record per event, and survives a restart for
+    /// as long as the delivery that established it is retained. Beyond
+    /// that, `read` says it cannot place the reply rather than re-address
+    /// it to whoever holds the thread now.
+    #[tokio::test]
+    async fn a_thread_reply_keeps_its_recipient_when_read_after_a_handoff() {
+        let hs = Homeserver::start().await;
+        let dir = test_support::tempdir("safehoused-catch-up-test");
+        let mut daemon = Daemon::start(&hs, &dir).await;
+        hs.post(human("$root", None, "@writer_agent check the sources"));
+        hs.post(human("$early", Some("$root"), "please check the figures"));
+        daemon.sync_until_caught_up(&hs).await;
+        // Captured from the writer's mailbox.
+        assert_eq!(
+            daemon.check("writer_agent").await,
+            [
+                mail("$root", "writer_agent", "check the sources"),
+                mail("$early", "writer_agent", "please check the figures"),
+            ]
+        );
+        // The thread is handed to the reviewer.
+        hs.post(human(
+            "$later",
+            Some("$root"),
+            "@reviewer_agent start the draft",
+        ));
+        daemon.sync_until_caught_up(&hs).await;
+        assert_eq!(
+            daemon.check("reviewer_agent").await,
+            [mail("$later", "reviewer_agent", "start the draft")]
+        );
+        // A new unaddressed reply after the handoff still goes to the
+        // reviewer, live and in history.
+        hs.post(human("$after", Some("$root"), "and the figures too"));
+        daemon.sync_until_caught_up(&hs).await;
+        assert_eq!(
+            daemon.check("reviewer_agent").await,
+            [mail("$after", "reviewer_agent", "and the figures too")]
+        );
+        assert!(daemon.check("writer_agent").await.is_empty());
+
+        // A page holding only the middle reply: neither the root that
+        // addressed the thread nor the handoff that followed it.
+        let early = human("$early", Some("$root"), "please check the figures");
+        let row = read_one(&daemon, &early).await;
+        assert_eq!(row["event_id"], "$early");
+        assert_eq!(row["thread_root"], "$root");
+        assert_eq!(row["envelope"]["to"], "writer_agent");
+        assert_eq!(row["envelope"]["body"], "please check the figures");
+        assert!(row.get("routing").is_none(), "{row}");
+        let after = human("$after", Some("$root"), "and the figures too");
+        let row = read_one(&daemon, &after).await;
+        assert_eq!(row["envelope"]["to"], "reviewer_agent");
+        assert!(row.get("routing").is_none(), "{row}");
+
+        // After a restart, with the reply's delivery still retained, the
+        // same page still names the writer.
+        drop(daemon);
+        let mut daemon = Daemon::start(&hs, &dir).await;
+        let row = read_one(&daemon, &early).await;
+        assert_eq!(row["event_id"], "$early");
+        assert_eq!(row["envelope"]["to"], "writer_agent");
+        assert!(row.get("routing").is_none(), "{row}");
+
+        // A broadcast delivers to every persona, which collects their
+        // consumed rows — the reply's delivery among them. After the next
+        // restart nothing says where the reply went, and history alone is
+        // no proof: the row is marked unresolved rather than addressed to
+        // the thread's current holder.
+        hs.post(human("$chat", None, "ordinary chat"));
+        daemon.sync_until_caught_up(&hs).await;
+        for persona in personas() {
+            assert_eq!(
+                daemon.check(&persona).await,
+                [mail("$chat", "*", "ordinary chat")]
+            );
+        }
+        drop(daemon);
+        let daemon = Daemon::start(&hs, &dir).await;
+        assert_eq!(
+            daemon
+                .contexts
+                .registry
+                .threads
+                .lock()
+                .await
+                .target_for_thread("$root")
+                .as_deref(),
+            Some("reviewer_agent")
+        );
+        let row = read_one(&daemon, &early).await;
+        assert_eq!(row["event_id"], "$early");
+        assert_eq!(row["envelope"]["to"], "*");
+        assert_eq!(row["envelope"]["body"], "please check the figures");
+        assert_eq!(row["routing"], "unresolved");
+        // The thread's own handoff is still placed, by the event itself.
+        let later = human("$later", Some("$root"), "@reviewer_agent start the draft");
+        let row = read_one(&daemon, &later).await;
+        assert_eq!(row["envelope"]["to"], "reviewer_agent");
+        assert!(row.get("routing").is_none(), "{row}");
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The egress publisher starts only once the batch has been routed. A
     /// completion whose publish delay ran out during the downtime is due the
     /// moment the publisher runs — and if its author took it back during

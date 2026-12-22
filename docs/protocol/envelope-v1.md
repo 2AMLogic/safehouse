@@ -220,7 +220,9 @@ persona — silent misdelivery is the worst possible failure here.
 
 **5.2 — Thread reply.** A human message inside an existing thread routes to that thread's agent,
 with no token required. This carries the great majority of follow-up traffic and is why the token
-only has to be typed once per task.
+only has to be typed once per task. The agent is whoever was addressed there last, so a later
+`read` of such a reply names the recipient it had when it arrived, not the thread's current agent
+(§7a, `read` rows).
 
 **5.3 — Unaddressed, main timeline.** Becomes a broadcast for which the advisory hint is
 **`wake:false`** — an external waker SHOULD NOT treat it as worth an early check-in:
@@ -386,6 +388,23 @@ top-level `replaces` beside `thread_root`: the id of the event it replaces. It i
 (§5.4), not from the page, so a page that holds the edit without its original still names the
 original's recipient. Once that record is gone the row is a broadcast, as an edit of the same event
 delivered at that moment would be. Purely additive, and no `v` bump.
+
+**`read` rows (top-level `routing`).** A human reply that names no `@persona` is addressed to
+whoever its thread answered to *when it arrived* (§5.2), and a thread's agent can change after a
+handoff. Room history therefore does not re-address an earlier reply to whoever holds the thread
+now: a `read` row shows the recipient the daemon resolved for that event when it delivered it, the
+same `to` the recipient's mailbox entry holds. `read` takes that from the per-event record of §5.4
+(in memory for the most recent 1000 events of each room, rebuilt at startup from the last 500
+events and locally saved routes), then from a delivery the mailbox still holds for the event. An
+explicit `@persona`, a carried envelope, or an unaddressed main-timeline message (§5.3 makes it a
+broadcast whatever later happens in its thread) is established by the event itself and needs no
+record. When none of these places an un-tokened thread reply, the row's envelope is a broadcast
+(`to: "*"`) and the row carries `"routing": "unresolved"`: it was not necessarily a broadcast, and
+the daemon cannot say which persona it was for — the reply may have arrived while the history that
+would tell was unavailable to it (§5.4), so history alone is no proof. An agent MUST NOT treat such
+a row as addressed to it, or to everyone, on the strength of `to`. The key is **absent** (never
+`null`) on every other row, an edit included, whose fallback is §5.4's broadcast. Purely additive,
+and no `v` bump.
 
 **`read`'s `undecryptable` count (#252).** Beside `messages`, the `read` reply carries
 `undecryptable`: how many events in the batch the daemon could not decrypt. Such an event yields no
