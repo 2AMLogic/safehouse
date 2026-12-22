@@ -85,14 +85,6 @@ recovery_passphrase = "change-me-as-well"
 
 # --- Optional fields (all have safe defaults) ---------------------------
 
-# Destructive escape hatch. If recovery with recovery_passphrase ever fails
-# (e.g. wrong passphrase, corrupted secret storage) the only remaining path
-# is to reset recovery — which orphans every room key currently held in
-# server-side backup, permanently. Defaults to false; only flip this to
-# true if you have accepted that loss and understand the daemon will log a
-# startup warning while it's armed.
-# recovery_reset_allowed = false
-
 # Allowlist of local agent personas permitted to attach over the unix
 # socket (see docs/protocol/envelope-v1.md §6). Each entry must be
 # lowercase ASCII letters, digits, or underscores, 1-64 chars

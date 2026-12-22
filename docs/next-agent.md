@@ -44,8 +44,7 @@ See `decisions.md` for all nineteen (D1–D19) with rationale. The load-bearing 
    missing these would have **silently stopped working** when Element's "exclude insecure devices"
    rollout landed (~Oct 2026; now cleared — see `open-questions.md`).
 2. **The recovery passphrase is required config, not `Option`.** It is the only headless path back
-   after a crypto-store loss — bootstrap no-ops once a server-side identity exists. Default
-   `recovery_reset_allowed: false`; the reset path orphans every room key in backup.
+   after a crypto-store loss — bootstrap no-ops once a server-side identity exists.
 3. **Pin `matrix-sdk` ≥ 0.19 (the workspace `Cargo.toml` requires `0.19`).** CVE-2026-45056 (to-device sender-binding, fixed 0.16.1) is directly
    in our threat model.
 4. **Store passphrase and database directory are coupled.** Persist together, atomically. If the

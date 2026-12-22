@@ -91,9 +91,8 @@ replacement device is permanently unsigned and invisible.
 
 **Non-negotiable settings** (SDK defaults are all wrong for us):
 `auto_enable_cross_signing: true`, `auto_enable_backups: true`,
-`backup_download_strategy: OneShot`, `recovery_reset_allowed: false` (reset orphans every room key
-already in backup), and `matrix-sdk ≥ 0.19` (CVE-2026-45056 is a to-device sender-binding gap fixed
-in 0.16.1 — directly our threat model).
+`backup_download_strategy: OneShot`, and `matrix-sdk ≥ 0.19` (CVE-2026-45056 is a to-device
+sender-binding gap fixed in 0.16.1 — directly our threat model).
 
 #### 4.1.2 Public completion feed egress (#28–#31)
 

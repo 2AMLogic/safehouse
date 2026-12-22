@@ -180,6 +180,11 @@ Optional and cosmetic: a one-time human user-to-user verification from Element g
 `@safehoused:host`. Operator confidence only. If we ever implement the daemon side, auto-`confirm()`
 must be gated behind an explicitly operator-opened window — otherwise we'd auto-accept a MITM'd SAS.
 
+**Amended 2026-12-22** (operator, #331). We removed `recovery_reset_allowed` because the daemon
+never implemented the reset fallback. Failed recovery stops startup so the operator can check the
+passphrase. If an existing config sets the retired key to either `true` or `false`, delete that
+line before restarting.
+
 ## D11 — **DCO** (decided 2026-07-26, before going public)
 **Decision:** contributions are accepted under the **Developer Certificate of Origin** —
 `Signed-off-by` on every commit, inbound = outbound Apache-2.0. See `CONTRIBUTING.md`.
