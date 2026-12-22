@@ -8,14 +8,8 @@
 # happens a third time, the fix is not a hand-run incident response — it is
 # this script.
 #
-# This is deliberately NOT the same shape as scripts/create-claims-room.sh
-# under the hood: the claims room bypasses safehoused's RPC entirely because
-# it needs the unencrypted carve-out (D6 amendment). A cutover replacement
-# room wants the normal, always-encrypted room `create_room` already gives
-# you, so this script drives that RPC over an already-running daemon's unix
-# socket instead of logging in a fresh client — see docs/protocol/envelope-v1.md
-# and README "Scripting the socket" for the wire format `safehouse-mcp`
-# implements.
+# See docs/protocol/envelope-v1.md and README "Scripting the socket" for
+# the wire format `safehouse-mcp` implements.
 #
 # What it does, against ONE already-onboarded host's daemon socket:
 #   1. create_room — creates the replacement room (always encrypted) and
