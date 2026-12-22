@@ -4,7 +4,7 @@ Prioritized roadmap generated from current GitHub label state, maintained by
 the Guide triage agent. Regenerated whenever label state changes.
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-22T01:32:23Z (snapshot; compare against live labels)_
+_Generated: 2026-12-22T03:12:43Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -72,7 +72,6 @@ Issues carrying `loom:curated`.
 
 ## Proposed (Architect / Hermit)
 
-- **#322**: Show the original recipient when reading a thread after a handoff *(architect)*
 - **#292**: Remove the unencrypted claims-room creator: Loom retired the peer-claim channel it served *(hermit)* *(held)*
 - **#297**: Remove the issue-status sections from docs/ROADMAP.md: WORK_PLAN.md already generates that state, and the hand copy is stale again *(hermit)* *(held)*
 - **#301**: room-cutover: drop the duplicate-burst lever Loom deleted, and keep the rollout plan in the runbook only *(hermit)* *(held)*
@@ -95,6 +94,6 @@ _None._
 | PRs awaiting review | 0 |
 | Approved PRs awaiting merge | 3 |
 | Curated | 4 |
-| Architect / Hermit proposals | 5 |
+| Architect / Hermit proposals | 4 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->
