@@ -47,8 +47,9 @@ scripts/room-cutover.sh \
 
 This creates the replacement room (always encrypted — the same `create_room`
 op every other room on the fleet uses) and invites every identity you passed
-in one call, then prints the new room ID plus the full rollout plan below.
-Every invited bot's own `safehoused` auto-joins on its next sync.
+in one call, then prints the new room ID plus the per-host rollout commands
+with that ID already substituted in. Every invited bot's own `safehoused`
+auto-joins on its next sync.
 
 **Live runs require confirmation.** Before calling `create_room` for real, the
 script prints the exact socket/persona/room name it is about to act against
@@ -61,7 +62,7 @@ unattended against a live socket.
 
 **Try it dry first.** `scripts/room-cutover.sh --dry-run` (with or without
 `--room-name`/`--invite`) renders the exact JSON-RPC frame that would be sent
-and the full rollout plan, without opening the daemon socket at all — this is
+and the rollout commands, without opening the daemon socket at all — this is
 also what CI exercises on every change to the script. Before using it in
 anger against the real fleet, the one live-fire step that is *not* a CI
 gate — because it needs a reachable daemon socket — is a single scratch-room
@@ -99,9 +100,9 @@ copy-paste transcription step.
 
 1. Create the room + invite every identity. Verify with `safehouse-mcp
    list-rooms` on at least one host that each invited bot auto-joined.
-2. Roll out `LOOM_SAFEHOUSE_ROOM` + `LOOM_SAFEHOUSE_RECONCILE_MAX_AGE_SECS`
-   (see below) on every **consumer** host first — nothing is lost by a
-   consumer being ready before any publisher sends into the new room.
+2. Roll out `LOOM_SAFEHOUSE_ROOM` on every **consumer** host first — nothing
+   is lost by a consumer being ready before any publisher sends into the new
+   room.
 3. Update the `[egress]` `rooms` allowlist and restart `safehoused` on every
    **publisher**.
 4. Roll out `LOOM_SAFEHOUSE_ROOM` on every **publisher** host last, one at a
@@ -109,23 +110,6 @@ copy-paste transcription step.
    new room before moving to the next host.
 5. Confirm end-to-end: a real `completion` (not just a `chat`) lands in the
    new room and reaches every downstream consumer.
-
-## Duplicate-burst mitigation
-
-A publisher that was dark while the old room was wedged re-narrates its
-whole in-window reconciliation backlog the moment it reconnects into the new
-room. The lookback window defaults to **7 days** (`604800` seconds) — far
-more than a typical outage, which is exactly what makes a multi-day outage
-like #169's produce a large duplicate burst on reconnect.
-
-**Set `LOOM_SAFEHOUSE_RECONCILE_MAX_AGE_SECS=3600` (1 hour) on every
-publisher before re-enabling it.** This is the recommended value — bounding
-the window to something on the order of the outage-detection latency, not
-the outage length itself, is what keeps the burst small regardless of how
-long the room was actually dead. (A more conservative `14400`, 4 hours, is
-also acceptable — the goal is "well below the 7-day default," not this exact
-number.) Combine with dedup-state union across peers if any single publisher
-still produces a burst larger than expected after the window is bounded.
 
 ## Traps (from #169's incident — read before you hit them)
 
