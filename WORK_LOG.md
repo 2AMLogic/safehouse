@@ -14,6 +14,10 @@ triage agent. Newest first.
 
 ### 2026-12-22
 
+- **PR #351**: chore: drop the obsolete reconcile lever from room-cutover tooling
+- **PR #349**: docs: drop issue-status sections from the roadmap
+- **Issue #301** (closed): room-cutover: drop the duplicate-burst lever Loom deleted, and keep the rollout plan in the runbook only
+- **Issue #297** (closed): Remove the issue-status sections from docs/ROADMAP.md: WORK_PLAN.md already generates that state, and the hand copy is stale again
 - **PR #347**: fix: read thread replies with the recipient they were delivered to
 - **Issue #322** (closed): Show the original recipient when reading a thread after a handoff
 - **PR #334**: fix: deliver a human's edited message as a correction of its target
