@@ -314,7 +314,7 @@ impl ThreadState {
     /// not on record. An edit never takes the thread's current agent: after
     /// a thread changes hands that is a different persona from the one
     /// holding the message being corrected. `read` presents a reply by where
-    /// it actually went (`read_recipient`), never by this rule.
+    /// it actually went, as recorded for that event.
     pub fn route_for(
         &self,
         room_id: &str,
@@ -1611,6 +1611,7 @@ pub(super) async fn read_messages(
         None => HashMap::new(),
     };
     let mut messages = Vec::new();
+    let mut missing_recipients = Vec::new();
     for parsed in parsed_messages {
         let sender = parsed
             .get("sender")
@@ -1657,41 +1658,25 @@ pub(super) async fn read_messages(
         }
         // §7.2: never hand an agent a guessed envelope for a version we
         // don't support — mark it so the agent can surface, not act.
-        let (mut inbound, addressing) =
+        let (inbound, addressing) =
             envelope::from_event_json_with_addressing(&content, &sender, &registry.personas, None);
-        // §5.2 / #322: a human reply that names no `@persona` went to whoever
-        // its thread answered to *when it arrived*, which after a handoff is
-        // not whoever answers to it now. Live delivery resolved it then;
-        // here only the record of that resolution says what it was. An edit
-        // (§5.4) is placed by where the event it replaces went.
-        if let (envelope::Inbound::Envelope(env, _), envelope::Addressing::HumanImplicit) =
-            (&mut inbound, addressing)
-        {
-            let route = match &replaces {
-                Some(original) => registry
-                    .threads
-                    .lock()
-                    .await
-                    .recipient_of(room_id, original),
-                None => match event_id {
-                    Some(id) => read_recipient(registry, room_id, id).await,
-                    None => None,
-                },
-            };
-            match route {
-                Some(to) => env.to = to,
-                // A reply in a thread that nothing on record places: neither
-                // a broadcast nor the thread's current agent. On the main
-                // timeline §5.3 settles it, and an edit is a broadcast once
-                // its original's route is gone (#308).
-                None if relation_root.is_some() && replaces.is_none() => {
-                    obj.insert("routing".into(), json!(ROUTING_UNRESOLVED));
-                }
-                None => {}
-            }
-        }
         match inbound {
-            envelope::Inbound::Envelope(env, _unknown_persona) => {
+            envelope::Inbound::Envelope(mut env, _unknown_persona) => {
+                // Live delivery skips synthesized voice copies. They remain
+                // readable attachments, but have no human delivery to recover.
+                if matches!(addressing, envelope::Addressing::HumanImplicit)
+                    && !tts::is_tts_event(&content)
+                {
+                    // An edit uses its original's recorded route (§5.4).
+                    // An ordinary reply uses its own route at delivery (§5.2).
+                    let source_id = replaces.as_deref().or(event_id);
+                    let threads = registry.threads.lock().await;
+                    if let Some(to) = source_id.and_then(|id| threads.recipient_of(room_id, id)) {
+                        env.to = to;
+                    } else if replaces.is_none() {
+                        missing_recipients.push((messages.len(), event_id));
+                    }
+                }
                 obj.insert("envelope".into(), serde_json::to_value(env)?);
             }
             envelope::Inbound::UnsupportedVersion(v) => {
@@ -1700,34 +1685,23 @@ pub(super) async fn read_messages(
         }
         messages.push(message);
     }
-    Ok(messages)
-}
 
-/// #322: where the daemon sent `event_id` in `room_id` when it observed it,
-/// for a `read` row of a human reply that names no `@persona`.
-///
-/// First the record live delivery keeps of where each recent event went
-/// (#308), which a restart rebuilds from history and locally saved routes.
-/// Failing that, a delivery the mailbox still holds for the event: the
-/// recipient it was filed under, whatever the thread answers to now. `None`
-/// when neither is retained, and then the reply's recipient is not
-/// established at all — room history alone is no proof of where a past
-/// reply went, since it may have arrived while that history was unavailable
-/// to the daemon (§5.4).
-async fn read_recipient(registry: &Registry, room_id: &str, event_id: &str) -> Option<String> {
-    if let Some(to) = registry
-        .threads
-        .lock()
-        .await
-        .recipient_of(room_id, event_id)
-    {
-        return Some(to);
+    // Batch cache misses so the mailbox loads the room's saved thread
+    // targets once before checking retained deliveries by event id.
+    let saved = registry
+        .recorded_thread_targets(room_id, missing_recipients.iter().filter_map(|(_, id)| *id))
+        .await;
+    for (index, event_id) in missing_recipients {
+        let row = &mut messages[index];
+        if let Some(target) = event_id.and_then(|id| saved.get(id)) {
+            row["envelope"]["to"] = json!(target.persona);
+        } else if row.get("thread_root").is_some() {
+            // No record places this reply. A main-timeline row is already
+            // a known broadcast (§5.3).
+            row["routing"] = json!(ROUTING_UNRESOLVED);
+        }
     }
-    registry
-        .recorded_thread_targets(room_id, std::iter::once(event_id))
-        .await
-        .get(event_id)
-        .map(|target| target.persona.clone())
+    Ok(messages)
 }
 
 /// How many of `read`'s timeline events stayed encrypted (#252). The
@@ -4265,9 +4239,15 @@ mod tests {
             .await
             .unwrap();
         let early = human_message("$early", Some("$root"), "use the 2024 figures");
-        let r = read_row(&registry, &early, "@bot:x").await.unwrap();
-        assert_eq!(r["envelope"]["to"], "research_agent");
-        assert!(r.get("routing").is_none(), "{r}");
+        let missing = human_message("$missing", Some("$root"), "what about 2023?");
+        let rows = read_messages(TEST_ROOM, &[missing, early.clone()], "@bot:x", &registry)
+            .await
+            .unwrap();
+        assert_eq!(rows[0]["event_id"], "$missing");
+        assert_eq!(rows[0]["routing"], "unresolved");
+        assert_eq!(rows[1]["event_id"], "$early");
+        assert_eq!(rows[1]["envelope"]["to"], "research_agent");
+        assert!(rows[1].get("routing").is_none(), "{}", rows[1]);
         assert!(
             registry
                 .threads
@@ -7329,18 +7309,30 @@ mod tests {
         let mut reply = voice_event("$reply");
         reply["content"][tts::TTS_KEY] =
             json!({"v": 1, "from": "writer_agent", "source_event_id": "$text"});
-        let rows = read_messages(TEST_ROOM, &[reply.clone()], FAKE_BOT, &registry)
+        let mut threaded = reply.clone();
+        threaded["event_id"] = json!("$threaded");
+        threaded["content"]["m.relates_to"] = reply_relation(Some("$root"), true, "$text");
+        let rows = read_messages(TEST_ROOM, &[reply, threaded], FAKE_BOT, &registry)
             .await
             .unwrap();
-        assert_eq!(rows.len(), 1, "the row itself still reads back");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1]["thread_root"], "$root");
+        assert_eq!(rows[1]["attachment"]["msgtype"], "m.audio");
+        assert!(
+            rows.iter().all(|row| row.get("routing").is_none()),
+            "{rows:?}"
+        );
         assert!(
             rx.try_recv().is_err(),
             "a TTS voice reply was queued for transcription"
         );
         // The same event without the marker is a human's voice note, and is.
-        read_messages(TEST_ROOM, &[voice_event("$human")], FAKE_BOT, &registry)
+        let mut human = voice_event("$human");
+        human["content"]["m.relates_to"] = reply_relation(Some("$root"), true, "$text");
+        let rows = read_messages(TEST_ROOM, &[human], FAKE_BOT, &registry)
             .await
             .unwrap();
+        assert_eq!(rows[0]["routing"], "unresolved");
         assert_eq!(rx.try_recv().unwrap().event_id, "$human");
         let _ = std::fs::remove_dir_all(&dir);
     }
