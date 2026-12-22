@@ -14,6 +14,8 @@ triage agent. Newest first.
 
 ### 2026-12-22
 
+- **PR #347**: fix: read thread replies with the recipient they were delivered to
+- **Issue #322** (closed): Show the original recipient when reading a thread after a handoff
 - **PR #334**: fix: deliver a human's edited message as a correction of its target
 - **Issue #308** (closed): Deliver a human's edited message as a correction, not a new broadcast
 
