@@ -384,11 +384,11 @@ A homeserver-side room-DAG corruption — every send failing
 client-side fix; the room is permanently wedged. `scripts/room-cutover.sh` scripts the recovery: it
 creates a replacement room and invites every publisher/consumer identity you pass, over an
 already-running daemon's socket (the normal, always-encrypted `create_room` RPC — no bypass, unlike
-the claims room above), then prints the new room ID plus the full per-host rollout plan (launchd vs
-systemd env-layer rollout, the egress-allowlist step, and the `LOOM_SAFEHOUSE_RECONCILE_MAX_AGE_SECS`
-duplicate-burst mitigation). Run it with `--dry-run` first to render the exact plan without touching
-the socket. Full runbook, including the dead-room registry and the traps from the incident this was
-built from: [`docs/runbooks/room-cutover.md`](docs/runbooks/room-cutover.md).
+the claims room above), then prints the new room ID plus the per-host rollout commands (launchd vs
+systemd env-layer rollout and the egress-allowlist step). Run it with `--dry-run` first to render
+them without touching the socket. Full runbook, including the re-enable order, the dead-room
+registry and the traps from the incident this was built from:
+[`docs/runbooks/room-cutover.md`](docs/runbooks/room-cutover.md).
 
 ## Agent skill (Claude Code, Codex, pi, opencode)
 
