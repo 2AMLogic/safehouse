@@ -12,6 +12,11 @@ triage agent. Newest first.
 - [2026-08](work_log/WORK_LOG_2026-08.md)
 - [2026-07](work_log/WORK_LOG_2026-07.md)
 
+### 2026-12-23
+
+- **PR #306**: feat: install safehouse-mcp alongside safehoused in the host installer
+- **Issue #298** (closed): Install safehouse-mcp alongside the daemon on new agent hosts
+
 ### 2026-12-22
 
 - **PR #353**: fix: remove the unused recovery reset setting

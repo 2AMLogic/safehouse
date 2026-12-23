@@ -88,10 +88,16 @@ chmod 0755 "$T/stub-daemon"
 
 cat >"$T/bin/cargo" <<'EOF'
 #!/usr/bin/env bash
-# install.sh runs `cargo build --release -p safehoused` from the repo root and
-# then installs target/release/safehoused: publish the stub daemon there.
+# install.sh builds safehoused and safehouse-mcp from the repo root and installs
+# whatever Cargo's JSON messages name: publish the stub daemon (and an inert
+# shim) there and report both.
 mkdir -p target/release
 cp "$STUB_DAEMON" target/release/safehoused
+printf '#!/bin/sh\n' >target/release/safehouse-mcp
+for bin in safehoused safehouse-mcp; do
+	jq -cn --arg bin "$bin" --arg exe "$PWD/target/release/$bin" \
+		'{reason: "compiler-artifact", target: {kind: ["bin"], name: $bin}, executable: $exe}'
+done
 EOF
 for cmd in systemctl launchctl; do
 	printf '#!/usr/bin/env bash\nexit 0\n' >"$T/bin/$cmd"

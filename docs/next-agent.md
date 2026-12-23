@@ -304,12 +304,13 @@ whether Element X displays a nonzero duration for a playable Opus reply. Schema 
 
 ## Housekeeping
 - **One-command host installer (#40):** `scripts/install.sh` brings a new host into the fleet with no
-  manual Matrix steps — builds the binary into `~/.local/bin`, prompts for homeserver + bot creds +
-  recovery passphrase (generates the store passphrase), writes a `0600` config, verifies the first
-  boot against the daemon's own cold-start path, registers a supervised service (launchd on macOS /
-  `systemd --user` on Linux), and prints the loom-daemon handoff block. Pure host orchestration — zero
-  Matrix logic; the login/cross-sign/recovery it "does" is just the daemon's `boot`. Bot-account
-  creation on the homeserver stays an admin action (non-goal; the script points at the #25 docs).
+  manual Matrix steps — builds `safehoused` and the `safehouse-mcp` shim into `~/.local/bin`,
+  prompts for homeserver + bot creds + recovery passphrase (generates the store passphrase),
+  writes a `0600` config, verifies the first boot against the daemon's own cold-start path,
+  registers a supervised service (launchd on macOS / `systemd --user` on Linux), and prints the
+  loom-daemon handoff block. Pure host orchestration — zero Matrix logic; the
+  login/cross-sign/recovery it "does" is just the daemon's `boot`. Bot-account creation on the
+  homeserver stays an admin action (non-goal; the script points at the #25 docs).
 - **Config secrets (#215, `safehoused/src/config_secrets.rs`):** a host's `config.toml` holds four
   cleartext secrets: `password`, `store_passphrase`, `recovery_passphrase`, and the ingest key that
   rides in `[egress].sink_url`'s query string. Each can instead be a `<name>_file` reference, read
