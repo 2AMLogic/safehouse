@@ -203,7 +203,13 @@ same class of invisible-until-it-bites-you problem, just for the binary instead 
    key-name filter can catch a secret inside a URL's query string.
 
    **`config.toml` is not the only secret on disk:** `<state_dir>/session.json` holds the
-   device's live Matrix access token in cleartext. Keep `state_dir` owner-only as well.
+   device's live Matrix access token in cleartext. The daemon keeps both owner-only itself: at
+   every boot it creates `state_dir` at `0700` and `session.json` at `0600`, removes group/other
+   access from existing ones, and logs each mode it changes (or cannot change, when it does not
+   own the path). An existing `session.json` must be a regular file. The default socket inside
+   `state_dir` is reachable only by the daemon's user. For access by other users, configure
+   `socket_path` outside that directory. Permission repair skips the socket. The RPC listener
+   recreates it on startup, so a mode set on the old socket can be lost.
 
 3. **Run the daemon:**
 
@@ -378,11 +384,11 @@ A homeserver-side room-DAG corruption — every send failing
 client-side fix; the room is permanently wedged. `scripts/room-cutover.sh` scripts the recovery: it
 creates a replacement room and invites every publisher/consumer identity you pass, over an
 already-running daemon's socket (the normal, always-encrypted `create_room` RPC — no bypass, unlike
-the claims room above), then prints the new room ID plus the full per-host rollout plan (launchd vs
-systemd env-layer rollout, the egress-allowlist step, and the `LOOM_SAFEHOUSE_RECONCILE_MAX_AGE_SECS`
-duplicate-burst mitigation). Run it with `--dry-run` first to render the exact plan without touching
-the socket. Full runbook, including the dead-room registry and the traps from the incident this was
-built from: [`docs/runbooks/room-cutover.md`](docs/runbooks/room-cutover.md).
+the claims room above), then prints the new room ID plus the per-host rollout commands (launchd vs
+systemd env-layer rollout and the egress-allowlist step). Run it with `--dry-run` first to render
+them without touching the socket. Full runbook, including the re-enable order, the dead-room
+registry and the traps from the incident this was built from:
+[`docs/runbooks/room-cutover.md`](docs/runbooks/room-cutover.md).
 
 ## Agent skill (Claude Code, Codex, pi, opencode)
 
@@ -436,6 +442,10 @@ too (#300): `safehouse-mcp status` reads only `SAFEHOUSED_SOCKET` and skips the 
 the one subcommand that works before `SAFEHOUSE_PERSONA` is exported — or with a persona the daemon
 no longer allowlists — and the first thing to run after pointing `SAFEHOUSED_SOCKET` at a socket.
 Every other subcommand still requires the persona and an accepted `hello`.
+
+`unfilled_sync_gaps` counts truncated room timelines the daemon could not fully recover since
+startup, including failures to read or save a room's routing position. When this count increases, the daemon log names the room and the reason. The newest sync
+events still reach the mailbox. Consult room history for earlier mail.
 
 **Room health in `status` (#222):** the `status` reply also carries an additive `rooms` array, one
 entry per joined room: `{"room_id": "!abc:example.org", "joined_member_count": 3}`; `"rooms": []`
@@ -539,7 +549,11 @@ never touches any persona's mailbox. `check` is *stateful* — it's a specific p
 sqlite-backed unread-mail cursor (D16/D17), and by default **consuming** it (a second call
 returns nothing new). For scripted/operator access, prefer `read`; that's why this CLI's `check`
 defaults to peek-only (`--consume` opts in to advancing the cursor) — a bare `check` from a
-script or a curious human should never silently eat a real agent's unread mail.
+script or a curious human should never silently eat a real agent's unread mail. Over the socket
+and the MCP tool, a supplied `peek` must be a boolean and a supplied `limit` a non-negative
+integer. Invalid values, including explicit JSON `null`, return a field-specific error and leave
+the cursor where it was (#313). Omit `peek` for a consuming read or `limit` for the default page
+size.
 
 **Which persona to use:** don't borrow a real fleet agent's identity for ad hoc scripting — that
 persona's mailbox cursor and room presence are supposed to reflect what that agent has actually

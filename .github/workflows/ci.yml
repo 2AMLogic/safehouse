@@ -63,13 +63,15 @@ jobs:
       - name: dry run never opens the daemon socket
         run: |
           # No SAFEHOUSED_SOCKET/SAFEHOUSE_PERSONA in the environment at all —
-          # a dry run must render the full plan without needing them.
+          # a dry run must render the rollout commands without needing them.
           env -u SAFEHOUSED_SOCKET -u SAFEHOUSE_PERSONA \
             scripts/room-cutover.sh --dry-run \
               --room-name loom-fleet-vN \
               --invite "@safehouse-bot:example.com @safehoused-worker1:example.com"
-      - name: dry-run output covers the required plan sections
+      - name: dry-run output covers the rollout commands and the runbook pointer
         run: |
+          # The re-enable order, traps and dead-room registry live in the
+          # runbook only, so the printed pointer to it is load-bearing.
           out="$(scripts/room-cutover.sh --dry-run --room-name loom-fleet-vN \
             --invite '@safehouse-bot:example.com @safehoused-worker1:example.com')"
           for marker in \
@@ -78,10 +80,7 @@ jobs:
             'launchd' \
             'systemd' \
             'Egress allowlist' \
-            'LOOM_SAFEHOUSE_RECONCILE_MAX_AGE_SECS' \
-            '!FZ8oYmGnszTpYdXUGz' \
-            '!MQP2aSTA5uDu7czxYZ' \
-            'Traps'; do
+            'docs/runbooks/room-cutover.md'; do
             echo "$out" | grep -qF -- "$marker" || { echo "missing expected marker: $marker" >&2; exit 1; }
           done
       - name: missing required flags fails outside --dry-run

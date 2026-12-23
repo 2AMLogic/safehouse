@@ -1,6 +1,6 @@
 {
-  "loom_version": "0.20.144",
-  "loom_commit": "c360ba3ab1dd45e61e470838eaa199f7d4c84ce7",
+  "loom_version": "0.20.165",
+  "loom_commit": "c69784f4429dde66b1d65e44baf66565c73b1e34",
   "install_date": "2026-07-29",
   "installed_files": [
     ".loom/credentials.md.example",
@@ -947,9 +947,19 @@
     ".loom/hooks/roll-pause.sh",
     ".loom/scripts/tests/test-sweep-auto-stack.sh",
     ".loom/scripts/tests/test-champion-capped-hold-routing.sh",
-    ".loom/scripts/tests/test-ci-suite-manifest-installed-layout.sh"
+    ".loom/scripts/tests/test-ci-suite-manifest-installed-layout.sh",
+    ".agents/skills/loom-champion/references/champion-pr-merge-part13.md",
+    ".loom/docs/content-creation-budget.md",
+    ".loom/scripts/lib/guard-probes.sh",
+    ".loom/scripts/tests/test-champion-capped-hold-setup.sh",
+    ".loom/scripts/tests/test-champion-epic-umbrella-hash-normalization.sh",
+    ".loom/scripts/tests/test-install-verify-tree-links.sh",
+    ".loom/scripts/tests/test-verify-install-check-links-fds.sh",
+    ".loom/docs/otlp-transport.md",
+    ".loom/scripts/tests/test-gitignore-guard.sh",
+    ".loom/scripts/tests/test-install-full-reinstall-no-target-mutation.sh"
   ],
-  "last_resync": "2026-12-16",
+  "last_resync": "2026-12-22",
   "loom_source_remote": "https://github.com/2AMLogic/loom.git",
-  "requires_daemon": "0.20.141"
+  "requires_daemon": "0.20.152"
 }

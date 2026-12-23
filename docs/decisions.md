@@ -180,6 +180,11 @@ Optional and cosmetic: a one-time human user-to-user verification from Element g
 `@safehoused:host`. Operator confidence only. If we ever implement the daemon side, auto-`confirm()`
 must be gated behind an explicitly operator-opened window — otherwise we'd auto-accept a MITM'd SAS.
 
+**Amended 2026-12-22** (operator, #331). We removed `recovery_reset_allowed` because the daemon
+never implemented the reset fallback. Failed recovery stops startup so the operator can check the
+passphrase. If an existing config sets the retired key to either `true` or `false`, delete that
+line before restarting.
+
 ## D11 — **DCO** (decided 2026-07-26, before going public)
 **Decision:** contributions are accepted under the **Developer Certificate of Origin** —
 `Signed-off-by` on every commit, inbound = outbound Apache-2.0. See `CONTRIBUTING.md`.
@@ -355,8 +360,8 @@ allowlist; the daemon keeps a mailbox for each.
 
 **Consistency with D6 (room = source of truth):** the mailbox is a **derived view** over the
 daemon's synced room timeline plus per-persona local read-state — it is **rebuildable from the room**
-on restart, so it is a cache/index, not a second source of truth. The only genuinely new state is the
-read cursor (what persona X has already consumed): local delivery bookkeeping, not message content.
+on restart. Local delivery positions consist of each persona's read cursor (what it has consumed)
+and each room's latest processed event ID (where to stop recovering a truncated sync, #325).
 
 **Requirements:**
 - **Durable across daemon restarts** — an agent that checks in after a reboot still gets exactly what
