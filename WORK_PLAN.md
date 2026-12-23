@@ -4,7 +4,7 @@ Prioritized roadmap generated from current GitHub label state, maintained by
 the Guide triage agent. Regenerated whenever label state changes.
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-23T01:34:49Z (snapshot; compare against live labels)_
+_Generated: 2026-12-23T17:03:38Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -12,7 +12,6 @@ Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human 
 - **#306**: feat: install safehouse-mcp alongside safehoused in the host installer *(held: champion merge-risk hold)*
 - **#317**: fix(install): hand off the socket path the daemon actually bound *(held: champion merge-risk hold)*
 - **#320**: fix: fail host install when the daemon exits non-zero at shutdown *(held: champion merge-risk hold)*
-- **#350**: chore: retire the unencrypted fleet claims-room creator *(held: champion critical-file hold)*
 
 ## Very Important
 
@@ -62,7 +61,7 @@ PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-me
 - **#306**: feat: install safehouse-mcp alongside safehoused in the host installer — closes #298 *(held: champion merge-risk hold)*
 - **#317**: fix(install): hand off the socket path the daemon actually bound — closes #304 *(held: champion merge-risk hold)*
 - **#320**: fix: fail host install when the daemon exits non-zero at shutdown — closes #311 *(held: champion merge-risk hold)*
-- **#350**: chore: retire the unencrypted fleet claims-room creator — closes #292 *(held: champion critical-file hold)*
+- **#350**: chore: retire the unencrypted fleet claims-room creator — closes #292
 
 ## Proposed
 
@@ -85,7 +84,7 @@ _None._
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 4 |
+| Operator merge-risk holds | 3 |
 | Very important | 0 |
 | Important | 3 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
