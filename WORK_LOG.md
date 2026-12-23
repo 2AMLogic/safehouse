@@ -14,6 +14,8 @@ triage agent. Newest first.
 
 ### 2026-12-22
 
+- **PR #353**: fix: remove the unused recovery reset setting
+- **Issue #331** (closed): Remove recovery_reset_allowed: no reset path exists behind it, but the recovery-failure error calls it the way out
 - **PR #351**: chore: drop the obsolete reconcile lever from room-cutover tooling
 - **PR #349**: docs: drop issue-status sections from the roadmap
 - **Issue #301** (closed): room-cutover: drop the duplicate-burst lever Loom deleted, and keep the rollout plan in the runbook only

@@ -4,7 +4,7 @@ Prioritized roadmap generated from current GitHub label state, maintained by
 the Guide triage agent. Regenerated whenever label state changes.
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-22T16:50:34Z (snapshot; compare against live labels)_
+_Generated: 2026-12-23T01:34:49Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -75,7 +75,7 @@ Issues carrying `loom:curated`.
 
 ## Proposed (Architect / Hermit)
 
-- **#331**: Remove recovery_reset_allowed: no reset path exists behind it, but the recovery-failure error calls it the way out *(hermit)* *(held)*
+_None._
 
 ## Epics
 
@@ -94,6 +94,6 @@ _None._
 | PRs awaiting review | 0 |
 | Approved PRs awaiting merge | 4 |
 | Curated | 4 |
-| Architect / Hermit proposals | 1 |
+| Architect / Hermit proposals | 0 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->
