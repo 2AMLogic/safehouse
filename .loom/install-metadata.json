@@ -1,6 +1,6 @@
 {
-  "loom_version": "0.20.144",
-  "loom_commit": "c360ba3ab1dd45e61e470838eaa199f7d4c84ce7",
+  "loom_version": "0.20.176",
+  "loom_commit": "9365bd4a9619b16d3c4233b5de83d551db5b5b6c",
   "install_date": "2026-07-29",
   "installed_files": [
     ".loom/credentials.md.example",
@@ -947,9 +947,35 @@
     ".loom/hooks/roll-pause.sh",
     ".loom/scripts/tests/test-sweep-auto-stack.sh",
     ".loom/scripts/tests/test-champion-capped-hold-routing.sh",
-    ".loom/scripts/tests/test-ci-suite-manifest-installed-layout.sh"
+    ".loom/scripts/tests/test-ci-suite-manifest-installed-layout.sh",
+    ".agents/skills/loom-champion/references/champion-pr-merge-part13.md",
+    ".loom/docs/content-creation-budget.md",
+    ".loom/scripts/lib/guard-probes.sh",
+    ".loom/scripts/tests/test-champion-capped-hold-setup.sh",
+    ".loom/scripts/tests/test-champion-epic-umbrella-hash-normalization.sh",
+    ".loom/scripts/tests/test-install-verify-tree-links.sh",
+    ".loom/scripts/tests/test-verify-install-check-links-fds.sh",
+    ".loom/docs/otlp-transport.md",
+    ".loom/scripts/tests/test-gitignore-guard.sh",
+    ".loom/scripts/tests/test-install-full-reinstall-no-target-mutation.sh",
+    ".loom/scripts/tests/test-check-shutdown.sh",
+    ".loom/scripts/tests/test-script-invocation-record.sh",
+    ".loom/scripts/tests/test-strict-mode-entry-points.sh",
+    ".loom/scripts/agent-destroy.sh",
+    ".loom/scripts/blame-issue.sh",
+    ".loom/scripts/check-defaults-version-bump.sh",
+    ".loom/scripts/check-host-sleep.sh",
+    ".loom/scripts/check-ingest-key-file.sh",
+    ".loom/scripts/checkpoint.sh",
+    ".loom/scripts/cleanup-branches.sh",
+    ".loom/scripts/docs-worktree.sh",
+    ".loom/scripts/lib/body-repo-affinity.sh",
+    ".loom/scripts/safe-stash-pop.sh",
+    ".loom/scripts/signal.sh",
+    ".loom/scripts/tests/test-safe-stash-pop.sh",
+    ".loom/scripts/verify-token-precedence.sh"
   ],
-  "last_resync": "2026-12-16",
+  "last_resync": "2026-12-24",
   "loom_source_remote": "https://github.com/2AMLogic/loom.git",
-  "requires_daemon": "0.20.141"
+  "requires_daemon": "0.20.176"
 }

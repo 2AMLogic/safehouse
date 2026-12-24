@@ -220,7 +220,9 @@ persona — silent misdelivery is the worst possible failure here.
 
 **5.2 — Thread reply.** A human message inside an existing thread routes to that thread's agent,
 with no token required. This carries the great majority of follow-up traffic and is why the token
-only has to be typed once per task.
+only has to be typed once per task. The agent is whoever was addressed there last, so a later
+`read` of such a reply names the recipient it had when it arrived, not the thread's current agent
+(§7a, `read` rows).
 
 **5.3 — Unaddressed, main timeline.** Becomes a broadcast for which the advisory hint is
 **`wake:false`** — an external waker SHOULD NOT treat it as worth an early check-in:
@@ -236,6 +238,50 @@ this hint — it only affects whether an *optional* external waker bothers invok
 (D16). This keeps the room a place a human can think out loud without triggering unnecessary early
 check-ins. **Known trade-off:** an agent may act on this context much later, when it is stale. Agents
 SHOULD treat broadcast `chat` as background, not instruction.
+
+**5.4 — An edit is a correction.** A human edits a message by sending a second event. Its
+`m.relates_to` names the original with `rel_type: m.replace`, the replacement is in `m.new_content`,
+and its top-level `body` is only fallback text for clients that do not understand edits: the new text
+behind a `* ` prefix. The daemon synthesizes from the replacement, and delivers the edit as a new
+message that names the event it replaces:
+
+```
+Original:     @reserch-agent confirm the list        (a typo: broadcast, plus the 5.1 ack)
+Edit:         @research-agent confirm the list
+Synthesized:  { v:1, from:"@robb:safehouse.local", to:"research_agent",
+                type:"chat", body:"confirm the list" }
+              replaces: "$original"                  (§7a; not an envelope field)
+```
+
+- **5.1 applies to the corrected text.** A leading `@persona` addresses that persona. An unknown one
+  is broadcast and gets the visible `ack`, exactly as on a new message.
+- **With no `@persona`, the edit goes where the original went:** the `to` the daemon resolved the
+  original to, `*` for a broadcast. 5.2 does not apply. The thread's agent is whoever was addressed
+  there last, which after a later reply can be a different persona from the one holding the message
+  being corrected. An edit never changes which agent a thread routes to.
+- **If the daemon no longer knows where the original went, the edit is broadcast**, still naming
+  what it replaces. The daemon keeps that record in memory for the most recent 1000 events of each
+  room, and rebuilds it at startup from the room's last 500 events and locally recorded routes.
+  Replay uses a saved route for the original event or a recipient established by that event
+  alone, such as its carried envelope's `to`. A thread address recovered at startup can route
+  future replies, but a past reply may have arrived while that history was unavailable.
+  If the original recipient cannot be recovered, the edit is broadcast even when the
+  original is still in that history window.
+- The body has no `* ` prefix. An edit whose `m.new_content` has no string `body` keeps its fallback
+  body, and is otherwise handled the same way.
+
+The original stays in the mailbox as filed. The daemon never rewrites or withdraws it, because the
+persona may already have consumed it. What a correction means for work already started is the
+agent's decision, as it is for a mention.
+
+**`replaces` is the edit sender's claim.** Matrix honours an edit only from the sender of the
+original, and the daemon does not check that: it reports the target the edit names. A client that
+supersedes a stored message MUST make the check itself. The entry's `sender` must equal the `sender`
+of its stored copy of `replaces`; if it does not, or the client holds no such copy, the entry is an
+ordinary message.
+
+Only an event without an envelope is read this way. An edit that carries `org.safehouse.envelope`
+is dispatched as its envelope says. No socket op creates one.
 
 ## 6. Identity and trust
 
@@ -297,6 +343,7 @@ broadcast persona sees the same `matrix` as a directly-addressed one. Every key 
 | `formatted_body` | string (HTML) | `formatted_body` when `format == "org.matrix.custom.html"`; carries `https://matrix.to/#/<mxid>` pills. Omitted on events that embed a safehouse envelope |
 | `in_reply_to` | event id | `m.relates_to.m.in_reply_to.event_id` for a genuine reply (the `is_falling_back: true` pointer on thread messages is not a reply) |
 | `thread_root` | event id | `m.relates_to` with `rel_type: m.thread` |
+| `replaces` | event id | `m.relates_to` with `rel_type: m.replace`, on a human's edit only (§5.4): the event the edit replaces, as its sender claims |
 | `sender_display_name` | string | the sender's display name from locally stored room-member state; omitted if unresolved |
 | `joined_members` | integer | the room's joined-member count from the SDK's cached room summary as of the last processed sync (not a live homeserver query). `2` means a direct room |
 
@@ -306,19 +353,58 @@ cannot tell which was meant, so it passes the facts through and the agent decide
 only for rows stored before this feature. Agents must not treat the absence of `matrix` as a
 signal; test for the individual keys they need.
 
+**Extension fields on delivered envelopes.** On every agent-facing surface — the live `message`
+event, a `check` entry, a `read` row — `envelope` is the daemon's decoded and normalized copy of
+the wire envelope, not the raw event JSON. The daemon still owns the recognized fields (`v`
+gating, the §9 `type` degrade, §4a `meta`); everything else arrives as the sender wrote it. §3's
+`in_reply_to` is `envelope.in_reply_to`, distinct from `matrix.in_reply_to` above. Any field this
+daemon does not recognize is kept at the envelope's top level, unnamed and unaltered — never
+under a wrapper of the daemon's own — and can never override a recognized field. Rows stored by an
+older daemon carry neither and decode unchanged.
+
 **Thread-routed messages (§5.2).** The synthesized envelope's `task_id` stays `null` — `task_id`
 is a sender-chosen identifier (§2), and inventing one from a thread root would pollute task
 threading. The thread is identified by `matrix.thread_root` instead. To answer inside it, pass that
 value as `thread_root` on `send`: it threads the outgoing message under that event, taking
 precedence over `task_id`-based thread resolution.
 
+**Edits (§5.4).** On a human's edit, `replaces` names the event it replaces, so a client holding
+that event can supersede its copy. `formatted_body` and `mentions` describe the replacement
+(`m.new_content`), as the envelope `body` does. An edit's relation is `m.replace`, so the entry has
+no `thread_root`, even when the original is in a thread. `replaces` is unverified: apply §5.4's
+sender check before superseding anything.
+
 **`read` rows (top-level `thread_root`).** Unlike `check`, the `read` RPC does not carry a `matrix`
-object. Each `read` message instead gets a single top-level `thread_root` key (sibling of `event_id`,
+object. Each `read` message instead gets a top-level `thread_root` key (sibling of `event_id`,
 `sender`, `own`, `ts`, `envelope`), set to the thread-root event id when the event has an `m.thread`
 relation with a string root id (including `is_falling_back: true` replies, and for attachment and
 `unsupported_version` rows). It is **absent** (never `null`, never the event's own id) for
 main-timeline events, thread roots themselves, plain `m.in_reply_to` replies, other relation types,
 and malformed thread relations. Purely additive; clients that ignore it see no change.
+
+**`read` rows (top-level `replaces`).** A `read` message that is a human's edit (§5.4) carries a
+top-level `replaces` beside `thread_root`: the id of the event it replaces. It is **absent** (never
+`null`) on every other row. The row's envelope is addressed from the record live delivery uses
+(§5.4), not from the page, so a page that holds the edit without its original still names the
+original's recipient. Once that record is gone the row is a broadcast, as an edit of the same event
+delivered at that moment would be. Purely additive, and no `v` bump.
+
+**`read` rows (top-level `routing`).** A human reply that names no `@persona` is addressed to
+whoever its thread answered to *when it arrived* (§5.2), and a thread's agent can change after a
+handoff. Room history therefore does not re-address an earlier reply to whoever holds the thread
+now: a `read` row shows the recipient the daemon resolved for that event when it delivered it, the
+same `to` the recipient's mailbox entry holds. `read` takes that from the per-event record of §5.4
+(in memory for the most recent 1000 events of each room, rebuilt at startup from the last 500
+events and locally saved routes), then from a delivery the mailbox still holds for the event. An
+explicit `@persona`, a carried envelope, or an unaddressed main-timeline message (§5.3 makes it a
+broadcast whatever later happens in its thread) is established by the event itself and needs no
+record. When none of these places an un-tokened thread reply, the row's envelope is a broadcast
+(`to: "*"`) and the row carries `"routing": "unresolved"`: it was not necessarily a broadcast, and
+the daemon cannot say which persona it was for — the reply may have arrived while the history that
+would tell was unavailable to it (§5.4), so history alone is no proof. An agent MUST NOT treat such
+a row as addressed to it, or to everyone, on the strength of `to`. The key is **absent** (never
+`null`) on every other row, an edit included, whose fallback is §5.4's broadcast. Purely additive,
+and no `v` bump.
 
 **`read`'s `undecryptable` count (#252).** Beside `messages`, the `read` reply carries
 `undecryptable`: how many events in the batch the daemon could not decrypt. Such an event yields no
@@ -385,8 +471,9 @@ connected sockets and **not** returned by `read` — `read` reflects current roo
 redacted event is indistinguishable from an undecryptable one, which is exactly why absence must
 never be read as deletion. They obey the mailbox's ordering (oldest first, interleaved with
 ordinary mail by arrival), peek/consume cursor semantics, row and byte caps (`more_available` /
-`remaining` report truncation as usual — the metadata counts toward the byte budget), restart
-durability, and per-persona retention bounds.
+`remaining` report truncation as usual — the metadata counts toward the byte budget; an eviction by
+the retention cap is reported as `evicted_unread`, §7d), restart durability, and per-persona
+retention bounds.
 
 **Compatibility.** Existing mailbox databases are upgraded in place (a nullable `redacts` column
 and a per-persona uniqueness index over redaction rows are added at open); ordinary rows are
@@ -443,6 +530,51 @@ with `🤖`) reads the claims back here to see who was first.
   must not miss a claim treats `undecryptable > 0` as "there may be one I can't see".
 - **`truncated`** is `true` when more matching reactions exist than `limit` allowed, or when the
   1000-annotation scan stopped before the relations ran out.
+
+### 7d. Retention losses — `evicted_unread` on `check` results
+
+The per-persona mailbox is a derived view with bounded storage (#60): it keeps at most the newest
+5,000 unread rows per persona, and a delivery that pushes past that evicts the oldest unread rows.
+Until #321 that loss was visible only in the daemon's log, so a returning agent draining a truncated
+backlog got exactly the reply it would have got had those rows never existed — a missed handoff was
+undetectable from the mailbox itself, and `more_available` / `remaining` could not describe it, since
+they count only rows still stored.
+
+Every `check` reply — the socket op, the `safehouse_check` MCP tool and `safehouse-mcp check` —
+therefore carries one more field beside them:
+
+```jsonc
+{
+  "ok": true,
+  "advanced": false,
+  "messages": [ /* … */ ],
+  "more_available": false,
+  "remaining": 0,
+  "evicted_unread": 7    // unread rows the retention cap dropped, not yet acknowledged
+}
+```
+
+- **`evicted_unread`** is a per-persona count of unread rows the retention cap evicted since the
+  last consuming check that reported a loss. Only the over-cap eviction counts: rows deleted because
+  the persona's cursor already covered them were read and are not a loss, and a `limit` that merely
+  pages a backlog drops nothing, so both report `0`.
+- **A peek reports the count and leaves it standing.** Repeated peeks report the same number.
+- **A consuming check that advances the cursor reports the count and clears it**, in the same
+  transaction as the cursor advance. So the reply that carries a nonzero count is the one clearing
+  it: a client that only peeks keeps being told, and a client that consumes must act on the count the
+  first time it sees it. A consuming check with nothing new to return advances nothing and clears
+  nothing.
+- **The count is recorded atomically with the eviction**, per persona, and survives a daemon restart.
+  One persona's count is neither reported nor cleared by another persona's check.
+- **Nonzero means the reply is incomplete.** Mail may exist in the room that is no longer in the
+  mailbox. The client should consult room history (`read`) rather than conclude nothing was said;
+  the room, not the mailbox, is the durable record (D17). `remaining` is unaffected.
+
+**Compatibility.** The count lives in an `evicted` table created when the store is opened. On upgrade
+every persona starts at `0` and only evictions after the upgrade are counted — rows the cap dropped
+before then are not reconstructed. A daemon older than this field omits the key; a client should
+treat a missing key as unknown, not as `0`. Purely additive: `messages`, `advanced`, `more_available`
+and `remaining` are unchanged.
 
 ## 8. Rendering rules
 

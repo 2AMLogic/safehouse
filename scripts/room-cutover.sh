@@ -4,18 +4,12 @@
 #
 # Two narration rooms have now died the same way: a homeserver-side
 # "cannot create a non-create event in a room with no forward extremities"
-# wedge that no client can repair (see the dead-room registry below). When it
-# happens a third time, the fix is not a hand-run incident response — it is
-# this script.
+# wedge that no client can repair (see the dead-room registry in the runbook,
+# docs/runbooks/room-cutover.md). When it happens a third time, the fix is not
+# a hand-run incident response — it is this script.
 #
-# This is deliberately NOT the same shape as scripts/create-claims-room.sh
-# under the hood: the claims room bypasses safehoused's RPC entirely because
-# it needs the unencrypted carve-out (D6 amendment). A cutover replacement
-# room wants the normal, always-encrypted room `create_room` already gives
-# you, so this script drives that RPC over an already-running daemon's unix
-# socket instead of logging in a fresh client — see docs/protocol/envelope-v1.md
-# and README "Scripting the socket" for the wire format `safehouse-mcp`
-# implements.
+# See docs/protocol/envelope-v1.md and README "Scripting the socket" for
+# the wire format `safehouse-mcp` implements.
 #
 # What it does, against ONE already-onboarded host's daemon socket:
 #   1. create_room — creates the replacement room (always encrypted) and
@@ -23,9 +17,10 @@
 #      (safehoused's create_room op takes an `invite` array — the same
 #      mechanism #169's incident response used). Every invited bot's own
 #      daemon auto-joins on its next sync.
-#   2. Prints the new room ID and the full rollout runbook: per-host env
-#      layer instructions (launchd vs systemd), the egress-allowlist step,
-#      and the LOOM_SAFEHOUSE_RECONCILE_MAX_AGE_SECS duplicate-burst lever.
+#   2. Prints the new room ID and the per-host rollout commands — the env
+#      layer (launchd vs systemd) and the egress-allowlist step, rendered
+#      with the real room ID — then points at the runbook for the re-enable
+#      order, the traps and the dead-room registry.
 #
 # It reads NO baked secrets or identities: the hosting persona/socket come
 # from the SAFEHOUSED_SOCKET / SAFEHOUSE_PERSONA env vars already documented
@@ -39,7 +34,7 @@
 #
 # Usage:
 #   scripts/room-cutover.sh --room-name NAME --invite "@bot-a:example.com @bot-b:example.com" [--dry-run]
-#   scripts/room-cutover.sh --dry-run                 # renders the full plan with sample data, sends nothing
+#   scripts/room-cutover.sh --dry-run                 # renders the rollout commands with sample data, sends nothing
 #
 # Flags:
 #   --room-name NAME   Name for the replacement room (required unless --dry-run).
@@ -154,14 +149,6 @@ command -v jq >/dev/null 2>&1 ||
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO_ROOT=$(cd "$SCRIPT_DIR/.." && pwd)
 
-# The recommended duplicate-burst lever (see the runbook section below for
-# why): well below the 7-day default so a long-dark publisher's reconnect
-# reconciliation only re-narrates a bounded recent window instead of days of
-# backlog. Matches the value #169's cutover applied on most of the fleet (one
-# host was already more conservative at 14400s / 4h, which is also fine — the
-# goal is "well below 604800", not this exact number).
-RECOMMENDED_RECONCILE_MAX_AGE_SECS=3600
-
 # ---------------------------------------------------------------------------
 # Step 1: create_room (with invite) — over the socket.
 # ---------------------------------------------------------------------------
@@ -227,7 +214,7 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# Step 2: the room ID and the full rollout runbook.
+# Step 2: the room ID, the per-host rollout commands, and the runbook pointer.
 # ---------------------------------------------------------------------------
 
 printf '\n'
@@ -238,8 +225,8 @@ cat <<EOF
 ${C_BOLD}Rollout — per-host env layer (env overrides config; do the right layer per host)${C_RESET}
 
 Every host addresses the room by ID ONLY. Never an alias or name lookup —
-both dead rooms in the registry below can never be left, so name/alias
-resolution is permanently ambiguous on this homeserver.
+the dead rooms in the registry (docs/runbooks/room-cutover.md) can never be
+left, so name/alias resolution is permanently ambiguous on this homeserver.
 
 Set on EVERY host in the fleet (publishers AND consumers):
 
@@ -280,46 +267,9 @@ safehoused so it takes effect:
     # safehoused config: [egress] rooms = ["$ROOM_ID", ...]
     systemctl --user restart safehoused   # or the launchd equivalent bootout/bootstrap above
 
-${C_BOLD}Duplicate-burst mitigation${C_RESET} — a long-dark publisher's reconciliation
-re-narrates its whole in-window backlog on reconnect. Bound the window well
-below the 7-day default BEFORE re-enabling each publisher:
-
-    export LOOM_SAFEHOUSE_RECONCILE_MAX_AGE_SECS=$RECOMMENDED_RECONCILE_MAX_AGE_SECS   # recommended; default is 604800 (7 days)
-
-${C_BOLD}Re-enable order${C_RESET}
-  1. Create the room + invite every identity (done above) — verify with
-     \`safehouse-mcp list-rooms\` on at least one host that it auto-joined.
-  2. Roll out LOOM_SAFEHOUSE_ROOM + LOOM_SAFEHOUSE_RECONCILE_MAX_AGE_SECS on
-     every CONSUMER host first (nothing to lose by them being ready early).
-  3. Update the egress allowlist + restart safehoused on every PUBLISHER.
-  4. Roll out LOOM_SAFEHOUSE_ROOM on every PUBLISHER host last, one at a time,
-     watching each daemon's log for its first successful publish into the
-     new room before moving to the next host.
-  5. Confirm end-to-end: a real completion (not just a chat) lands in the new
-     room and reaches every downstream consumer.
-
-${C_BOLD}Traps (from #169's incident)${C_RESET}
-  - \`loom-daemon restart --reload-supervisor\` bootstraps the ALREADY-INSTALLED
-    plist — it does not re-render it. A brand-new env var (like
-    LOOM_SAFEHOUSE_ROOM's new value) only takes effect if the plist was
-    re-rendered first; otherwise the daemon reloads with stale env and looks
-    fine while quietly still pointed at the dead room. Always verify with
-    \`launchctl print\` (see above) after any launchd reload.
-  - Older daemon builds predate \`--reload-supervisor\` entirely (seen at
-    0.18.121) — for those, the manual bootout+bootstrap (or systemd drop-in)
-    path is not a fallback, it's the only path.
-  - Daemon logs rotate on restart, and the boot's claim-reconciliation burst
-    right after a restart can trip the forge rate-limit breaker for up to 15
-    minutes — a wave of failures in that window is expected backoff, not a
-    new incident. Capture any log evidence you need BEFORE restarting.
-
-${C_BOLD}Dead-room registry — never reuse or alias-resolve these${C_RESET}
-  | Room | ID                   | Died       | Error signature |
-  |------|----------------------|------------|------------------|
-  | v1   | !FZ8oYmGnszTpYdXUGz  | 2026-08-17 | 500 M_UNKNOWN "cannot create a non-create event in a room with no forward extremities" |
-  | v2   | !MQP2aSTA5uDu7czxYZ  | 2026-09-04 | 500 M_UNKNOWN "cannot create a non-create event in a room with no forward extremities" |
-
-Full runbook: docs/runbooks/room-cutover.md
+Full runbook — the re-enable order, the traps from #169's incident, and the
+dead-room registry (never reuse or alias-resolve a dead room ID):
+docs/runbooks/room-cutover.md
 EOF
 
 if [ "$DRY_RUN" -eq 1 ]; then

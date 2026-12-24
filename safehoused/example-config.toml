@@ -55,8 +55,14 @@ password = "change-me"
 # Created on first (cold) start. Must persist across restarts — losing it
 # means the daemon shows up as a brand-new, unverified device next boot.
 # NOTE: session.json holds the device's live Matrix access token in
-# cleartext, so this config is not the only secret on disk — keep state_dir
-# owner-only too.
+# cleartext, so this config is not the only secret on disk. The daemon keeps
+# state_dir owner-only itself: it creates the directory 0700 and session.json
+# 0600, and at every boot removes group/other access from existing ones,
+# logging each mode it changes.
+# Only one safehoused may run against a state_dir: the daemon holds a lock
+# on state_dir/safehoused.lock while it runs, and a second start on the same
+# directory exits with an error naming it. The empty lock file is left in
+# place between runs.
 state_dir = "/var/lib/safehoused"
 
 # Passphrase used to encrypt the sqlite store at rest. Distinct from
@@ -78,14 +84,6 @@ recovery_passphrase = "change-me-as-well"
 # recovery_passphrase_file = "/run/credentials/safehoused/recovery_passphrase"
 
 # --- Optional fields (all have safe defaults) ---------------------------
-
-# Destructive escape hatch. If recovery with recovery_passphrase ever fails
-# (e.g. wrong passphrase, corrupted secret storage) the only remaining path
-# is to reset recovery — which orphans every room key currently held in
-# server-side backup, permanently. Defaults to false; only flip this to
-# true if you have accepted that loss and understand the daemon will log a
-# startup warning while it's armed.
-# recovery_reset_allowed = false
 
 # Allowlist of local agent personas permitted to attach over the unix
 # socket (see docs/protocol/envelope-v1.md §6). Each entry must be
@@ -114,7 +112,10 @@ recovery_passphrase = "change-me-as-well"
 # invite/leave — the full list is `ops` in the hello/status reply — see
 # safehoused/src/rpc.rs). AF_UNIX only, by design — never a TCP listener
 # (docs/decisions.md D8). Defaults to "<state_dir>/safehoused.sock" when
-# omitted.
+# omitted. state_dir is owner-only (see above), so a socket that other users
+# must reach needs a path outside it. State permission repair skips the
+# socket. The RPC listener recreates it on startup, so a mode set on the
+# old socket can be lost.
 # socket_path = "/var/lib/safehoused/safehoused.sock"
 
 # Invite-acceptance policy (issue #39). By default the daemon accepts EVERY

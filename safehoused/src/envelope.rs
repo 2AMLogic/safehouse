@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 use std::sync::{Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 pub const ENVELOPE_KEY: &str = "org.safehouse.envelope";
 /// Every `type` this daemon understands (§4). Additive — a new type does not
@@ -36,6 +36,12 @@ pub const DAEMON_PERSONA: &str = "safehouse";
 pub const SUPPORTED_VERSION: u32 = 1;
 
 /// The result of interpreting an inbound room event (§7 dispatch).
+///
+/// `Envelope` is large next to `UnsupportedVersion` — it carries the whole
+/// decoded message, extension fields included — but the value is moved once
+/// per event and immediately matched, so boxing it would only add an
+/// allocation to the hot ingest path.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug)]
 pub enum Inbound {
     /// A supported-version envelope, or one synthesized for a human message
@@ -49,6 +55,13 @@ pub enum Inbound {
     /// it; the caller logs it and surfaces it to the human instead. Carries the
     /// raw version seen, purely for the surfaced notice.
     UnsupportedVersion(u64),
+}
+
+/// Where replay can look for evidence of the original recipient.
+pub(crate) enum Addressing {
+    Carried,
+    HumanExplicit,
+    HumanImplicit,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -74,6 +87,24 @@ pub struct Envelope {
     /// `body` stays required human-legible prose regardless (§8).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meta: Option<Value>,
+    /// §3: the `task_id`-scoped **logical** reply target — a sender-chosen
+    /// string, opaque to the daemon. Distinct from Matrix's native reply
+    /// pointer, which is an event id and rides outside the envelope (see
+    /// [`MatrixMeta::in_reply_to`]). Routes nothing here; carried through
+    /// untouched so an agent can match a handoff to the request it answers
+    /// (#323).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_reply_to: Option<String>,
+    /// §9: every field the envelope carried that this build does not
+    /// recognize. A peer on a newer build may add fields without a `v` bump;
+    /// they are kept here verbatim and re-emitted at the envelope's top level
+    /// on every agent-facing surface, so an agent receives the shape the
+    /// sender wrote (#323). Populated only by decoding an inbound envelope —
+    /// a key naming a recognized field never lands here, so an extension can
+    /// never override the daemon's own stamping and normalization of
+    /// `from`/`type`/`meta`.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
 
 /// The strict `completion-v1` payload carried in [`Envelope::meta`] when
@@ -741,6 +772,8 @@ pub fn image_caption(from: &str, to: Option<&str>, caption: Option<&str>) -> (St
         body: caption.unwrap_or("").to_owned(),
         wake: None,
         meta: None,
+        in_reply_to: None,
+        extra: Map::new(),
     };
     let (plain, html) = render(&env);
     if caption.is_some() {
@@ -836,14 +869,68 @@ pub fn to_event_content(env: &Envelope, relates_to: Option<Value>) -> Value {
 /// part of a thread, or — per §2 — is itself the first message of one (its
 /// own event id becomes the root once observed).
 pub fn thread_root_from_content(content: &Value) -> Option<String> {
+    relation_target(content, "m.thread")
+}
+
+/// The event `content`'s `m.relates_to` names, when its `rel_type` is
+/// `rel_type`.
+fn relation_target(content: &Value, rel_type: &str) -> Option<String> {
     let relates_to = content.get("m.relates_to")?;
-    if relates_to.get("rel_type").and_then(Value::as_str) != Some("m.thread") {
+    if relates_to.get("rel_type").and_then(Value::as_str) != Some(rel_type) {
         return None;
     }
     relates_to
         .get("event_id")
         .and_then(Value::as_str)
         .map(str::to_owned)
+}
+
+/// The event a human's native Matrix edit replaces (§5.4): the target of an
+/// `m.replace` relation on an event that carries no envelope. `None` for
+/// every other event, an edit that does carry an envelope included: no
+/// socket op creates one, and it is dispatched as its envelope says.
+///
+/// The id is the edit sender's claim. Matrix honours an edit only from the
+/// sender of the original; nothing here checks that.
+pub fn correction_target(content: &Value) -> Option<String> {
+    if content.get(ENVELOPE_KEY).is_some() {
+        return None;
+    }
+    relation_target(content, "m.replace")
+}
+
+/// Read a human's edit as the message it turns its target into (§5.4), in
+/// place, and return the id of the event it replaces. `None`, with `content`
+/// untouched, for anything [`correction_target`] does not call an edit.
+///
+/// An edit's top-level `body` is fallback text for clients that do not
+/// understand edits: the new text behind a `* ` prefix. The replacement
+/// itself is `m.new_content`. Synthesizing from the fallback would run §5 on
+/// `* @persona ...`, which addresses nobody. So `body` is taken from
+/// `m.new_content`, and with it the keys that describe that text: `format`,
+/// `formatted_body` and `m.mentions`. Left as the fallback's they would
+/// contradict the body an agent is given (markup with the `* ` prefix, and
+/// only the mentions the edit added). A key the replacement lacks is removed.
+/// Call this before anything reads `body`: [`from_event_json`] and
+/// [`matrix_meta_from_content`] then need no notion of an edit's two bodies.
+///
+/// An edit whose `m.new_content` has no string `body` keeps its fallback
+/// content whole. It is still an edit, and its target is still returned.
+pub fn apply_correction(content: &mut Value) -> Option<String> {
+    let target = correction_target(content)?;
+    let replacement = content
+        .get("m.new_content")
+        .filter(|new| new.get("body").is_some_and(Value::is_string))
+        .cloned();
+    if let (Some(replacement), Some(map)) = (replacement, content.as_object_mut()) {
+        for key in ["body", "format", "formatted_body", "m.mentions"] {
+            match replacement.get(key) {
+                Some(value) => map.insert(key.to_owned(), value.clone()),
+                None => map.remove(key),
+            };
+        }
+    }
+    Some(target)
 }
 
 /// Daemon-observed Matrix addressing metadata for one event (#194). Not part
@@ -869,6 +956,10 @@ pub struct MatrixMeta {
     /// Thread root event id, set on every event inside an `m.thread`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_root: Option<String>,
+    /// The event a human's edit replaces (§5.4), as the edit claims: see
+    /// [`correction_target`]. Absent on anything that is not such an edit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaces: Option<String>,
     /// Sender's display name in the room, when resolvable from local state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sender_display_name: Option<String>,
@@ -920,8 +1011,9 @@ pub fn attachment_from_content(content: &Value) -> Option<Value> {
 }
 
 /// Extract the content-derived part of [`MatrixMeta`] (mentions,
-/// formatted_body, in_reply_to, thread_root) from raw event `content`. The
-/// caller fills in `sender_display_name`/`joined_members` from room state.
+/// formatted_body, in_reply_to, thread_root, replaces) from raw event
+/// `content`. The caller fills in `sender_display_name`/`joined_members`
+/// from room state.
 pub fn matrix_meta_from_content(content: &Value) -> MatrixMeta {
     let mentions = content
         .get("m.mentions")
@@ -957,6 +1049,7 @@ pub fn matrix_meta_from_content(content: &Value) -> MatrixMeta {
         formatted_body,
         in_reply_to,
         thread_root: thread_root_from_content(content),
+        replaces: correction_target(content),
         sender_display_name: None,
         joined_members: None,
         attachment: attachment_from_content(content),
@@ -997,13 +1090,25 @@ pub fn thread_relation(root_event_id: &str, latest_event_id: &str) -> Value {
 /// own thread-tracking state) as "the agent for the thread this event
 /// belongs to" — `None` when the event isn't part of any tracked thread.
 /// Only consulted for human-message synthesis (§5.2); ignored for events that
-/// already carry an envelope.
+/// already carry an envelope. For a human's edit (§5.4) the caller passes
+/// where the event it replaces went instead (`"*"` for a broadcast): a
+/// correction is addressed like the message it corrects, not by whichever
+/// agent the thread answers to now.
 pub fn from_event_json(
     content: &Value,
     sender: &str,
     personas: &[String],
     thread_agent: Option<&str>,
 ) -> Inbound {
+    from_event_json_with_addressing(content, sender, personas, thread_agent).0
+}
+
+pub(crate) fn from_event_json_with_addressing(
+    content: &Value,
+    sender: &str,
+    personas: &[String],
+    thread_agent: Option<&str>,
+) -> (Inbound, Addressing) {
     if let Some(raw) = content.get(ENVELOPE_KEY) {
         // Read `v` before attempting to interpret the rest. An envelope with a
         // present-but-unsupported integer `v` is never guess-parsed and never
@@ -1011,7 +1116,7 @@ pub fn from_event_json(
         // another daemon, never from Element (§5).
         if let Some(v) = raw.get("v").and_then(Value::as_u64) {
             if v != u64::from(SUPPORTED_VERSION) {
-                return Inbound::UnsupportedVersion(v);
+                return (Inbound::UnsupportedVersion(v), Addressing::Carried);
             }
         }
         // Supported version (or a malformed envelope with no integer `v`):
@@ -1043,15 +1148,16 @@ pub fn from_event_json(
                     env.meta = None;
                 }
             }
-            return Inbound::Envelope(env, None);
+            return (Inbound::Envelope(env, None), Addressing::Carried);
         }
     }
     let body = content
         .get("body")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let (env, unknown_persona) = synthesize_for_human(sender, body, personas, thread_agent);
-    Inbound::Envelope(env, unknown_persona)
+    let (env, unknown_persona, addressing) =
+        synthesize_for_human(sender, body, personas, thread_agent);
+    (Inbound::Envelope(env, unknown_persona), addressing)
 }
 
 /// §5 synthesis, in priority order: §5.1 explicit `@token` address, §5.2
@@ -1062,7 +1168,7 @@ fn synthesize_for_human(
     body: &str,
     personas: &[String],
     thread_agent: Option<&str>,
-) -> (Envelope, Option<String>) {
+) -> (Envelope, Option<String>, Addressing) {
     if let Some(rest) = body.strip_prefix('@') {
         let token: String = rest
             .chars()
@@ -1085,15 +1191,22 @@ fn synthesize_for_human(
                         body: stripped,
                         wake: None,
                         meta: None,
+                        in_reply_to: None,
+                        extra: Map::new(),
                     },
                     None,
+                    Addressing::HumanExplicit,
                 );
             }
             // §5.1: "a typo addresses nobody" — falls through to the §5.3
             // broadcast below, but the caller must be told so it can post
             // the visible ack the spec mandates instead of misdelivering
             // silently.
-            return (broadcast(sender, body), Some(token));
+            return (
+                broadcast(sender, body),
+                Some(token),
+                Addressing::HumanExplicit,
+            );
         }
     }
     // §5.2 — no explicit token, but the message is inside a thread the
@@ -1111,12 +1224,15 @@ fn synthesize_for_human(
                 body: body.to_owned(),
                 wake: None,
                 meta: None,
+                in_reply_to: None,
+                extra: Map::new(),
             },
             None,
+            Addressing::HumanImplicit,
         );
     }
     // §5.3 — unaddressed human message: broadcast, wakes no one.
-    (broadcast(sender, body), None)
+    (broadcast(sender, body), None, Addressing::HumanImplicit)
 }
 
 fn broadcast(sender: &str, body: &str) -> Envelope {
@@ -1129,6 +1245,8 @@ fn broadcast(sender: &str, body: &str) -> Envelope {
         body: body.to_owned(),
         wake: None,
         meta: None,
+        in_reply_to: None,
+        extra: Map::new(),
     }
 }
 
@@ -1154,6 +1272,8 @@ pub fn unknown_persona_ack(to: &str, token: &str, personas: &[String]) -> Envelo
         body: format!("Unknown persona \"@{token}\" — known personas: {known}"),
         wake: None,
         meta: None,
+        in_reply_to: None,
+        extra: Map::new(),
     }
 }
 
@@ -1166,7 +1286,7 @@ fn html_escape(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::envelope as env;
+    use crate::test_support::{element_edit, envelope as env};
 
     fn personas() -> Vec<String> {
         vec!["research_agent".to_owned(), "writer_agent".to_owned()]
@@ -1971,6 +2091,163 @@ mod tests {
         }
     }
 
+    // ---- #323 — extension fields survive agent-facing delivery -----------
+
+    /// A v1 `handoff` from a peer on a newer build: §3's logical
+    /// `in_reply_to`, plus a nested extension object this build has never
+    /// heard of. Its Matrix event carries a *different* native reply target.
+    fn handoff_with_extensions(v: u64) -> Value {
+        json!({
+            "msgtype": "m.text",
+            "body": "writer-agent → research-agent · handoff\nconfirm sources",
+            "m.relates_to": {"m.in_reply_to": {"event_id": "$native_reply_target"}},
+            ENVELOPE_KEY: {
+                "v": v,
+                "from": "writer_agent",
+                "to": "research_agent",
+                "type": "handoff",
+                "task_id": "source_check",
+                "in_reply_to": "request_7",
+                "body": "Need the source list confirmed.",
+                "x_trace": {
+                    "parent": {"id": 7, "label": "nested"},
+                    "tags": ["a", "b"],
+                    "ok": true,
+                    "none": null,
+                    "ratio": 1.5,
+                    "big": u64::MAX,
+                }
+            }
+        })
+    }
+
+    /// #323: decoding keeps `in_reply_to` and the nested extension, of every
+    /// JSON shape, and re-serializes to exactly what the sender wrote — so
+    /// the live event, the mailbox row and the `read` row all carry them.
+    #[test]
+    fn from_event_json_preserves_in_reply_to_and_nested_extension() {
+        let content = handoff_with_extensions(1);
+        let raw = content[ENVELOPE_KEY].clone();
+        match from_event_json(&content, "@safehoused-hostb:server", &personas(), None) {
+            Inbound::Envelope(env, unknown) => {
+                assert!(unknown.is_none(), "agent traffic never yields a token");
+                assert_eq!(env.kind, "handoff");
+                assert_eq!(env.task_id.as_deref(), Some("source_check"));
+                assert_eq!(env.in_reply_to.as_deref(), Some("request_7"));
+                assert_eq!(env.extra["x_trace"], raw["x_trace"]);
+                assert_eq!(serde_json::to_value(&env).unwrap(), raw);
+                assert_eq!(to_event_content(&env, None)[ENVELOPE_KEY], raw);
+
+                // The native reply pointer keeps its own meaning, outside the
+                // envelope: an event id, not the logical target.
+                let matrix = matrix_meta_from_content(&content);
+                assert_eq!(matrix.in_reply_to.as_deref(), Some("$native_reply_target"));
+            }
+            other => panic!("expected Envelope, got {other:?}"),
+        }
+    }
+
+    /// An extension can never stand in for a recognized field: every §3 key
+    /// is consumed by its own field and none of them lands in `extra`.
+    #[test]
+    fn recognized_fields_never_land_in_extensions() {
+        let content = json!({
+            "msgtype": "m.notice",
+            "body": "x",
+            ENVELOPE_KEY: {
+                "v": 1,
+                "from": "writer_agent",
+                "to": "research_agent",
+                "type": "task",
+                "task_id": "source_check",
+                "body": "go",
+                "wake": true,
+                "in_reply_to": "request_7",
+            }
+        });
+        let raw = content[ENVELOPE_KEY].clone();
+        match from_event_json(&content, "@safehoused-hostb:server", &personas(), None) {
+            Inbound::Envelope(env, _unknown) => {
+                assert!(env.extra.is_empty(), "{:?}", env.extra);
+                assert_eq!(env.in_reply_to.as_deref(), Some("request_7"));
+                assert_eq!(env.wake, Some(true));
+                assert_eq!(serde_json::to_value(&env).unwrap(), raw);
+            }
+            other => panic!("expected Envelope, got {other:?}"),
+        }
+    }
+
+    /// Regression for #95's degrade under #323: the daemon still owns
+    /// `type` and `meta` — an unknown type becomes `chat` and its `meta` is
+    /// dropped — while the fields it does not understand survive intact.
+    #[test]
+    fn extensions_survive_the_type_degrade_without_overriding_it() {
+        let content = json!({
+            "msgtype": "m.text",
+            "body": "x",
+            ENVELOPE_KEY: {
+                "v": 1,
+                "from": "builder_agent",
+                "to": "*",
+                "type": "ext_degrade_probe",
+                "in_reply_to": "request_7",
+                "body": "3 PRs merged, 1 blocked.",
+                "meta": crate::test_support::completion_meta(),
+                "x_ext": {"deep": [1, {"k": "v"}]},
+            }
+        });
+        let raw = content[ENVELOPE_KEY].clone();
+        let env = ingest(&content);
+        assert_eq!(env.kind, "chat");
+        assert!(env.meta.is_none(), "`meta` belongs to the discarded type");
+        assert_eq!(env.in_reply_to.as_deref(), Some("request_7"));
+        assert_eq!(env.extra["x_ext"], raw["x_ext"]);
+        let out = serde_json::to_value(&env).unwrap();
+        assert_eq!(out["type"], "chat");
+        assert!(out.get("meta").is_none());
+        assert_eq!(out["x_ext"], raw["x_ext"]);
+    }
+
+    /// Regression for the §7.2/§9 version gate (#6): a future `v` is still
+    /// refused outright — extensions are not a licence to guess-parse.
+    #[test]
+    fn unsupported_version_with_extensions_is_still_refused() {
+        let content = handoff_with_extensions(2);
+        match from_event_json(&content, "@safehoused-hostb:server", &personas(), None) {
+            Inbound::UnsupportedVersion(v) => assert_eq!(v, 2),
+            other => panic!("expected UnsupportedVersion(2), got {other:?}"),
+        }
+    }
+
+    /// An envelope a pre-#323 daemon stored — no `in_reply_to`, no unknown
+    /// keys — decodes as before, and nothing new is invented on the way out.
+    #[test]
+    fn pre_change_envelope_decodes_without_extensions() {
+        let stored = r#"{"v":1,"from":"writer_agent","to":"research_agent","type":"handoff","task_id":"source_check","body":"confirm sources"}"#;
+        let env: Envelope = serde_json::from_str(stored).unwrap();
+        assert!(env.in_reply_to.is_none());
+        assert!(env.extra.is_empty());
+        assert_eq!(serde_json::to_string(&env).unwrap(), stored);
+    }
+
+    /// §5: a synthesized human envelope carries nothing it did not read.
+    #[test]
+    fn synthesized_envelopes_carry_no_extensions() {
+        let content = json!({ "msgtype": "m.text", "body": "hmm" });
+        match from_event_json(&content, "@robb:safehouse.local", &[], None) {
+            Inbound::Envelope(env, _unknown) => {
+                assert!(env.in_reply_to.is_none());
+                assert!(env.extra.is_empty());
+                assert_eq!(
+                    serde_json::to_value(&env).unwrap(),
+                    json!({"v": 1, "from": "@robb:safehouse.local", "to": "*", "type": "chat",
+                           "body": "hmm"})
+                );
+            }
+            other => panic!("expected Envelope, got {other:?}"),
+        }
+    }
+
     // ---- from_event_json / synthesize_for_human — human synthesis
     // (§5.1 / §5.3) -----------------------------------------------------
 
@@ -1978,7 +2255,7 @@ mod tests {
     /// unaffected by the unknown-persona handling added alongside it.
     #[test]
     fn known_persona_address_unchanged() {
-        let (env, unknown) = synthesize_for_human(
+        let (env, unknown, _) = synthesize_for_human(
             "@robb:safehouse.local",
             "@research-agent confirm the source list",
             &personas(),
@@ -1995,7 +2272,7 @@ mod tests {
     /// token still resolves normally.
     #[test]
     fn known_persona_address_with_colon_unchanged() {
-        let (env, unknown) = synthesize_for_human(
+        let (env, unknown, _) = synthesize_for_human(
             "@robb:safehouse.local",
             "@research-agent: hello",
             &personas(),
@@ -2012,7 +2289,7 @@ mod tests {
     /// the token so it can post a visible ack.
     #[test]
     fn unknown_persona_flagged_for_ack() {
-        let (env, unknown) = synthesize_for_human(
+        let (env, unknown, _) = synthesize_for_human(
             "@robb:safehouse.local",
             "@typo-agent do the thing",
             &personas(),
@@ -2029,7 +2306,7 @@ mod tests {
     /// unknown-persona token, still a no-wake broadcast.
     #[test]
     fn unaddressed_broadcast_unaffected() {
-        let (env, unknown) = synthesize_for_human(
+        let (env, unknown, _) = synthesize_for_human(
             "@robb:safehouse.local",
             "hmm, the timeline looks off",
             &personas(),
@@ -2047,7 +2324,7 @@ mod tests {
     /// address, so the daemon doesn't ack on stray `@` usage.
     #[test]
     fn bare_at_sign_is_not_an_unknown_address() {
-        let (env, unknown) =
+        let (env, unknown, _) =
             synthesize_for_human("@robb:safehouse.local", "@ hello", &personas(), None);
         assert_eq!(env.to, "*");
         assert_eq!(env.body, "@ hello");
@@ -2379,6 +2656,168 @@ mod tests {
         assert!(matrix_meta_from_content(&enveloped)
             .formatted_body
             .is_none());
+    }
+
+    // ---- §5.4 — a human's edit is a correction of its target (#308) -------
+
+    /// What an edit comes out as once the caller has read it as a correction:
+    /// the event it replaces, the envelope, and any unknown `@token`.
+    /// `original_to` is where the caller found the original went.
+    fn corrected(
+        mut content: Value,
+        original_to: Option<&str>,
+    ) -> (Option<String>, Envelope, Option<String>) {
+        let replaces = apply_correction(&mut content);
+        match from_event_json(&content, "@robb:safehouse.local", &personas(), original_to) {
+            Inbound::Envelope(env, unknown) => (replaces, env, unknown),
+            other => panic!("expected Envelope, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn edit_that_fixes_a_mistyped_address_reaches_the_persona() {
+        // The original was `@reserch-agent confirm the list`: a broadcast and
+        // an unknown-persona ack. The human fixes the typo by editing.
+        let edit = element_edit("$orig", "@research-agent confirm the list");
+        let (replaces, env, unknown) = corrected(edit.clone(), Some("*"));
+        assert_eq!(replaces.as_deref(), Some("$orig"));
+        assert_eq!(env.to, "research_agent");
+        assert_eq!(env.body, "confirm the list");
+        assert_eq!(env.from, "@robb:safehouse.local");
+        assert_eq!(env.kind, "chat");
+        assert!(unknown.is_none());
+
+        let mut content = edit;
+        apply_correction(&mut content);
+        let meta = matrix_meta_from_content(&content);
+        assert_eq!(meta.replaces.as_deref(), Some("$orig"));
+        assert_eq!(
+            serde_json::to_value(&meta).unwrap(),
+            json!({ "replaces": "$orig" })
+        );
+    }
+
+    #[test]
+    fn edit_that_still_names_an_unknown_persona_is_flagged_for_ack() {
+        let edit = element_edit("$orig", "@reserch-agnt confirm the list");
+        let (replaces, env, unknown) = corrected(edit, Some("research_agent"));
+        assert_eq!(replaces.as_deref(), Some("$orig"));
+        // §5.1's unknown-token policy, on the corrected text: a broadcast
+        // that keeps the text as typed, and the token for the visible ack.
+        assert_eq!(env.to, "*");
+        assert_eq!(env.body, "@reserch-agnt confirm the list");
+        assert_eq!(unknown.as_deref(), Some("reserch-agnt"));
+    }
+
+    #[test]
+    fn edit_without_an_address_goes_where_the_original_went() {
+        let edit = element_edit("$early", "use the 2025 figures");
+        for original_to in ["research_agent", "*"] {
+            let (replaces, env, unknown) = corrected(edit.clone(), Some(original_to));
+            assert_eq!(replaces.as_deref(), Some("$early"));
+            assert_eq!(env.to, original_to);
+            assert_eq!(env.body, "use the 2025 figures");
+            assert!(unknown.is_none());
+        }
+        // The original's route is not on record: a broadcast, still marked.
+        let (replaces, env, _) = corrected(edit, None);
+        assert_eq!(replaces.as_deref(), Some("$early"));
+        assert_eq!(env.to, "*");
+        assert_eq!(env.body, "use the 2025 figures");
+    }
+
+    #[test]
+    fn edit_without_usable_new_content_keeps_the_fallback_body() {
+        let relation = json!({ "rel_type": "m.replace", "event_id": "$orig" });
+        for new_content in [
+            None,
+            Some(json!("not an object")),
+            Some(json!({ "msgtype": "m.text" })),
+            Some(json!({ "msgtype": "m.text", "body": 7 })),
+        ] {
+            let mut content = json!({
+                "msgtype": "m.text",
+                "body": "* fixed",
+                "m.relates_to": relation,
+            });
+            if let Some(new_content) = &new_content {
+                content["m.new_content"] = new_content.clone();
+            }
+            let (replaces, env, _) = corrected(content, Some("research_agent"));
+            // Still an edit of `$orig`, routed like one; only the text is
+            // the fallback the event carried.
+            assert_eq!(replaces.as_deref(), Some("$orig"), "{new_content:?}");
+            assert_eq!(env.to, "research_agent", "{new_content:?}");
+            assert_eq!(env.body, "* fixed", "{new_content:?}");
+        }
+    }
+
+    #[test]
+    fn edit_takes_its_markup_and_mentions_from_the_replacement() {
+        // As Element sends it: the fallback's markup carries the `* `, and
+        // its `m.mentions` lists only the users the edit newly mentions.
+        let mut formatted = element_edit("$orig", "bot, now bold");
+        formatted["format"] = json!("org.matrix.custom.html");
+        formatted["formatted_body"] = json!("* bot, now <b>bold</b>");
+        formatted["m.mentions"] = json!({});
+        formatted["m.new_content"]["format"] = json!("org.matrix.custom.html");
+        formatted["m.new_content"]["formatted_body"] = json!("bot, now <b>bold</b>");
+        formatted["m.new_content"]["m.mentions"] = json!({ "user_ids": ["@bot:x"] });
+        apply_correction(&mut formatted);
+        assert_eq!(formatted["body"], "bot, now bold");
+        let meta = matrix_meta_from_content(&formatted);
+        assert_eq!(meta.formatted_body.as_deref(), Some("bot, now <b>bold</b>"));
+        assert_eq!(meta.mentions, vec!["@bot:x"]);
+
+        // A replacement in plain text that mentions nobody leaves neither:
+        // the fallback's would contradict the body the agent is given.
+        let mut plain = element_edit("$orig", "now plain");
+        plain["format"] = json!("org.matrix.custom.html");
+        plain["formatted_body"] = json!("* now <i>plain</i>");
+        plain["m.mentions"] = json!({ "user_ids": ["@bot:x"] });
+        apply_correction(&mut plain);
+        assert_eq!(plain["body"], "now plain");
+        let meta = matrix_meta_from_content(&plain);
+        assert!(meta.formatted_body.is_none());
+        assert!(meta.mentions.is_empty());
+    }
+
+    #[test]
+    fn only_a_human_edit_is_read_as_a_correction() {
+        // An edit that carries an envelope is dispatched as its envelope
+        // says, exactly as before.
+        let mut enveloped = element_edit("$orig", "ignored");
+        enveloped[ENVELOPE_KEY] =
+            serde_json::to_value(env("writer_agent", "*", "chat", "hi")).unwrap();
+        // Not edits at all: a plain message, a thread reply, a reply, and an
+        // `m.replace` that names no event.
+        let plain = json!({ "msgtype": "m.text", "body": "* not an edit" });
+        let threaded = json!({
+            "msgtype": "m.text",
+            "body": "follow-up",
+            "m.relates_to": thread_relation("$root", "$latest"),
+        });
+        let reply = json!({
+            "msgtype": "m.text",
+            "body": "a reply",
+            "m.relates_to": { "m.in_reply_to": { "event_id": "$prev" } },
+        });
+        let no_target = json!({
+            "msgtype": "m.text",
+            "body": "* x",
+            "m.new_content": { "msgtype": "m.text", "body": "x" },
+            "m.relates_to": { "rel_type": "m.replace" },
+        });
+        for content in [enveloped, plain, threaded, reply, no_target] {
+            let mut read = content.clone();
+            assert!(apply_correction(&mut read).is_none(), "{content}");
+            assert_eq!(read, content, "left exactly as it was");
+            assert!(correction_target(&content).is_none(), "{content}");
+            assert!(
+                matrix_meta_from_content(&content).replaces.is_none(),
+                "{content}"
+            );
+        }
     }
 
     // ---- §4a — completion type + completion-v1 meta ----------------------

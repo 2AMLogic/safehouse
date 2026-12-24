@@ -125,20 +125,23 @@ covers the direct `rusqlite` dependency used by the mailbox store, D17), so the 
 requirement is a C toolchain: `sudo apt install build-essential`. (macOS ships one via Xcode Command
 Line Tools.) No `libsqlite3-dev` or other system sqlite package is needed.
 
-**Fastest path (recommended): the one-command installer.** On a host that has `git`, `cargo`, and a
+**Fastest path (recommended): the one-command installer.** On a host that has `git`, `cargo`, `jq`, and a
 reachable homeserver, from a checkout of this repo:
 
 ```bash
 scripts/install.sh
 ```
 
-It builds `safehoused` into `~/.local/bin`, prompts for the homeserver + bot credentials + recovery
-passphrase (generating the store passphrase for you), writes a `0600` config (stamped with the
-current config schema version — see "Provisioning parity" below), verifies the first boot (headless
-login, cross-signing, recovery), registers a supervised service (launchd LaunchAgent on macOS /
-`systemd --user` unit on Linux), and prints the loom-daemon handoff block. Re-running is safe:
-existing config/state is left untouched, the daemon warm-starts, and the service definition is
-refreshed.
+It builds `safehoused` and the keyless `safehouse-mcp` shim into `~/.local/bin`, prompts for the
+homeserver + bot credentials + recovery passphrase (generating the store passphrase for you), writes
+a `0600` config (stamped with the current config schema version — see "Provisioning parity" below),
+verifies the first boot (headless login, cross-signing, recovery), registers a supervised service
+(launchd LaunchAgent on macOS / `systemd --user` unit on Linux), and prints the loom-daemon handoff
+block. The shim is what the agent skill's registration lines and the one-shot CLI invoke by name, so
+one step gives a fresh host both executables — keep `~/.local/bin` on `PATH`. Re-running is safe:
+both binaries are rebuilt and replaced, existing config/state is left untouched, the daemon
+warm-starts, and the service definition is refreshed. To refresh the two binaries alone — no
+prompts, no boot verification, no service — run `scripts/install.sh --binaries-only`.
 
 **Unattended account creation (issue #94).** Account creation used to be the one step the installer
 deliberately did not automate. If `SAFEHOUSE_ADMIN_HOMESERVER` / `SAFEHOUSE_ADMIN_USERNAME` /
@@ -203,7 +206,13 @@ same class of invisible-until-it-bites-you problem, just for the binary instead 
    key-name filter can catch a secret inside a URL's query string.
 
    **`config.toml` is not the only secret on disk:** `<state_dir>/session.json` holds the
-   device's live Matrix access token in cleartext. Keep `state_dir` owner-only as well.
+   device's live Matrix access token in cleartext. The daemon keeps both owner-only itself: at
+   every boot it creates `state_dir` at `0700` and `session.json` at `0600`, removes group/other
+   access from existing ones, and logs each mode it changes (or cannot change, when it does not
+   own the path). An existing `session.json` must be a regular file. The default socket inside
+   `state_dir` is reachable only by the daemon's user. For access by other users, configure
+   `socket_path` outside that directory. Permission repair skips the socket. The RPC listener
+   recreates it on startup, so a mode set on the old socket can be lost.
 
 3. **Run the daemon:**
 
@@ -215,6 +224,13 @@ same class of invisible-until-it-bites-you problem, just for the binary instead 
    First run is a cold start: password login, headless cross-signing bootstrap, and recovery
    enabled with your configured passphrase. Subsequent runs warm-start from the session blob in
    `state_dir`.
+
+   **One daemon per `state_dir`.** A running daemon holds an exclusive lock on
+   `<state_dir>/safehoused.lock`, so a second start against the same directory (a manual run
+   while the service is up, a second service entry on the same config) exits at once with
+   `state directory … is already in use` instead of sharing the store. Stop the running daemon
+   first. The kernel releases the lock when its holder exits, crash included; the empty file
+   stays behind and never needs deleting.
 
 4. **Invite the bot to a room.** From any other account on the same homeserver (e.g. your own,
    in Element), create or open a room and invite `@safehouse-bot:<your-server>`. The daemon
@@ -309,6 +325,8 @@ must not already exist; it is created exclusively and never overwritten), otherw
 creates in `$TMPDIR` — and prints only `PASSWORD_FILE=<path>` (plus `USERNAME=<bot>`), so the
 credential cannot leak into scrollback, an agent-session capture, or a CI log. A definite server rejection of the create command (e.g. the account already exists) makes the
 provisioner remove the handoff file and exit non-zero, so neither wrapper reports a usable credential;
+only an admin-room reply to that run's own command (matched by event id, as an `m.in_reply_to` or
+thread relation) counts, and with no such reply the file is kept and a warning printed;
 an empty `PROVISION_NEW_PASSWORD` is refused before anything is sent. Admin-room replies
 are echoed with the minted value removed wherever it occurs and any line mentioning a password
 redacted. The file is written (exclusively, complete or not at all) *before* the command is sent, so an
@@ -352,54 +370,17 @@ directory), and start the daemon as a separate step, ideally via
 the supervised service `scripts/install.sh` registers. Better still, keep the secrets out of the
 config entirely with the `*_file` references described in "Running it" step 2.
 
-## Claims room (unencrypted, D6 carve-out)
-
-Loom-daemon's fleet-wide peer-claim coordination channel (issue numbers, hostnames, claim TTLs) is
-a special case: it is created **without** `m.room.encryption`, on the narrow, documented rationale
-in [`docs/decisions.md`](docs/decisions.md) D6's amendment — claim payloads are coordination
-metadata, not secrets, and an E2E room is only as available as its crypto store (a lost store on
-one host black-holes the whole room, fleet-wide, with no diagnostic signal). Every other room stays
-encrypted by D6's normal default; `safehoused`'s own `create_room` RPC op is unchanged and still
-always enables encryption.
-
-Create (or recreate, e.g. after a crypto-store loss took the old claims room dark) the claims room
-with:
-
-```bash
-scripts/create-claims-room.sh
-```
-
-It prompts for the hosting bot account's credentials, a room name (default `safehouse-claims`), and
-a space-separated list of fleet bot user IDs to invite — then logs that account in fresh (no state
-written to disk; this is a one-shot admin operation, not a daemon), creates the room with no
-`m.room.encryption` state, invites each bot, verifies the room really did come back unencrypted, and
-prints the resulting room ID. This bypasses the daemon's RPC entirely rather than adding an
-encryption opt-out to its general-purpose `create_room` op — see
-[`spikes/create-claims-room`](spikes/create-claims-room) for the implementation.
-
-Paste the printed room ID **explicitly** into every fleet host's config — no alias-resolution magic:
-
-```bash
-export LOOM_SAFEHOUSE_ROOM_CLAIMS='!the-printed-room-id:your-server'
-```
-
-Each invited bot's own `safehoused` auto-joins the invite on its next sync (same accept-any/
-`invite_allowlist`/`homeserver_mode` policy as any other invite — see step 4 above; under
-`homeserver_mode = "federated"` the inviting account must be in each bot's `invite_allowlist`).
-Restart each daemon after wiring the room ID in so it starts using the new room.
-
 ## Room-DAG death cutover
 
 A homeserver-side room-DAG corruption — every send failing
 `500 M_UNKNOWN "cannot create a non-create event in a room with no forward extremities"` — has no
 client-side fix; the room is permanently wedged. `scripts/room-cutover.sh` scripts the recovery: it
 creates a replacement room and invites every publisher/consumer identity you pass, over an
-already-running daemon's socket (the normal, always-encrypted `create_room` RPC — no bypass, unlike
-the claims room above), then prints the new room ID plus the full per-host rollout plan (launchd vs
-systemd env-layer rollout, the egress-allowlist step, and the `LOOM_SAFEHOUSE_RECONCILE_MAX_AGE_SECS`
-duplicate-burst mitigation). Run it with `--dry-run` first to render the exact plan without touching
-the socket. Full runbook, including the dead-room registry and the traps from the incident this was
-built from: [`docs/runbooks/room-cutover.md`](docs/runbooks/room-cutover.md).
+already-running daemon's socket (the normal, always-encrypted `create_room` RPC), then prints the
+new room ID plus the per-host rollout commands (launchd vs systemd env-layer rollout and the
+egress-allowlist step). Run it with `--dry-run` first to render them without touching the socket.
+Full runbook, including the re-enable order, the dead-room registry and the traps from the incident
+this was built from: [`docs/runbooks/room-cutover.md`](docs/runbooks/room-cutover.md).
 
 ## Agent skill (Claude Code, Codex, pi, opencode)
 
@@ -415,9 +396,12 @@ scripts/install-skill.sh --repo <dir>   # or into one repository
 scripts/install-skill.sh --check        # exit 1 if an installed copy is missing or stale
 ```
 
-The installer prints the MCP registration line for each agent. Each agent needs its own persona in
-the daemon's `personas` allowlist (e.g. `claude_code`, `codex`, `pi`, `opencode`). The skill's
-"Setup" section has the same lines.
+The installer prints the MCP registration line for each agent. The `safehouse-mcp` executable those
+lines invoke comes from `scripts/install.sh` ("Running it" above), which builds it alongside
+`safehoused` into `~/.local/bin`; this skill installer copies instructions only.
+
+Each agent needs its own persona in the daemon's `personas` allowlist (e.g. `claude_code`, `codex`,
+`pi`, `opencode`). The skill's "Setup" section has the same lines.
 
 ## Scripting the socket
 
@@ -428,6 +412,7 @@ one envelope-v1 op, prints the daemon's JSON reply to stdout, and exits — no n
 
 ```bash
 export SAFEHOUSED_SOCKET=/var/lib/safehoused/safehoused.sock
+safehouse-mcp status                           # liveness one-liner (see below) — works before a persona is set
 export SAFEHOUSE_PERSONA=operator   # see the `personas` convention below
 
 safehouse-mcp read --room fleet-ops --limit 20
@@ -435,7 +420,6 @@ safehouse-mcp send --to '*' --body 'status?' --room fleet-ops
 safehouse-mcp check --limit 10                 # peek — never advances a cursor
 safehouse-mcp check --consume                  # advances the operator persona's own cursor
 safehouse-mcp list-rooms
-safehouse-mcp status                           # liveness one-liner — see below
 safehouse-mcp leave --room fleet-ops           # leave AND forget a room (#201)
 safehouse-mcp members --room fleet-ops         # joined + invited members (#250)
 ```
@@ -448,7 +432,15 @@ retrying in Ms"` log line. A quiet-but-healthy daemon shows `last_sync_completed
 low while `last_event_received_secs_ago` climbs (nothing to report, but still syncing); a cut-off
 daemon shows both climbing together with `connected: false` and a growing `retry_attempt`. Unlike
 every other op, `status` requires no `hello` — it's queryable even against a daemon stuck before
-persona auth, which is exactly the scenario a liveness check needs to survive.
+persona auth, which is exactly the scenario a liveness check needs to survive. That holds for the CLI
+too (#300): `safehouse-mcp status` reads only `SAFEHOUSED_SOCKET` and skips the handshake, so it is
+the one subcommand that works before `SAFEHOUSE_PERSONA` is exported — or with a persona the daemon
+no longer allowlists — and the first thing to run after pointing `SAFEHOUSED_SOCKET` at a socket.
+Every other subcommand still requires the persona and an accepted `hello`.
+
+`unfilled_sync_gaps` counts truncated room timelines the daemon could not fully recover since
+startup, including failures to read or save a room's routing position. When this count increases, the daemon log names the room and the reason. The newest sync
+events still reach the mailbox. Consult room history for earlier mail.
 
 **Room health in `status` (#222):** the `status` reply also carries an additive `rooms` array, one
 entry per joined room: `{"room_id": "!abc:example.org", "joined_member_count": 3}`; `"rooms": []`
@@ -538,12 +530,25 @@ events in the batch the daemon could not decrypt and so returned no row for (red
 reactions aside). A daemon older than the field omits it; treat that as unknown, not zero. See
 [envelope-v1 §7a](docs/protocol/envelope-v1.md#7a-matrix--daemon-observed-matrix-metadata-on-check-results).
 
+**Mail `check` no longer holds (#321):** the per-persona mailbox keeps only the newest 5,000 unread
+envelopes per persona (#60) — the room is the durable record. A `check` reply carries `evicted_unread`,
+how many unread envelopes that retention cap dropped before this call and no check has acknowledged
+yet. Nonzero means the reply is incomplete: read the room's recent history (`read`) rather than assume
+nothing was said. A peek reports the count without clearing it; the consuming check that advances the
+cursor reports and clears it. Counting starts at zero on upgrade. A daemon older than the field omits
+it; treat that as unknown, not as zero. See
+[envelope-v1 §7d](docs/protocol/envelope-v1.md#7d-retention-losses--evicted_unread-on-check-results).
+
 **The read-vs-check cursor trap:** `read` is *stateless* — it replays recent room history and
 never touches any persona's mailbox. `check` is *stateful* — it's a specific persona's durable,
 sqlite-backed unread-mail cursor (D16/D17), and by default **consuming** it (a second call
 returns nothing new). For scripted/operator access, prefer `read`; that's why this CLI's `check`
 defaults to peek-only (`--consume` opts in to advancing the cursor) — a bare `check` from a
-script or a curious human should never silently eat a real agent's unread mail.
+script or a curious human should never silently eat a real agent's unread mail. Over the socket
+and the MCP tool, a supplied `peek` must be a boolean and a supplied `limit` a non-negative
+integer. Invalid values, including explicit JSON `null`, return a field-specific error and leave
+the cursor where it was (#313). Omit `peek` for a consuming read or `limit` for the default page
+size.
 
 **Which persona to use:** don't borrow a real fleet agent's identity for ad hoc scripting — that
 persona's mailbox cursor and room presence are supposed to reflect what that agent has actually
@@ -571,14 +576,34 @@ Where the table allows `room` to be omitted, the daemon selects its sole joined 
 | `react` | `room` (required), `event_id`, `key` | | yes | | [Reactions (#220)](https://github.com/2AMLogic/safehouse/issues/220) |
 | `redact` | `room` (required), `event_id` | `reason` | yes | | [Reactions (#220)](https://github.com/2AMLogic/safehouse/issues/220) |
 | `reactions` | `room` (required), `event_id` | `key`, `limit` | yes | | [envelope-v1 §7c](docs/protocol/envelope-v1.md#7c-reading-reactions--the-reactions-op) (#252) |
-| `create_room` | `name` | `space`, `parent`, `invite` | yes | | [Status](#status) |
+| `create_room` | `name` | `space`, `parent`, `invite` | yes | | [Status](#status), [a created room whose Space link failed](#a-created-room-whose-space-link-failed-303) (#303) |
 | `invite` | `user` | `room` | yes | `invite` | [Unattended host onboarding](#unattended-host-onboarding-issue-94) (#39) |
 | `leave` | `room` (required) | `reason` | yes | `leave` | [Leaving a room (#201)](https://github.com/2AMLogic/safehouse/issues/201) |
 | `add_to_space` | `space` and `room` when multiple rooms are joined | With one joined room, each omitted field selects that room. In all cases `space` must resolve to a Matrix Space. | yes | | [Status](#status) |
 | `list_rooms` | | | yes | `list-rooms` | [Scripting the socket](#scripting-the-socket) |
 | `members` | | `room` | yes | `members` | [Listing room members (#250)](https://github.com/2AMLogic/safehouse/issues/250) |
 | `read` | | `room`, `limit` | yes | `read` | [The read-vs-check cursor trap](#scripting-the-socket), #252 |
-| `check` | | `peek`, `limit` | yes | `check` | [The read-vs-check cursor trap](#scripting-the-socket) |
+| `check` | | `peek`, `limit` | yes | `check` | [The read-vs-check cursor trap](#scripting-the-socket), #321 |
+
+#### A created room whose Space link failed (#303)
+
+`create_room` with `parent` does two things in order: it creates the room and sets it up, then
+writes the two halves of the Space link (`m.space.child` in the Space, `m.space.parent` in the
+room). If a link write fails, the room already exists. The reply is then still an error, but not a
+bare one:
+
+```json
+{"ok": false, "partial": true, "room_id": "!new:example.org", "name": "ops", "type": "room",
+ "parent_space": "!space:example.org", "link_error": "writing m.space.parent in the child room: …",
+ "error": "room !new:example.org was created, but linking it under Space !space:example.org failed: …"}
+```
+
+It carries every field of a successful reply, plus `partial: true` and `link_error`, which names the
+half that failed. `parent_space` is the Space the request resolved to; the room is not linked under
+it yet. **Do not send `create_room` again**: that makes a second room with the same name. Send
+`add_to_space` with `space` set to the returned `parent_space` and `room` set to the returned
+`room_id`. It writes whichever half is missing, and ids resolve at once, with no sync needed first.
+Through `safehouse-mcp` the same reply is the text of a tool result marked `isError`.
 
 ### Shim-side guards
 

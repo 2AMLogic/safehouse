@@ -91,7 +91,12 @@
 //!   not express a limit is exactly the unbounded work the cap exists to
 //!   prevent.
 
-use std::{future::Future, process::Stdio, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    process::{Output, Stdio},
+    sync::Arc,
+    time::Duration,
+};
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -750,119 +755,134 @@ impl Transcriber {
         truncate_to_seconds: Option<u64>,
     ) -> std::result::Result<String, (FailureKind, String)> {
         let argv = render_command(&self.config, truncate_to_seconds);
-        let program = argv
-            .first()
-            .cloned()
+        let (program, args) = argv
+            .split_first()
             .ok_or_else(|| (FailureKind::Spawn, "transcribe.command is empty".to_owned()))?;
-        let bound = Duration::from_secs(self.config.timeout_seconds);
-
-        // Single-flight. Waiting is bounded too: a backlog must degrade to
-        // "delivered with a note" rather than pile up unboundedly behind a
-        // slow transcriber.
-        let slot = timeout(bound, Arc::clone(&self.slot).lock_owned())
+        let seconds = self.config.timeout_seconds;
+        let output = run_subprocess(program, args, audio, seconds, &self.slot, None)
             .await
-            .map_err(|_| {
-                (
+            .map_err(|err| match err {
+                RunError::SlotTimeout => (
                     FailureKind::SlotTimeout,
                     format!(
-                        "another transcription still held the single-flight slot after {}s",
-                        self.config.timeout_seconds
+                        "another transcription still held the single-flight slot after {seconds}s"
                     ),
-                )
-            })?;
-
-        let mut child = Command::new(&program)
-            .args(&argv[1..])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            // Its own process group, so stopping it reaches whatever it
-            // started too (a wrapper's ffmpeg and whisper-cli), not only the
-            // direct child (#231). See [`Running`].
-            .process_group(0)
-            // Backstop only: [`Running`] stops the whole group; this kills
-            // the direct child if that ever cannot run (no runtime).
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|e| (FailureKind::Spawn, format!("could not run {program}: {e}")))?;
-        let pgid = child
-            .id()
-            .and_then(|id| libc::pid_t::try_from(id).ok())
-            .ok_or_else(|| (FailureKind::Spawn, format!("{program} has no pid")))?;
-        let stdin = child.stdin.take();
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
-        // From here on, however this function ends — timeout, an early
-        // return, or a backfill run dropped mid-await — the whole group is
-        // stopped unless the transcriber was seen to exit by itself.
-        let mut running = Running::new(child, pgid, Some(slot));
-        let (Some(mut stdin), Some(stdout), Some(stderr)) = (stdin, stdout, stderr) else {
-            return Err((FailureKind::Spawn, format!("{program} has no stdio pipes")));
-        };
-        // Written from a separate task so a transcriber that streams output
-        // while we are still feeding it cannot deadlock on a full pipe. Write
-        // errors are deliberately ignored: a command that does not read stdin
-        // (EPIPE) is the command's business — its exit status and stdout are
-        // what we judge it on.
-        let writer = tokio::spawn(async move {
-            let _ = stdin.write_all(&audio).await;
-            let _ = stdin.shutdown().await;
-        });
-        // Aborts the writer however this function ends, including when a
-        // backfill run is dropped mid-await.
-        let _writer = AbortOnDrop(writer);
-
-        let collect = async {
-            let child = running.child_mut();
-            let (status, out, err) = tokio::join!(child.wait(), read_all(stdout), read_all(stderr));
-            Ok::<_, std::io::Error>((status?, out?, err?))
-        };
-        let (status, stdout, stderr) = match timeout(bound, collect).await {
-            Err(_) => {
-                return Err((
+                ),
+                RunError::TimedOut => (
                     FailureKind::Killed,
                     format!(
-                        "{program} exceeded the {}s transcribe.timeout_seconds cap (killed)",
-                        self.config.timeout_seconds
+                        "{program} exceeded the {seconds}s transcribe.timeout_seconds cap (killed)"
                     ),
-                ));
-            }
-            Ok(Err(e)) => return Err((FailureKind::Spawn, format!("{program} failed: {e}"))),
-            Ok(Ok(output)) => output,
-        };
-        // It exited by itself and has been reaped: nothing left to stop.
-        running.exited();
+                ),
+                RunError::Failed(message) => (FailureKind::Spawn, message),
+            })?;
 
-        if !status.success() {
-            let stderr = String::from_utf8_lossy(&stderr);
-            let detail = stderr.lines().next().unwrap_or("").trim().to_owned();
-            let kind = if status.code() == Some(EXIT_UNDECODABLE) {
+        if !output.status.success() {
+            let kind = if output.status.code() == Some(EXIT_UNDECODABLE) {
                 FailureKind::Undecodable
             } else {
                 FailureKind::Crashed
             };
-            return Err((
-                kind,
-                format!(
-                    "{program} exited with {}{}",
-                    status,
-                    if detail.is_empty() {
-                        String::new()
-                    } else {
-                        format!(": {detail}")
-                    }
-                ),
-            ));
+            return Err((kind, exit_message(program, &output)));
         }
-        Ok(clamp_transcript(&String::from_utf8_lossy(&stdout)))
+        Ok(clamp_transcript(&String::from_utf8_lossy(&output.stdout)))
     }
 }
 
-/// Read a child's output pipe to the end.
-async fn read_all(mut pipe: impl AsyncRead + Unpin) -> std::io::Result<Vec<u8>> {
+pub(crate) enum RunError {
+    SlotTimeout,
+    TimedOut,
+    /// Spawn, pipe or wait failure, with the program name in the message.
+    Failed(String),
+}
+
+/// Run one local speech command. The slot wait and the process each get the
+/// full timeout. Dropping this future stops the writer and the process group.
+pub(crate) async fn run_subprocess(
+    program: &str,
+    args: &[String],
+    input: impl Into<Vec<u8>>,
+    timeout_seconds: u64,
+    slot: &Arc<Mutex<()>>,
+    stdout_limit: Option<u64>,
+) -> Result<Output, RunError> {
+    let bound = Duration::from_secs(timeout_seconds);
+    let slot = timeout(bound, Arc::clone(slot).lock_owned())
+        .await
+        .map_err(|_| RunError::SlotTimeout)?;
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        // Running stops the whole group. kill_on_drop backs it up for the leader.
+        .process_group(0)
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| RunError::Failed(format!("could not run {program}: {e}")))?;
+    let pgid = child
+        .id()
+        .and_then(|id| libc::pid_t::try_from(id).ok())
+        .ok_or_else(|| RunError::Failed(format!("{program} has no pid")))?;
+    let (stdin, stdout, stderr) = (child.stdin.take(), child.stdout.take(), child.stderr.take());
+    let mut running = Running::new(child, pgid, slot);
+    let (Some(mut stdin), Some(stdout), Some(stderr)) = (stdin, stdout, stderr) else {
+        return Err(RunError::Failed(format!("{program} has no stdio pipes")));
+    };
+
+    // Feed stdin concurrently with the readers. A command can close stdin early:
+    // its exit status and stdout still decide the outcome.
+    let input = input.into();
+    let _writer = AbortOnDrop(tokio::spawn(async move {
+        let _ = stdin.write_all(&input).await;
+        let _ = stdin.shutdown().await;
+    }));
+    let collect = async {
+        let (status, stdout, stderr) = tokio::join!(
+            running.child_mut().wait(),
+            read_capped(stdout, stdout_limit.unwrap_or(u64::MAX)),
+            read_diagnostic(stderr)
+        );
+        Ok::<_, std::io::Error>(Output {
+            status: status?,
+            stdout: stdout?,
+            stderr: stderr?,
+        })
+    };
+    let output = timeout(bound, collect)
+        .await
+        .map_err(|_| RunError::TimedOut)?
+        .map_err(|e| RunError::Failed(format!("{program} failed: {e}")))?;
+    running.exited();
+    Ok(output)
+}
+
+pub(crate) fn exit_message(program: &str, output: &Output) -> String {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let detail = stderr.lines().next().unwrap_or("").trim();
+    let status = output.status;
+    if detail.is_empty() {
+        format!("{program} exited with {status}")
+    } else {
+        format!("{program} exited with {status}: {detail}")
+    }
+}
+
+/// Read a child's pipe to the end, but no more than `cap` bytes.
+async fn read_capped(pipe: impl AsyncRead + Unpin, cap: u64) -> std::io::Result<Vec<u8>> {
     let mut buf = Vec::new();
-    pipe.read_to_end(&mut buf).await?;
+    pipe.take(cap).read_to_end(&mut buf).await?;
     Ok(buf)
+}
+
+// A broken engine can write diagnostics faster than the timeout can stop it.
+// Keep a prefix for the error reply and drain the rest so the child can exit.
+pub(crate) const DIAGNOSTIC_BYTES: u64 = 1024;
+
+async fn read_diagnostic(mut pipe: impl AsyncRead + Unpin) -> std::io::Result<Vec<u8>> {
+    let prefix = read_capped(&mut pipe, DIAGNOSTIC_BYTES).await?;
+    tokio::io::copy(&mut pipe, &mut tokio::io::sink()).await?;
+    Ok(prefix)
 }
 
 /// Send `signal` to every process in group `pgid`. A group that is already
@@ -895,7 +915,7 @@ pub(crate) fn signal_group(pgid: libc::pid_t, signal: libc::c_int) {
 ///
 /// Shared with the text-to-speech synthesizer (#277, `tts.rs`), whose
 /// `piper | ffmpeg` wrapper pipeline has the same orphaned-children hazard.
-pub(crate) struct Running {
+struct Running {
     child: Option<Child>,
     pgid: libc::pid_t,
     slot: Option<OwnedMutexGuard<()>>,
@@ -903,23 +923,23 @@ pub(crate) struct Running {
 
 impl Running {
     /// A just-spawned leader (`child`, leading group `pgid`) holding `slot`.
-    pub(crate) fn new(child: Child, pgid: libc::pid_t, slot: Option<OwnedMutexGuard<()>>) -> Self {
+    fn new(child: Child, pgid: libc::pid_t, slot: OwnedMutexGuard<()>) -> Self {
         Self {
             child: Some(child),
             pgid,
-            slot,
+            slot: Some(slot),
         }
     }
 
     /// The still-running child, to wait on.
-    pub(crate) fn child_mut(&mut self) -> &mut Child {
+    fn child_mut(&mut self) -> &mut Child {
         self.child
             .as_mut()
             .expect("set in Running::new until exited()")
     }
 
     /// The transcriber exited by itself and was reaped: nothing to stop.
-    pub(crate) fn exited(&mut self) {
+    fn exited(&mut self) {
         self.child = None;
     }
 }
@@ -949,7 +969,7 @@ impl Drop for Running {
 }
 
 /// Aborts a spawned task when dropped.
-pub(crate) struct AbortOnDrop(pub(crate) tokio::task::JoinHandle<()>);
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
 
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
@@ -1219,6 +1239,28 @@ mod tests {
         assert!(out.body().contains("model not found"), "{out:?}");
         assert!(out.body().contains("Voice message.ogg"), "{out:?}");
         assert_eq!(kind_of(&out), Some(FailureKind::Crashed));
+    }
+
+    #[tokio::test]
+    async fn noisy_transcriber_is_drained_and_its_fallback_diagnostic_is_bounded() {
+        // Exit 9 only if the whole diagnostic was written, even past the pipe capacity.
+        let t = Transcriber::open(cfg(&[
+            "/bin/sh",
+            "-c",
+            "head -c 1048576 /dev/zero >&2 && exit 9",
+        ]))
+        .unwrap();
+        let note = voice_note(Some(1_000), None);
+        let out = t.transcribe(&note, || fetch_ok(b"audio")).await;
+        let Transcription::Fallback { body, reason, kind } = out else {
+            panic!("expected a fallback");
+        };
+        assert_eq!(kind, FailureKind::Crashed);
+        let detail = reason
+            .strip_prefix("transcription failed: /bin/sh exited with exit status: 9: ")
+            .unwrap();
+        assert_eq!(detail.len(), DIAGNOSTIC_BYTES as usize);
+        assert_eq!(body, fallback_body(&note, &reason));
     }
 
     #[tokio::test]

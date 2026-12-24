@@ -6,7 +6,7 @@
      and re-run the generator; CI (`loom-daemon generate-agent-skills
      --check`) fails if this file is stale. -->
 
-> **Part 3 of 12** of [`champion-pr-merge.md`](./champion-pr-merge.md).
+> **Part 3 of 13** of [`champion-pr-merge.md`](./champion-pr-merge.md).
 
 ```bash
 PR_NUMBER=<number>
@@ -19,12 +19,24 @@ CONFIG_FILE=".loom/config.json"
 # unchanged. Verb missing, exit != 0/1, or unparseable output -> keep the
 # committed file (today's behavior). Verb succeeds but the value is not an
 # array -> an empty class list (fail closed: nothing is authorized).
+# Private-clone seat (#17695): the committed file may name classes the fleet
+# replaced, so any answer but the dispatching host's is unresolved and
+# CONFIG_FILE names no file, which standing_auth_eval reads as not eligible.
 standing_auth_load_config() {
-  local out
-  CONFIG_FILE=".loom/config.json"
-  command -v loom-daemon >/dev/null 2>&1 || return 0
-  out=$(loom-daemon config get champion.standingAuthorizations --json 2>/dev/null)
-  case $? in 0) ;; 1) return 0 ;; *) return 0 ;; esac
+  local out="" rc=127 tier
+  CONFIG_FILE=".loom/config.json"; STANDING_AUTH_UNRESOLVED=""
+  if command -v loom-daemon >/dev/null 2>&1; then
+    out=$(loom-daemon config get champion.standingAuthorizations --json 2>/dev/null); rc=$?
+  fi
+  tier=$(printf '%s' "$out" | jq -r '.tier // ""' 2>/dev/null)
+  if [ "$tier" = unresolved ] || { [ "${LOOM_PRIVATE_WORKSPACE:-}" = 1 ] && [ "$tier" != dispatcher ]; }; then
+    STANDING_AUTH_UNRESOLVED=$(printf '%s' "$out" | jq -r '.reason // empty' 2>/dev/null)
+    STANDING_AUTH_UNRESOLVED="${STANDING_AUTH_UNRESOLVED:-the loom-daemon in this seat did not report the set its dispatching host resolved}"
+    CONFIG_FILE=/dev/null
+    echo "Standing authorizations UNRESOLVED (#17695): $STANDING_AUTH_UNRESOLVED. No class waives a criterion in this run."
+    return 0
+  fi
+  [ "$rc" -eq 0 ] || return 0
   printf '%s' "$out" | jq -e '.found == true' >/dev/null 2>&1 || return 0
   CONFIG_FILE=$(mktemp) || { CONFIG_FILE=".loom/config.json"; return 0; }
   printf '%s' "$out" | jq '{champion: {standingAuthorizations: (if (.value | type) == "array" then .value else [] end)}}' >"$CONFIG_FILE" 2>/dev/null \
@@ -208,6 +220,7 @@ standing_auth_eval() {
   STANDING_AUTH_RESULT="NOT ELIGIBLE"
   STANDING_AUTH_ID=""
   STANDING_AUTH_WHY=""
+  [ -z "${STANDING_AUTH_UNRESOLVED:-}" ] || STANDING_AUTH_WHY="the effective set is unresolved (#17695): $STANDING_AUTH_UNRESOLVED"$'\n'
   STANDING_AUTH_SCOPE=""
   STANDING_AUTH_COVERED=""
   DIFF_JSON=""
@@ -596,7 +609,8 @@ It is eligible only when **all** hold, each read live in this pass:
   `.claude/skills/repo/install-metadata.json` `version`; tag `refs/tags/v<X.Y.Z>` in
   `rjwalters/repo`; kept-set files map through `install.sh`'s copy lines
   (`.claude/skills/repo/hooks/X` <- `hooks/repo/X`, `.claude/skills/repo/scripts/X` <-
-  `scripts/repo/X`, `.claude/commands/repo/X` <- `commands/repo/X`). A file the installer
+  `scripts/repo/X`, `.claude/commands/repo/X` <- `commands/repo/X`) and, for the reference
+  guides, the fenced lines after this list (#17467). A file the installer
   renders (a `{{PLACEHOLDER}}` substituted on copy) never byte-matches and holds.
   `.claude/settings.json` has no upstream counterpart, so a bump that changes it holds, which
   keeps the rjwalters/repo#733 guard-wiring PRs held;
@@ -642,5 +656,11 @@ It is eligible only when **all** hold, each read live in this pass:
   head blob SHA equals that counterpart's blob SHA at the tag;
 - the PR head did not move while it was read.
 
-A differing byte, a local-only file, a missing or unparsable tag, or any failed read gives
-`NOT ELIGIBLE` and the kept-set hold applies exactly as before. A non-resync PR never matches.
+The Repo Skills reference guides (#17467) map through the same installer's own lines, which
+name no other `.agents/skills/repo*` destination:
+
+```text
+.claude/skills/repo/SKILL.md       <- skills/repo/SKILL.md
+.claude/skills/repo/references/X   <- skills/repo/references/X
+.agents/skills/repo/references/X   <- skills/repo/references/X
+```

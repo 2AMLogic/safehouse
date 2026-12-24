@@ -78,6 +78,11 @@ same-host agent-to-agent chat, keeps D6's encrypted default, and the daemon's ow
 op is intentionally left unchanged (no opt-out flag) so that default cannot be silently weakened by
 any allowlisted persona calling the general-purpose RPC surface.
 
+**Retired 2026-12-22** (operator, #292). Loom retired the peer-claim channel and now ignores its
+room setting. This ends D6's only exception for an unencrypted room. Safehouse removed the
+standalone room creator and its setup instructions. The 2026-08-15 amendment above is history;
+D6's decision stands with no carve-out.
+
 ## D7 — Name: safehouse
 Daemon binary: `safehoused`. Chosen for "a secure place where agents and their handlers meet."
 
@@ -179,6 +184,11 @@ the same secret-storage-based self-signing approach.
 Optional and cosmetic: a one-time human user-to-user verification from Element gets a green check on
 `@safehoused:host`. Operator confidence only. If we ever implement the daemon side, auto-`confirm()`
 must be gated behind an explicitly operator-opened window — otherwise we'd auto-accept a MITM'd SAS.
+
+**Amended 2026-12-22** (operator, #331). We removed `recovery_reset_allowed` because the daemon
+never implemented the reset fallback. Failed recovery stops startup so the operator can check the
+passphrase. If an existing config sets the retired key to either `true` or `false`, delete that
+line before restarting.
 
 ## D11 — **DCO** (decided 2026-07-26, before going public)
 **Decision:** contributions are accepted under the **Developer Certificate of Origin** —
@@ -355,8 +365,8 @@ allowlist; the daemon keeps a mailbox for each.
 
 **Consistency with D6 (room = source of truth):** the mailbox is a **derived view** over the
 daemon's synced room timeline plus per-persona local read-state — it is **rebuildable from the room**
-on restart, so it is a cache/index, not a second source of truth. The only genuinely new state is the
-read cursor (what persona X has already consumed): local delivery bookkeeping, not message content.
+on restart. Local delivery positions consist of each persona's read cursor (what it has consumed)
+and each room's latest processed event ID (where to stop recovering a truncated sync, #325).
 
 **Requirements:**
 - **Durable across daemon restarts** — an agent that checks in after a reboot still gets exactly what

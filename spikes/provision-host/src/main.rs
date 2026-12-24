@@ -14,15 +14,14 @@
 //!
 //! This binary is the admin-room half of onboarding only: it logs in as the
 //! already-provisioned `@safehouse-admin` server-admin bot (credentials read
-//! from the environment at runtime, never baked in — same convention as
-//! `spikes/create-claims-room`), posts the create-user (or deactivate)
-//! command into the admin room, and does a best-effort wait for a reply
-//! before writing the minted credential to a `0600` file whose path it
-//! prints — the value itself never reaches stdout/stderr (issue #274). It
-//! does **not** invite the new bot
-//! into the fleet room — that is a *different* actor (an already-onboarded
-//! host's own daemon, over its unix socket, which is the identity that is
-//! actually a member of the fleet room) and is the second step `scripts/
+//! from the environment at runtime, never baked in), posts the create-user
+//! (or deactivate) command into the admin room, and does a best-effort wait
+//! for a reply to that command before printing the path of the `0600` file
+//! holding the minted credential — the value itself never reaches
+//! stdout/stderr (issue #274). It does **not** invite the new bot into the
+//! fleet room — that is a *different* actor (an already-onboarded host's own
+//! daemon, over its unix socket, which is the identity that is actually a
+//! member of the fleet room) and is the second step `scripts/
 //! provision-host.sh` performs via `safehouse-mcp invite` (README "Running
 //! it" > step 4, "Onboarding a new fleet host into an existing room").
 //!
@@ -51,11 +50,12 @@
 //! calling script) can verify with `!admin users list` before trusting the
 //! minted credential. A *definite* rejection (a duplicate account, a
 //! disallowed username — any failed-command reply) is the exception: the
-//! handoff file is removed and the process exits non-zero.
+//! handoff file is removed and the process exits non-zero. Only a reply that
+//! names the event id of the command this run sent is considered; anything
+//! else in the admin room (another run's reply, chatter) is skipped.
 //!
-//! Deliberately NOT a persistent session (matches `create-claims-room`): a
-//! fresh login every run, matrix-sdk's default in-memory store, nothing
-//! written to disk.
+//! Deliberately NOT a persistent session: a fresh login every run,
+//! matrix-sdk's default in-memory store, nothing written to disk.
 //!
 //! Run via `scripts/provision-host.sh` / `scripts/deprovision-host.sh`, not
 //! directly — see those scripts and the README's operator-setup section for
@@ -77,7 +77,10 @@ use anyhow::{Context, Result};
 use matrix_sdk::{
     config::SyncSettings,
     event_handler::Ctx,
-    ruma::{OwnedRoomAliasId, OwnedRoomId},
+    ruma::{
+        events::room::message::{OriginalSyncRoomMessageEvent, Relation},
+        EventId, OwnedEventId, OwnedRoomAliasId, OwnedRoomId,
+    },
     Client, Room,
 };
 use serde_json::json;
@@ -165,24 +168,26 @@ enum CreateOutcome {
     Unconfirmed,
 }
 
-/// Classifies a reply to a create-user command. Matches the wording of
-/// Tuwunel v1.8.2's `create_user` (`User {id} already exists`, `Username
-/// {id} contains disallowed characters ...`, and the admin room's
-/// `Command failed with error:` wrapper). The minted `secret` is stripped
-/// first so a password containing a marker phrase cannot flip the verdict.
-fn classify_create_reply(reply_body: &str, username: &str, secret: &str) -> CreateOutcome {
-    let body = if secret.is_empty() {
-        reply_body.to_owned()
-    } else {
-        reply_body.replace(secret, "")
-    };
-    let lower = body.to_lowercase();
-    if ["already exists", "command failed", "disallowed characters"]
-        .iter()
-        .any(|marker| lower.contains(marker))
+/// Classifies a reply to a create-user command, on the text exactly as the
+/// server sent it: nothing derived from the credential is removed first, so a
+/// password override cannot hide the server's wording. (Redaction is for
+/// display only — [`redact_reply`].) Matches Tuwunel v1.8.2's `create_user`:
+/// success is `Created user with user_id: {id} and password: ...`; failures
+/// are `User {id} already exists`, `Username {id} contains disallowed
+/// characters ...`, inside `Command failed with error:`.
+///
+/// The success statement is checked first because it echoes the password,
+/// which may itself contain a rejection phrase. A failed command never says it.
+fn classify_create_reply(reply_body: &str, username: &str) -> CreateOutcome {
+    let lower = reply_body.to_lowercase();
+    let created = lower.contains("created user with user_id:");
+    if !created
+        && ["already exists", "command failed", "disallowed characters"]
+            .iter()
+            .any(|marker| lower.contains(marker))
     {
         CreateOutcome::Rejected
-    } else if ack_mentions_user(&body, username) {
+    } else if ack_mentions_user(reply_body, username) {
         CreateOutcome::Acknowledged
     } else {
         CreateOutcome::Unconfirmed
@@ -337,11 +342,19 @@ async fn resolve_room(client: &Client, spec: &str) -> Result<Room> {
     })
 }
 
+/// A non-own message seen in the admin room, with the event it answers.
+struct AdminMessage {
+    sender: String,
+    /// The `m.in_reply_to` target or thread root, if the message has one.
+    answers: Option<OwnedEventId>,
+    body: String,
+}
+
 /// Shared state for the reply-capture event handler below: which room to
 /// watch, and where to forward what it sees.
 struct AckWatch {
     target_room: OwnedRoomId,
-    tx: mpsc::UnboundedSender<(String, String)>,
+    tx: mpsc::UnboundedSender<AdminMessage>,
 }
 
 /// Forwards every non-own message seen in the target room to the ack
@@ -350,7 +363,7 @@ struct AckWatch {
 /// main.rs`'s `on_invite`/`on_message`) rather than fighting the
 /// `EventHandler` trait's bounds with a capturing closure.
 async fn on_message(
-    event: matrix_sdk::ruma::events::room::message::OriginalSyncRoomMessageEvent,
+    event: OriginalSyncRoomMessageEvent,
     room: Room,
     client: Client,
     Ctx(watch): Ctx<Arc<AckWatch>>,
@@ -361,23 +374,44 @@ async fn on_message(
     if Some(event.sender.as_ref()) == client.user_id() {
         return; // our own echoed command, not a reply
     }
-    let _ = watch
-        .tx
-        .send((event.sender.to_string(), event.content.body().to_owned()));
+    // Tuwunel tags admin-command output as a reply to the command, or (with
+    // `admin_output_threads`) as a thread rooted at it.
+    let answers = match &event.content.relates_to {
+        Some(Relation::Reply(reply)) => Some(reply.in_reply_to.event_id.clone()),
+        Some(Relation::Thread(thread)) => Some(thread.event_id.clone()),
+        _ => None,
+    };
+    let _ = watch.tx.send(AdminMessage {
+        sender: event.sender.to_string(),
+        answers,
+        body: event.content.body().to_owned(),
+    });
+}
+
+/// Drains `rx` up to the first message that answers `command_id`, discarding
+/// every other message.
+fn take_reply(
+    rx: &mut mpsc::UnboundedReceiver<AdminMessage>,
+    command_id: &EventId,
+) -> Option<AdminMessage> {
+    std::iter::from_fn(|| rx.try_recv().ok())
+        .find(|message| message.answers.as_deref() == Some(command_id))
 }
 
 /// Polls forward via repeated `sync_once` calls (matrix-sdk reuses the
 /// previous sync token by default — see `SyncSettings::default()`'s
 /// `SyncToken::ReusePrevious` — so each call continues where the last left
-/// off) until either a reply arrives on `rx` or `deadline` elapses.
+/// off) until either a reply to `command_id` arrives on `rx` or `deadline`
+/// elapses.
 async fn wait_for_ack(
     client: &Client,
-    rx: &mut mpsc::UnboundedReceiver<(String, String)>,
+    rx: &mut mpsc::UnboundedReceiver<AdminMessage>,
+    command_id: &EventId,
     deadline: Duration,
-) -> Option<(String, String)> {
+) -> Option<AdminMessage> {
     let start = tokio::time::Instant::now();
     loop {
-        if let Ok(reply) = rx.try_recv() {
+        if let Some(reply) = take_reply(rx, command_id) {
             return Some(reply);
         }
         if start.elapsed() >= deadline {
@@ -393,7 +427,7 @@ async fn wait_for_ack(
         let _ = client
             .sync_once(SyncSettings::default().timeout(step))
             .await;
-        if let Ok(reply) = rx.try_recv() {
+        if let Some(reply) = take_reply(rx, command_id) {
             return Some(reply);
         }
     }
@@ -508,35 +542,38 @@ async fn main() -> Result<()> {
             command.clone()
         }
     );
-    room.send_raw(
-        "m.room.message",
-        json!({"msgtype": "m.text", "body": command}),
-    )
-    .await
-    .with_context(|| match &password_file_path {
-        // The send outcome is ambiguous (the server may have executed the
-        // command), so the handoff file is kept rather than risk losing the
-        // password of an account that exists.
-        Some(file) => format!(
-            "sending admin command; the account may or may not exist — the password handoff \
+    let sent = room
+        .send_raw(
+            "m.room.message",
+            json!({"msgtype": "m.text", "body": command}),
+        )
+        .await
+        .with_context(|| match &password_file_path {
+            // The send outcome is ambiguous (the server may have executed the
+            // command), so the handoff file is kept rather than risk losing the
+            // password of an account that exists.
+            Some(file) => format!(
+                "sending admin command; the account may or may not exist — the password handoff \
              file {} was kept, delete it once you have confirmed the account was not created",
-            file.display()
-        ),
-        None => "sending admin command".to_owned(),
-    })?;
+                file.display()
+            ),
+            None => "sending admin command".to_owned(),
+        })?;
+    let command_id = sent.response.event_id;
 
     println!(
         "provision-host: waiting up to {ack_timeout_secs}s for a reply in the admin room \
          (best-effort — see module docs; absence of a reply is not treated as failure)"
     );
-    match wait_for_ack(&client, &mut rx, Duration::from_secs(ack_timeout_secs)).await {
-        Some((sender, body)) => {
+    let ack_timeout = Duration::from_secs(ack_timeout_secs);
+    match wait_for_ack(&client, &mut rx, &command_id, ack_timeout).await {
+        Some(AdminMessage { sender, body, .. }) => {
             println!(
                 "provision-host: reply from {sender}: {}",
                 redact_reply(&body, &new_password)
             );
             let outcome = if is_create {
-                classify_create_reply(&body, &bot_localpart, &new_password)
+                classify_create_reply(&body, &bot_localpart)
             } else if ack_mentions_user(&body, &bot_localpart) {
                 CreateOutcome::Acknowledged
             } else {
@@ -641,14 +678,11 @@ mod tests {
     #[test]
     fn classify_flags_tuwunel_duplicate_user_as_rejected() {
         let dup = "User @bot-a:example.com already exists";
-        assert_eq!(
-            classify_create_reply(dup, "bot-a", "s3cret"),
-            CreateOutcome::Rejected
-        );
+        assert_eq!(classify_create_reply(dup, "bot-a"), CreateOutcome::Rejected);
         let wrapped =
             "Command failed with error:\n\n```\nUser @bot-a:example.com already exists\n```";
         assert_eq!(
-            classify_create_reply(wrapped, "bot-a", "s3cret"),
+            classify_create_reply(wrapped, "bot-a"),
             CreateOutcome::Rejected
         );
     }
@@ -656,17 +690,14 @@ mod tests {
     #[test]
     fn classify_flags_disallowed_username_as_rejected() {
         let r = "Username @bad name:example.com contains disallowed characters or spaces: x";
-        assert_eq!(
-            classify_create_reply(r, "bad", "s3cret"),
-            CreateOutcome::Rejected
-        );
+        assert_eq!(classify_create_reply(r, "bad"), CreateOutcome::Rejected);
     }
 
     #[test]
     fn classify_accepts_success_reply() {
         let ok = "Created user with user_id: @bot-a:example.com and password: `s3cret`";
         assert_eq!(
-            classify_create_reply(ok, "bot-a", "s3cret"),
+            classify_create_reply(ok, "bot-a"),
             CreateOutcome::Acknowledged
         );
     }
@@ -675,15 +706,51 @@ mod tests {
     fn classify_password_containing_marker_cannot_flip_success() {
         let ok = "Created user with user_id: @bot-a:example.com and password: `already exists`";
         assert_eq!(
-            classify_create_reply(ok, "bot-a", "already exists"),
+            classify_create_reply(ok, "bot-a"),
             CreateOutcome::Acknowledged
         );
+    }
+
+    /// An override that is part of the server's rejection wording must not
+    /// suppress the rejection.
+    #[test]
+    fn classify_rejection_survives_a_password_overlapping_its_wording() {
+        let dup = "Command failed with error:\n```\nUser @bot-a:example.com already exists\n```";
+        // The classifier takes no password at all; display redaction still does.
+        for secret in ["exists", "already", "command failed", "a"] {
+            assert_eq!(classify_create_reply(dup, "bot-a"), CreateOutcome::Rejected);
+            assert!(!redact_reply(dup, secret).is_empty());
+        }
+    }
+
+    #[test]
+    fn take_reply_skips_everything_that_does_not_answer_the_command() {
+        let ours = EventId::parse("$ours").unwrap();
+        let other = EventId::parse("$other").unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        for (answers, body) in [
+            (None, "chatter"),
+            (Some(other), "other reply"),
+            (Some(ours.clone()), "our reply"),
+        ] {
+            let sender = "@server:example.com".to_owned();
+            let body = body.to_owned();
+            assert!(tx
+                .send(AdminMessage {
+                    sender,
+                    answers,
+                    body
+                })
+                .is_ok());
+        }
+        assert_eq!(take_reply(&mut rx, &ours).unwrap().body, "our reply");
+        assert!(take_reply(&mut rx, &ours).is_none());
     }
 
     #[test]
     fn classify_unrelated_reply_is_unconfirmed_not_rejected() {
         assert_eq!(
-            classify_create_reply("pong", "bot-a", "s3cret"),
+            classify_create_reply("pong", "bot-a"),
             CreateOutcome::Unconfirmed
         );
     }

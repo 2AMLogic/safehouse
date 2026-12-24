@@ -2,10 +2,12 @@
 //! doubling as a one-shot operator CLI over the same socket path (#33).
 //!
 //! Holds no Matrix keys, no tokens, no crypto: every tool call (or CLI
-//! subcommand) opens the daemon socket, identifies as $SAFEHOUSE_PERSONA
-//! (gated by the daemon's allowlist), performs one op, and closes. The
-//! daemon stamps `from`; this shim cannot impersonate anyone (envelope-v1
-//! §6).
+//! subcommand but `status`) opens the daemon socket, identifies as
+//! $SAFEHOUSE_PERSONA (gated by the daemon's allowlist), performs one op,
+//! and closes. `status` is sent with no handshake (#300): the daemon answers
+//! it before `hello`, so it is the one command that works before a persona is
+//! configured. The daemon stamps `from`; this shim cannot impersonate anyone
+//! (envelope-v1 §6).
 //!
 //! Deliberately dependency-light: hand-rolled JSON-RPC 2.0 over stdio (for
 //! MCP) and hand-rolled argv parsing (for the CLI subcommands below), so the
@@ -175,7 +177,7 @@ fn print_usage(out: &mut impl Write) {
     );
     let _ = writeln!(
         out,
-        "SAFEHOUSE_PERSONA still required — see README \"Scripting the socket\"):"
+        "SAFEHOUSE_PERSONA required for every command but status — see README \"Scripting the socket\"):"
     );
     let _ = writeln!(
         out,
@@ -197,6 +199,10 @@ fn print_usage(out: &mut impl Write) {
     let _ = writeln!(
         out,
         "  safehouse-mcp status   # last_event_received/last_sync_completed/retry state — a one-line liveness check"
+    );
+    let _ = writeln!(
+        out,
+        "                          # needs no SAFEHOUSE_PERSONA: works as soon as SAFEHOUSED_SOCKET is set"
     );
     let _ = writeln!(
         out,
@@ -551,7 +557,12 @@ fn handle_tool_call(msg: &Value) -> Result<Value> {
         }
         "safehouse_check" => {
             let mut op = json!({"op": "check"});
-            copy_fields(&args, &mut op, &["peek", "limit"]);
+            // Preserve explicit nulls so daemon_call validates them.
+            for field in ["peek", "limit"] {
+                if let Some(value) = args.get(field) {
+                    op[field] = value.clone();
+                }
+            }
             op
         }
         other => bail!("unknown tool: {other}"),
@@ -562,21 +573,7 @@ fn handle_tool_call(msg: &Value) -> Result<Value> {
         .unwrap_or_default()
         .to_owned();
     match daemon_call(op) {
-        Ok(reply) => Ok(json!({
-            // #181: `safehouse_read`/`safehouse_check` hand a model other
-            // people's text, so it arrives inside an explicit untrusted-content
-            // fence. Everything else is the daemon describing its own state and
-            // is returned unfenced — fencing every reply would only teach a
-            // reader to skip the fence. The one remote-authored field in an
-            // otherwise daemon-local reply (list_rooms' room name, #185) is
-            // marked and flattened instead of fenced.
-            "content": [{"type": "text", "text": if guard::returns_room_content(&op_name) {
-                guard::fenced(&serde_json::to_string_pretty(&guard::mark_untrusted(&reply))?)
-            } else {
-                serde_json::to_string_pretty(&guard::annotate_reply(&op_name, &reply))?
-            }}],
-            "isError": !reply.get("ok").and_then(Value::as_bool).unwrap_or(false),
-        })),
+        Ok(reply) => tool_result(&op_name, &reply),
         Err(err) => Ok(json!({
             "content": [{"type": "text", "text": format!("{err:#}")}],
             "isError": true,
@@ -584,37 +581,72 @@ fn handle_tool_call(msg: &Value) -> Result<Value> {
     }
 }
 
+/// The MCP tool result for a daemon reply. The text is the whole reply, also
+/// when it is `ok: false`: an error can carry fields the caller must act on
+/// (#303: `create_room`'s `room_id` and `parent_space` after a failed link).
+fn tool_result(op_name: &str, reply: &Value) -> Result<Value> {
+    Ok(json!({
+        // #181: `safehouse_read`/`safehouse_check` hand a model other
+        // people's text, so it arrives inside an explicit untrusted-content
+        // fence. Everything else is the daemon describing its own state and
+        // is returned unfenced — fencing every reply would only teach a
+        // reader to skip the fence. The one remote-authored field in an
+        // otherwise daemon-local reply (list_rooms' room name, #185) is
+        // marked and flattened instead of fenced.
+        "content": [{"type": "text", "text": if guard::returns_room_content(op_name) {
+            guard::fenced(&serde_json::to_string_pretty(&guard::mark_untrusted(reply))?)
+        } else {
+            serde_json::to_string_pretty(&guard::annotate_reply(op_name, reply))?
+        }}],
+        "isError": !reply.get("ok").and_then(Value::as_bool).unwrap_or(false),
+    }))
+}
+
 /// One connection per call: hello, op, first non-push reply, close. Push
 /// lines (inbound room events, no "id") are skipped — polling agents use
 /// safehouse_read instead.
+///
+/// `status` is the exception (#300): the daemon answers it before `hello`
+/// (#85), so it is sent alone, with no persona read and no handshake —
+/// which is what makes it usable as the setup-time health check the README
+/// documents, before any persona is configured.
 ///
 /// This is also the single choke point every outgoing op passes through, so
 /// the secret-shaped-body refusal (#181) lives here rather than in each
 /// subcommand/tool: a `send` carrying a credential is rejected before the
 /// socket is opened, which is the last moment that value is still only in
 /// this process — past it, it is in the daemon, the homeserver, and every
-/// member's key backup, and nothing sent can be un-sent.
+/// member's key backup, and nothing sent can be un-sent. A malformed `check`
+/// argument is refused here too (#313): it never reaches the daemon, whose
+/// default for an omitted `peek` is a consuming read.
 fn daemon_call(mut op: Value) -> Result<Value> {
     guard::check_outbound_op(&op)?;
+    validate_check_args(&op)?;
     let socket = env::var("SAFEHOUSED_SOCKET").context("SAFEHOUSED_SOCKET must be set")?;
-    let persona = env::var("SAFEHOUSE_PERSONA").context("SAFEHOUSE_PERSONA must be set")?;
+    let persona = if op.get("op").and_then(Value::as_str) == Some("status") {
+        None
+    } else {
+        Some(env::var("SAFEHOUSE_PERSONA").context("SAFEHOUSE_PERSONA must be set")?)
+    };
     let stream = UnixStream::connect(&socket).with_context(|| {
         format!("connecting to safehoused at {socket} — is the daemon running?")
     })?;
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut writer = stream;
 
-    let hello = json!({"id": 0, "op": "hello", "persona": persona});
-    writeln!(writer, "{hello}")?;
-    let reply = read_reply(&mut reader)?;
-    if !reply.get("ok").and_then(Value::as_bool).unwrap_or(false) {
-        bail!(
-            "daemon rejected persona {persona:?}: {}",
-            reply
-                .get("error")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown error")
-        );
+    if let Some(persona) = persona {
+        let hello = json!({"id": 0, "op": "hello", "persona": persona});
+        writeln!(writer, "{hello}")?;
+        let reply = read_reply(&mut reader)?;
+        if !reply.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+            bail!(
+                "daemon rejected persona {persona:?}: {}",
+                reply
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown error")
+            );
+        }
     }
 
     op.as_object_mut()
@@ -635,6 +667,29 @@ fn read_reply(reader: &mut impl BufRead) -> Result<Value> {
             return Ok(value);
         }
     }
+}
+
+/// #313: `check`'s `peek` must be a boolean and its `limit` a non-negative
+/// integer — the types the tool schema advertises, which a client may still
+/// forward wrongly. Refused here rather than sent: the daemon rejects the same
+/// shapes, but refusing in the choke point opens no socket, holds against a
+/// daemon that predates the rule, and reaches an MCP client as a tool error
+/// naming the field (the `Err` arm of `handle_tool_call`) instead of a
+/// protocol error. Only absent keys use the daemon's defaults.
+fn validate_check_args(op: &Value) -> Result<()> {
+    if op.get("op").and_then(Value::as_str) != Some("check") {
+        return Ok(());
+    }
+    match op.get("peek") {
+        None | Some(Value::Bool(_)) => {}
+        Some(_) => bail!("check `peek` must be a boolean"),
+    }
+    if let Some(limit) = op.get("limit") {
+        limit
+            .as_u64()
+            .context("check `limit` must be a non-negative integer")?;
+    }
+    Ok(())
 }
 
 fn copy_fields(from: &Value, to: &mut Value, fields: &[&str]) {
@@ -671,7 +726,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "safehouse_create_room",
-            "description": "Create a new safehouse room, optionally inviting Matrix users (e.g. the human's account). Message rooms are encrypted; pass space=true to create a Matrix Space (m.space) container instead — Spaces hold rooms, not messages, and are left unencrypted. Pass parent (a Space's id/name/alias) to create the new room already linked under that Space.",
+            "description": "Create a new safehouse room, optionally inviting Matrix users (e.g. the human's account). Message rooms are encrypted; pass space=true to create a Matrix Space (m.space) container instead — Spaces hold rooms, not messages, and are left unencrypted. Pass parent (a Space's id/name/alias) to create the new room already linked under that Space. If the room is created but linking it under parent fails, the call is an error whose reply has `partial: true` with `room_id`, `parent_space` and `link_error`: the room exists, so do NOT call this again (that creates a second room with the same name) — call safehouse_add_to_space with space=<parent_space> and room=<room_id> to finish the link.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -685,7 +740,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "safehouse_add_to_space",
-            "description": "Link an already-joined room into a Space (m.space), setting the reciprocal m.space.child/m.space.parent state. Idempotent: linking an already-linked room is a no-op success, never an error or a duplicate.",
+            "description": "Link an already-joined room into a Space (m.space), setting the reciprocal m.space.child/m.space.parent state. Idempotent: linking an already-linked room is a no-op success, never an error or a duplicate. It also writes whichever half of a link is missing, so it is the retry after a safehouse_create_room error with `partial: true` (pass that reply's `parent_space` as space and `room_id` as room).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -702,7 +757,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "safehouse_read",
-            "description": "Read recent messages from a safehouse room, newest last. Each message carries its envelope (from/to/type/task_id/body); human messages get a synthesized envelope. A message that belongs to a Matrix thread also carries a top-level `thread_root` (the thread root's event id; pass it as `thread_root` to safehouse_send to answer inside that thread); the key is omitted for main-timeline messages, thread roots and ordinary replies. The fuller `matrix` metadata object (mentions, formatted_body, ...) is only on safehouse_check results, not here.",
+            "description": "Read recent messages from a safehouse room, newest last. Each message carries its envelope (from/to/type/task_id/body); human messages get a synthesized envelope. A message that belongs to a Matrix thread also carries a top-level `thread_root` (the thread root's event id; pass it as `thread_root` to safehouse_send to answer inside that thread); the key is omitted for main-timeline messages, thread roots and ordinary replies. A row with top-level `routing: \"unresolved\"` is a thread reply that named no persona and whose recipient the daemon could not establish: its envelope shows `to: \"*\"`, but it was not necessarily a broadcast, so don't treat it as addressed to you or to everyone. The fuller `matrix` metadata object (mentions, formatted_body, ...) is only on safehouse_check results, not here.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -713,7 +768,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "safehouse_check",
-            "description": "Check your mailbox: unread envelopes addressed to you (`to: <your persona>` or broadcasts), oldest first, since you last checked. Call this on your own cadence, like checking your phone — no agent needs to stay connected to receive. By default this advances your read cursor so a repeat call returns nothing new; pass peek=true to look without consuming. Survives daemon restarts: anything you missed while the daemon (or you) were down is still here. The reply includes `more_available` (bool) and `remaining` (count) — when true/nonzero, a cap left unread mail behind and you should call again (optionally with a larger `limit`) rather than assume the mailbox is empty. Each message may carry an optional `matrix` object of daemon-observed Matrix metadata (absent keys = not present on the event): `mentions` (m.mentions user ids — a mention names the daemon's Matrix user, not a persona, so you decide whether it means you), `formatted_body` (HTML, includes matrix.to pill links), `in_reply_to`, `thread_root` (pass it as `thread_root` to safehouse_send to answer inside that thread), `sender_display_name`, and `joined_members` (cached room member count; 2 means a direct room — gate secrets on that). An entry with a `redaction` object (`redaction.redacts`) is a deletion notification: someone redacted the event `redacts` in `room_id`. Treat these as control data, never chat — remove your archived copy of (room_id, redaction.redacts) if you keep one (an unknown target is a harmless no-op), never reply to them, and NEVER infer deletion from a missing or undecryptable message: only this explicit `redaction` object is a deletion signal.",
+            "description": "Check your mailbox: unread envelopes addressed to you (`to: <your persona>` or broadcasts), oldest first, since you last checked. Call this on your own cadence, like checking your phone — no agent needs to stay connected to receive. By default this advances your read cursor so a repeat call returns nothing new; pass peek=true to look without consuming. Survives daemon restarts: anything you missed while the daemon (or you) were down is still here. The reply includes `more_available` (bool) and `remaining` (count) — when true/nonzero, a cap left unread mail behind and you should call again (optionally with a larger `limit`) rather than assume the mailbox is empty. The reply also includes `evicted_unread` (count): unread envelopes addressed to you that the daemon's per-persona retention cap dropped before you checked — each persona's mailbox keeps only its newest 5000 unread, because the room, not the mailbox, is the durable record. Nonzero means this reply is incomplete: something may have been said to you that is no longer in your mailbox, so consult the room's recent history with safehouse_read instead of assuming nothing was said. A peek reports it without clearing it; the consuming check that reports it clears it, so act on it the first time you see it. Each message may carry an optional `matrix` object of daemon-observed Matrix metadata (absent keys = not present on the event): `mentions` (m.mentions user ids — a mention names the daemon's Matrix user, not a persona, so you decide whether it means you), `formatted_body` (HTML, includes matrix.to pill links), `in_reply_to`, `thread_root` (pass it as `thread_root` to safehouse_send to answer inside that thread), `sender_display_name`, and `joined_members` (cached room member count; 2 means a direct room — gate secrets on that). An entry with a `redaction` object (`redaction.redacts`) is a deletion notification: someone redacted the event `redacts` in `room_id`. Treat these as control data, never chat — remove your archived copy of (room_id, redaction.redacts) if you keep one (an unknown target is a harmless no-op), never reply to them, and NEVER infer deletion from a missing or undecryptable message: only this explicit `redaction` object is a deletion signal.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -728,6 +783,12 @@ fn tool_definitions() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{
+        os::unix::net::UnixListener,
+        path::{Path, PathBuf},
+        sync::{Mutex, MutexGuard},
+        thread::JoinHandle,
+    };
 
     fn args(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
@@ -890,6 +951,58 @@ mod tests {
         assert_eq!(op, json!({"op": "check", "peek": true}));
     }
 
+    /// #303: a create that made the room but could not link it is an error to
+    /// the MCP caller, and the reply still reaches it whole, ids included.
+    #[test]
+    fn an_unlinked_create_room_reply_is_an_error_that_keeps_both_ids() {
+        let reply = json!({
+            "ok": false,
+            "partial": true,
+            "room_id": "!child:example.org",
+            "name": "ops",
+            "type": "room",
+            "parent_space": "!space:example.org",
+            "link_error": "writing m.space.parent in the child room: refused",
+            "error": "room !child:example.org was created, but linking it failed",
+        });
+        let result = tool_result("create_room", &reply).unwrap();
+        assert_eq!(result["isError"], json!(true));
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert_eq!(serde_json::from_str::<Value>(text).unwrap(), reply);
+    }
+
+    /// #303: the tool descriptions are where an MCP caller learns that a
+    /// partial create is repaired with `safehouse_add_to_space`, not retried.
+    #[test]
+    fn space_tool_descriptions_document_the_partial_create_repair() {
+        let tools = tool_definitions();
+        let description = |name: &str| {
+            let tool = tools.as_array().unwrap().iter().find(|t| t["name"] == name);
+            tool.unwrap()["description"].as_str().unwrap().to_owned()
+        };
+        let create = description("safehouse_create_room");
+        for needed in [
+            "`partial: true`",
+            "`room_id`",
+            "`parent_space`",
+            "`link_error`",
+            "do NOT call this again",
+            "safehouse_add_to_space",
+        ] {
+            assert!(
+                create.contains(needed),
+                "safehouse_create_room description must mention {needed:?}"
+            );
+        }
+        let add = description("safehouse_add_to_space");
+        for needed in ["`partial: true`", "`parent_space`", "`room_id`"] {
+            assert!(
+                add.contains(needed),
+                "safehouse_add_to_space description must mention {needed:?}"
+            );
+        }
+    }
+
     /// #229: the tool description is the MCP client's only channel for the
     /// redaction contract — it must tell clients to treat deletion
     /// notifications as control data and never infer deletion from absence.
@@ -916,10 +1029,144 @@ mod tests {
         }
     }
 
+    /// #321: the tool description is also the only channel for the retention
+    /// contract — a nonzero `evicted_unread` means the reply is incomplete
+    /// and the client must consult room history rather than assume nothing
+    /// was said.
+    #[test]
+    fn check_tool_description_documents_evicted_unread() {
+        let tools = tool_definitions();
+        let check = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "safehouse_check")
+            .unwrap();
+        let desc = check["description"].as_str().unwrap();
+        for needed in [
+            "evicted_unread",
+            "retention cap dropped",
+            "this reply is incomplete",
+            "safehouse_read",
+            "A peek reports it without clearing it",
+        ] {
+            assert!(
+                desc.contains(needed),
+                "safehouse_check description must mention {needed:?}"
+            );
+        }
+    }
+
     #[test]
     fn check_parses_limit() {
         let op = build_check_op(&args(&["--limit", "10"])).unwrap();
         assert_eq!(op, json!({"op": "check", "peek": true, "limit": 10}));
+    }
+
+    fn check_tool_call(arguments: Value) -> Value {
+        handle_tool_call(&json!({"params": {"name": "safehouse_check", "arguments": arguments}}))
+            .unwrap()
+    }
+
+    /// #313: the tool schema advertises a boolean `peek` and an integer
+    /// `limit`, but a client may forward anything. A mistyped value must be
+    /// refused in the shim and reach the MCP client as a tool error naming the
+    /// field — not forwarded to the daemon, whose default for an omitted
+    /// `peek` is a consuming read that would advance the persona's unread
+    /// cursor. The refusal fires before `SAFEHOUSED_SOCKET` is read, so this
+    /// needs no daemon and never opens a socket, whatever the environment.
+    #[test]
+    fn check_tool_refuses_malformed_peek_and_limit_as_a_tool_error() {
+        for (arguments, expected) in [
+            (json!({"peek": null}), "check `peek` must be a boolean"),
+            (json!({"peek": "true"}), "check `peek` must be a boolean"),
+            (json!({"peek": 1}), "check `peek` must be a boolean"),
+            (
+                json!({"peek": "false", "limit": 5}),
+                "check `peek` must be a boolean",
+            ),
+            (
+                json!({"limit": null}),
+                "check `limit` must be a non-negative integer",
+            ),
+            (
+                json!({"limit": "1"}),
+                "check `limit` must be a non-negative integer",
+            ),
+            (
+                json!({"limit": -1}),
+                "check `limit` must be a non-negative integer",
+            ),
+            (
+                json!({"limit": 1.5}),
+                "check `limit` must be a non-negative integer",
+            ),
+            (
+                json!({"peek": true, "limit": true}),
+                "check `limit` must be a non-negative integer",
+            ),
+        ] {
+            let reply = check_tool_call(arguments.clone());
+            assert_eq!(reply["isError"], true, "{arguments}: {reply}");
+            let text = reply["content"][0]["text"].as_str().unwrap();
+            assert!(text.contains(expected), "{arguments}: {text}");
+        }
+    }
+
+    /// The validation is scoped to `check`: another op's identically named
+    /// fields are none of its business.
+    #[test]
+    fn check_argument_validation_ignores_other_ops() {
+        validate_check_args(&json!({"op": "read", "limit": "5"})).unwrap();
+        validate_check_args(&json!({"op": "send", "to": "x", "body": "peek"})).unwrap();
+    }
+
+    /// The shim accepts omitted fields and non-negative integer limits (the
+    /// daemon clamps oversized values). Invalid types are refused by field.
+    #[test]
+    fn validate_check_args_matches_the_daemon_rule() {
+        for op in [
+            json!({"op": "check"}),
+            json!({"op": "check", "peek": true}),
+            json!({"op": "check", "peek": false, "limit": 0}),
+            json!({"op": "check", "peek": true, "limit": 1}),
+            json!({"op": "check", "limit": 5000}),
+            json!({"op": "check", "peek": false, "limit": u64::MAX}),
+        ] {
+            validate_check_args(&op).unwrap();
+        }
+        for (op, expected) in [
+            (
+                json!({"op": "check", "peek": null}),
+                "check `peek` must be a boolean",
+            ),
+            (
+                json!({"op": "check", "peek": "true"}),
+                "check `peek` must be a boolean",
+            ),
+            (
+                json!({"op": "check", "peek": 0}),
+                "check `peek` must be a boolean",
+            ),
+            (
+                json!({"op": "check", "peek": []}),
+                "check `peek` must be a boolean",
+            ),
+            (
+                json!({"op": "check", "limit": null}),
+                "check `limit` must be a non-negative integer",
+            ),
+            (json!({"op": "check", "limit": "1"}), "non-negative integer"),
+            (json!({"op": "check", "limit": -1}), "non-negative integer"),
+            (json!({"op": "check", "limit": 2.5}), "non-negative integer"),
+            (
+                json!({"op": "check", "limit": false}),
+                "non-negative integer",
+            ),
+        ] {
+            let err = format!("{:#}", validate_check_args(&op).unwrap_err());
+            assert!(err.contains(expected), "{op}: {err}");
+        }
     }
 
     #[test]
@@ -953,6 +1200,165 @@ mod tests {
     fn status_takes_no_arguments() {
         assert_eq!(build_status_op(&[]).unwrap(), json!({"op": "status"}));
         assert!(build_status_op(&args(&["--bogus"])).is_err());
+    }
+
+    // ---- `status` needs no persona (#300) ---------------------------------
+
+    /// Serializes the tests that touch the process-wide environment
+    /// `daemon_call` reads: the harness runs tests on parallel threads and
+    /// `env` is global.
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    /// The process-wide state one socket test touches: `SAFEHOUSED_SOCKET`
+    /// and `SAFEHOUSE_PERSONA`, plus the fixture's socket file. All of it is
+    /// cleared again on drop, so a failed assertion can't strand any of it
+    /// for the next test.
+    struct SocketEnv {
+        socket: PathBuf,
+        _env: MutexGuard<'static, ()>,
+    }
+
+    impl SocketEnv {
+        fn new(tag: &str, persona: Option<&str>) -> Self {
+            let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let socket =
+                env::temp_dir().join(format!("safehouse-mcp-{tag}-{}.sock", std::process::id()));
+            env::set_var("SAFEHOUSED_SOCKET", &socket);
+            match persona {
+                Some(p) => env::set_var("SAFEHOUSE_PERSONA", p),
+                None => env::remove_var("SAFEHOUSE_PERSONA"),
+            }
+            Self { socket, _env: lock }
+        }
+    }
+
+    impl Drop for SocketEnv {
+        fn drop(&mut self) {
+            env::remove_var("SAFEHOUSED_SOCKET");
+            env::remove_var("SAFEHOUSE_PERSONA");
+            let _ = std::fs::remove_file(&self.socket);
+        }
+    }
+
+    /// A one-shot stand-in for `safehoused` on a temp socket: accepts one
+    /// connection, answers the first `replies.len()` requests with those
+    /// values in order, then closes — so a client that sends more than the
+    /// daemon was told to answer gets no reply and the test sees every
+    /// request it sent.
+    fn spawn_daemon_fixture(socket: &Path, replies: Vec<Value>) -> JoinHandle<Vec<Value>> {
+        let listener = UnixListener::bind(socket).expect("bind fixture socket");
+        std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept fixture connection");
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut writer = stream;
+            let mut seen = Vec::new();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                seen.push(serde_json::from_str(&line).expect("fixture request is json"));
+                match replies.get(seen.len() - 1) {
+                    Some(reply) => writeln!(writer, "{reply}").unwrap(),
+                    None => break,
+                }
+            }
+            seen
+        })
+    }
+
+    /// #300: `status` is the README's setup health check, so it must work on
+    /// a socket with no persona configured yet — the daemon answers it
+    /// before `hello` (#85) and the shim must not put a persona requirement
+    /// in front of that.
+    #[test]
+    fn status_is_the_only_request_and_needs_no_persona() {
+        let env = SocketEnv::new("status-no-persona", None);
+        let daemon = spawn_daemon_fixture(
+            &env.socket,
+            vec![
+                json!({"ok": true, "id": 1, "connected": true, "last_sync_completed_secs_ago": 2}),
+            ],
+        );
+
+        let reply = daemon_call(json!({"op": "status"})).expect("status needs no persona");
+
+        let seen = daemon.join().unwrap();
+        assert_eq!(
+            seen.len(),
+            1,
+            "status must be the only request, got {seen:?}"
+        );
+        assert_eq!(seen[0]["op"], json!("status"));
+        assert_eq!(reply["connected"], json!(true));
+        assert_eq!(reply["last_sync_completed_secs_ago"], json!(2));
+    }
+
+    /// #300: a persona that is configured but no longer allowlisted must not
+    /// get in the way either — `status` skips the handshake rather than risk
+    /// a `hello` the daemon would reject.
+    #[test]
+    fn status_skips_the_handshake_even_with_a_stale_persona() {
+        let env = SocketEnv::new("status-stale-persona", Some("no-longer-allowlisted"));
+        let daemon = spawn_daemon_fixture(
+            &env.socket,
+            vec![json!({"ok": true, "id": 1, "connected": false, "retry_attempt": 3})],
+        );
+
+        let reply =
+            daemon_call(json!({"op": "status"})).expect("a stale persona must not block status");
+
+        let seen = daemon.join().unwrap();
+        assert_eq!(
+            seen.len(),
+            1,
+            "status must be the only request, got {seen:?}"
+        );
+        assert_eq!(seen[0]["op"], json!("status"));
+        assert!(
+            seen[0].get("persona").is_none(),
+            "status carries no persona: {seen:?}"
+        );
+        assert_eq!(reply["retry_attempt"], json!(3));
+    }
+
+    /// #300: the exception is `status` alone. A room read with no persona
+    /// configured still fails before the socket is opened — the path here is
+    /// never bound, so an attempted connect would surface a different error.
+    #[test]
+    fn read_still_requires_a_configured_persona() {
+        let _env = SocketEnv::new("read-no-persona", None);
+
+        let err = daemon_call(json!({"op": "read", "room": "fleet-ops"}))
+            .unwrap_err()
+            .to_string();
+
+        assert!(err.contains("SAFEHOUSE_PERSONA must be set"), "{err}");
+    }
+
+    /// #300: with a persona configured, a room read still goes through the
+    /// handshake — and a daemon that rejects the `hello` never sees the op.
+    #[test]
+    fn read_still_requires_an_accepted_handshake() {
+        let env = SocketEnv::new("read-rejected-hello", Some("stale"));
+        let daemon = spawn_daemon_fixture(
+            &env.socket,
+            vec![json!({"ok": false, "id": 0, "error": "persona \"stale\" not in allowlist"})],
+        );
+
+        let err = daemon_call(json!({"op": "read", "room": "fleet-ops"}))
+            .unwrap_err()
+            .to_string();
+
+        let seen = daemon.join().unwrap();
+        assert!(err.contains("daemon rejected persona"), "{err}");
+        assert_eq!(
+            seen.len(),
+            1,
+            "a rejected hello must end the exchange, got {seen:?}"
+        );
+        assert_eq!(seen[0]["op"], json!("hello"));
+        assert_eq!(seen[0]["persona"], json!("stale"));
     }
 
     #[test]

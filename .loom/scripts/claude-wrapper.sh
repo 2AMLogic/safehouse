@@ -48,6 +48,12 @@
 
 set -euo pipefail
 
+# spawn-claude passes these only for a supported print-mode capture.
+_reply_id="${LOOM_CLAUDE_REPLY_ID:-}"
+_capture_bin="${LOOM_CLAUDE_CAPTURE_BIN:-}"
+unset LOOM_CLAUDE_REPLY_ID LOOM_CLAUDE_CAPTURE_BIN
+[[ -n "$_capture_bin" ]] || _reply_id=""
+
 # Self-reap the wrapper's own process GROUP at exit (Issue #6192): this is the
 # primary daemon-dispatch path (dispatch.rs appends `--use-wrapper` by
 # default), and unlike `spawn-claude.sh`'s plain `exec claude`, this script
@@ -176,25 +182,25 @@ _FLUSH_PRE_LOG_LINES=0     # Log file line count before CLI started
 
 # Retry state file for external observability (see issue #2296).
 # When TERMINAL_ID is set, the wrapper writes its retry/backoff state to this
-# file so agent-wait-bg.sh and the shepherd can distinguish "wrapper retrying"
-# from "claude actively working".
+# file so "wrapper retrying" can be told apart from "claude actively working".
+# Nothing in-tree reads it today (docs/design/persistence-inventory.md, E11).
 RETRY_STATE_DIR="${WORKSPACE}/.loom/retry-state"
 RETRY_STATE_FILE=""
 if [[ -n "${TERMINAL_ID}" ]]; then
     RETRY_STATE_FILE="${RETRY_STATE_DIR}/${TERMINAL_ID}.json"
 fi
 
-# Sidecar exit code file for shepherd visibility (issue #2737).
+# Sidecar exit code file (issue #2737).
 # When agent-wait returns 0 (shell idle, no claude process), the wrapper's
-# actual exit code is lost.  This file preserves it so run_worker_phase()
-# can detect failures that agent-wait missed.
+# actual exit code is lost.  This file preserves it.
+# Nothing in-tree reads it today (docs/design/persistence-inventory.md, E12).
 _EXIT_CODE_SIDECAR=""
 if [[ -n "${TERMINAL_ID}" ]]; then
     _EXIT_CODE_SIDECAR="${WORKSPACE}/.loom/exit-codes/${TERMINAL_ID}.exit"
 fi
 
 # Write the wrapper's exit code to the sidecar file.  Called on every exit
-# path (normal, pre-flight failure, signal kill) so the shepherd always has
+# path (normal, pre-flight failure, signal kill) so the sidecar always holds
 # the real exit code regardless of how the tmux session ended.
 _write_exit_sidecar() {
     local code="${1:-1}"
@@ -296,14 +302,14 @@ _flush_output_on_signal() {
     rm -f "$_FLUSH_TEMP_OUTPUT" 2>/dev/null || true
     _FLUSH_TEMP_OUTPUT=""
 
-    # Write sidecar exit code (1 = killed by signal) so the shepherd
-    # detects this wasn't a clean exit.  See issue #2737.
+    # Write sidecar exit code (1 = killed by signal) to record that
+    # this wasn't a clean exit.  See issue #2737.
     _write_exit_sidecar 1
 }
 
 # Write retry state to a JSON file for external observability (issue #2296).
-# Called when entering backoff or starting a new attempt so the shepherd
-# and agent-wait-bg.sh can see what the wrapper is doing.
+# Called when entering backoff or starting a new attempt so the file shows
+# what the wrapper is doing.
 write_retry_state() {
     if [[ -z "${RETRY_STATE_FILE}" ]]; then
         return
@@ -1457,7 +1463,7 @@ check_auth_status() {
         fi
 
         # Unset CLAUDECODE to avoid nested-session guard when running inside
-        # a Claude Code session (e.g., during testing or shepherd-spawned builds).
+        # a Claude Code session (e.g., during testing or from its Bash tool).
         # Use timeout to prevent hanging after a long first attempt leaves
         # auth in a bad state (see issue #2472).
         auth_output=$(timeout 15 bash -c 'CLAUDECODE="" claude auth status --json 2>&1') || auth_exit_code=$?
@@ -1860,7 +1866,7 @@ reselect_account_no_mark() {
 
 # Run Loom token selection (which skips bad-marked accounts) and export the
 # pick into CLAUDE_CODE_OAUTH_TOKEN / LOOM_TOKEN_NAME / ACTIVE_TOKEN_NAME. The
-# shared tail of all three rotation helpers (one call site, so the #8146
+# shared tail of all three rotation helpers (one call site, so the
 # `env -u LOOM_ROLE` invariant has exactly one place to hold). Returns 1 when
 # selection yields nothing.
 #
@@ -1875,15 +1881,14 @@ reselect_account_no_mark() {
 # appends the flag), and on the rare path where they disagree a mismatch costs
 # at most one extra rotation -- never a wrong mark, since marking is gated
 # separately by `retry-classify model-class`.
-# #8146: `env -u LOOM_ROLE` is load-bearing here, not hygiene. `tokens select
-# --role` reads LOOM_ROLE straight from the environment (clap `env =`), and the
-# role runner exports it into every spawn, so leaving it set would hand this
-# call the prompt-cache affinity key -- which names the very account we are
-# rotating AWAY from. reselect_account_no_mark does not bad-mark, so that
-# account is still a candidate; affinity would re-pick it every time and burn
-# the retry budget on the same limit. The two bad-marking paths already exclude
-# the failed account, but unsetting keeps the invariant true end-to-end and
-# stops a rotation re-recording the affinity key.
+# `env -u LOOM_ROLE` is hygiene, kept for the day a role-scoped selection rule
+# returns: `tokens select --role` reads LOOM_ROLE straight from the environment
+# (clap `env =`), and the role runner exports it into every spawn, so a
+# rotation -- which moves AWAY from an account -- must never be steered by the
+# role it was running. The prompt-cache account affinity that once made this
+# load-bearing (#8146: it named the very account being rotated away from, and
+# reselect_account_no_mark does not bad-mark) was removed by #17518;
+# test-token-cache-affinity.sh still guards the unset.
 _select_rotation_account() {
     local ws="$1" daemon_bin="$2" sel_output _sel_rc
     set +e
@@ -1929,7 +1934,7 @@ _proxy_rotate() {
 # exhausted (used as the .bad_tokens reason string).
 _exhaustion_phrase() {
     local output="$1"
-    if echo "${output}" | grep -q "RATE_LIMIT_ABORT"; then
+    if grep -q "RATE_LIMIT_ABORT" <<< "${output}"; then
         echo "usage/plan limit modal (RATE_LIMIT_ABORT)"
         return
     fi
@@ -2158,7 +2163,7 @@ start_output_monitor() {
                 # the distinctive prompt text.
                 local normalized
                 normalized=$(echo "${tail_content}" | LC_ALL=C tr -cd '[:alnum:]')
-                if echo "${normalized}" | grep -qi "Stopandwaitforlimittoreset" 2>/dev/null; then
+                if grep -qi "Stopandwaitforlimittoreset" <<< "${normalized}" 2>/dev/null; then
                     log_warn "Output monitor: CLI usage/plan limit prompt detected — killing claude"
                     echo "# RATE_LIMIT_ABORT" >&2
                     pkill -INT -P $$ -f "claude" 2>/dev/null || true
@@ -2170,9 +2175,9 @@ start_output_monitor() {
                 # to "Youveused100ofyourweeklylimit...".  Unlike the plan-limit
                 # prompt, this does NOT show an interactive modal — the CLI just
                 # keeps spinning indefinitely.  Kill immediately and write the
-                # RATE_LIMIT_ABORT sentinel so the shepherd classifies this as
-                # non-retryable (same as the plan-limit case).
-                if echo "${normalized}" | grep -qi "Youveused100ofyourweeklylimit" 2>/dev/null; then
+                # RATE_LIMIT_ABORT sentinel, which `loom-daemon retry-classify`
+                # treats as non-retryable (same as the plan-limit case).
+                if grep -qi "Youveused100ofyourweeklylimit" <<< "${normalized}" 2>/dev/null; then
                     log_warn "Output monitor: Claude weekly usage limit exhausted (100%) — killing claude"
                     echo "# RATE_LIMIT_ABORT" >&2
                     pkill -INT -P $$ -f "claude" 2>/dev/null || true
@@ -2184,7 +2189,7 @@ start_output_monitor() {
                     "overloaded" "temporarily unavailable" "503 Service" \
                     "502 Bad Gateway" "No messages returned" \
                     "PreToolUse.*hook error"; do
-                    if echo "${tail_content}" | grep -qi "${pattern}" 2>/dev/null; then
+                    if grep -qi "${pattern}" <<< "${tail_content}" 2>/dev/null; then
                         found_error=true
                         break
                     fi
@@ -2275,14 +2280,14 @@ start_startup_monitor() {
             # The limit prompt often appears within seconds of startup.
             local head_normalized
             head_normalized=$(echo "${head_content}" | LC_ALL=C tr -cd '[:alnum:]')
-            if echo "${head_normalized}" | grep -qi "Stopandwaitforlimittoreset" 2>/dev/null; then
+            if grep -qi "Stopandwaitforlimittoreset" <<< "${head_normalized}" 2>/dev/null; then
                 log_warn "Startup monitor: CLI usage/plan limit prompt detected — killing claude"
                 echo "# RATE_LIMIT_ABORT" >&2
                 pkill -INT -P $$ -f "claude" 2>/dev/null || true
                 break
             fi
             # Check for 100% weekly usage limit in early output (see issue #2859).
-            if echo "${head_normalized}" | grep -qi "Youveused100ofyourweeklylimit" 2>/dev/null; then
+            if grep -qi "Youveused100ofyourweeklylimit" <<< "${head_normalized}" 2>/dev/null; then
                 log_warn "Startup monitor: Claude weekly usage limit exhausted (100%) — killing claude"
                 echo "# RATE_LIMIT_ABORT" >&2
                 pkill -INT -P $$ -f "claude" 2>/dev/null || true
@@ -2295,7 +2300,7 @@ start_startup_monitor() {
                 "MCP server failed" \
                 "MCP servers failed" \
                 "plugins failed"; do
-                if echo "${head_content}" | grep -qi "${pattern}" 2>/dev/null; then
+                if grep -qi "${pattern}" <<< "${head_content}" 2>/dev/null; then
                     found_failure=true
                     matched_pattern="${pattern}"
                     break
@@ -2543,9 +2548,9 @@ format_duration() {
 # calling-convention selection directly, without needing a real TTY on
 # stdin to reach it through run_with_retry's `[ -t 0 ]` branch.
 _run_via_script() {
-    local temp_output="$1"
+    local temp_output="$1" script_version
     shift
-    if script --version 2>/dev/null | grep -q util-linux; then
+    if script_version="$(script --version 2>/dev/null)" && grep -q util-linux <<< "${script_version}"; then
         # util-linux `script -c` exits 0 regardless of the child's exit
         # status unless `-e`/`--return` is passed, and the retry/error-
         # classification ladder in run_with_retry keys off `exit_code` --
@@ -2645,11 +2650,17 @@ run_with_retry() {
         #    Run claude directly with tee for error detection.
         start_output_monitor "${temp_output}" "${monitor_pid_file}"
         start_startup_monitor "${temp_output}" "${startup_monitor_pid_file}"
-        # Write sentinel marker so _is_low_output_session() in the shepherd can
-        # distinguish wrapper pre-flight output from actual Claude CLI output.
+        # Write sentinel marker so loom-daemon (sweep_registry::crash_signals)
+        # can tell a death in wrapper pre-flight from one after the CLI started.
         # The "# " prefix means it is also filtered as a header line.
         echo "# CLAUDE_CLI_START" >&2
-        echo "# LOOM_CLI_START runtime=claude" >&2
+        if [[ -z "$_reply_id" ]]; then
+            case "${LOOM_CLAUDE_OUTPUT_FORMAT:-}" in
+                text|json|stream-json|unknown)
+                    echo "# LOOM_CLI_START runtime=claude output_format=$LOOM_CLAUDE_OUTPUT_FORMAT" >&2 ;;
+                *) echo "# LOOM_CLI_START runtime=claude" >&2 ;;
+            esac
+        fi
         set +e  # Temporarily disable errexit to capture exit code
         unset CLAUDECODE  # Prevent nested session guard from blocking subprocess
         # Export per-agent config dir if set (for session isolation)
@@ -2660,7 +2671,7 @@ run_with_retry() {
             export TMPDIR
         fi
         # Detect slash command prompt in arguments (e.g., "/loom:judge 2434").
-        # On-demand workers spawned by the shepherd receive a slash command
+        # Workers spawned by `loom-daemon` receive a slash command
         # as a positional prompt argument.  This flag is used for log-capture
         # heuristics (fallback append when pipe-pane misses output).
         # Note: we do NOT switch to --print mode for slash commands because
@@ -2698,7 +2709,10 @@ run_with_retry() {
         _FLUSH_PRE_LOG_LINES="${_pre_log_lines}"
         trap _flush_output_on_signal SIGHUP SIGTERM
 
-        if [ -t 0 ]; then
+        if [[ -n "$_reply_id" ]]; then
+            "$_capture_bin" session-exec capture-claude --id "$_reply_id" --monitor "$temp_output" -- "$@"
+            exit_code=$?
+        elif [ -t 0 ]; then
             # No prompt, TTY available - use script to preserve interactive mode
             _run_via_script "${temp_output}" claude "$@"
             exit_code=$?
@@ -2973,8 +2987,8 @@ run_preflight_checks() {
             log_warn "Authentication pre-flight check failed (non-fatal in --dangerously-skip-permissions mode)"
         else
             log_error "Authentication pre-flight check failed"
-            # Write sentinel so the shepherd can distinguish auth failures from
-            # generic low-output sessions and avoid futile retries.  See issue #2508.
+            # Write sentinel so loom-daemon's role_runner can classify this as an
+            # auth pre-flight failure and avoid futile retries.  See issue #2508.
             echo "# AUTH_PREFLIGHT_FAILED" >&2
             return 1
         fi
@@ -2983,8 +2997,8 @@ run_preflight_checks() {
     log_info "Running MCP server pre-flight check..."
     if ! check_mcp_server; then
         log_error "MCP server pre-flight check failed"
-        # Write sentinel so the shepherd can distinguish MCP pre-flight failures
-        # from generic low-output sessions.  Mirrors AUTH_PREFLIGHT_FAILED.
+        # Write sentinel so loom-daemon's role_runner and sweep_registry classify
+        # this as an MCP pre-flight failure.  Mirrors AUTH_PREFLIGHT_FAILED.
         # See issue #2706.
         echo "# MCP_PREFLIGHT_FAILED" >&2
         return 1

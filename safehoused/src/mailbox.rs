@@ -11,11 +11,20 @@
 //! **This is a derived view, not a second source of truth (D6).** Every row
 //! here is reconstructible from the room: if this database were deleted, a
 //! fresh mailbox would repopulate correctly as the daemon resyncs (matrix-sdk
-//! persists its own sync position, so a restart replays exactly the events
-//! the daemon hadn't processed yet — see `main.rs`'s boot sequence). The one
-//! genuinely new piece of local state is the read cursor: what a given
-//! persona has already consumed. That's what must survive a restart, and
-//! that's what's persisted here (sqlite, in `state_dir`, per D17).
+//! persists its own sync position, so a restart resumes with exactly the
+//! events the daemon hadn't processed yet; the first of those responses is
+//! consumed by `boot` before any handler exists and is routed here right
+//! after). Alongside each persona's read cursor, `routing_positions` keeps
+//! the newest timeline event ID processed in each room. When /sync skips
+//! older events, that ID bounds how far back to read without refiling
+//! consumed mail (`timeline.rs`, #325).
+//!
+//! **Thread targets (#302)** are also kept here, and only
+//! because a redaction takes them out of the room: which persona a thread
+//! last addressed (§5.2), with the id of the event that said so and nothing
+//! of its content. The boot thread replay reads the room first and falls
+//! back to this record only for an event whose content has been redacted
+//! (see [`Mailbox::record_thread_target`]).
 //!
 //! **Storage is bounded, not unbounded (#60).** Being a derived/rebuildable
 //! view (above) means it is always safe for `safehoused` to be *lossy* about
@@ -40,7 +49,11 @@
 //!    at [`MAX_UNCONSUMED_PER_PERSONA`], dropping the oldest excess. A
 //!    persona with a live, regularly-advancing cursor never approaches the
 //!    cap in practice, so this only bites a mailbox nobody has ever consumed
-//!    from.
+//!    from. An eviction is a real loss to a returning agent, though — the
+//!    room is the durable record, but the agent has no way to know it should
+//!    look there — so every over-cap drop is counted per persona in the
+//!    `evicted` table and reported on `check` replies as `evicted_unread`
+//!    (#321); see [`Mailbox::check_bounded`] for the peek/consume rules.
 //!
 //! **Redaction notifications (#229).** Besides ordinary mail, the mailbox
 //! carries durable deletion signals: every observed `m.room.redaction` is
@@ -163,6 +176,13 @@ fn is_ephemeral_body(body: &str) -> bool {
 ///    no-op for a live consumer — it only bites a mailbox nobody has ever
 ///    drained.
 ///
+/// Step 2 is the one lossy operation on unread mail, so the number of rows
+/// it drops is added to `persona`'s pending count in the `evicted` table
+/// (#321) — in the same transaction as the delete, so an eviction can never
+/// happen uncounted — and surfaced as `evicted_unread` by [`Mailbox::check`]
+/// until a consuming check acknowledges it. Rows dropped by step 1 were
+/// already read and are not a loss.
+///
 /// Any rows actually dropped are logged (`safehoused: mailbox GC …`) so the
 /// bounded-retention behavior is observable in operation, not just inferred
 /// from a static row count.
@@ -177,14 +197,17 @@ fn gc_persona(conn: &Connection, persona: &str, cap: i64) -> Result<()> {
         .context("reading mailbox cursor for gc")?
         .unwrap_or(0);
 
-    let consumed_dropped = conn
+    let tx = conn
+        .unchecked_transaction()
+        .context("beginning mailbox gc transaction")?;
+    let consumed_dropped = tx
         .execute(
             "DELETE FROM messages WHERE persona = ?1 AND seq <= ?2",
             params![persona, cursor],
         )
         .context("dropping consumed mailbox rows")?;
 
-    let capped_dropped = conn
+    let capped_dropped = tx
         .execute(
             "DELETE FROM messages WHERE persona = ?1 AND seq NOT IN ( \
                  SELECT seq FROM messages WHERE persona = ?1 ORDER BY seq DESC LIMIT ?2 \
@@ -192,6 +215,16 @@ fn gc_persona(conn: &Connection, persona: &str, cap: i64) -> Result<()> {
             params![persona, cap],
         )
         .context("capping unconsumed mailbox backlog")?;
+
+    if capped_dropped > 0 {
+        tx.execute(
+            "INSERT INTO evicted (persona, unread) VALUES (?1, ?2) \
+             ON CONFLICT(persona) DO UPDATE SET unread = unread + excluded.unread",
+            params![persona, capped_dropped as i64],
+        )
+        .context("counting evicted unread mailbox rows")?;
+    }
+    tx.commit().context("committing mailbox gc")?;
 
     if consumed_dropped > 0 || capped_dropped > 0 {
         println!(
@@ -251,6 +284,19 @@ pub struct MailboxCheckResult {
     /// `false`. Lets a caller decide how much bigger a follow-up `limit`
     /// needs to be instead of only learning that *some* backlog remains.
     pub remaining: i64,
+    /// #321: unread rows the per-persona retention cap
+    /// ([`MAX_UNCONSUMED_PER_PERSONA`]) evicted before this call and that no
+    /// check of this persona has acknowledged yet. Nonzero means this reply
+    /// is incomplete — mail reached the room that is no longer in the
+    /// mailbox — so the caller should consult room history rather than
+    /// conclude nothing was said. Counted atomically with the eviction,
+    /// per persona, durable across restarts, and independent of `remaining`
+    /// (which only counts rows still stored). A peek reports it and leaves
+    /// it standing; a consuming check that advances the cursor reports it
+    /// and clears it in the same transaction, so this value is what the
+    /// caller is being told now. Never counts rows dropped because the
+    /// cursor already covered them, nor rows a `limit` merely paged past.
+    pub evicted_unread: i64,
 }
 
 impl std::ops::Deref for MailboxCheckResult {
@@ -293,7 +339,26 @@ pub fn redaction_envelope(sender: &str, room_id: &str, redacts: &str) -> Envelop
         body: format!("redaction: {sender} redacted {redacts} in {room_id}"),
         wake: None,
         meta: None,
+        in_reply_to: None,
+        extra: serde_json::Map::new(),
     }
+}
+
+/// Cap on the thread targets kept per room (#302). The boot thread replay
+/// that consults them reads at most this many events of a room's history
+/// (`THREAD_REPLAY_MAX_EVENTS`), and each row names a distinct event, so a
+/// row older than the newest this-many can never be looked up again.
+const MAX_THREAD_TARGETS_PER_ROOM: i64 = crate::THREAD_REPLAY_MAX_EVENTS as i64;
+
+/// The route saved for an event by the thread-target record or a mailbox
+/// delivery. A delivery predating Matrix metadata has only its recipient.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadTarget {
+    pub thread_root: Option<String>,
+    pub persona: String,
+    /// Only the thread_targets row can restore §5.2 routing after redaction.
+    /// A mailbox row records who received this event, including an implicit reply.
+    pub from_thread_targets: bool,
 }
 
 impl Mailbox {
@@ -330,13 +395,36 @@ impl Mailbox {
                 redacts   TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_messages_persona_seq ON messages(persona, seq);
+            CREATE INDEX IF NOT EXISTS idx_messages_room_event ON messages(room_id, event_id);
             CREATE TABLE IF NOT EXISTS cursors (
                 persona TEXT PRIMARY KEY,
                 seq     INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS routing_positions (
+                room_id TEXT PRIMARY KEY,
+                event_id TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS thread_targets (
+                room_id     TEXT NOT NULL,
+                thread_root TEXT NOT NULL,
+                persona     TEXT NOT NULL,
+                event_id    TEXT NOT NULL,
+                PRIMARY KEY (room_id, thread_root)
+            );
+            CREATE TABLE IF NOT EXISTS evicted (
+                persona TEXT PRIMARY KEY,
+                unread  INTEGER NOT NULL
+            );
             ",
         )
         .context("creating mailbox schema")?;
+        // #321: `evicted` is the per-persona count of unread rows the
+        // retention cap has dropped and no advancing check has acknowledged
+        // (no row = 0). `IF NOT EXISTS` is the whole upgrade: a store from
+        // before this feature gains an empty table, so every persona starts
+        // at zero and only evictions after the upgrade are counted — rows the
+        // cap dropped before then cannot be reconstructed and are not
+        // reported.
         // #194: `CREATE TABLE IF NOT EXISTS` won't add a column to a mailbox
         // store created before it existed, so add the nullable `matrix`
         // column explicitly when missing. Old rows read back as NULL.
@@ -431,6 +519,137 @@ impl Mailbox {
         Ok(())
     }
 
+    /// Last timeline event processed in this room, including non-mail events.
+    pub async fn routing_position(&self, room_id: &str) -> Result<Option<String>> {
+        self.conn
+            .lock()
+            .await
+            .query_row(
+                "SELECT event_id FROM routing_positions WHERE room_id = ?1",
+                [room_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .context("reading room routing position")
+    }
+
+    /// A leave (or a first appearance with an empty timeline) clears any
+    /// marker from a previous membership.
+    pub async fn set_routing_position(&self, room_id: &str, event_id: Option<&str>) -> Result<()> {
+        let conn = self.conn.lock().await;
+        if let Some(id) = event_id {
+            conn.execute(
+                "INSERT OR REPLACE INTO routing_positions (room_id, event_id) VALUES (?1, ?2)",
+                params![room_id, id],
+            )?;
+        } else {
+            conn.execute(
+                "DELETE FROM routing_positions WHERE room_id = ?1",
+                [room_id],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// #302: record that `event_id` addressed the thread rooted at
+    /// `thread_root` to `persona` — the thread's §5.2 target from then on.
+    /// One row per thread, replaced by each later event that re-addresses
+    /// it, so the row always names the *latest* such event.
+    ///
+    /// Thread state is rebuilt from room history at boot (D6), and this is
+    /// not a second copy of it: it exists for the one case the room cannot
+    /// answer. Redacting an event removes its content, and with it the
+    /// `@persona` token or envelope `to` that addressed the thread; after a
+    /// restart an un-tokened reply in that thread would be broadcast instead
+    /// of reaching the persona it was meant for. Only ids and the persona
+    /// name are kept — never the redacted body.
+    ///
+    /// Bounded per room at [`MAX_THREAD_TARGETS_PER_ROOM`], oldest first.
+    pub async fn record_thread_target(
+        &self,
+        room_id: &str,
+        thread_root: &str,
+        persona: &str,
+        event_id: &str,
+    ) -> Result<()> {
+        let conn = self.conn.lock().await;
+        // `OR REPLACE` gives the row a fresh rowid, so rowid order is the
+        // order in which threads were last (re-)addressed.
+        conn.execute(
+            "INSERT OR REPLACE INTO thread_targets (room_id, thread_root, persona, event_id) \
+             VALUES (?1, ?2, ?3, ?4)",
+            params![room_id, thread_root, persona, event_id],
+        )
+        .context("recording thread target")?;
+        conn.execute(
+            "DELETE FROM thread_targets WHERE room_id = ?1 AND rowid NOT IN ( \
+                 SELECT rowid FROM thread_targets WHERE room_id = ?1 \
+                 ORDER BY rowid DESC LIMIT ?2 \
+             )",
+            params![room_id, MAX_THREAD_TARGETS_PER_ROOM],
+        )
+        .context("capping recorded thread targets")?;
+        Ok(())
+    }
+
+    /// #302: the thread targets recorded for `room_id`, keyed by the id of
+    /// the event that set each one (see [`Self::record_thread_target`]).
+    /// For the bounded set of events being replayed, a retained delivery
+    /// also records the original recipient and root, even after the thread
+    /// was handed off again. Read the envelope's `to` so a broadcast stays
+    /// a broadcast regardless of which persona's mailbox still holds it.
+    pub async fn thread_targets(
+        &self,
+        room_id: &str,
+        replay_ids: &[&str],
+    ) -> Result<std::collections::HashMap<String, ThreadTarget>> {
+        let conn = self.conn.lock().await;
+        let mut stmt = conn
+            .prepare("SELECT event_id, thread_root, persona FROM thread_targets WHERE room_id = ?1")
+            .context("preparing thread target query")?;
+        let rows = stmt
+            .query_map(params![room_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    ThreadTarget {
+                        thread_root: row.get(1)?,
+                        persona: row.get(2)?,
+                        from_thread_targets: true,
+                    },
+                ))
+            })
+            .context("reading thread targets")?;
+        let mut targets = rows
+            .collect::<rusqlite::Result<std::collections::HashMap<_, _>>>()
+            .context("reading thread target row")?;
+        let mut delivery = conn.prepare(
+            "SELECT CASE WHEN matrix IS NOT NULL THEN \
+                        COALESCE(json_extract(matrix, '$.thread_root'), event_id) END, \
+                    json_extract(envelope, '$.to') FROM messages \
+             WHERE room_id = ?1 AND event_id = ?2 AND redacts IS NULL \
+             ORDER BY seq LIMIT 1",
+        )?;
+        for &id in replay_ids {
+            if targets.contains_key(id) {
+                continue;
+            }
+            if let Some(target) = delivery
+                .query_row(params![room_id, id], |row| {
+                    Ok(ThreadTarget {
+                        thread_root: row.get(0)?,
+                        persona: row.get(1)?,
+                        from_thread_targets: false,
+                    })
+                })
+                .optional()
+                .context("reading original delivery for replay")?
+            {
+                targets.insert(id.to_owned(), target);
+            }
+        }
+        Ok(targets)
+    }
+
     /// #229: record one redaction notification in `persona`'s mailbox.
     ///
     /// Differs from [`Self::deliver_with_matrix`] in two load-bearing ways:
@@ -492,6 +711,12 @@ impl Mailbox {
     /// Independently of the row cap, the reply is also bounded by
     /// [`DEFAULT_CHECK_BYTE_BUDGET`] (#190), so a backlog of large envelopes
     /// may come back in fewer rows than `limit`; see [`Self::check_bounded`].
+    ///
+    /// The reply also carries `evicted_unread` (#321): unread rows the
+    /// retention cap dropped before this call, which no cap on *this* reply
+    /// can bring back. A peek reports that count and leaves it standing; a
+    /// call that advances the cursor reports it and clears it, so a client
+    /// that only peeks keeps being told until it consumes something.
     pub async fn check(
         &self,
         persona: &str,
@@ -525,6 +750,19 @@ impl Mailbox {
             )
             .optional()
             .context("reading mailbox cursor")?
+            .unwrap_or(0);
+        // #321: read before anything is acknowledged, so the value reported
+        // is the one this call is clearing (when it clears it at all). No
+        // row means nothing has been evicted — or the last advancing check
+        // already acknowledged it.
+        let evicted_unread: i64 = conn
+            .query_row(
+                "SELECT unread FROM evicted WHERE persona = ?1",
+                params![persona],
+                |row| row.get(0),
+            )
+            .optional()
+            .context("reading evicted unread count")?
             .unwrap_or(0);
 
         let cap: i64 = limit
@@ -606,18 +844,38 @@ impl Mailbox {
             .context("counting remaining unread mailbox rows")?;
 
         if advance && max_seq > cursor {
-            conn.execute(
+            // #321: advancing the cursor acknowledges the eviction count this
+            // reply reports — same transaction, so a restart can never land
+            // between "mail consumed" and "loss acknowledged" either way.
+            let tx = conn
+                .unchecked_transaction()
+                .context("beginning mailbox cursor transaction")?;
+            tx.execute(
                 "INSERT INTO cursors (persona, seq) VALUES (?1, ?2) \
                  ON CONFLICT(persona) DO UPDATE SET seq = excluded.seq",
                 params![persona, max_seq],
             )
             .context("advancing mailbox cursor")?;
+            tx.execute("DELETE FROM evicted WHERE persona = ?1", params![persona])
+                .context("acknowledging evicted unread count")?;
+            tx.commit().context("committing mailbox cursor")?;
         }
         Ok(MailboxCheckResult {
             entries,
             more_available: remaining > 0,
             remaining,
+            evicted_unread,
         })
+    }
+
+    /// [`gc_persona`] at an arbitrary cap — tests only. The production path
+    /// always runs it from `deliver*` at [`MAX_UNCONSUMED_PER_PERSONA`],
+    /// which is far too large to reach from a unit test, so this is how the
+    /// retention and eviction-count tests exercise the mechanism itself.
+    #[cfg(test)]
+    pub(crate) async fn gc_with_cap(&self, persona: &str, cap: i64) -> Result<()> {
+        let conn = self.conn.lock().await;
+        gc_persona(&conn, persona, cap)
     }
 }
 
@@ -1002,6 +1260,8 @@ mod tests {
             ),
             wake: None,
             meta: None,
+            in_reply_to: None,
+            extra: serde_json::Map::new(),
         }
     }
 
@@ -1170,6 +1430,223 @@ mod tests {
         assert!(after.is_empty());
     }
 
+    // ---- #321: reporting unread rows lost to the retention cap -------------
+
+    /// #321: the ten-message retention fixture, on disk. Ten deliveries, the
+    /// backlog capped at three (seven unread rows evicted), and the store
+    /// reopened before any check — a returning agent must be told what its
+    /// reply no longer contains.
+    #[tokio::test]
+    async fn check_reports_unread_rows_evicted_by_retention_after_a_reopen() {
+        let dir = crate::test_support::tempdir("safehoused-mailbox-test");
+        let db_path = dir.join("mailbox.sqlite3");
+        {
+            let mailbox = Mailbox::open(&db_path).unwrap();
+            for i in 0..10 {
+                mailbox
+                    .deliver(
+                        "writer_agent",
+                        "!room:x",
+                        &format!("$event{i}"),
+                        "@robb:x",
+                        &env("@robb:x", "writer_agent", &format!("msg {i}")),
+                    )
+                    .await
+                    .unwrap();
+            }
+            mailbox.gc_with_cap("writer_agent", 3).await.unwrap();
+        }
+        let reopened = Mailbox::open(&db_path).unwrap();
+
+        // Two peeks each report the loss; neither acknowledges it.
+        for _ in 0..2 {
+            let peek = reopened.check("writer_agent", false, None).await.unwrap();
+            let bodies: Vec<_> = peek.iter().map(|e| e.envelope.body.clone()).collect();
+            assert_eq!(bodies, vec!["msg 7", "msg 8", "msg 9"]);
+            assert_eq!(
+                peek.evicted_unread, 7,
+                "a peek must report the evicted rows"
+            );
+        }
+
+        // A consuming check reports the loss it is acknowledging.
+        let one = reopened.check("writer_agent", true, Some(1)).await.unwrap();
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].envelope.body, "msg 7");
+        assert_eq!(one.remaining, 2);
+        assert_eq!(one.evicted_unread, 7);
+
+        // The cursor advanced, so the loss is acknowledged: the next check,
+        // peek or consume, has nothing left to report.
+        let peek = reopened.check("writer_agent", false, None).await.unwrap();
+        assert_eq!(
+            peek.evicted_unread, 0,
+            "the advancing check cleared the count"
+        );
+        let rest = reopened.check("writer_agent", true, None).await.unwrap();
+        let bodies: Vec<_> = rest.iter().map(|e| e.envelope.body.clone()).collect();
+        assert_eq!(bodies, vec!["msg 8", "msg 9"]);
+        assert_eq!(rest.evicted_unread, 0);
+        assert_eq!(rest.remaining, 0);
+
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// #321: the count is per persona — a second persona's own lossless
+    /// mailbox neither reports nor clears the first persona's loss.
+    #[tokio::test]
+    async fn evicted_unread_is_per_persona() {
+        let mailbox = Mailbox::open_in_memory().unwrap();
+        let bodies: Vec<String> = (0..10).map(|i| format!("msg {i}")).collect();
+        deliver_bodies(&mailbox, "writer_agent", &bodies).await;
+        mailbox.gc_with_cap("writer_agent", 3).await.unwrap();
+        mailbox
+            .deliver(
+                "research_agent",
+                "!room:x",
+                "$r1",
+                "@robb:x",
+                &env("@robb:x", "research_agent", "for research"),
+            )
+            .await
+            .unwrap();
+
+        let research = mailbox.check("research_agent", true, None).await.unwrap();
+        assert_eq!(research.len(), 1);
+        assert_eq!(
+            research.evicted_unread, 0,
+            "a persona with no evictions reports none"
+        );
+
+        let writer = mailbox.check("writer_agent", false, None).await.unwrap();
+        assert_eq!(
+            writer.evicted_unread, 7,
+            "another persona's consuming check must not acknowledge this one's loss"
+        );
+    }
+
+    /// #321: only the over-cap delete is a loss. Sweeping rows the cursor
+    /// already covers, and a `limit` that merely pages a backlog, each
+    /// report zero — neither dropped anything the persona had not read.
+    #[tokio::test]
+    async fn consumed_row_cleanup_and_pagination_report_no_loss() {
+        let mailbox = Mailbox::open_in_memory().unwrap();
+        deliver_bodies(
+            &mailbox,
+            "writer_agent",
+            &["msg 0".to_owned(), "msg 1".to_owned(), "msg 2".to_owned()],
+        )
+        .await;
+        mailbox.check("writer_agent", true, None).await.unwrap();
+        // The next delivery's gc pass sweeps the three now-consumed rows.
+        mailbox
+            .deliver(
+                "writer_agent",
+                "!room:x",
+                "$event3",
+                "@robb:x",
+                &env("@robb:x", "writer_agent", "msg 3"),
+            )
+            .await
+            .unwrap();
+        let after_gc = mailbox.check("writer_agent", true, None).await.unwrap();
+        assert_eq!(after_gc.len(), 1);
+        assert_eq!(
+            after_gc.evicted_unread, 0,
+            "dropping already-consumed rows is not a loss"
+        );
+
+        // Paging a backlog by `limit` leaves rows unread, not evicted.
+        let bodies: Vec<String> = (0..5).map(|i| format!("paged {i}")).collect();
+        deliver_bodies(&mailbox, "writer_agent", &bodies).await;
+        let page = mailbox.check("writer_agent", true, Some(2)).await.unwrap();
+        assert_eq!(page.len(), 2);
+        assert!(page.more_available);
+        assert_eq!(page.remaining, 3);
+        assert_eq!(
+            page.evicted_unread, 0,
+            "a limit pages the backlog; it drops nothing"
+        );
+    }
+
+    /// #321: the count is initialized to zero on upgrade and only future
+    /// evictions are counted — a store from before this feature has no
+    /// `evicted` table, and whatever the cap dropped before the upgrade is
+    /// not reconstructed.
+    #[tokio::test]
+    async fn upgrade_initializes_the_eviction_count_to_zero_and_counts_only_future_evictions() {
+        let dir = crate::test_support::tempdir("safehoused-mailbox-test");
+        let db_path = dir.join("mailbox.sqlite3");
+        {
+            // The schema exactly as #229 left it — no `evicted` table — with
+            // the tail of a backlog whose first seven rows the cap dropped
+            // before the upgrade.
+            let old = Connection::open(&db_path).unwrap();
+            old.execute_batch(
+                "CREATE TABLE messages (
+                    seq       INTEGER PRIMARY KEY AUTOINCREMENT,
+                    persona   TEXT NOT NULL,
+                    room_id   TEXT NOT NULL,
+                    event_id  TEXT NOT NULL,
+                    sender    TEXT NOT NULL,
+                    envelope  TEXT NOT NULL,
+                    matrix    TEXT,
+                    redacts   TEXT
+                );
+                CREATE INDEX idx_messages_persona_seq ON messages(persona, seq);
+                CREATE TABLE cursors (
+                    persona TEXT PRIMARY KEY,
+                    seq     INTEGER NOT NULL
+                );
+                CREATE UNIQUE INDEX idx_messages_persona_redaction \
+                    ON messages(persona, event_id) WHERE redacts IS NOT NULL;",
+            )
+            .unwrap();
+            for i in 7..10 {
+                old.execute(
+                    "INSERT INTO messages (persona, room_id, event_id, sender, envelope) \
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![
+                        "writer_agent",
+                        "!room:x",
+                        format!("$event{i}"),
+                        "@robb:x",
+                        serde_json::to_string(&env("@robb:x", "writer_agent", &format!("msg {i}")))
+                            .unwrap()
+                    ],
+                )
+                .unwrap();
+            }
+        }
+
+        let reopened = Mailbox::open(&db_path).unwrap();
+        let peek = reopened.check("writer_agent", false, None).await.unwrap();
+        assert_eq!(peek.len(), 3);
+        assert_eq!(
+            peek.evicted_unread, 0,
+            "counting begins at the upgrade; earlier evictions stay unreported"
+        );
+
+        // An eviction after the upgrade is counted from there.
+        deliver_bodies(
+            &reopened,
+            "writer_agent",
+            &[
+                "msg 10".to_owned(),
+                "msg 11".to_owned(),
+                "msg 12".to_owned(),
+                "msg 13".to_owned(),
+            ],
+        )
+        .await;
+        reopened.gc_with_cap("writer_agent", 2).await.unwrap();
+        let peek = reopened.check("writer_agent", false, None).await.unwrap();
+        assert_eq!(peek.len(), 2);
+        assert_eq!(peek.evicted_unread, 5);
+
+        std::fs::remove_dir_all(dir).ok();
+    }
+
     #[tokio::test]
     async fn survives_a_restart_mid_gap() {
         // Simulates the acceptance criterion end-to-end at the durable-store
@@ -1206,6 +1683,226 @@ mod tests {
         assert!(second.is_empty());
 
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// #302: the record names, per thread, the latest event that addressed
+    /// it and the persona it addressed — and survives a restart, which is
+    /// the whole point of keeping it.
+    #[tokio::test]
+    async fn thread_targets_keep_the_latest_per_thread_across_a_reopen() {
+        let dir = crate::test_support::tempdir("safehoused-mailbox-test");
+        let db_path = dir.join("mailbox.sqlite3");
+        {
+            let mailbox = Mailbox::open(&db_path).unwrap();
+            for (room, root, persona, event) in [
+                ("!room:x", "$root", "reviewer_agent", "$root"),
+                ("!room:x", "$other", "reviewer_agent", "$other"),
+                ("!room:x", "$root", "writer_agent", "$reply"),
+                ("!elsewhere:x", "$root", "reviewer_agent", "$root"),
+            ] {
+                mailbox
+                    .record_thread_target(room, root, persona, event)
+                    .await
+                    .unwrap();
+            }
+        }
+        let reopened = Mailbox::open(&db_path).unwrap();
+        let target = |root: &str, persona: &str| ThreadTarget {
+            thread_root: Some(root.to_owned()),
+            persona: persona.to_owned(),
+            from_thread_targets: true,
+        };
+        assert_eq!(
+            reopened.thread_targets("!room:x", &[]).await.unwrap(),
+            std::collections::HashMap::from([
+                ("$reply".to_owned(), target("$root", "writer_agent")),
+                ("$other".to_owned(), target("$other", "reviewer_agent")),
+            ]),
+            "`$root`'s own row was replaced when `$reply` re-addressed the thread"
+        );
+        assert_eq!(
+            reopened.thread_targets("!elsewhere:x", &[]).await.unwrap(),
+            std::collections::HashMap::from([(
+                "$root".to_owned(),
+                target("$root", "reviewer_agent")
+            )]),
+            "a room's targets are its own"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn replay_recovers_a_broadcast_from_a_retained_delivery_without_matrix_metadata() {
+        let mailbox = Mailbox::open_in_memory().unwrap();
+        mailbox
+            .deliver(
+                "writer_agent",
+                "!room:x",
+                "$event",
+                "@human:x",
+                &env("@human:x", "*", "hello"),
+            )
+            .await
+            .unwrap();
+        let routes = mailbox
+            .thread_targets("!room:x", &["$event"])
+            .await
+            .unwrap();
+        assert_eq!(routes["$event"].persona, "*");
+        assert_eq!(routes["$event"].thread_root, None);
+        assert!(mailbox
+            .thread_targets("!other:x", &["$event"])
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn thread_targets_are_capped_per_room_oldest_first() {
+        let mailbox = Mailbox::open_in_memory().unwrap();
+        let cap = MAX_THREAD_TARGETS_PER_ROOM as usize;
+        for i in 0..cap + 3 {
+            let id = format!("$root{i}");
+            mailbox
+                .record_thread_target("!room:x", &id, "writer_agent", &id)
+                .await
+                .unwrap();
+        }
+        mailbox
+            .record_thread_target("!elsewhere:x", "$root0", "writer_agent", "$root0")
+            .await
+            .unwrap();
+        let kept = mailbox.thread_targets("!room:x", &[]).await.unwrap();
+        assert_eq!(kept.len(), cap);
+        assert!(!kept.contains_key("$root2"), "the oldest rows are dropped");
+        assert!(kept.contains_key("$root3"));
+        assert_eq!(
+            mailbox
+                .thread_targets("!elsewhere:x", &[])
+                .await
+                .unwrap()
+                .len(),
+            1,
+            "another room's rows do not count toward the cap"
+        );
+    }
+
+    /// #323: a handoff's logical `in_reply_to` and a nested extension field
+    /// are stored inside the envelope column and survive a store reopen, with
+    /// the event's native reply target still riding beside them in `matrix`.
+    #[tokio::test]
+    async fn check_after_reopen_preserves_envelope_extensions() {
+        let dir = crate::test_support::tempdir("safehoused-mailbox-test");
+        let db_path = dir.join("mailbox.sqlite3");
+        // Exactly what `on_message` hands the mailbox: the envelope as
+        // decoded by `from_event_json`, plus the event's own Matrix metadata.
+        let content = serde_json::json!({
+            "msgtype": "m.text",
+            "body": "x",
+            "m.relates_to": {"m.in_reply_to": {"event_id": "$native"}},
+            crate::envelope::ENVELOPE_KEY: {
+                "v": 1,
+                "from": "writer_agent",
+                "to": "research_agent",
+                "type": "handoff",
+                "task_id": "source_check",
+                "in_reply_to": "request_7",
+                "body": "confirm sources",
+                "x_trace": {"parent": {"id": 7}, "tags": ["a", "b"]},
+            }
+        });
+        let crate::envelope::Inbound::Envelope(env, _) =
+            crate::envelope::from_event_json(&content, "@safehoused-hostb:x", &[], None)
+        else {
+            panic!("expected Envelope");
+        };
+        let matrix = crate::envelope::matrix_meta_from_content(&content);
+        {
+            let mailbox = Mailbox::open(&db_path).unwrap();
+            mailbox
+                .deliver_with_matrix(
+                    "research_agent",
+                    "!room:x",
+                    "$1",
+                    "@safehoused-hostb:x",
+                    &env,
+                    Some(&matrix),
+                )
+                .await
+                .unwrap();
+        }
+
+        let reopened = Mailbox::open(&db_path).unwrap();
+        // Stored at the envelope's top level — no wrapper of the daemon's own.
+        let stored: String = {
+            let conn = reopened.conn.lock().await;
+            conn.query_row("SELECT envelope FROM messages", [], |row| row.get(0))
+                .unwrap()
+        };
+        let stored: serde_json::Value = serde_json::from_str(&stored).unwrap();
+        assert_eq!(
+            stored,
+            serde_json::json!({
+                "v": 1,
+                "from": "writer_agent",
+                "to": "research_agent",
+                "type": "handoff",
+                "task_id": "source_check",
+                "in_reply_to": "request_7",
+                "body": "confirm sources",
+                "x_trace": {"parent": {"id": 7}, "tags": ["a", "b"]},
+            })
+        );
+
+        let got = reopened.check("research_agent", true, None).await.unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].envelope.in_reply_to.as_deref(), Some("request_7"));
+        assert_eq!(
+            got[0].envelope.extra["x_trace"],
+            serde_json::json!({"parent": {"id": 7}, "tags": ["a", "b"]})
+        );
+        assert_eq!(got[0].envelope.kind, "handoff");
+        assert_eq!(got[0].envelope.task_id.as_deref(), Some("source_check"));
+        assert_eq!(
+            got[0]
+                .matrix
+                .as_ref()
+                .and_then(|m| m.in_reply_to.as_deref()),
+            Some("$native")
+        );
+
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// #323: a row written by a daemon older than this change has no
+    /// `in_reply_to` and no extension keys. It still decodes, reads back as
+    /// the plain envelope it always was, and gains no keys on the way out.
+    #[tokio::test]
+    async fn check_reads_an_envelope_stored_before_extensions_existed() {
+        let mailbox = Mailbox::open_in_memory().unwrap();
+        let stored = r#"{"v":1,"from":"writer_agent","to":"research_agent","type":"handoff","task_id":"source_check","body":"confirm sources"}"#;
+        {
+            let conn = mailbox.conn.lock().await;
+            conn.execute(
+                "INSERT INTO messages (persona, room_id, event_id, sender, envelope) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    "research_agent",
+                    "!room:x",
+                    "$old",
+                    "@safehoused-hostb:x",
+                    stored
+                ],
+            )
+            .unwrap();
+        }
+        let got = mailbox.check("research_agent", true, None).await.unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].event_id, "$old");
+        assert_eq!(got[0].envelope.kind, "handoff");
+        assert!(got[0].envelope.in_reply_to.is_none());
+        assert!(got[0].envelope.extra.is_empty());
+        assert_eq!(serde_json::to_string(&got[0].envelope).unwrap(), stored);
     }
 
     #[tokio::test]

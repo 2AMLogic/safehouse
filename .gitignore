@@ -108,8 +108,6 @@ crypto-store/
 .loom/gh-config-by-owner.*/
 .loom/gh-config-by-owner-*/
 /.loom-local/
-/node_modules/
-/pnpm-lock.yaml
 # <<< loom-managed <<<
 
 # repo:handoff session notes (one-shot, never committed)

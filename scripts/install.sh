@@ -4,13 +4,14 @@
 #
 # Brings a brand-new host into the safehouse fleet with no manual Matrix steps:
 #
-#   1. Builds `safehoused` from this checked-out repo into ~/.local/bin.
+#   1. Builds `safehoused` and the `safehouse-mcp` agent shim from this checked-out
+#      repo into ~/.local/bin.
 #   2. Writes a 0600 config.toml (prompts for homeserver + bot credentials +
 #      recovery passphrase; generates the store passphrase for you).
 #   3. Verifies the first boot in the foreground — password login, headless
-#      cross-signing, recovery enable — and surfaces the daemon's own error
-#      verbatim if anything is wrong (bad password, wrong recovery passphrase,
-#      unreachable homeserver).
+#      cross-signing, recovery enable, then a clean shutdown — and surfaces the
+#      daemon's own error verbatim if anything is wrong (bad password, wrong
+#      recovery passphrase, unreachable homeserver, a failed backup flush).
 #   4. Registers a supervised service (launchd LaunchAgent on macOS, systemd
 #      --user unit on Linux) that keeps the daemon alive across crashes/reboots.
 #   5. Prints the loom-side handoff block to wire loom-daemon at it.
@@ -32,10 +33,16 @@
 # a manual admin action on the server — see the pointer printed near the top of a run, or
 # docs/research/2026-07-26-homeserver.md#creating-a-user-on-an-already-running-server
 #
-# Idempotent: re-running on an already-set-up host leaves the config/state
-# untouched, warm-starts to re-verify, and refreshes the service definition.
+# Idempotent: re-running on an already-set-up host rebuilds and replaces both
+# binaries, leaves the config/state untouched, warm-starts to re-verify, and
+# refreshes the service definition.
 #
 # Usage:  scripts/install.sh [--help]
+#         scripts/install.sh --binaries-only
+#
+#   --binaries-only   Build and install both binaries into ~/.local/bin, then
+#                     stop: no config prompt, no boot verification, no service.
+#                     Safe to use at any time to refresh an installed pair.
 
 set -euo pipefail
 
@@ -75,8 +82,10 @@ usage() {
 	exit 0
 }
 
+BINARIES_ONLY=0
 case "${1:-}" in
 -h | --help) usage ;;
+--binaries-only) BINARIES_ONLY=1 ;;
 "") ;;
 *) die "unknown argument: $1 (try --help)" ;;
 esac
@@ -109,6 +118,7 @@ REPO_ROOT=$(cd "$SCRIPT_DIR/.." && pwd)
 
 BIN_DIR="$HOME/.local/bin"
 BIN="$BIN_DIR/safehoused"
+MCP_BIN="$BIN_DIR/safehouse-mcp"
 CONFIG_DIR="$HOME/.config/safehoused"
 CONFIG="$CONFIG_DIR/config.toml"
 STATE_DIR="$HOME/.local/state/safehoused"
@@ -125,6 +135,8 @@ step "Checking prerequisites"
 
 command -v cargo >/dev/null 2>&1 ||
 	die "cargo not found — install Rust from https://rustup.rs and re-run."
+command -v jq >/dev/null 2>&1 ||
+	die "jq not found — install it (e.g. 'brew install jq' / 'apt install jq') and re-run."
 [ -f "$REPO_ROOT/Cargo.toml" ] ||
 	die "run this from a safehouse checkout (no Cargo.toml at $REPO_ROOT)."
 [ -f "$REPO_ROOT/safehoused/Cargo.toml" ] ||
@@ -136,8 +148,8 @@ Linux)
 	command -v systemctl >/dev/null 2>&1 ||
 		die "systemd (systemctl) not found — this installer supervises the
      daemon with 'systemd --user'. On a non-systemd host, build with
-     'cargo build --release -p safehoused' and run it under your own
-     supervisor instead."
+     'cargo build --release -p safehoused -p safehouse-mcp' and run the
+     daemon under your own supervisor instead."
 	ok "Linux host — will supervise via systemd --user"
 	;;
 *) die "unsupported OS '$OS' — only macOS (launchd) and Linux (systemd) are supported." ;;
@@ -159,18 +171,43 @@ fi
 printf '\n'
 
 # ---------------------------------------------------------------------------
-# 1. Build the binary
+# 1. Build the binaries
 # ---------------------------------------------------------------------------
 
-step "Building safehoused (cargo build --release)"
-( cd "$REPO_ROOT" && cargo build --release -p safehoused )
+step "Building safehoused + safehouse-mcp (cargo build --release)"
+# Install what this build produced, from wherever Cargo put it. CARGO_TARGET_DIR,
+# build.target-dir and build.target each move the output away from
+# $REPO_ROOT/target/release, where an earlier build's pair may still be sitting.
+# So ask Cargo rather than assume: its JSON messages (stdout, one object per
+# line) name each binary's "executable", rebuilt or already fresh. Progress and
+# compiler diagnostics still render on stderr.
+BUILD_MESSAGES=$(cd "$REPO_ROOT" && cargo build --release -p safehoused -p safehouse-mcp \
+	--message-format=json-render-diagnostics)
+
+# Print the decoded path from the requested binary's compiler-artifact message.
+built_executable() {
+	local exe
+	exe=$(jq -r --arg bin "$1" '
+		select(.reason == "compiler-artifact" and .target.kind == ["bin"] and .target.name == $bin)
+		| .executable | strings
+	' <<<"$BUILD_MESSAGES") || die "could not decode Cargo build messages."
+	if [ -z "$exe" ] || [ ! -f "$exe" ]; then
+		die "cargo build did not report a usable path for the $1 executable — nothing installed for it."
+	fi
+	printf '%s\n' "$exe"
+}
+BUILT_BIN=$(built_executable safehoused)
+BUILT_MCP_BIN=$(built_executable safehouse-mcp)
+
 mkdir -p "$BIN_DIR"
-install -m 0755 "$REPO_ROOT/target/release/safehoused" "$BIN"
+install -m 0755 "$BUILT_BIN" "$BIN"
 ok "installed $BIN"
+install -m 0755 "$BUILT_MCP_BIN" "$MCP_BIN"
+ok "installed $MCP_BIN"
 
 case ":$PATH:" in
 *":$BIN_DIR:"*) ;;
-*) warn "$BIN_DIR is not on your PATH — add it so 'safehoused' is runnable directly." ;;
+*) warn "$BIN_DIR is not on your PATH — add it so 'safehoused' and 'safehouse-mcp' are runnable directly." ;;
 esac
 
 # Single source of truth for the config schema version (issue #101,
@@ -178,6 +215,12 @@ esac
 # hand-duplicating the number here, so this script can never drift from
 # safehoused/src/main.rs::CONFIG_SCHEMA_VERSION.
 CURRENT_SCHEMA_VERSION=$("$BIN" --schema-version)
+
+if [ "$BINARIES_ONLY" = 1 ]; then
+	printf '\n'
+	ok "binaries only — no config written, no boot verification, no service installed"
+	exit 0
+fi
 
 # ---------------------------------------------------------------------------
 # 2. Config
@@ -339,7 +382,8 @@ fi
 # 3. First-run / warm-start verification
 # ---------------------------------------------------------------------------
 #
-# Run the daemon in the foreground and watch for its own boot-success line.
+# Run the daemon in the foreground and watch for its own boot-success line,
+# then stop it and require a clean exit — both, or the host is not ready.
 # Only one process may hold the encrypted store at a time, so if the service
 # is already installed we stop it first, verify, then (re)start it below.
 
@@ -378,8 +422,32 @@ done
 if [ "$boot_ok" -eq 1 ]; then
 	# Show the load-bearing "device ... cross-signed; backup ..." line.
 	grep "cross-signed" "$VERIFY_LOG" | sed 's/^/    /' || true
-	kill -INT "$VERIFY_PID" 2>/dev/null || true
-	wait "$VERIFY_PID" 2>/dev/null || true
+	# Reaching the sync loop is only half the check. The daemon can still fail
+	# on the way out — its final room-key backup flush turns an error into a
+	# failing exit — so ask it to stop and require a clean exit before calling
+	# the host ready. The request has to land, too: a daemon that is already
+	# gone when the signal is sent was never asked to stop, so its exit status,
+	# zero included, is not the result of a requested shutdown.
+	signal_ok=1
+	kill -INT "$VERIFY_PID" 2>/dev/null || signal_ok=0
+	verify_rc=0
+	wait "$VERIFY_PID" 2>/dev/null || verify_rc=$?
+	if [ "$signal_ok" -ne 1 ]; then
+		printf '\n%s--- daemon reached the sync loop, then exited on its own with status %s before it was asked to stop ---%s\n' "$C_RED" "$verify_rc" "$C_RESET" >&2
+		sed 's/^/    /' "$VERIFY_LOG" >&2
+		die "boot verification failed at shutdown — service NOT installed. The
+     shutdown request could not be delivered: the daemon booted, then exited
+     on its own (exit status $verify_rc) before it was asked to stop, so no
+     requested shutdown was verified. Its output is shown above. Fix the
+     cause and re-run."
+	fi
+	if [ "$verify_rc" -ne 0 ]; then
+		printf '\n%s--- daemon reached the sync loop, then exited with status %s when asked to stop ---%s\n' "$C_RED" "$verify_rc" "$C_RESET" >&2
+		sed 's/^/    /' "$VERIFY_LOG" >&2
+		die "boot verification failed at shutdown — service NOT installed. The
+     daemon booted, but did not exit cleanly when asked to stop (exit status
+     $verify_rc); its own error is shown above. Fix the cause and re-run."
+	fi
 	ok "boot verified (device cross-signed, recovery enabled)"
 else
 	# Failed or timed out — reproduce the daemon's own error and stop.
@@ -530,6 +598,13 @@ printf '     (the daemon auto-joins invites; it never provisions rooms itself).\
 printf '  3. Restart loom-daemon so it picks up the new config.\n'
 printf '  4. Verify: send a message to the fleet room and watch it arrive on\n'
 printf '     the human Element client, then have a loom agent read it back.\n'
+
+printf '\n%sAgents on this host:%s the safehouse-mcp shim is installed at\n' "$C_BOLD" "$C_RESET"
+printf '  %s\n' "$MCP_BIN"
+printf '  Register it per agent with scripts/install-skill.sh (prints each line).\n'
+printf '  Each agent needs its own persona in the daemon'"'"'s allowlist (the\n'
+printf '  personas key in %s, read once at boot — add it, then restart the\n' "$CONFIG"
+printf '  service). See README "Agent skill".\n'
 
 printf '\n%s==================================================================%s\n\n' "$C_BOLD" "$C_RESET"
 ok "done"
