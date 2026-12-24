@@ -82,7 +82,9 @@ PERL
 	chmod +x "$dir/standin-daemon"
 
 	# Stub cargo: "build" one stand-in per requested package (-p NAME) into
-	# ./target/release, where the installer picks its binaries up.
+	# ./target/release, and report it the way cargo does: one JSON
+	# compiler-artifact message per binary on stdout, naming the executable's
+	# path. The installer reads its binaries' paths from those messages.
 	cat >"$dir/stubs/cargo" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -90,7 +92,10 @@ standin="$(cd "$(dirname "$0")/.." && pwd)/standin-daemon"
 mkdir -p target/release
 while [ $# -gt 0 ]; do
 	if [ "$1" = "-p" ] && [ $# -ge 2 ]; then
-		cp "$standin" "target/release/$2"
+		exe="$PWD/target/release/$2"
+		cp "$standin" "$exe"
+		printf '{"reason":"compiler-artifact","target":{"kind":["bin"],"name":"%s"},"executable":"%s"}\n' \
+			"$2" "$exe"
 		shift
 	fi
 	shift
