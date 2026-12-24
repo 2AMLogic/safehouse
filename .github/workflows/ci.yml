@@ -113,6 +113,17 @@ jobs:
             exit 1
           }
 
+  installer-verification:
+    name: host installer boot verification (install.sh)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: shellcheck
+        run: shellcheck scripts/test-install-verify.sh
+      # Hermetic: a stub cargo "builds" a stand-in daemon, so no Rust toolchain.
+      - name: a failed daemon shutdown stops the install; a clean one proceeds
+        run: scripts/test-install-verify.sh
+
   agent-skill:
     name: agent skill (install-skill.sh)
     runs-on: ubuntu-latest

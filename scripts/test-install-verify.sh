@@ -1,0 +1,262 @@
+#!/usr/bin/env bash
+# Tests for the boot-verification step of scripts/install.sh (issue #311): a
+# host is reported ready only when the daemon reaches the sync loop AND then
+# exits cleanly after the installer asks it to stop.
+#
+# Hermetic: each case runs a copy of the installer from a throwaway checkout
+# with a temp HOME, a stub `cargo` that "builds" a stand-in daemon, and stub
+# service managers that only record how they were called. Nothing is compiled,
+# no real service manager is touched, and no network is used.
+#
+#   scripts/test-install-verify.sh
+set -euo pipefail
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+INSTALL="$HERE/install.sh"
+T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+fail() { echo "FAIL: $*" >&2; exit 1; }
+pass() { echo "ok - $*"; }
+
+# The stand-in has to take SIGINT the way the real daemon does, and a shell
+# script cannot: the installer starts the daemon as a background job, which
+# inherits SIGINT as ignored, and a shell may not trap a signal that was
+# ignored when it started. perl (like the daemon) installs its handler anyway.
+command -v perl >/dev/null 2>&1 || fail "perl not found (the stand-in daemon is a perl script)"
+
+# setup_case NAME — a throwaway checkout + HOME for one installer run. The
+# config already exists, so the installer takes its no-prompt re-run path and
+# goes straight from the "build" to boot verification.
+setup_case() {
+	local dir="$T/$1"
+	mkdir -p "$dir/repo/scripts" "$dir/repo/safehoused" "$dir/stubs" "$dir/tmp" \
+		"$dir/home/.config/safehoused"
+	cp "$INSTALL" "$dir/repo/scripts/install.sh"
+	: >"$dir/repo/Cargo.toml"
+	: >"$dir/repo/safehoused/Cargo.toml"
+	printf 'schema_version = 1\n' >"$dir/home/.config/safehoused/config.toml"
+	# The one prompt on this path: the optional fleet room, asked at the handoff.
+	printf '\n' >"$dir/stdin"
+
+	# Stand-in daemon: prints the real boot lines, waits for the installer's
+	# SIGINT, then exits STANDIN_SHUTDOWN_RC — with the daemon's fatal-error
+	# shape on stderr when that is non-zero. If the file STANDIN_EXIT_WHEN
+	# appears first, it ends on its own with exit 0 instead, the way the daemon
+	# would if its sync loop returned: no shutdown was requested.
+	cat >"$dir/standin-daemon" <<'PERL'
+#!/usr/bin/env perl
+use strict;
+use warnings;
+$| = 1;
+
+if (@ARGV && $ARGV[0] eq '--schema-version') { print "1\n"; exit 0; }
+
+my $shutdown_rc = $ENV{STANDIN_SHUTDOWN_RC} // 0;
+my $exit_when = $ENV{STANDIN_EXIT_WHEN} // '';
+if (defined $ENV{STANDIN_PIDFILE}) {
+	open(my $fh, '>', $ENV{STANDIN_PIDFILE}) or die "stand-in: $ENV{STANDIN_PIDFILE}: $!\n";
+	print $fh "$$\n";
+	close($fh);
+}
+$SIG{INT} = sub {
+	print "safehoused: shutdown requested\n";
+	if ($shutdown_rc) {
+		print STDERR "safehoused: fatal: stand-in room-key backup flush failed\n";
+	} else {
+		print "safehoused: room-key backup flushed; bye\n";
+	}
+	exit $shutdown_rc;
+};
+
+# The installer also waits for the bound socket's NUL-terminated report. It is
+# written before the boot lines, so it is already there when the installer's
+# startup probe finds the sync loop.
+open(my $report, '>', $ENV{SAFEHOUSED_INSTALL_SOCKET_REPORT})
+	or die "stand-in: socket report: $!\n";
+print $report "/run/standin/safehoused.sock\0";
+close($report);
+
+print "safehoused: \@bot:example.org device STANDIN cross-signed; backup Enabled\n";
+print "safehoused: entering sync loop (sync v2); ctrl-c to stop\n";
+# Bounded (120s), so a missed signal can never leave a stand-in running.
+for (1 .. 12000) {
+	if ($exit_when ne '' && -e $exit_when) {
+		print "safehoused: room-key backup flushed; bye\n";
+		exit 0;
+	}
+	select(undef, undef, undef, 0.01);
+}
+print STDERR "stand-in: no SIGINT within 120s\n";
+exit 97;
+PERL
+	chmod +x "$dir/standin-daemon"
+
+	# Stub cargo: "build" one stand-in per requested package (-p NAME) into
+	# ./target/release, and report it the way cargo does: one JSON
+	# compiler-artifact message per binary on stdout, naming the executable's
+	# path. The installer reads its binaries' paths from those messages.
+	cat >"$dir/stubs/cargo" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+standin="$(cd "$(dirname "$0")/.." && pwd)/standin-daemon"
+mkdir -p target/release
+while [ $# -gt 0 ]; do
+	if [ "$1" = "-p" ] && [ $# -ge 2 ]; then
+		exe="$PWD/target/release/$2"
+		cp "$standin" "$exe"
+		printf '{"reason":"compiler-artifact","target":{"kind":["bin"],"name":"%s"},"executable":"%s"}\n' \
+			"$2" "$exe"
+		shift
+	fi
+	shift
+done
+STUB
+
+	# Stub service managers: record the call, do nothing.
+	cat >"$dir/stubs/systemctl" <<'STUB'
+#!/usr/bin/env bash
+printf '%s %s\n' "$(basename "$0")" "$*" >>"$(dirname "$0")/../service-calls.log"
+STUB
+	cp "$dir/stubs/systemctl" "$dir/stubs/launchctl"
+	cp "$dir/stubs/systemctl" "$dir/stubs/loginctl"
+	chmod +x "$dir/stubs/cargo" "$dir/stubs/systemctl" "$dir/stubs/launchctl" "$dir/stubs/loginctl"
+}
+
+# exit_before_shutdown_request NAME — make the case's stand-in end on its own in
+# the gap between the installer seeing the startup line and the installer
+# asking it to stop. The gap is a few shell statements wide, so it is hit with
+# a `grep` wrapper rather than with timing: when the installer's startup probe
+# finds the sync-loop line, the wrapper tells the stand-in to exit and returns
+# only once it is gone.
+exit_before_shutdown_request() {
+	local dir="$T/$1"
+	# The real grep is resolved here, before the stubs directory is on PATH.
+	printf '#!/usr/bin/env bash\nreal_grep=%q\n' "$(command -v grep)" >"$dir/stubs/grep"
+	cat >>"$dir/stubs/grep" <<'STUB'
+here=$(cd "$(dirname "$0")" && pwd)
+rc=0
+"$real_grep" "$@" || rc=$?
+if [ "$rc" -eq 0 ] && [ ! -e "$here/../exit-now" ]; then
+	for arg in "$@"; do
+		[ "$arg" = "entering sync loop" ] || continue
+		: >"$here/../exit-now"
+		pid=$(cat "$here/../standin.pid")
+		# Signal 0 still reaches an exited child until its parent — the
+		# installer's shell — has collected it, so this waits for exactly the
+		# state in which the installer's own signal cannot be delivered.
+		i=0
+		while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 1000 ]; do
+			sleep 0.01
+			i=$((i + 1))
+		done
+		kill -0 "$pid" 2>/dev/null || : >"$here/../standin-gone"
+	done
+fi
+exit "$rc"
+STUB
+	chmod +x "$dir/stubs/grep"
+}
+
+# run_case NAME SHUTDOWN_RC — run the case's installer against a stand-in that
+# exits SHUTDOWN_RC when asked to stop. Sets RC, OUT, ERR, CALLS, CASE_HOME.
+run_case() {
+	local dir="$T/$1"
+	OUT="$dir/stdout" ERR="$dir/stderr" CALLS="$dir/service-calls.log" CASE_HOME="$dir/home"
+	: >"$CALLS"
+	RC=0
+	STANDIN_SHUTDOWN_RC="$2" STANDIN_PIDFILE="$dir/standin.pid" STANDIN_EXIT_WHEN="$dir/exit-now" \
+		HOME="$CASE_HOME" TMPDIR="$dir/tmp" PATH="$dir/stubs:$PATH" \
+		"$dir/repo/scripts/install.sh" <"$dir/stdin" >"$OUT" 2>"$ERR" || RC=$?
+}
+
+# What the run printed, for a failure message.
+transcript() { printf '\n--- stdout ---\n%s\n--- stderr ---\n%s\n' "$(cat "$OUT")" "$(cat "$ERR")"; }
+
+# The last run stopped at verification: no service registration, no handoff.
+assert_not_installed() {
+	if grep -q "Installing supervised service" "$OUT" || grep -q "loom handoff" "$OUT"; then
+		fail "installer went on to service registration or the loom handoff$(transcript)"
+	fi
+	if [ -e "$CASE_HOME/.config/systemd" ] || [ -e "$CASE_HOME/Library" ]; then
+		fail "a service definition was written after a failed verification"
+	fi
+	# The only service-manager call allowed is the stop that precedes verification.
+	if grep -vE '^(systemctl --user stop |launchctl bootout )' "$CALLS"; then
+		fail "the service manager was asked to do more than the pre-verification stop (calls above)"
+	fi
+}
+
+# --- the daemon boots, then fails its shutdown --------------------------------
+setup_case failed-shutdown
+run_case failed-shutdown 23
+[ "$RC" -ne 0 ] ||
+	fail "installer exited 0 although the daemon exited 23 after the shutdown request$(transcript)"
+if grep -q "boot verified" "$OUT"; then
+	fail "installer reported the boot verified after a failed shutdown$(transcript)"
+fi
+pass "a daemon that exits 23 after the shutdown request fails the installer (exit $RC)"
+
+grep -q "exited with status 23" "$ERR" ||
+	fail "the failure does not report the daemon's exit status$(transcript)"
+grep -q "boot verification failed at shutdown" "$ERR" ||
+	fail "the failure does not name the verification stage$(transcript)"
+# The stand-in prints this line only from its SIGINT handler, so seeing it also
+# proves the 23 came from the shutdown the installer requested.
+grep -qF "safehoused: fatal: stand-in room-key backup flush failed" "$ERR" ||
+	fail "the daemon's own error is not shown$(transcript)"
+pass "the failure names the shutdown stage, the exit status, and the daemon's own error"
+
+assert_not_installed
+pass "no service is registered and no handoff is printed after a failed shutdown"
+
+# --- the daemon boots, then exits cleanly before it is asked to stop ----------
+setup_case early-clean-exit
+exit_before_shutdown_request early-clean-exit
+run_case early-clean-exit 0
+# Guard the case itself: without this the stand-in would simply take the SIGINT
+# and the run would be a second clean-shutdown case.
+[ -e "$T/early-clean-exit/standin-gone" ] ||
+	fail "test setup: the stand-in was still running when the installer asked it to stop$(transcript)"
+[ "$RC" -ne 0 ] ||
+	fail "installer exited 0 although the daemon exited before it could be asked to stop$(transcript)"
+if grep -q "boot verified" "$OUT"; then
+	fail "installer reported the boot verified without a requested shutdown$(transcript)"
+fi
+pass "a daemon that exits 0 before the shutdown request fails the installer (exit $RC)"
+
+grep -q "boot verification failed at shutdown" "$ERR" ||
+	fail "the failure does not name the verification stage$(transcript)"
+grep -q "shutdown request could not be delivered" "$ERR" ||
+	fail "the failure does not say that the shutdown request failed$(transcript)"
+grep -q "exit status 0" "$ERR" ||
+	fail "the failure does not report the daemon's exit status$(transcript)"
+grep -qF "safehoused: room-key backup flushed; bye" "$ERR" ||
+	fail "the daemon's log is not shown$(transcript)"
+if grep -qF "safehoused: shutdown requested" "$ERR"; then
+	fail "test setup: the stand-in received the shutdown request after all$(transcript)"
+fi
+pass "the failure says the shutdown request failed and shows the daemon's exit status and log"
+
+assert_not_installed
+pass "no service is registered and no handoff is printed after an exit that was not requested"
+
+# --- the daemon boots, then shuts down cleanly --------------------------------
+setup_case clean-shutdown
+run_case clean-shutdown 0
+[ "$RC" -eq 0 ] || fail "installer failed (exit $RC) although the daemon shut down cleanly$(transcript)"
+grep -q "boot verified" "$OUT" || fail "installer did not report the boot verified$(transcript)"
+case "$(uname -s)" in
+Darwin)
+	[ -f "$CASE_HOME/Library/LaunchAgents/com.safehouse.safehoused.plist" ] ||
+		fail "launchd agent was not written$(transcript)"
+	grep -q '^launchctl bootstrap ' "$CALLS" || fail "launchd agent was not bootstrapped: $(cat "$CALLS")"
+	;;
+*)
+	[ -f "$CASE_HOME/.config/systemd/user/safehoused.service" ] ||
+		fail "systemd unit was not written$(transcript)"
+	grep -qxF 'systemctl --user enable --now safehoused.service' "$CALLS" ||
+		fail "systemd unit was not enabled: $(cat "$CALLS")"
+	;;
+esac
+grep -q "loom handoff" "$OUT" || fail "the loom handoff was not printed$(transcript)"
+pass "a daemon that shuts down cleanly is verified, registered as a service, and handed off"
+
+echo "all passed"

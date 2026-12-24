@@ -4,13 +4,12 @@ Prioritized roadmap generated from current GitHub label state, maintained by
 the Guide triage agent. Regenerated whenever label state changes.
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-23T18:17:52Z (snapshot; compare against live labels)_
+_Generated: 2026-12-24T01:49:41Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
 
 - **#317**: fix(install): hand off the socket path the daemon actually bound *(held: champion merge-risk hold)*
-- **#320**: fix: fail host install when the daemon exits non-zero at shutdown *(held: champion merge-risk hold)*
 
 ## Very Important
 
@@ -24,7 +23,6 @@ _None._
 
 - **#235**: provision-host: default admin-room command templates are ignored by Tuwunel v1.8.2 (missing !admin prefix) *(held)*
 - **#274**: provision-host prints the new bot password on stdout, and the provisioning script tees it: deliver it without the terminal *(held)*
-- **#311**: Require a clean verification exit before reporting a host ready
 
 ## Ready
 
@@ -42,9 +40,7 @@ _None._
 
 Issues currently being built (`loom:building`).
 
-- **#292**: Remove the unencrypted claims-room creator: Loom retired the peer-claim channel it served
 - **#304**: Print the daemon’s configured socket path in the installer handoff
-- **#311**: Require a clean verification exit before reporting a host ready
 
 ## PRs Awaiting Review
 
@@ -57,8 +53,6 @@ _None._
 PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-merge, PRs marked `*(held …)*` are not (the hold decides).
 
 - **#317**: fix(install): hand off the socket path the daemon actually bound — closes #304 *(held: champion merge-risk hold)*
-- **#320**: fix: fail host install when the daemon exits non-zero at shutdown — closes #311 *(held: champion merge-risk hold)*
-- **#350**: chore: retire the unencrypted fleet claims-room creator — closes #292
 
 ## Proposed
 
@@ -81,14 +75,14 @@ _None._
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 2 |
+| Operator merge-risk holds | 1 |
 | Very important | 0 |
-| Important | 3 |
+| Important | 2 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 3 |
+| In Progress (`loom:building`) | 1 |
 | Held, no other bucket | 1 |
 | PRs awaiting review | 0 |
-| Approved PRs awaiting merge | 3 |
+| Approved PRs awaiting merge | 1 |
 | Curated | 4 |
 | Architect / Hermit proposals | 0 |
 | Active epics | 0 |

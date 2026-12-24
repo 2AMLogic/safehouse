@@ -12,6 +12,15 @@ triage agent. Newest first.
 - [2026-08](work_log/WORK_LOG_2026-08.md)
 - [2026-07](work_log/WORK_LOG_2026-07.md)
 
+### 2026-12-24
+
+- **PR #360**: test: stub cargo reports JSON artifacts in installer verify test
+- **Issue #359** (closed): scripts/test-install-verify.sh fails on main: stub cargo emits no JSON artifact messages, so the installer dies at the build step
+- **PR #350**: chore: retire the unencrypted fleet claims-room creator
+- **PR #320**: fix: fail host install when the daemon exits non-zero at shutdown
+- **Issue #292** (closed): Remove the unencrypted claims-room creator: Loom retired the peer-claim channel it served
+- **Issue #311** (closed): Require a clean verification exit before reporting a host ready
+
 ### 2026-12-23
 
 - **PR #306**: feat: install safehouse-mcp alongside safehoused in the host installer

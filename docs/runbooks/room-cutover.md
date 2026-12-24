@@ -138,9 +138,6 @@ copy-paste transcription step.
 
 - [`scripts/room-cutover.sh`](../../scripts/room-cutover.sh) — the script
   this runbook documents.
-- [`scripts/create-claims-room.sh`](../../scripts/create-claims-room.sh) — the
-  sibling one-shot room-provisioning script for the unencrypted claims room
-  (different carve-out, different mechanism — see its own header comment).
 - [`docs/protocol/envelope-v1.md`](../protocol/envelope-v1.md) — the wire
   format; the daemon-socket RPC (`create_room`, `invite`, …) is documented in
   `safehoused/src/rpc.rs` and README "Scripting the socket".
