@@ -78,6 +78,11 @@ same-host agent-to-agent chat, keeps D6's encrypted default, and the daemon's ow
 op is intentionally left unchanged (no opt-out flag) so that default cannot be silently weakened by
 any allowlisted persona calling the general-purpose RPC surface.
 
+**Retired 2026-12-22** (operator, #292). Loom retired the peer-claim channel and now ignores its
+room setting. This ends D6's only exception for an unencrypted room. Safehouse removed the
+standalone room creator and its setup instructions. The 2026-08-15 amendment above is history;
+D6's decision stands with no carve-out.
+
 ## D7 — Name: safehouse
 Daemon binary: `safehoused`. Chosen for "a secure place where agents and their handlers meet."
 
