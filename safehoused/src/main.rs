@@ -24,7 +24,8 @@ mod tts;
 
 use std::{
     env, fs,
-    path::PathBuf,
+    future::Future,
+    path::{Path, PathBuf},
     process::ExitCode,
     sync::Arc,
     time::{Duration, Instant},
@@ -642,6 +643,27 @@ async fn run() -> Result<()> {
     // unrecoverable errors (auth/config/unsupported endpoint). ctrl-c / SIGTERM
     // still cancel it mid-backoff via the select! below.
     let sync = resilient_sync(&client, &contexts, &mut rooms);
+    run_until_shutdown(&socket_path, sync, rpc, async {
+        client
+            .encryption()
+            .backups()
+            .wait_for_steady_state()
+            .await?;
+        Ok(())
+    })
+    .await
+}
+
+// A fatal sync error can mean the homeserver is unreachable. Give pending
+// keys a chance to upload without indefinitely delaying a supervised restart.
+const ERROR_FLUSH_TIMEOUT: Duration = Duration::from_secs(15);
+
+async fn run_until_shutdown(
+    socket_path: &Path,
+    sync: impl Future<Output = Result<()>>,
+    mut rpc: tokio::task::JoinHandle<Result<()>>,
+    flush: impl Future<Output = Result<()>>,
+) -> Result<()> {
     // SIGTERM is the routine supervised-stop signal (systemd `stop`, launchctl
     // `bootout`, bare `kill`), so it MUST reach the same clean-shutdown path as
     // ctrl-c below — otherwise the default termination action skips both the
@@ -651,22 +673,42 @@ async fn run() -> Result<()> {
     // before the select! because installation can fail.
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .context("install SIGTERM handler")?;
-    tokio::select! {
-        result = sync => result?,
-        result = rpc => result.context("rpc task panicked")?.context("rpc server exited")?,
-        _ = tokio::signal::ctrl_c() => println!("safehoused: shutdown requested"),
-        _ = sigterm.recv() => println!("safehoused: shutdown requested (SIGTERM)"),
+    let exit = tokio::select! {
+        result = sync => result,
+        result = &mut rpc => result
+            .context("rpc task panicked")
+            .and_then(|result| result.context("rpc server exited")),
+        _ = tokio::signal::ctrl_c() => {
+            println!("safehoused: shutdown requested");
+            Ok(())
+        }
+        _ = sigterm.recv() => {
+            println!("safehoused: shutdown requested (SIGTERM)");
+            Ok(())
+        }
+    };
+    // Dropping a JoinHandle detaches the listener. Stop it first so even
+    // an immediate sync failure cannot race a late bind during the flush.
+    if !rpc.is_finished() {
+        rpc.abort();
+        let _ = rpc.await;
     }
-    let _ = fs::remove_file(&socket_path);
+    let _ = fs::remove_file(socket_path);
 
     // A room key minted moments ago may not have reached the server-side
     // backup yet; exiting without flushing makes it unrecoverable after a
     // store loss. Found live in Q-J.
-    client
-        .encryption()
-        .backups()
-        .wait_for_steady_state()
-        .await?;
+    if let Err(cause) = exit {
+        match tokio::time::timeout(ERROR_FLUSH_TIMEOUT, flush).await {
+            Ok(Ok(())) => println!("safehoused: room-key backup flushed"),
+            Ok(Err(err)) => eprintln!("safehoused: room-key backup flush failed: {err:#}"),
+            Err(_) => eprintln!(
+                "safehoused: room-key backup flush timed out after {ERROR_FLUSH_TIMEOUT:?}"
+            ),
+        }
+        return Err(cause);
+    }
+    flush.await?;
     println!("safehoused: room-key backup flushed; bye");
     Ok(())
 }
@@ -3807,6 +3849,112 @@ mod redaction_tests {
             "a mailbox delivery failure must not suppress the egress retraction"
         );
         std::fs::remove_dir_all(dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use std::future::{pending, ready};
+
+    use super::*;
+
+    /// Drive the real select and cleanup with a socket on disk. Check that
+    /// even a stalled flush starts with the socket already gone.
+    async fn shutdown(
+        sync: impl Future<Output = Result<()>>,
+        rpc: impl Future<Output = Result<()>> + Send + 'static,
+        flush: impl Future<Output = Result<()>>,
+    ) -> Result<()> {
+        let dir = test_support::tempdir_in(Path::new("/tmp"), "sh-exit");
+        let path = dir.join("sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let rpc = tokio::spawn(async move {
+            let _listener = listener;
+            rpc.await
+        });
+        let task = rpc.abort_handle();
+        let mut started = false;
+        let result = run_until_shutdown(&path, sync, rpc, async {
+            started = true;
+            assert!(task.is_finished(), "RPC listener still running");
+            assert!(!path.try_exists().unwrap());
+            flush.await
+        })
+        .await;
+        fs::remove_dir_all(dir).unwrap();
+        assert!(started, "skipped room-key backup");
+        result
+    }
+
+    #[tokio::test]
+    async fn fatal_sync_error_survives_cleanup() {
+        let err = shutdown(
+            ready(Err(anyhow::anyhow!("sync failed"))),
+            pending(),
+            ready(Ok(())),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.to_string(), "sync failed");
+    }
+
+    #[tokio::test]
+    async fn fatal_rpc_error_survives_cleanup() {
+        let err = shutdown(
+            pending(),
+            ready(Err(anyhow::anyhow!("accept failed"))),
+            ready(Ok(())),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(format!("{err:#}"), "rpc server exited: accept failed");
+    }
+
+    #[tokio::test]
+    async fn rpc_task_panic_also_runs_cleanup() {
+        let err = shutdown(pending(), async { panic!("rpc panic") }, ready(Ok(())))
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "rpc task panicked");
+    }
+
+    #[tokio::test]
+    async fn failed_flush_does_not_mask_the_fatal_error() {
+        let err = shutdown(
+            ready(Err(anyhow::anyhow!("sync failed"))),
+            pending(),
+            ready(Err(anyhow::anyhow!("upload failed"))),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.to_string(), "sync failed");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_flush_is_bounded_on_error() {
+        let start = tokio::time::Instant::now();
+        let exit = shutdown(
+            ready(Err(anyhow::anyhow!("sync failed"))),
+            pending(),
+            pending(),
+        );
+        let err = tokio::time::timeout(ERROR_FLUSH_TIMEOUT + Duration::from_secs(1), exit)
+            .await
+            .expect("still waiting for the backup")
+            .unwrap_err();
+        assert!(start.elapsed() >= ERROR_FLUSH_TIMEOUT);
+        assert_eq!(err.to_string(), "sync failed");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn clean_exit_waits_for_flush_and_propagates_its_error() {
+        let err = shutdown(ready(Ok(())), pending(), async {
+            tokio::time::sleep(2 * ERROR_FLUSH_TIMEOUT).await;
+            bail!("upload failed")
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(err.to_string(), "upload failed");
     }
 }
 

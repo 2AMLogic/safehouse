@@ -9,6 +9,7 @@
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
+    io,
     path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
@@ -828,8 +829,45 @@ pub async fn serve(client: Client, registry: Arc<Registry>, socket_path: PathBuf
     let listener = UnixListener::bind(&socket_path)
         .with_context(|| format!("binding {}", socket_path.display()))?;
     println!("safehoused: rpc listening on {}", socket_path.display());
+    serve_connections(client, registry, async move || {
+        listener.accept().await.map(|(stream, _)| stream)
+    })
+    .await
+}
+
+const ACCEPT_RETRY_DELAY: Duration = Duration::from_secs(1);
+
+/// Retry resource shortages and per-connection errors on the same listener.
+/// Unknown errors stay fatal. Descriptor limits have no dedicated ErrorKind.
+fn temporary_accept_error(err: &io::Error) -> bool {
+    use io::ErrorKind::*;
+    matches!(
+        err.kind(),
+        Interrupted | WouldBlock | ConnectionAborted | ConnectionReset | TimedOut | OutOfMemory
+    ) || matches!(
+        err.raw_os_error(),
+        Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS)
+    )
+}
+
+async fn serve_connections(
+    client: Client,
+    registry: Arc<Registry>,
+    mut accept: impl AsyncFnMut() -> io::Result<UnixStream>,
+) -> Result<()> {
     loop {
-        let (stream, _) = listener.accept().await?;
+        let stream = match accept().await {
+            Ok(stream) => stream,
+            Err(err) if temporary_accept_error(&err) => {
+                // A full descriptor table can fail immediately on every poll.
+                eprintln!(
+                    "safehoused: rpc accept error, retrying in {ACCEPT_RETRY_DELAY:?}: {err}"
+                );
+                tokio::time::sleep(ACCEPT_RETRY_DELAY).await;
+                continue;
+            }
+            Err(err) => return Err(err.into()),
+        };
         let client = client.clone();
         let registry = registry.clone();
         tokio::spawn(async move {
@@ -2725,6 +2763,83 @@ mod tests {
         let mut line = String::new();
         read.read_line(&mut line).await.expect("read response line");
         serde_json::from_str(line.trim()).expect("response is valid json")
+    }
+
+    #[test]
+    fn accept_error_classification() {
+        for code in [
+            libc::EMFILE,
+            libc::ENFILE,
+            libc::ENOBUFS,
+            libc::ENOMEM,
+            libc::EINTR,
+            libc::EAGAIN,
+            libc::ECONNABORTED,
+            libc::ECONNRESET,
+            libc::ETIMEDOUT,
+        ] {
+            let err = io::Error::from_raw_os_error(code);
+            assert!(temporary_accept_error(&err), "{err}");
+        }
+        for code in [libc::EBADF, libc::EINVAL, libc::ENOTSOCK, libc::EACCES] {
+            let err = io::Error::from_raw_os_error(code);
+            assert!(!temporary_accept_error(&err), "{err}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn accept_retries_with_a_delay_then_serves_a_client() {
+        let registry = Registry::new(
+            vec!["writer_agent".into()],
+            Mailbox::open_in_memory().unwrap(),
+        );
+        let (server, peer) = UnixStream::pair().unwrap();
+        let (read, mut write) = peer.into_split();
+        send(
+            &mut write,
+            json!({"op": "hello", "persona": "writer_agent"}),
+        )
+        .await;
+
+        let mut attempts = [
+            Err(io::Error::from_raw_os_error(libc::EMFILE)),
+            Err(io::Error::from_raw_os_error(libc::ENFILE)),
+            Ok(server),
+        ]
+        .into_iter();
+        let mut times = Vec::new();
+        let serve = serve_connections(offline_client().await, registry, async || {
+            times.push(tokio::time::Instant::now());
+            match attempts.next() {
+                Some(result) => result,
+                None => std::future::pending().await,
+            }
+        });
+        let mut read = BufReader::new(read);
+        tokio::select! {
+            result = serve => panic!("server stopped: {result:?}"),
+            reply = recv(&mut read) => assert_eq!(reply["ok"], true),
+            _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("no reply"),
+        }
+        assert!(times[1] - times[0] >= ACCEPT_RETRY_DELAY);
+        assert!(times[2] - times[1] >= ACCEPT_RETRY_DELAY);
+    }
+
+    #[tokio::test]
+    async fn accept_stops_on_a_permanent_error() {
+        let registry = Registry::new(vec![], Mailbox::open_in_memory().unwrap());
+        let mut calls = 0;
+        let err = serve_connections(offline_client().await, registry, async || {
+            calls += 1;
+            assert_eq!(calls, 1, "retried a broken listener");
+            Err(io::Error::from_raw_os_error(libc::EBADF))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<io::Error>().unwrap().raw_os_error(),
+            Some(libc::EBADF)
+        );
     }
 
     #[tokio::test]

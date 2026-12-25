@@ -36,3 +36,5 @@ libc = "0.2"
 [dev-dependencies]
 matrix-sdk-crypto = "0.19"
 vodozemac = "0.11"
+# Pause time in the shutdown and RPC retry tests.
+tokio = { workspace = true, features = ["test-util"] }
