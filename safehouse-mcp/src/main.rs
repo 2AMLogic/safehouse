@@ -132,11 +132,47 @@ fn main() -> Result<()> {
         std::process::exit(1);
     }
 
-    serve_stdio(stdin.lock(), &mut std::io::stdout())
+    serve_stdio(stdin.lock(), &mut std::io::stdout(), &env::temp_dir())
+}
+
+/// A reply owns any work that depends on successful delivery. Dropping an
+/// undelivered reply leaves mail unread and removes an automatically saved file.
+#[derive(Debug)]
+struct Response {
+    value: Value,
+    after_delivery: AfterDelivery,
+}
+
+#[derive(Debug)]
+enum AfterDelivery {
+    None,
+    Acknowledge(String),
+    Keep(tempfile::TempDir),
+}
+
+impl Response {
+    fn plain(value: Value) -> Self {
+        Self {
+            value,
+            after_delivery: AfterDelivery::None,
+        }
+    }
+}
+
+impl AfterDelivery {
+    fn finish(self) {
+        match self {
+            Self::None => {}
+            Self::Acknowledge(token) => acknowledge(token),
+            Self::Keep(dir) => {
+                let _ = dir.keep();
+            }
+        }
+    }
 }
 
 /// The stdio MCP server: one JSON-RPC frame per line, one reply per request.
-fn serve_stdio(input: impl BufRead, output: &mut impl Write) -> Result<()> {
+fn serve_stdio(input: impl BufRead, output: &mut impl Write, temp_dir: &Path) -> Result<()> {
     for line in input.lines() {
         let line = line?;
         if line.trim().is_empty() {
@@ -150,36 +186,34 @@ fn serve_stdio(input: impl BufRead, output: &mut impl Write) -> Result<()> {
         let id = msg.get("id").cloned();
         // Notifications (no id) get no response.
         let Some(id) = id else { continue };
-        // #364: a consuming `check` is acknowledged only after its reply is out.
-        let mut token = None;
         let result = match method {
-            "initialize" => Ok(json!({
+            "initialize" => Ok(Response::plain(json!({
                 "protocolVersion": msg
                     .pointer("/params/protocolVersion")
                     .cloned()
                     .unwrap_or_else(|| json!("2025-06-18")),
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "safehouse-mcp", "version": env!("CARGO_PKG_VERSION")},
-            })),
-            "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({"tools": tool_definitions()})),
-            "tools/call" => handle_tool_call(&msg).map(|(result, pending)| {
-                token = pending;
-                result
-            }),
+            }))),
+            "ping" => Ok(Response::plain(json!({}))),
+            "tools/list" => Ok(Response::plain(json!({"tools": tool_definitions()}))),
+            "tools/call" => handle_tool_call(&msg, temp_dir),
             other => Err(anyhow::anyhow!("method not found: {other}")),
         };
         let reply = match result {
-            Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
-            Err(err) => json!({
+            Ok(response) => Response {
+                value: json!({"jsonrpc": "2.0", "id": id, "result": response.value}),
+                after_delivery: response.after_delivery,
+            },
+            Err(err) => Response::plain(json!({
                 "jsonrpc": "2.0",
                 "id": id,
                 "error": {"code": -32601, "message": format!("{err:#}")},
-            }),
+            })),
         };
-        writeln!(output, "{reply}")?;
+        writeln!(output, "{}", reply.value)?;
         output.flush()?;
-        acknowledge(token);
+        reply.after_delivery.finish();
     }
     Ok(())
 }
@@ -585,8 +619,7 @@ fn flag_u64(args: &[String], i: &mut usize, flag: &str) -> Result<u64> {
 /// entries are read. Call only after a successful flush. A failure is reported
 /// on stderr and nothing else: the reply is already delivered, and the entries
 /// stay unread and come again.
-fn acknowledge(token: Option<String>) {
-    let Some(token) = token else { return };
+fn acknowledge(token: String) {
     let outcome = daemon_call(json!({"op": "ack", "token": token})).and_then(|(reply, _)| {
         anyhow::ensure!(
             reply.get("ok") == Some(&Value::Bool(true)),
@@ -620,7 +653,7 @@ fn acknowledge(token: Option<String>) {
 /// printed is the metadata and the path, with the untrusted marker on both
 /// streams as for `read`.
 fn run_cli(sub: &str, command: CliCommand) -> Result<()> {
-    let ok = run_cli_to(sub, command, &mut std::io::stdout())?;
+    let ok = run_cli_to(sub, command, &mut std::io::stdout(), &env::temp_dir())?;
     if ok {
         Ok(())
     } else {
@@ -629,7 +662,12 @@ fn run_cli(sub: &str, command: CliCommand) -> Result<()> {
 }
 
 /// [`run_cli`] writing to `stdout`; returns the reply's `ok`.
-fn run_cli_to(sub: &str, command: CliCommand, stdout: &mut impl Write) -> Result<bool> {
+fn run_cli_to(
+    sub: &str,
+    command: CliCommand,
+    stdout: &mut impl Write,
+    temp_dir: &Path,
+) -> Result<bool> {
     let CliCommand { op, output } = command;
     let op_name = op
         .get("op")
@@ -638,34 +676,39 @@ fn run_cli_to(sub: &str, command: CliCommand, stdout: &mut impl Write) -> Result
         .to_owned();
     let (reply, token) = daemon_call(op).with_context(|| format!("safehouse-mcp {sub}"))?;
 
-    if guard::returns_room_content(&op_name) {
-        let text = serde_json::to_string_pretty(&guard::mark_untrusted(&reply))?;
-        let fence = guard::fence_for(&text);
+    let fenced = guard::returns_room_content(&op_name);
+    let response = if op_name == "fetch_media" {
+        media::cli_reply(&reply, output.as_deref(), temp_dir)?
+    } else {
+        let value = if fenced {
+            guard::mark_untrusted(&reply)
+        } else {
+            guard::annotate_reply(&op_name, &reply)
+        };
+        Response {
+            value,
+            after_delivery: token.map_or(AfterDelivery::None, AfterDelivery::Acknowledge),
+        }
+    };
+    let text = serde_json::to_string_pretty(&response.value)?;
+    let fence = fenced.then(|| guard::fence_for(&text));
+    if let Some(fence) = &fence {
         eprint!("{}", fence.open);
-        writeln!(stdout, "{text}")?;
-        stdout.flush()?;
-        eprint!("{}", fence.close);
     } else if op_name == "fetch_media" {
-        let printed = media::cli_reply(&reply, output.as_deref(), &env::temp_dir())?;
-        if let Some(notice) = printed["untrusted_content"].as_str() {
+        if let Some(notice) = response.value["untrusted_content"].as_str() {
             eprintln!("{notice}");
         }
-        writeln!(stdout, "{}", serde_json::to_string_pretty(&printed)?)?;
-        stdout.flush()?;
-    } else {
-        // Unfenced, but any remote-authored field (list_rooms' room name,
-        // #185) is moved under a marked key and flattened for display.
-        let annotated = guard::annotate_reply(&op_name, &reply);
-        writeln!(stdout, "{}", serde_json::to_string_pretty(&annotated)?)?;
-        stdout.flush()?;
     }
-
-    acknowledge(token);
+    writeln!(stdout, "{text}")?;
+    stdout.flush()?;
+    if let Some(fence) = fence {
+        eprint!("{}", fence.close);
+    }
+    response.after_delivery.finish();
     Ok(reply.get("ok").and_then(Value::as_bool).unwrap_or(false))
 }
 
-/// The tool result, plus the token to [`acknowledge`] once it has been written.
-fn handle_tool_call(msg: &Value) -> Result<(Value, Option<String>)> {
+fn handle_tool_call(msg: &Value, temp_dir: &Path) -> Result<Response> {
     let name = msg
         .pointer("/params/name")
         .and_then(Value::as_str)
@@ -721,7 +764,11 @@ fn handle_tool_call(msg: &Value) -> Result<(Value, Option<String>)> {
         }
         "safehouse_fetch_media" => {
             let mut op = json!({"op": "fetch_media"});
-            copy_fields(&args, &mut op, &["event_id", "room"]);
+            copy_fields(&args, &mut op, &["event_id"]);
+            // Only omission permits the daemon's single-room fallback.
+            if let Some(room) = args.get("room") {
+                op["room"] = room.clone();
+            }
             op
         }
         other => bail!("unknown tool: {other}"),
@@ -732,14 +779,15 @@ fn handle_tool_call(msg: &Value) -> Result<(Value, Option<String>)> {
         .unwrap_or_default()
         .to_owned();
     match daemon_call(op) {
-        Ok((reply, token)) => Ok((tool_result(&op_name, &reply)?, token)),
-        Err(err) => Ok((
-            json!({
-                "content": [{"type": "text", "text": format!("{err:#}")}],
-                "isError": true,
-            }),
-            None,
-        )),
+        Ok((reply, _)) if op_name == "fetch_media" => media::tool_result(&reply, temp_dir),
+        Ok((reply, token)) => Ok(Response {
+            value: tool_result(&op_name, &reply)?,
+            after_delivery: token.map_or(AfterDelivery::None, AfterDelivery::Acknowledge),
+        }),
+        Err(err) => Ok(Response::plain(json!({
+            "content": [{"type": "text", "text": format!("{err:#}")}],
+            "isError": true,
+        }))),
     }
 }
 
@@ -747,12 +795,8 @@ fn handle_tool_call(msg: &Value) -> Result<(Value, Option<String>)> {
 /// when it is `ok: false`: an error can carry fields the caller must act on
 /// (#303: `create_room`'s `room_id` and `parent_space` after a failed link).
 ///
-/// `fetch_media` is the one reply that is not returned as text (#366): an
-/// image is image content, and in no case are the bytes printed as text.
+/// `fetch_media` uses [`media::tool_result`] instead (#366).
 fn tool_result(op_name: &str, reply: &Value) -> Result<Value> {
-    if op_name == "fetch_media" {
-        return media::tool_result(reply, &env::temp_dir());
-    }
     Ok(json!({
         // #181: `safehouse_read`/`safehouse_check` hand a model other
         // people's text, so it arrives inside an explicit untrusted-content
@@ -787,7 +831,8 @@ fn tool_result(op_name: &str, reply: &Value) -> Result<Value> {
 /// this process — past it, it is in the daemon, the homeserver, and every
 /// member's key backup, and nothing sent can be un-sent. A malformed `check`
 /// argument is refused here too (#313): it never reaches the daemon, whose
-/// default for an omitted `peek` is a consuming read.
+/// default for an omitted `peek` is a consuming read. Likewise, a malformed
+/// `fetch_media` room must never become an implicit single-room selection.
 ///
 /// #364: a consuming `check` against a daemon that lists `ack` is sent as a
 /// peek, and the returned token is what the caller must [`acknowledge`] once
@@ -795,6 +840,9 @@ fn tool_result(op_name: &str, reply: &Value) -> Result<Value> {
 fn daemon_call(mut op: Value) -> Result<(Value, Option<String>)> {
     guard::check_outbound_op(&op)?;
     validate_check_args(&op)?;
+    if op["op"] == "fetch_media" && op.get("room").is_some_and(|room| !room.is_string()) {
+        bail!("fetch_media `room` must be a string");
+    }
     let socket = env::var("SAFEHOUSED_SOCKET").context("SAFEHOUSED_SOCKET must be set")?;
     let persona = if op.get("op").and_then(Value::as_str) == Some("status") {
         None
@@ -1279,9 +1327,12 @@ mod tests {
     }
 
     fn check_tool_call(arguments: Value) -> Value {
-        handle_tool_call(&json!({"params": {"name": "safehouse_check", "arguments": arguments}}))
-            .unwrap()
-            .0
+        handle_tool_call(
+            &json!({"params": {"name": "safehouse_check", "arguments": arguments}}),
+            &env::temp_dir(),
+        )
+        .unwrap()
+        .value
     }
 
     /// #313: the tool schema advertises a boolean `peek` and an integer
@@ -1677,7 +1728,7 @@ mod tests {
     }
 
     fn mcp_check(arguments: Value, output: &mut impl Write) -> Result<()> {
-        serve_stdio(check_frame(arguments).as_bytes(), output)
+        serve_stdio(check_frame(arguments).as_bytes(), output, &env::temp_dir())
     }
 
     fn cli_check(flags: &[&str], output: &mut impl Write) -> Result<bool> {
@@ -1685,6 +1736,7 @@ mod tests {
             "check",
             CliCommand::op(build_check_op(&args(flags)).unwrap()),
             output,
+            &env::temp_dir(),
         )
     }
 
@@ -1734,7 +1786,7 @@ mod tests {
         let (reply, token) = daemon_call(json!({"op": "check"})).unwrap();
         assert_eq!(reply["advanced"], true);
         daemon.rows.lock().unwrap().push("$late".into());
-        acknowledge(token);
+        acknowledge(token.unwrap());
 
         assert_eq!(daemon.unread(), json!(["$late"]));
     }
@@ -1847,9 +1899,18 @@ mod tests {
     fn fetch_media_call(arguments: Value) -> Value {
         handle_tool_call(
             &json!({"params": {"name": "safehouse_fetch_media", "arguments": arguments}}),
+            &env::temp_dir(),
         )
         .unwrap()
-        .0
+        .value
+    }
+
+    fn fetch_media_frame(id: u64, arguments: Value) -> String {
+        json!({
+            "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": {"name": "safehouse_fetch_media", "arguments": arguments}
+        })
+        .to_string()
     }
 
     /// A directory of the test's own, for `fetch-media --output`, removed on
@@ -1981,6 +2042,82 @@ mod tests {
     }
 
     #[test]
+    fn fetch_media_rejects_non_string_rooms_before_contacting_the_daemon() {
+        let env = SocketEnv::new("fetch-room", Some("reader_agent"));
+        let daemon = spawn_daemon_fixture(
+            &env.socket,
+            vec![
+                json!({"ok": true, "ops": ["fetch_media"]}),
+                media_reply("text/plain", "notes.txt", b"notes"),
+            ],
+        );
+        let invalid = [json!(42), Value::Null, json!(false), json!([]), json!({})];
+        let mut frames = Vec::new();
+        for (id, room) in invalid.iter().enumerate() {
+            frames.push(fetch_media_frame(
+                id as u64,
+                json!({"event_id": "$bad:x", "room": room}),
+            ));
+        }
+        frames.push(fetch_media_frame(10, json!({"event_id": "$good:x"})));
+        let mut out = Vec::new();
+        serve_stdio(frames.join("\n").as_bytes(), &mut out, &env::temp_dir()).unwrap();
+
+        let seen = daemon.join().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[1]["event_id"], "$good:x");
+        assert!(seen[1].get("room").is_none());
+        let mut replies = out
+            .as_slice()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(&line.unwrap()).unwrap());
+        for _ in invalid {
+            let result = &replies.next().unwrap()["result"];
+            assert_eq!(result["isError"], true);
+            assert!(result["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("`room` must be a string"));
+        }
+        assert_eq!(replies.next().unwrap()["result"]["isError"], false);
+    }
+
+    #[test]
+    fn undelivered_fetch_media_removes_automatic_files() {
+        let scratch = Scratch::new("fetch-undelivered");
+        let frame = fetch_media_frame(1, json!({"event_id": "$shot:example.org"}));
+        let pdf = media_reply("application/pdf", "report.pdf", b"%PDF-1.7");
+        let long = media_reply(
+            "text/plain",
+            "log.txt",
+            &vec![b'x'; media::INLINE_TEXT_MAX + 1],
+        );
+        for accepts_writes in [false, true] {
+            for (cli, reply) in [(false, &pdf), (false, &long), (true, &pdf)] {
+                let env = SocketEnv::new("fetch-undelivered", Some("reader_agent"));
+                let daemon = spawn_daemon_fixture(
+                    &env.socket,
+                    vec![json!({"ok": true, "ops": ["fetch_media"]}), reply.clone()],
+                );
+                let mut closed = Closed { accepts_writes };
+                let err = if cli {
+                    let command =
+                        build_fetch_media_op(&args(&["--event-id", "$shot:example.org"])).unwrap();
+                    run_cli_to("fetch-media", command, &mut closed, &scratch.0).unwrap_err()
+                } else {
+                    serve_stdio(frame.as_bytes(), &mut closed, &scratch.0).unwrap_err()
+                };
+                assert_eq!(daemon.join().unwrap().len(), 2);
+                assert_eq!(
+                    err.downcast_ref::<std::io::Error>().unwrap().kind(),
+                    std::io::ErrorKind::BrokenPipe
+                );
+                assert!(scratch.entries().is_empty());
+            }
+        }
+    }
+
+    #[test]
     fn fetch_media_tool_returns_text_inside_the_fence() {
         let env = SocketEnv::new("fetch-text", Some("reader_agent"));
         let daemon = spawn_daemon_fixture(
@@ -2037,7 +2174,7 @@ mod tests {
         .unwrap()
         .unwrap();
         let mut out = Vec::new();
-        assert!(run_cli_to("fetch-media", command, &mut out).unwrap());
+        assert!(run_cli_to("fetch-media", command, &mut out, &scratch.0).unwrap());
 
         let seen = daemon.join().unwrap();
         assert_eq!(seen[1]["op"], json!("fetch_media"));
@@ -2131,7 +2268,7 @@ mod tests {
             .unwrap()
             .unwrap();
             let mut out = Vec::new();
-            let outcome = run_cli_to("fetch-media", command, &mut out);
+            let outcome = run_cli_to("fetch-media", command, &mut out, &scratch.0);
             daemon.join().unwrap();
             if daemon_error {
                 assert!(!outcome.unwrap(), "{expected}");
@@ -2206,14 +2343,9 @@ mod tests {
             ],
         );
 
-        let frame = json!({
-            "jsonrpc": "2.0",
-            "id": 7,
-            "method": "tools/call",
-            "params": {"name": "safehouse_fetch_media", "arguments": {"event_id": "$shot:example.org"}},
-        });
+        let frame = fetch_media_frame(7, json!({"event_id": "$shot:example.org"}));
         let mut out = Vec::new();
-        serve_stdio(frame.to_string().as_bytes(), &mut out).unwrap();
+        serve_stdio(frame.as_bytes(), &mut out, &env::temp_dir()).unwrap();
 
         let seen = daemon.join().unwrap();
         assert_eq!(seen.len(), 2, "{seen:?}");

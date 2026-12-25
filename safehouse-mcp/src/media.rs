@@ -37,7 +37,7 @@ use anyhow::{Context, Result};
 use base64::Engine as _;
 use serde_json::{json, Value};
 
-use crate::guard;
+use crate::{guard, AfterDelivery, Response};
 
 /// Introduces every image and every saved file, scoped to the attachment so
 /// it does not read as "this whole reply is untrusted".
@@ -196,8 +196,12 @@ fn write_private(file: &mut File, bytes: &[u8]) -> std::io::Result<()> {
     file.write_all(bytes)
 }
 
-/// Keep the new directory only after the complete attachment is ready.
-fn save_private(dir: &Path, bytes: &[u8], extension: Option<&str>) -> Result<String> {
+/// The response owns the directory until its path has been written and flushed.
+fn save_private(
+    dir: &Path,
+    bytes: &[u8],
+    extension: Option<&str>,
+) -> Result<(String, tempfile::TempDir)> {
     let root = protected_dir(dir)
         .with_context(|| format!("creating a directory under {}", dir.display()))?;
     printable_path(&root)?;
@@ -219,8 +223,7 @@ fn save_private(dir: &Path, bytes: &[u8], extension: Option<&str>) -> Result<Str
         .mode(0o600)
         .open(&path)?;
     write_private(&mut file, bytes).context("writing the attachment")?;
-    let _ = staging.keep();
-    Ok(reported)
+    Ok((reported, staging))
 }
 
 /// Both staging methods keep incomplete bytes away from the destination.
@@ -310,30 +313,28 @@ fn save_to(output: &Path, bytes: &[u8], temp_dir: &Path) -> Result<String> {
 
 /// The `safehouse_fetch_media` result for one `fetch_media` reply.
 ///
-/// A failure, the daemon's or one found here, is a tool error (`isError`) and
-/// has written nothing: it is never a protocol error, which a client does not
-/// show as the reason. The base64 never appears as text: an image is image
-/// content, everything else is a path or fenced text.
-pub fn tool_result(reply: &Value, dir: &Path) -> Result<Value> {
+/// A failure, the daemon's or one found here, is a tool error (`isError`).
+/// The base64 never appears as text: an image is image content, everything
+/// else is a path or fenced text.
+pub fn tool_result(reply: &Value, dir: &Path) -> Result<Response> {
     if !succeeded(reply) {
         let diagnostic = serde_json::to_string_pretty(&refusal(reply))?;
-        return Ok(error(&guard::fenced(&diagnostic)));
+        return Ok(Response::plain(error(&guard::fenced(&diagnostic))));
     }
     match deliver(reply, dir) {
         Ok(result) => Ok(result),
-        Err(err) => Ok(error(&format!("{err:#}"))),
+        Err(err) => Ok(Response::plain(error(&format!("{err:#}")))),
     }
 }
 
-/// The result for a reply that succeeded. Every way it can fail has written
-/// nothing.
-fn deliver(reply: &Value, dir: &Path) -> Result<Value> {
+/// Prepare a successful result, keeping any private copy under guard.
+fn deliver(reply: &Value, dir: &Path) -> Result<Response> {
     let attachment = Attachment::from_reply(reply)?;
     let introduction = format!("{UNTRUSTED_ATTACHMENT_NOTICE}\n{}", attachment.summary());
 
     if let Some((mime, _)) = attachment.image() {
         if attachment.bytes.len() <= INLINE_IMAGE_MAX {
-            return Ok(json!({
+            return Ok(Response::plain(json!({
                 "content": [
                     {"type": "text", "text": introduction},
                     {
@@ -343,7 +344,7 @@ fn deliver(reply: &Value, dir: &Path) -> Result<Value> {
                     },
                 ],
                 "isError": false,
-            }));
+            })));
         }
         return saved(
             &attachment,
@@ -369,17 +370,19 @@ fn deliver(reply: &Value, dir: &Path) -> Result<Value> {
         // fence with the text: the token then covers both.
         let (shown, cut) = inline(text);
         let mut block = guard::fenced(&format!("{}\n{shown}", attachment.summary()));
-        if !cut {
-            return Ok(json!({"content": [{"type": "text", "text": block}], "isError": false}));
-        }
-        let path = save_private(dir, &attachment.bytes, attachment.extension())?;
-        block.push_str(&format!(
-            "TRUNCATED: only the first {} of {} bytes are shown above. The full attachment is at {}.\n",
-            shown.len(),
-            attachment.bytes.len(),
-            path
-        ));
-        return Ok(json!({"content": [{"type": "text", "text": block}], "isError": false}));
+        let after_delivery = if cut {
+            let (path, staging) = save_private(dir, &attachment.bytes, attachment.extension())?;
+            block.push_str(&format!(
+                "TRUNCATED: only the first {} of {} bytes are shown above. The full attachment is at {}.\n",
+                shown.len(),
+                attachment.bytes.len(),
+                path
+            ));
+            AfterDelivery::Keep(staging)
+        } else {
+            AfterDelivery::None
+        };
+        return Ok(text_result(block, after_delivery));
     }
     let why = attachment
         .is_text()
@@ -394,29 +397,42 @@ fn saved(
     introduction: &str,
     dir: &Path,
     why: Option<String>,
-) -> Result<Value> {
-    let path = save_private(dir, &attachment.bytes, attachment.extension())?;
+) -> Result<Response> {
+    let (path, staging) = save_private(dir, &attachment.bytes, attachment.extension())?;
     let mut text = introduction.to_owned();
     if let Some(why) = why {
         text.push('\n');
         text.push_str(&why);
     }
     text.push_str(&format!("\nSaved to: {path}"));
-    Ok(json!({"content": [{"type": "text", "text": text}], "isError": false}))
+    Ok(text_result(text, AfterDelivery::Keep(staging)))
+}
+
+fn text_result(text: String, after_delivery: AfterDelivery) -> Response {
+    Response {
+        value: json!({"content": [{"type": "text", "text": text}], "isError": false}),
+        after_delivery,
+    }
 }
 
 /// What `safehouse-mcp fetch-media` prints: on success the attachment's
 /// metadata and the path of the file its bytes were written to, never the
 /// bytes. A daemon refusal retains its diagnostic and gains a room-content
 /// notice. Local validation and storage failures return an `Err`.
-pub fn cli_reply(reply: &Value, output: Option<&Path>, dir: &Path) -> Result<Value> {
+pub fn cli_reply(reply: &Value, output: Option<&Path>, dir: &Path) -> Result<Response> {
     if !succeeded(reply) {
-        return Ok(refusal(reply));
+        return Ok(Response::plain(refusal(reply)));
     }
     let attachment = Attachment::from_reply(reply)?;
-    let path = match output {
-        Some(output) => save_to(output, &attachment.bytes, dir)?,
-        None => save_private(dir, &attachment.bytes, attachment.extension())?,
+    let (path, after_delivery) = match output {
+        Some(output) => (
+            save_to(output, &attachment.bytes, dir)?,
+            AfterDelivery::None,
+        ),
+        None => {
+            let (path, staging) = save_private(dir, &attachment.bytes, attachment.extension())?;
+            (path, AfterDelivery::Keep(staging))
+        }
     };
     let mut printed = json!({
         "ok": true,
@@ -429,7 +445,10 @@ pub fn cli_reply(reply: &Value, output: Option<&Path>, dir: &Path) -> Result<Val
     if let Some(event_id) = attachment.event_id {
         printed["event_id"] = json!(event_id);
     }
-    Ok(printed)
+    Ok(Response {
+        value: printed,
+        after_delivery,
+    })
 }
 
 /// The part of `text` that fits inline, and whether any was left out.
@@ -477,6 +496,20 @@ mod tests {
     use super::*;
 
     const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\x01\x02\x03";
+
+    // The formatting tests inspect a response as it would appear after delivery.
+    fn delivered(response: Response) -> Value {
+        response.after_delivery.finish();
+        response.value
+    }
+
+    fn tool_result(reply: &Value, dir: &Path) -> Result<Value> {
+        super::tool_result(reply, dir).map(delivered)
+    }
+
+    fn cli_reply(reply: &Value, output: Option<&Path>, dir: &Path) -> Result<Value> {
+        super::cli_reply(reply, output, dir).map(delivered)
+    }
 
     fn b64(bytes: &[u8]) -> String {
         base64::engine::general_purpose::STANDARD.encode(bytes)
@@ -751,7 +784,8 @@ mod tests {
     #[test]
     fn saved_files_are_0600_in_a_0700_directory() {
         let base = Base::new("modes");
-        let path = PathBuf::from(save_private(&base.0, b"secret", Some("txt")).unwrap());
+        let (path, _staging) = save_private(&base.0, b"secret", Some("txt")).unwrap();
+        let path = PathBuf::from(path);
         let dir = path.parent().unwrap().strip_prefix(&base.0).unwrap();
         assert_eq!(base.mode(&dir.display().to_string()), 0o700);
         assert_eq!(
