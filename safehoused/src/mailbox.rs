@@ -11,13 +11,19 @@
 //! **This is a derived view, not a second source of truth (D6).** Every row
 //! here is reconstructible from the room: if this database were deleted, a
 //! fresh mailbox would repopulate correctly as the daemon resyncs (matrix-sdk
-//! persists its own sync position, so a restart resumes with exactly the
-//! events the daemon hadn't processed yet; the first of those responses is
+//! persists its own sync position; the first response after a restart is
 //! consumed by `boot` before any handler exists and is routed here right
-//! after). Alongside each persona's read cursor, `routing_positions` keeps
-//! the newest timeline event ID processed in each room. When /sync skips
-//! older events, that ID bounds how far back to read without refiling
-//! consumed mail (`timeline.rs`, #325).
+//! after). The SDK saves that position *before* the daemon routes the
+//! response, so it does not say what was processed. `routing_positions` does:
+//! the newest timeline event ID routed in each room, advanced after every
+//! event. When /sync skips older events (#325), or a restart finds a room
+//! behind because the daemon stopped mid-response (#363), that ID bounds how
+//! far back to read (`timeline.rs`).
+//!
+//! The event being routed at a stop is routed again. `filed` records each
+//! (room, event, persona) delivery in the same transaction as its mailbox
+//! row, so the repeat files nothing even if the row has since been consumed
+//! and collected. A room's records are dropped when its position advances.
 //!
 //! **Thread targets (#302)** are also kept here, and only
 //! because a redaction takes them out of the room: which persona a thread
@@ -235,6 +241,18 @@ fn gc_persona(conn: &Connection, persona: &str, cap: i64) -> Result<()> {
     Ok(())
 }
 
+/// Note that `event_id` is being filed for `persona`; `false` if it already
+/// was since the room's routing position last advanced (#363).
+fn mark_filed(conn: &Connection, persona: &str, room_id: &str, event_id: &str) -> Result<bool> {
+    let added = conn
+        .execute(
+            "INSERT OR IGNORE INTO filed (room_id, event_id, persona) VALUES (?1, ?2, ?3)",
+            params![room_id, event_id, persona],
+        )
+        .context("recording mailbox delivery")?;
+    Ok(added > 0)
+}
+
 /// Move `persona`'s cursor up to `seq` and clear evictions up to the running
 /// total `evicted_total` (#321, #364), in one transaction, so a restart can
 /// never land between "mail consumed" and "loss acknowledged". Neither value
@@ -443,6 +461,12 @@ impl Mailbox {
                 room_id TEXT PRIMARY KEY,
                 event_id TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS filed (
+                room_id  TEXT NOT NULL,
+                event_id TEXT NOT NULL,
+                persona  TEXT NOT NULL,
+                PRIMARY KEY (room_id, event_id, persona)
+            );
             CREATE TABLE IF NOT EXISTS thread_targets (
                 room_id     TEXT NOT NULL,
                 thread_root TEXT NOT NULL,
@@ -568,12 +592,19 @@ impl Mailbox {
             None => None,
         };
         let conn = self.conn.lock().await;
-        conn.execute(
+        let tx = conn
+            .unchecked_transaction()
+            .context("beginning mailbox delivery transaction")?;
+        if !mark_filed(&tx, persona, room_id, event_id)? {
+            return Ok(());
+        }
+        tx.execute(
             "INSERT INTO messages (persona, room_id, event_id, sender, envelope, matrix) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![persona, room_id, event_id, sender, payload, matrix_json],
         )
         .context("inserting mailbox row")?;
+        tx.commit().context("committing mailbox delivery")?;
         gc_persona(&conn, persona, MAX_UNCONSUMED_PER_PERSONA)
             .context("garbage-collecting mailbox after delivery")?;
         Ok(())
@@ -597,17 +628,21 @@ impl Mailbox {
     /// marker from a previous membership.
     pub async fn set_routing_position(&self, room_id: &str, event_id: Option<&str>) -> Result<()> {
         let conn = self.conn.lock().await;
+        let tx = conn.unchecked_transaction()?;
         if let Some(id) = event_id {
-            conn.execute(
+            tx.execute(
                 "INSERT OR REPLACE INTO routing_positions (room_id, event_id) VALUES (?1, ?2)",
                 params![room_id, id],
             )?;
         } else {
-            conn.execute(
+            tx.execute(
                 "DELETE FROM routing_positions WHERE room_id = ?1",
                 [room_id],
             )?;
         }
+        // Nothing up to the new position is routed again.
+        tx.execute("DELETE FROM filed WHERE room_id = ?1", [room_id])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -744,12 +779,19 @@ impl Mailbox {
         })
         .context("serializing redaction metadata for mailbox")?;
         let conn = self.conn.lock().await;
-        conn.execute(
+        let tx = conn
+            .unchecked_transaction()
+            .context("beginning mailbox redaction transaction")?;
+        if !mark_filed(&tx, persona, room_id, event_id)? {
+            return Ok(());
+        }
+        tx.execute(
             "INSERT OR IGNORE INTO messages (persona, room_id, event_id, sender, envelope, redacts) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![persona, room_id, event_id, sender, payload, meta],
         )
         .context("inserting mailbox redaction row")?;
+        tx.commit().context("committing mailbox redaction")?;
         gc_persona(&conn, persona, MAX_UNCONSUMED_PER_PERSONA)
             .context("garbage-collecting mailbox after redaction delivery")?;
         Ok(())
@@ -1142,7 +1184,10 @@ mod tests {
     }
 
     async fn deliver_bodies(mailbox: &Mailbox, persona: &str, bodies: &[String]) {
-        for (i, body) in bodies.iter().enumerate() {
+        // Matrix event ids are unique, across calls too.
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        for body in bodies {
+            let i = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             mailbox
                 .deliver(
                     persona,
@@ -1154,6 +1199,41 @@ mod tests {
                 .await
                 .unwrap();
         }
+    }
+
+    /// #363: an event routed again after a stop files nothing, for mail and
+    /// redactions alike, though its first row was consumed and collected.
+    #[tokio::test]
+    async fn a_repeated_delivery_stays_filed_until_the_position_advances() {
+        let mailbox = Mailbox::open_in_memory().unwrap();
+        let mail = env("@robb:x", "writer_agent", "hi");
+        let gone = redaction_envelope("@robb:x", "!room:x", "$mail");
+        let route = || async {
+            mailbox
+                .deliver("writer_agent", "!room:x", "$mail", "@robb:x", &mail)
+                .await
+                .unwrap();
+            mailbox
+                .deliver_redaction(
+                    "writer_agent",
+                    "!room:x",
+                    "$gone",
+                    "@robb:x",
+                    "$mail",
+                    &gone,
+                )
+                .await
+                .unwrap();
+        };
+        route().await;
+        let first = mailbox.check("writer_agent", true, None).await.unwrap();
+        assert_eq!(first.len(), 2);
+        // The next delivery collects both consumed rows.
+        deliver_bodies(&mailbox, "writer_agent", &["later".to_owned()]).await;
+        mailbox.check("writer_agent", true, None).await.unwrap();
+        route().await;
+        let repeat = mailbox.check("writer_agent", true, None).await.unwrap();
+        assert!(repeat.is_empty());
     }
 
     /// #190: a backlog of large envelopes is bounded by the byte budget well

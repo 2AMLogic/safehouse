@@ -4056,6 +4056,14 @@ mod catch_up_tests {
         before_join: bool,
         /// An event for a second room, sent with the next batch of [`ROOM`].
         beside: Option<Value>,
+        /// [`OTHER_ROOM`]'s history: what `beside` has sent so far.
+        other: Vec<Value>,
+        /// Leave [`ROOM`] out of a response that has nothing new for it.
+        omit_quiet_room: bool,
+        /// Never answer the next message the daemon sends.
+        stall_next_send: bool,
+        /// Set once such a send is waiting.
+        stalled: bool,
         /// Every room the daemon has sent `/join` for, in arrival order.
         joins: Vec<String>,
         /// Whether `/join` is refused, as it is for an invite the server has
@@ -4195,6 +4203,18 @@ mod catch_up_tests {
             .expect("the daemon never joined");
         }
 
+        /// Wait for the daemon to be stuck in the send named by
+        /// `stall_next_send`.
+        async fn wait_until_stalled(&self) {
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while !self.log.lock().unwrap().stalled {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("the daemon never sent");
+        }
+
         /// Wait for the daemon to come back for more after an *empty* reply
         /// at the room's current end: its second request from that position
         /// is only sent once every earlier response, the empty one included,
@@ -4232,6 +4252,12 @@ mod catch_up_tests {
         let seen = since
             .as_deref()
             .map_or(0, |s| s[1..].parse::<usize>().expect("sync token"));
+        let beside = if seen < log.items.len() {
+            log.beside.take()
+        } else {
+            None
+        };
+        log.other.extend(beside.clone());
         let fresh = &log.items[seen..];
         let first_request_here = log.syncs.iter().filter(|s| **s == since).count() == 1;
         let fresh_is_empty = fresh.is_empty();
@@ -4258,7 +4284,7 @@ mod catch_up_tests {
             ]});
         }
         let mut rooms = json!({"join": {}});
-        if !log.before_join {
+        if !log.before_join && !(log.omit_quiet_room && fresh_is_empty) {
             rooms["join"][ROOM] = room;
         }
         let invites: Vec<(&str, &str)> = fresh
@@ -4274,11 +4300,8 @@ mod catch_up_tests {
                 .map(|(room, inviter)| (room, invite_state(inviter)))
                 .collect::<std::collections::BTreeMap<_, _>>());
         }
-        if !fresh_is_empty {
-            if let Some(event) = log.beside.take() {
-                rooms["join"][OTHER_ROOM] =
-                    json!({"timeline": {"events": [event], "limited": false}});
-            }
+        if let Some(event) = beside {
+            rooms["join"][OTHER_ROOM] = json!({"timeline": {"events": [event], "limited": false}});
         }
         (
             json!({
@@ -4349,6 +4372,9 @@ mod catch_up_tests {
             ("GET", "/_matrix/client/v3/joined_rooms") => {
                 let log = log.lock().unwrap();
                 let mut joined = vec![ROOM.to_owned()];
+                if !log.other.is_empty() {
+                    joined.push(OTHER_ROOM.to_owned());
+                }
                 for room in &log.joins {
                     if !joined.contains(room) {
                         joined.push(room.clone());
@@ -4403,12 +4429,20 @@ mod catch_up_tests {
                 let (mut chunk, delay, from, end) = {
                     let mut log = log.lock().unwrap();
                     log.history_requests += 1;
-                    let history = if room_of(p, "/messages") == ROOM {
-                        log.history()
-                    } else {
-                        Vec::new()
+                    let room = room_of(p, "/messages").to_owned();
+                    let history = match room.as_str() {
+                        ROOM => log.history(),
+                        OTHER_ROOM => log.other.clone(),
+                        _ => Vec::new(),
                     };
-                    let from = param("from=t").map_or(history.len(), |n| n.parse().unwrap());
+                    // `t<n>` counts room events, a sync token `s<n>` counts items.
+                    let from = param("from=t").map(|n| n.parse().unwrap());
+                    let from = from.or_else(|| {
+                        let seen: usize = param("from=s")?.parse().unwrap();
+                        (room == ROOM)
+                            .then(|| log.items[..seen].iter().filter_map(Item::event).count())
+                    });
+                    let from: usize = from.unwrap_or(history.len());
                     let limit = param("limit=").unwrap().parse::<usize>().unwrap();
                     let end =
                         from.saturating_sub(limit.min(log.history_page_size.unwrap_or(limit)));
@@ -4417,13 +4451,31 @@ mod catch_up_tests {
                 tokio::time::sleep(delay).await;
                 chunk.reverse();
                 for event in &mut chunk {
-                    event["room_id"] = json!(ROOM);
+                    event["room_id"] = json!(room_of(p, "/messages"));
                 }
                 let mut page = json!({"start": format!("t{from}"), "chunk": chunk});
                 if end > 0 {
                     page["end"] = json!(format!("t{end}"));
                 }
                 (200, page)
+            }
+            // Asked before the first send: the room is not encrypted.
+            ("GET", p) if p.ends_with("/state/m.room.encryption/") => {
+                (404, json!({"errcode": "M_NOT_FOUND", "error": "not found"}))
+            }
+            ("PUT", p) if p.contains("/send/") => {
+                let stall = {
+                    let mut log = log.lock().unwrap();
+                    let stall = std::mem::take(&mut log.stall_next_send);
+                    log.stalled |= stall;
+                    stall
+                };
+                if stall {
+                    // Until the daemon is dropped.
+                    let _ = stream.read(&mut [0u8; 1]).await;
+                    return Ok(());
+                }
+                (200, json!({"event_id": "$sent"}))
             }
             _ => (
                 404,
@@ -4524,6 +4576,18 @@ mod catch_up_tests {
                     panic!("the sync loop exited: {result:?}")
                 }
                 () = hs.wait_until_caught_up() => {}
+            }
+        }
+
+        /// Run the sync loop until routing is stuck in the unknown-persona
+        /// ack of a message it has just filed, and abandon it there, as a
+        /// signal does.
+        async fn sync_until_stalled(&mut self, hs: &Homeserver) {
+            tokio::select! {
+                result = resilient_sync(&self.client, &self.contexts, &mut self.rooms) => {
+                    panic!("the sync loop exited: {result:?}")
+                }
+                () = hs.wait_until_stalled() => {}
             }
         }
 
@@ -4883,6 +4947,178 @@ mod catch_up_tests {
         }
         daemon.sync_until_caught_up(&hs).await;
         assert_eq!(daemon.check("writer_agent").await, expected);
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A message whose unknown-persona ack the daemon can be stopped in.
+    fn stopper(event_id: &str) -> Value {
+        human(event_id, None, "@nobody are you there")
+    }
+
+    fn event_ids(entries: &[(String, String, String, Option<String>)]) -> Vec<&str> {
+        entries.iter().map(|entry| entry.0.as_str()).collect()
+    }
+
+    /// #363: the daemon stops part way through a response that is not
+    /// `limited`, and the SDK has already saved the position after it.
+    async fn stopped_mid_response(room_omitted: bool) {
+        let hs = Homeserver::start().await;
+        let dir = test_support::tempdir("safehoused-stop-mid-response");
+        let mut daemon = Daemon::start(&hs, &dir).await;
+        hs.post(handoff("$seen", "writer_agent", "before"));
+        daemon.sync_until_caught_up(&hs).await;
+        assert_eq!(daemon.check("writer_agent").await.len(), 1);
+
+        hs.post(handoff("$one", "writer_agent", "one"));
+        hs.post(stopper("$two"));
+        hs.post(handoff("$three", "writer_agent", "three"));
+        hs.post(handoff("$four", "writer_agent", "four"));
+        hs.log.lock().unwrap().stall_next_send = true;
+        daemon.sync_until_stalled(&hs).await;
+        drop(daemon);
+
+        let mut expected = vec!["$one", "$two", "$three", "$four"];
+        if room_omitted {
+            hs.log.lock().unwrap().omit_quiet_room = true;
+        } else {
+            hs.post(handoff("$down", "writer_agent", "sent while down"));
+            expected.push("$down");
+        }
+        let mut daemon = Daemon::start(&hs, &dir).await;
+        daemon.sync_until_caught_up(&hs).await;
+        assert_eq!(event_ids(&daemon.check("writer_agent").await), expected);
+        assert_eq!(event_ids(&daemon.check("reviewer_agent").await), ["$two"]);
+        assert_eq!(daemon.contexts.registry.status()["unfilled_sync_gaps"], 0);
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_stop_mid_response_loses_and_repeats_no_mail() {
+        stopped_mid_response(false).await;
+    }
+
+    #[tokio::test]
+    async fn a_stop_mid_response_is_recovered_for_a_room_left_out_after_the_restart() {
+        stopped_mid_response(true).await;
+    }
+
+    #[tokio::test]
+    async fn a_stop_between_two_rooms_recovers_the_second() {
+        let hs = Homeserver::start().await;
+        let dir = test_support::tempdir("safehoused-stop-between-rooms");
+        let mut daemon = Daemon::start(&hs, &dir).await;
+        hs.log.lock().unwrap().beside = Some(handoff("$other0", "writer_agent", "other"));
+        hs.post(handoff("$seen", "writer_agent", "before"));
+        daemon.sync_until_caught_up(&hs).await;
+        assert_eq!(daemon.check("writer_agent").await.len(), 2);
+
+        // Rooms are routed in id order, so `ROOM` is first.
+        hs.log.lock().unwrap().beside = Some(handoff("$other1", "writer_agent", "other"));
+        hs.post(handoff("$one", "writer_agent", "one"));
+        hs.post(stopper("$two"));
+        hs.log.lock().unwrap().stall_next_send = true;
+        daemon.sync_until_stalled(&hs).await;
+        assert_eq!(
+            event_ids(&daemon.check("writer_agent").await),
+            ["$one", "$two"],
+            "the second room has not been reached"
+        );
+        drop(daemon);
+
+        hs.log.lock().unwrap().omit_quiet_room = true;
+        let daemon = Daemon::start(&hs, &dir).await;
+        assert_eq!(event_ids(&daemon.check("writer_agent").await), ["$other1"]);
+        assert_eq!(daemon.contexts.registry.status()["unfilled_sync_gaps"], 0);
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The event in flight at a stop is routed again, possibly after its
+    /// mailbox row was consumed and collected.
+    #[tokio::test]
+    async fn a_redelivery_after_a_stop_does_not_refile_consumed_mail() {
+        let hs = Homeserver::start().await;
+        let dir = test_support::tempdir("safehoused-stop-consumed");
+        let mut daemon = Daemon::start(&hs, &dir).await;
+        hs.post(handoff("$seen", "writer_agent", "before"));
+        daemon.sync_until_caught_up(&hs).await;
+        hs.post(stopper("$consumed"));
+        hs.log.lock().unwrap().stall_next_send = true;
+        daemon.sync_until_stalled(&hs).await;
+        assert_eq!(
+            event_ids(&daemon.check("writer_agent").await),
+            ["$seen", "$consumed"]
+        );
+        // Another delivery to the persona collects the consumed rows.
+        daemon
+            .contexts
+            .registry
+            .mailbox_deliver(
+                false,
+                OTHER_ROOM,
+                "$later",
+                PEER,
+                &envelope::unknown_persona_ack("writer_agent", "x", &personas()),
+            )
+            .await
+            .unwrap();
+        let rows: i64 = rusqlite::Connection::open(dir.join("mailbox.sqlite3"))
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE event_id = '$consumed' \
+                 AND persona = 'writer_agent'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 0, "the consumed row is gone");
+        drop(daemon);
+
+        let daemon = Daemon::start(&hs, &dir).await;
+        assert!(!event_ids(&daemon.check("writer_agent").await).contains(&"$consumed"));
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    async fn clean_restart(room_omitted: bool) {
+        let hs = Homeserver::start().await;
+        let dir = test_support::tempdir("safehoused-clean-restart");
+        let mut daemon = Daemon::start(&hs, &dir).await;
+        hs.post(handoff("$one", "writer_agent", "one"));
+        daemon.sync_until_caught_up(&hs).await;
+        drop(daemon);
+        hs.log.lock().unwrap().omit_quiet_room = room_omitted;
+        let daemon = Daemon::start(&hs, &dir).await;
+        assert_eq!(event_ids(&daemon.check("writer_agent").await), ["$one"]);
+        assert_eq!(daemon.contexts.registry.status()["unfilled_sync_gaps"], 0);
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_clean_restart_files_nothing_twice() {
+        clean_restart(false).await;
+        clean_restart(true).await;
+    }
+
+    #[tokio::test]
+    async fn a_position_history_no_longer_reaches_is_counted_at_boot() {
+        let hs = Homeserver::start().await;
+        let dir = test_support::tempdir("safehoused-unreachable-position");
+        let mut daemon = Daemon::start(&hs, &dir).await;
+        hs.post(handoff("$one", "writer_agent", "one"));
+        daemon.sync_until_caught_up(&hs).await;
+        assert_eq!(daemon.check("writer_agent").await.len(), 1);
+        drop(daemon);
+        rusqlite::Connection::open(dir.join("mailbox.sqlite3"))
+            .unwrap()
+            .execute("UPDATE routing_positions SET event_id = '$nowhere'", [])
+            .unwrap();
+        let daemon = Daemon::start(&hs, &dir).await;
+        assert!(daemon.check("writer_agent").await.is_empty());
+        assert_eq!(daemon.contexts.registry.status()["unfilled_sync_gaps"], 1);
         drop(daemon);
         let _ = std::fs::remove_dir_all(dir);
     }

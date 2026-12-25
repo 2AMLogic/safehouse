@@ -73,6 +73,10 @@ pub enum Pass {
 /// Process a sync response before requesting the next. At boot the replay
 /// for each room ends before its first deliverable event, including backfill.
 ///
+/// The routing position advances after each event, and a warm boot pages every
+/// known room back to it, so a stop part way through a response loses nothing
+/// (#363).
+///
 /// Infallible on purpose: the SDK has already saved the sync position, so
 /// giving up on one room would lose the mail of every room after it.
 pub async fn route_response(
@@ -83,14 +87,23 @@ pub async fn route_response(
     pass: Pass,
 ) {
     let at_boot = pass != Pass::Live;
+    // An incremental response can omit an unchanged room altogether, including
+    // one the daemon had not finished routing when it last stopped.
+    let mut omitted = Vec::new();
     if at_boot {
-        // An incremental response can omit an unchanged room altogether.
         for room in client.joined_rooms() {
-            if !response.rooms.joined.contains_key(room.room_id()) {
+            let id = room.room_id();
+            if response.rooms.joined.contains_key(id) || response.rooms.left.contains_key(id) {
+                continue;
+            }
+            if pass == Pass::WarmBoot && rooms.joined.contains(id) {
+                omitted.push((id.to_owned(), Timeline::default(), true));
+            } else {
                 replay_room_history(&room, &contexts.registry, None, &[]).await;
             }
         }
     }
+    let next_batch = response.next_batch;
     let joining = response
         .rooms
         .joined
@@ -101,7 +114,7 @@ pub async fn route_response(
         .left
         .into_iter()
         .map(|(id, r)| (id, r.timeline, false));
-    for (id, timeline, is_joined) in joining.chain(leaving) {
+    for (id, timeline, is_joined) in omitted.into_iter().chain(joining).chain(leaving) {
         let previously_joined = if is_joined {
             !rooms.joined.insert(id.clone())
         } else {
@@ -113,7 +126,10 @@ pub async fn route_response(
         };
         let own = client.user_id();
         let mut batch = RoomBatch::new(timeline);
-        if pass != Pass::ColdBoot && is_joined && batch.limited {
+        // The SDK saves the sync position before the response is routed, so
+        // after a restart even a short response can start past unrouted mail.
+        let resuming = pass == Pass::WarmBoot && previously_joined && !batch.limited;
+        if pass != Pass::ColdBoot && is_joined && (batch.limited || resuming) {
             // A room joined since the last response is mail from the join on.
             let filled = if previously_joined {
                 let marker = match rooms.unsaved.get(&id) {
@@ -127,7 +143,16 @@ pub async fn route_response(
                     }
                 };
                 match marker {
-                    Ok(marker) => batch.fill_gap(&room, own, Boundary::Marker(marker)).await,
+                    // No position to resume from, and the server skipped nothing.
+                    Ok(None) if resuming => Ok(()),
+                    Ok(marker) => {
+                        if resuming {
+                            // A room left out of the response has no
+                            // `prev_batch`; page from where the response ends.
+                            batch.before.get_or_insert_with(|| next_batch.clone());
+                        }
+                        batch.fill_gap(&room, own, Boundary::Marker(marker)).await
+                    }
                     Err(err) => Err(err),
                 }
             } else if batch.events.iter().any(|e| is_own_join(e, own)) {
@@ -172,6 +197,17 @@ pub async fn route_response(
                 route_timeline_event(client, &room, contexts, event).await;
             } else {
                 observe_thread(&room, contexts, event, &recorded).await;
+            }
+            // Where a restart resumes if the daemon stops before the next
+            // event. Not on a cold boot, whose unrouted events are history a
+            // resume would file as mail. A failed write is reported by the
+            // save below, which covers the whole batch.
+            if let (true, true, Some(id)) = (pass != Pass::ColdBoot, is_joined, event_id(event)) {
+                let _ = contexts
+                    .registry
+                    .mailbox
+                    .set_routing_position(room.room_id().as_str(), Some(&id))
+                    .await;
             }
         }
         let latest = batch.events.iter().rev().find_map(event_id);
