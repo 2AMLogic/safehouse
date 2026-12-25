@@ -165,6 +165,9 @@ run_case() {
 	STANDIN_SHUTDOWN_RC="$2" STANDIN_PIDFILE="$dir/standin.pid" STANDIN_EXIT_WHEN="$dir/exit-now" \
 		HOME="$CASE_HOME" TMPDIR="$dir/tmp" PATH="$dir/stubs:$PATH" \
 		"$dir/repo/scripts/install.sh" <"$dir/stdin" >"$OUT" 2>"$ERR" || RC=$?
+	# Every exit path must remove the private directories the installer made.
+	[ -z "$(ls -A "$dir/tmp")" ] ||
+		fail "the installer left temporary files behind: $(ls -A "$dir/tmp")$(transcript)"
 }
 
 # What the run printed, for a failure message.

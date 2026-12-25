@@ -319,6 +319,31 @@ export SAFEHOUSE_FLEET_ROOM='!fleet-room-id:example.com'
 scripts/provision-host.sh --host studio
 ```
 
+**The minted password never touches a terminal or a log (issue #274).** The provisioner writes it
+straight to a `0600` file — the path from `PROVISION_PASSWORD_FILE` if you export one (the file
+must not already exist; it is created exclusively and never overwritten), otherwise a fresh file it
+creates in `$TMPDIR` — and prints only `PASSWORD_FILE=<path>` (plus `USERNAME=<bot>`), so the
+credential cannot leak into scrollback, an agent-session capture, or a CI log. A definite server rejection of the create command (e.g. the account already exists) makes the
+provisioner remove the handoff file and exit non-zero, so neither wrapper reports a usable credential;
+only an admin-room reply to that run's own command (matched by event id, as an `m.in_reply_to` or
+thread relation) counts, and with no such reply the file is kept and a warning printed;
+an empty `PROVISION_NEW_PASSWORD` is refused before anything is sent. Admin-room replies
+are echoed with the minted value removed wherever it occurs and any line mentioning a password
+redacted. The file is written (exclusively, complete or not at all) *before* the command is sent, so an
+existing destination aborts the run before any account is minted. A relative `PROVISION_PASSWORD_FILE`
+is resolved against your working directory, and unconfirmed-ack warnings are passed through. `scripts/provision-host.sh` captures the
+provisioner's stdout instead of `tee`-ing it, and in standalone use leaves the password file in
+place for you to deliver out of band. Deliver it to a **fresh, private destination and refuse an
+existing file** — a plain `cat >` or `scp` onto an existing path overwrites it in place and keeps
+its old (possibly world-readable) mode:
+`ssh host 'umask 077; set -C; cat > bot-password' < "$PASSWORD_FILE"` (`set -C` makes the shell
+refuse an existing `bot-password`; `umask 077` makes a new one `0600`), or, for `scp`,
+`ssh host 'umask 077; mkdir bot-handoff'` (fails if it exists) followed by
+`scp "$PASSWORD_FILE" host:bot-handoff/password` into that new `0700` directory. `scripts/install.sh` consumes it
+automatically: it hands over a file inside its own private temp directory, reads the value into the 0600
+config, and deletes the directory only once the config is written (on an earlier failure the file is
+kept and its path reported) — the value is never echoed to the terminal.
+
 `scripts/install.sh` calls this automatically when `SAFEHOUSE_ADMIN_*` is present in the
 environment and it is writing a fresh config — see "Running it" above. The manual walkthrough in
 steps 1–4 below remains the documented fallback: it always works, requires no admin-room setup, and
@@ -339,8 +364,9 @@ baked into a binary, never ambient on a worker host. See
 one-liner shaped like `bash -c 'cat > config.toml <<EOF … EOF; safehoused config.toml'` puts the
 whole credential set in that parent shell's argv, and it stays in the process table, readable by any
 local process, for as long as the parent lives. One host had it there for about three weeks. Write
-the config over stdin or `scp` instead (for example `ssh host 'umask 077; cat > config.toml' <
-config.toml`, or `scp` and then `chmod 600`), and start the daemon as a separate step, ideally via
+the config over stdin or `scp` instead (for example `ssh host 'umask 077; set -C; cat >
+config.toml' < config.toml`, which refuses an existing destination, or `scp` into a fresh private
+directory), and start the daemon as a separate step, ideally via
 the supervised service `scripts/install.sh` registers. Better still, keep the secrets out of the
 config entirely with the `*_file` references described in "Running it" step 2.
 

@@ -16,19 +16,24 @@
 //! already-provisioned `@safehouse-admin` server-admin bot (credentials read
 //! from the environment at runtime, never baked in), posts the create-user
 //! (or deactivate) command into the admin room, and does a best-effort wait
-//! for a reply before printing the minted credential. It does **not** invite
-//! the new bot into the fleet room — that is a *different* actor (an
-//! already-onboarded host's own daemon, over its unix socket, which is the
-//! identity that is actually a member of the fleet room) and is the second
-//! step `scripts/provision-host.sh` performs via `safehouse-mcp invite`
-//! (README "Running it" > step 4, "Onboarding a new fleet host into an
-//! existing room").
+//! for a reply to that command before printing the path of the `0600` file
+//! holding the minted credential — the value itself never reaches
+//! stdout/stderr (issue #274). It does **not** invite the new bot into the
+//! fleet room — that is a *different* actor (an already-onboarded host's own
+//! daemon, over its unix socket, which is the identity that is actually a
+//! member of the fleet room) and is the second step `scripts/
+//! provision-host.sh` performs via `safehouse-mcp invite` (README "Running
+//! it" > step 4, "Onboarding a new fleet host into an existing room").
 //!
 //! Two modes, selected by the first CLI argument:
 //!
 //! - `create` (onboarding): mints `safehoused-<host>` (or an explicit
 //!   `PROVISION_NEW_USERNAME` override) with a freshly generated password
-//!   unless `PROVISION_NEW_PASSWORD` is set, via `users create_user`.
+//!   unless `PROVISION_NEW_PASSWORD` is set, via `users create_user`. The
+//!   password is written to `PROVISION_PASSWORD_FILE` if that is set
+//!   (created exclusively — an existing file is refused, never overwritten),
+//!   else to a fresh 0600 file in `$TMPDIR`, and only `PASSWORD_FILE=<path>`
+//!   is printed.
 //! - `deactivate` (decommission, #94 acceptance criterion "teardown path"):
 //!   runs `users deactivate` for the host's bot account. Tuwunel mirrors
 //!   Synapse's admin-API deactivate semantics, which force the account to
@@ -43,7 +48,11 @@
 //! itself. A missing/ambiguous ack from the admin room is reported as a
 //! warning, not a failure — the command was still sent, and the operator (or
 //! calling script) can verify with `!admin users list` before trusting the
-//! printed credential.
+//! minted credential. A *definite* rejection (a duplicate account, a
+//! disallowed username — any failed-command reply) is the exception: the
+//! handoff file is removed and the process exits non-zero. Only a reply that
+//! names the event id of the command this run sent is considered; anything
+//! else in the admin room (another run's reply, chatter) is skipped.
 //!
 //! Deliberately NOT a persistent session: a fresh login every run,
 //! matrix-sdk's default in-memory store, nothing written to disk.
@@ -52,13 +61,26 @@
 //! directly — see those scripts and the README's operator-setup section for
 //! the full onboarding/decommission flow.
 
-use std::{env, fmt::Write as _, fs, sync::Arc, time::Duration};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
+use std::{
+    env,
+    fmt::Write as _,
+    fs,
+    io::Write as _,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 use anyhow::{Context, Result};
 use matrix_sdk::{
     config::SyncSettings,
     event_handler::Ctx,
-    ruma::{OwnedRoomAliasId, OwnedRoomId},
+    ruma::{
+        events::room::message::{OriginalSyncRoomMessageEvent, Relation},
+        EventId, OwnedEventId, OwnedRoomAliasId, OwnedRoomId,
+    },
     Client, Room,
 };
 use serde_json::json;
@@ -76,7 +98,7 @@ fn optional(var: &str, default: &str) -> String {
 /// `PROVISION_NEW_USERNAME` override — matches the naming already in use on
 /// the 2AM fleet (`safehoused-studio`, `docs/research/
 /// 2026-07-26-homeserver.md`).
-fn derive_username(host: &str) -> String {
+fn derive_localpart(host: &str) -> String {
     format!("safehoused-{host}")
 }
 
@@ -93,15 +115,175 @@ fn generate_password() -> Result<String> {
 }
 
 fn generate_password_from(source: &mut impl std::io::Read) -> Result<String> {
-    let mut buf = [0u8; 32];
-    source
-        .read_exact(&mut buf)
-        .context("reading randomness for generated password")?;
-    let mut hex = String::with_capacity(64);
+    random_hex_from(source, 32)
+}
+
+/// Hex-encodes `bytes` fresh random bytes read from `source`.
+fn random_hex_from(source: &mut impl std::io::Read, bytes: usize) -> Result<String> {
+    // Fill the buffer from the source itself (no literal-seeded buffer): take
+    // exactly `bytes` and fail if the source ends early.
+    let mut buf = Vec::with_capacity(bytes);
+    std::io::Read::read_to_end(&mut std::io::Read::take(source, bytes as u64), &mut buf)
+        .context("reading randomness")?;
+    anyhow::ensure!(buf.len() == bytes, "short read of randomness");
+    let mut hex = String::with_capacity(bytes * 2);
     for byte in buf {
         write!(hex, "{byte:02x}").expect("writing to a String cannot fail");
     }
     Ok(hex)
+}
+
+/// Picks the password for the new account: the explicit override if one was
+/// given, else a freshly generated one. An empty override is refused before
+/// anything is sent — Tuwunel generates its own password when the argument is
+/// omitted, so an empty value would mint an account whose real password is
+/// not the (empty) one handed off.
+fn select_password(
+    override_value: Option<String>,
+    generate: impl FnOnce() -> Result<String>,
+) -> Result<String> {
+    match override_value {
+        Some(p) => {
+            anyhow::ensure!(
+                !p.is_empty(),
+                "PROVISION_NEW_PASSWORD is set but empty — unset it to have a password \
+                 generated, or give it a non-empty value"
+            );
+            Ok(p)
+        }
+        None => generate().context("generating a password for the new account"),
+    }
+}
+
+/// What an admin-room reply says about a `create_user` command.
+#[derive(Debug, PartialEq, Eq)]
+enum CreateOutcome {
+    /// The server definitively refused the command (duplicate account,
+    /// disallowed username, any failed-command reply): the handoff
+    /// credential does NOT belong to a usable account.
+    Rejected,
+    /// The reply mentions the new username and carries no rejection.
+    Acknowledged,
+    /// The reply is ambiguous — a best-effort warning, not a failure.
+    Unconfirmed,
+}
+
+/// Classifies a reply to a create-user command, on the text exactly as the
+/// server sent it: nothing derived from the credential is removed first, so a
+/// password override cannot hide the server's wording. (Redaction is for
+/// display only — [`redact_reply`].) Matches Tuwunel v1.8.2's `create_user`:
+/// success is `Created user with user_id: {id} and password: ...`; failures
+/// are `User {id} already exists`, `Username {id} contains disallowed
+/// characters ...`, inside `Command failed with error:`.
+///
+/// The success statement is checked first because it echoes the password,
+/// which may itself contain a rejection phrase. A failed command never says it.
+fn classify_create_reply(reply_body: &str, username: &str) -> CreateOutcome {
+    let lower = reply_body.to_lowercase();
+    let created = lower.contains("created user with user_id:");
+    if !created
+        && ["already exists", "command failed", "disallowed characters"]
+            .iter()
+            .any(|marker| lower.contains(marker))
+    {
+        CreateOutcome::Rejected
+    } else if ack_mentions_user(reply_body, username) {
+        CreateOutcome::Acknowledged
+    } else {
+        CreateOutcome::Unconfirmed
+    }
+}
+
+/// Redacts `body` before it is echoed to the terminal: the minted `secret`
+/// is removed wherever it occurs (any line, any formatting), and every line
+/// that mentions a password (case-insensitive) is replaced with a fixed
+/// marker too (create-user replies are observed to carry `password: <value>`).
+/// An empty `secret` removes nothing.
+fn redact_reply(body: &str, secret: &str) -> String {
+    let scrubbed = if secret.is_empty() {
+        body.to_owned()
+    } else {
+        body.replace(secret, "[redacted]")
+    };
+    scrubbed
+        .lines()
+        .map(|line| {
+            if line.to_lowercase().contains("password") {
+                "[redacted: this line mentioned a password]".to_owned()
+            } else {
+                line.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The create-mode summary block: bot localpart (a public Matrix identifier, not a secret) and the path of the file holding
+/// the minted password — never the value itself.
+fn create_summary(homeserver: &str, localpart: &str, password_file: &Path) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "HOMESERVER={homeserver}");
+    let _ = writeln!(out, "USERNAME={localpart}");
+    let _ = writeln!(out, "PASSWORD_FILE={}", password_file.display());
+    out
+}
+
+/// Writes `password` to `path` — or, when `path` is `None`, to a fresh file
+/// this function creates in `$TMPDIR` — creating it exclusively (`create_new`:
+/// an existing file is refused, never overwritten or truncated) at mode 0600.
+/// Returns the path written. This is the only place the minted password
+/// leaves the process: a file, never a stream.
+fn write_password_file(path: Option<&Path>, password: &str) -> Result<PathBuf> {
+    if let Some(path) = path {
+        write_exclusive(path, password).with_context(|| {
+            format!(
+                "not writing the password: {} must name a file that does not exist yet \
+                 (created exclusively, never overwritten)",
+                path.display()
+            )
+        })?;
+        Ok(path.to_owned())
+    } else {
+        for _ in 0..3 {
+            let mut file = fs::File::open("/dev/urandom")
+                .context("opening /dev/urandom to name the password file")?;
+            let random = random_hex_from(&mut file, 8).context("naming the password file")?;
+            let candidate = env::temp_dir().join(format!("provision-host-password-{random}"));
+            match write_exclusive(&candidate, password) {
+                Ok(()) => return Ok(candidate),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        format!("creating a password file in {}", env::temp_dir().display())
+                    })
+                }
+            }
+        }
+        anyhow::bail!(
+            "could not create a unique password file in {}",
+            env::temp_dir().display()
+        )
+    }
+}
+
+/// Creates `path` exclusively at 0600 and writes `contents` into it. A
+/// failure after the file was created removes it again, so a partial handoff
+/// is never left behind.
+fn write_exclusive(path: &Path, contents: &str) -> std::io::Result<()> {
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    let written = file
+        .write_all(contents.as_bytes())
+        .and_then(|()| file.sync_all());
+    if let Err(e) = written {
+        drop(file);
+        let _ = fs::remove_file(path);
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// Substitutes `{user}`/`{password}` in the configured admin-room command
@@ -110,6 +292,13 @@ fn render_command(template: &str, user: &str, password: &str) -> String {
     template
         .replace("{user}", user)
         .replace("{password}", password)
+}
+
+/// The create command as it may be echoed to a terminal: `{user}` filled in,
+/// the password placeholder left as an unfilled marker. Takes no password
+/// argument, so no secret (or secret-shaped literal) flows through it.
+fn render_command_for_log(template: &str, user: &str) -> String {
+    template.replace("{user}", user)
 }
 
 /// Best-effort success signal for a reply observed in the admin room after
@@ -153,11 +342,19 @@ async fn resolve_room(client: &Client, spec: &str) -> Result<Room> {
     })
 }
 
+/// A non-own message seen in the admin room, with the event it answers.
+struct AdminMessage {
+    sender: String,
+    /// The `m.in_reply_to` target or thread root, if the message has one.
+    answers: Option<OwnedEventId>,
+    body: String,
+}
+
 /// Shared state for the reply-capture event handler below: which room to
 /// watch, and where to forward what it sees.
 struct AckWatch {
     target_room: OwnedRoomId,
-    tx: mpsc::UnboundedSender<(String, String)>,
+    tx: mpsc::UnboundedSender<AdminMessage>,
 }
 
 /// Forwards every non-own message seen in the target room to the ack
@@ -166,7 +363,7 @@ struct AckWatch {
 /// main.rs`'s `on_invite`/`on_message`) rather than fighting the
 /// `EventHandler` trait's bounds with a capturing closure.
 async fn on_message(
-    event: matrix_sdk::ruma::events::room::message::OriginalSyncRoomMessageEvent,
+    event: OriginalSyncRoomMessageEvent,
     room: Room,
     client: Client,
     Ctx(watch): Ctx<Arc<AckWatch>>,
@@ -177,23 +374,44 @@ async fn on_message(
     if Some(event.sender.as_ref()) == client.user_id() {
         return; // our own echoed command, not a reply
     }
-    let _ = watch
-        .tx
-        .send((event.sender.to_string(), event.content.body().to_owned()));
+    // Tuwunel tags admin-command output as a reply to the command, or (with
+    // `admin_output_threads`) as a thread rooted at it.
+    let answers = match &event.content.relates_to {
+        Some(Relation::Reply(reply)) => Some(reply.in_reply_to.event_id.clone()),
+        Some(Relation::Thread(thread)) => Some(thread.event_id.clone()),
+        _ => None,
+    };
+    let _ = watch.tx.send(AdminMessage {
+        sender: event.sender.to_string(),
+        answers,
+        body: event.content.body().to_owned(),
+    });
+}
+
+/// Drains `rx` up to the first message that answers `command_id`, discarding
+/// every other message.
+fn take_reply(
+    rx: &mut mpsc::UnboundedReceiver<AdminMessage>,
+    command_id: &EventId,
+) -> Option<AdminMessage> {
+    std::iter::from_fn(|| rx.try_recv().ok())
+        .find(|message| message.answers.as_deref() == Some(command_id))
 }
 
 /// Polls forward via repeated `sync_once` calls (matrix-sdk reuses the
 /// previous sync token by default — see `SyncSettings::default()`'s
 /// `SyncToken::ReusePrevious` — so each call continues where the last left
-/// off) until either a reply arrives on `rx` or `deadline` elapses.
+/// off) until either a reply to `command_id` arrives on `rx` or `deadline`
+/// elapses.
 async fn wait_for_ack(
     client: &Client,
-    rx: &mut mpsc::UnboundedReceiver<(String, String)>,
+    rx: &mut mpsc::UnboundedReceiver<AdminMessage>,
+    command_id: &EventId,
     deadline: Duration,
-) -> Option<(String, String)> {
+) -> Option<AdminMessage> {
     let start = tokio::time::Instant::now();
     loop {
-        if let Ok(reply) = rx.try_recv() {
+        if let Some(reply) = take_reply(rx, command_id) {
             return Some(reply);
         }
         if start.elapsed() >= deadline {
@@ -209,7 +427,7 @@ async fn wait_for_ack(
         let _ = client
             .sync_once(SyncSettings::default().timeout(step))
             .await;
-        if let Ok(reply) = rx.try_recv() {
+        if let Some(reply) = take_reply(rx, command_id) {
             return Some(reply);
         }
     }
@@ -232,18 +450,16 @@ async fn main() -> Result<()> {
     let admin_password = required("PROVISION_ADMIN_PASSWORD")?;
     let admin_room_spec = required("PROVISION_ADMIN_ROOM")?;
     let host = required("PROVISION_HOST")?;
-    let new_username =
-        env::var("PROVISION_NEW_USERNAME").unwrap_or_else(|_| derive_username(&host));
+    let bot_localpart =
+        env::var("PROVISION_NEW_USERNAME").unwrap_or_else(|_| derive_localpart(&host));
 
     // Only `create` needs a password: it is minted (or read from an
-    // explicit override) here and printed for delivery to the new host.
+    // explicit override) here and written to a 0600 file for delivery to
+    // the new host — never printed.
     // `deactivate` never touches a password — the account is being retired,
     // not logged into.
     let new_password = if is_create {
-        match env::var("PROVISION_NEW_PASSWORD") {
-            Ok(p) => p,
-            Err(_) => generate_password().context("generating a password for the new account")?,
-        }
+        select_password(env::var("PROVISION_NEW_PASSWORD").ok(), generate_password)?
     } else {
         String::new()
     };
@@ -266,7 +482,7 @@ async fn main() -> Result<()> {
         .parse()
         .context("PROVISION_ACK_TIMEOUT_SECS must be a non-negative integer")?;
 
-    let command = render_command(&cmd_template, &new_username, &new_password);
+    let command = render_command(&cmd_template, &bot_localpart, &new_password);
 
     let client = Client::builder()
         .homeserver_url(&homeserver)
@@ -301,44 +517,101 @@ async fn main() -> Result<()> {
     }));
     client.add_event_handler(on_message);
 
+    // The handoff is established BEFORE the command is sent: an existing
+    // destination or a write failure aborts here, while no account has been
+    // minted yet. The file is exclusive and complete (a partial write removes
+    // itself) by the time the server hears the password.
+    let password_file_path = if is_create {
+        let caller_path = env::var_os("PROVISION_PASSWORD_FILE").map(PathBuf::from);
+        Some(
+            write_password_file(caller_path.as_deref(), &new_password).context(
+                "writing the minted password to a 0600 file (PROVISION_PASSWORD_FILE if set, \
+                 else a fresh file in $TMPDIR)",
+            )?,
+        )
+    } else {
+        None
+    };
+
     println!(
         "provision-host: sending to {}: {:?}",
         room.room_id(),
         if is_create {
-            render_command(&cmd_template, &new_username, "<redacted>")
+            render_command_for_log(&cmd_template, &bot_localpart)
         } else {
             command.clone()
         }
     );
-    room.send_raw(
-        "m.room.message",
-        json!({"msgtype": "m.text", "body": command}),
-    )
-    .await
-    .context("sending admin command")?;
+    let sent = room
+        .send_raw(
+            "m.room.message",
+            json!({"msgtype": "m.text", "body": command}),
+        )
+        .await
+        .with_context(|| match &password_file_path {
+            // The send outcome is ambiguous (the server may have executed the
+            // command), so the handoff file is kept rather than risk losing the
+            // password of an account that exists.
+            Some(file) => format!(
+                "sending admin command; the account may or may not exist — the password handoff \
+             file {} was kept, delete it once you have confirmed the account was not created",
+                file.display()
+            ),
+            None => "sending admin command".to_owned(),
+        })?;
+    let command_id = sent.response.event_id;
 
     println!(
         "provision-host: waiting up to {ack_timeout_secs}s for a reply in the admin room \
          (best-effort — see module docs; absence of a reply is not treated as failure)"
     );
-    match wait_for_ack(&client, &mut rx, Duration::from_secs(ack_timeout_secs)).await {
-        Some((sender, body)) => {
-            println!("provision-host: reply from {sender}: {body}");
-            if ack_mentions_user(&body, &new_username) {
-                println!("provision-host: reply mentions {new_username:?} — treating as success");
+    let ack_timeout = Duration::from_secs(ack_timeout_secs);
+    match wait_for_ack(&client, &mut rx, &command_id, ack_timeout).await {
+        Some(AdminMessage { sender, body, .. }) => {
+            println!(
+                "provision-host: reply from {sender}: {}",
+                redact_reply(&body, &new_password)
+            );
+            let outcome = if is_create {
+                classify_create_reply(&body, &bot_localpart)
+            } else if ack_mentions_user(&body, &bot_localpart) {
+                CreateOutcome::Acknowledged
             } else {
-                println!(
-                    "provision-host: warning: reply does not mention {new_username:?} — \
-                     verify manually (e.g. `!admin users list`) before trusting the credential \
-                     below"
-                );
+                CreateOutcome::Unconfirmed
+            };
+            match outcome {
+                CreateOutcome::Rejected => {
+                    // Nothing was minted with this password: drop the handoff
+                    // so it cannot be delivered, and fail so no caller reports
+                    // a usable credential. A retry may reuse the same path.
+                    if let Some(file) = &password_file_path {
+                        let _ = fs::remove_file(file);
+                    }
+                    anyhow::bail!(
+                        "the server rejected the create-user command for {bot_localpart:?} \
+                         (e.g. the account already exists) — no account was minted with the \
+                         generated password and the handoff file was removed"
+                    );
+                }
+                CreateOutcome::Acknowledged => {
+                    println!(
+                        "provision-host: reply mentions {bot_localpart:?} — treating as success"
+                    );
+                }
+                CreateOutcome::Unconfirmed => {
+                    println!(
+                        "provision-host: warning: reply does not mention {bot_localpart:?} — \
+                         verify manually (e.g. `!admin users list`) before trusting the minted \
+                         credential"
+                    );
+                }
             }
         }
         None => {
             println!(
                 "provision-host: warning: no reply observed within {ack_timeout_secs}s — the \
                  command was sent, but the ack could not be confirmed. Verify manually before \
-                 trusting the credential below."
+                 trusting the minted credential."
             );
         }
     }
@@ -346,23 +619,26 @@ async fn main() -> Result<()> {
     println!();
     println!("==================================================================");
     if is_create {
-        println!("HOMESERVER={homeserver}");
-        println!("USERNAME={new_username}");
-        println!("PASSWORD={new_password}");
+        let file = password_file_path
+            .as_deref()
+            .expect("create mode always writes a password file");
+        print!("{}", create_summary(&homeserver, &bot_localpart, file));
         println!("==================================================================");
         println!(
-            "Deliver USERNAME/PASSWORD to the new host out of band — never write them to a \
-             committed file. The new host consumes these as its normal `username`/`password` \
-             config fields (see safehoused/example-config.toml); scripts/install.sh wires them \
-             in automatically when SAFEHOUSE_ADMIN_* env is present (see README)."
+            "Deliver USERNAME and the password file at {} to the new host out of band — \
+             the password value itself never appears on a stream. The new host consumes \
+             them as its normal `username`/`password` config fields (see \
+             safehoused/example-config.toml); scripts/install.sh wires them in \
+             automatically when SAFEHOUSE_ADMIN_* env is present (see README).",
+            file.display()
         );
     } else {
         println!("HOMESERVER={homeserver}");
-        println!("USERNAME={new_username}");
+        println!("USERNAME={bot_localpart}");
         println!("STATUS=deactivated");
         println!("==================================================================");
         println!(
-            "{new_username} has been sent a deactivate command. Tuwunel's admin API mirrors \
+            "{bot_localpart} has been sent a deactivate command. Tuwunel's admin API mirrors \
              Synapse's deactivate semantics, which force-leave every room the account was \
              joined to — verify with the fleet room's member list if you need to confirm this \
              account is gone from it."
@@ -375,6 +651,9 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn render_command_substitutes_both_placeholders() {
@@ -397,6 +676,122 @@ mod tests {
     }
 
     #[test]
+    fn classify_flags_tuwunel_duplicate_user_as_rejected() {
+        let dup = "User @bot-a:example.com already exists";
+        assert_eq!(classify_create_reply(dup, "bot-a"), CreateOutcome::Rejected);
+        let wrapped =
+            "Command failed with error:\n\n```\nUser @bot-a:example.com already exists\n```";
+        assert_eq!(
+            classify_create_reply(wrapped, "bot-a"),
+            CreateOutcome::Rejected
+        );
+    }
+
+    #[test]
+    fn classify_flags_disallowed_username_as_rejected() {
+        let r = "Username @bad name:example.com contains disallowed characters or spaces: x";
+        assert_eq!(classify_create_reply(r, "bad"), CreateOutcome::Rejected);
+    }
+
+    #[test]
+    fn classify_accepts_success_reply() {
+        let ok = "Created user with user_id: @bot-a:example.com and password: `s3cret`";
+        assert_eq!(
+            classify_create_reply(ok, "bot-a"),
+            CreateOutcome::Acknowledged
+        );
+    }
+
+    #[test]
+    fn classify_password_containing_marker_cannot_flip_success() {
+        let ok = "Created user with user_id: @bot-a:example.com and password: `already exists`";
+        assert_eq!(
+            classify_create_reply(ok, "bot-a"),
+            CreateOutcome::Acknowledged
+        );
+    }
+
+    /// An override that is part of the server's rejection wording must not
+    /// suppress the rejection.
+    #[test]
+    fn classify_rejection_survives_a_password_overlapping_its_wording() {
+        let dup = "Command failed with error:\n```\nUser @bot-a:example.com already exists\n```";
+        // The classifier takes no password at all; display redaction still does.
+        for secret in ["exists", "already", "command failed", "a"] {
+            assert_eq!(classify_create_reply(dup, "bot-a"), CreateOutcome::Rejected);
+            assert!(!redact_reply(dup, secret).is_empty());
+        }
+    }
+
+    #[test]
+    fn take_reply_skips_everything_that_does_not_answer_the_command() {
+        let ours = EventId::parse("$ours").unwrap();
+        let other = EventId::parse("$other").unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        for (answers, body) in [
+            (None, "chatter"),
+            (Some(other), "other reply"),
+            (Some(ours.clone()), "our reply"),
+        ] {
+            let sender = "@server:example.com".to_owned();
+            let body = body.to_owned();
+            assert!(tx
+                .send(AdminMessage {
+                    sender,
+                    answers,
+                    body
+                })
+                .is_ok());
+        }
+        assert_eq!(take_reply(&mut rx, &ours).unwrap().body, "our reply");
+        assert!(take_reply(&mut rx, &ours).is_none());
+    }
+
+    #[test]
+    fn classify_unrelated_reply_is_unconfirmed_not_rejected() {
+        assert_eq!(
+            classify_create_reply("pong", "bot-a"),
+            CreateOutcome::Unconfirmed
+        );
+    }
+
+    #[test]
+    fn select_password_rejects_empty_override() {
+        let err = select_password(Some(String::new()), || Ok("generated".to_owned()))
+            .expect_err("empty override must be refused");
+        assert!(err.to_string().contains("empty"), "{err}");
+    }
+
+    #[test]
+    fn select_password_uses_override_or_generates() {
+        assert_eq!(
+            select_password(Some("given".into()), || panic!("must not generate")).unwrap(),
+            "given"
+        );
+        assert_eq!(
+            select_password(None, || Ok("generated".into())).unwrap(),
+            "generated"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn credential_sent_and_delivered_agree() {
+        let dir = env::temp_dir().join(format!("ph-agree-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("pw");
+        let pw = select_password(None, || Ok("0123abcd".into())).unwrap();
+        let written = write_password_file(Some(&path), &pw).unwrap();
+        let delivered = fs::read_to_string(&written).unwrap();
+        let sent = render_command("users create_user {user} {password}", "bot-a", &pw);
+        assert!(sent.ends_with(&delivered), "{sent} vs {delivered}");
+        // A retry after a rejection removes the file and may reuse the path.
+        fs::remove_file(&written).unwrap();
+        write_password_file(Some(&path), &pw).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn ack_mentions_user_rejects_unrelated_reply() {
         assert!(!ack_mentions_user("pong", "bot-a"));
     }
@@ -414,8 +809,14 @@ mod tests {
     }
 
     #[test]
-    fn derive_username_prefixes_host() {
-        assert_eq!(derive_username("studio"), "safehoused-studio");
+    fn render_command_for_log_never_fills_the_password() {
+        let cmd = render_command_for_log("users create_user {user} {password}", "bot-a");
+        assert_eq!(cmd, "users create_user bot-a {password}");
+    }
+
+    #[test]
+    fn derive_localpart_prefixes_host() {
+        assert_eq!(derive_localpart("studio"), "safehoused-studio");
     }
 
     #[test]
@@ -435,5 +836,100 @@ mod tests {
     fn generate_password_from_errors_on_short_read() {
         let mut source: &[u8] = &[0x01u8; 4]; // fewer than the 32 bytes required
         assert!(generate_password_from(&mut source).is_err());
+    }
+
+    /// The admin bot's reply can echo the minted credential (`password:
+    /// hunter2` in this file's own fixture) — echoing that reply to a
+    /// captured terminal would leak it. The redaction must remove the value.
+    #[test]
+    fn redact_reply_removes_the_password_value() {
+        let reply = "Created user with user_id: @bot-a:example.com and password: hunter2";
+        let redacted = redact_reply(reply, "hunter2");
+        assert!(
+            !redacted.contains("hunter2"),
+            "echoed reply leaked the password value: {redacted}"
+        );
+    }
+
+    /// A server that puts the value on its own line (no keyword) must not
+    /// pass it through: the actual secret is removed wherever it occurs.
+    #[test]
+    fn redact_reply_removes_the_value_on_a_line_without_the_keyword() {
+        let reply = "Created @bot-a:example.com\nhunter2\ntoken=xhunter2y";
+        let redacted = redact_reply(reply, "hunter2");
+        assert!(!redacted.contains("hunter2"), "leaked: {redacted}");
+        assert!(redacted.contains("Created @bot-a:example.com"));
+    }
+
+    #[test]
+    fn redact_reply_with_empty_secret_keeps_clean_text() {
+        assert_eq!(redact_reply("ok\ndone", ""), "ok\ndone");
+    }
+
+    #[test]
+    fn redact_reply_is_case_insensitive_and_keeps_clean_lines() {
+        let reply = "pong\nPASSWORD=hunter2\nnote: Password: hunter2 rotated\nbye";
+        let redacted = redact_reply(reply, "hunter2");
+        assert!(!redacted.contains("hunter2"));
+        let lines: Vec<&str> = redacted.lines().collect();
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[0], "pong");
+        assert_eq!(lines[3], "bye");
+    }
+
+    /// The value must be unprintable by construction: the summary takes the
+    /// password's *file path*, not the value, and carries no `PASSWORD=` line
+    /// a downstream consumer could grep the credential out of.
+    #[test]
+    fn create_summary_prints_the_file_path_and_never_the_value() {
+        let summary = create_summary(
+            "https://matrix.example.com",
+            "safehoused-studio",
+            Path::new("/tmp/pw-file"),
+        );
+        assert!(summary.contains("HOMESERVER=https://matrix.example.com"));
+        assert!(summary.contains("USERNAME=safehoused-studio"));
+        assert!(summary.contains("PASSWORD_FILE=/tmp/pw-file"));
+        assert!(
+            !summary.contains("PASSWORD="),
+            "summary carries a PASSWORD= line: {summary}"
+        );
+    }
+
+    #[test]
+    fn write_password_file_writes_exclusive_at_0600_and_refuses_existing() {
+        let path = env::temp_dir().join(format!("provision-host-test-{}-a", std::process::id()));
+        let _ = fs::remove_file(&path);
+        let secret = generate_password().unwrap();
+        let written = write_password_file(Some(&path), &secret).expect("fresh path must succeed");
+        assert_eq!(written, path);
+        assert_eq!(fs::read_to_string(&path).unwrap(), secret);
+        #[cfg(unix)]
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "password file must be 0600"
+        );
+        fs::write(&path, "do not clobber").unwrap();
+        assert!(
+            write_password_file(Some(&path), &generate_password().unwrap()).is_err(),
+            "an existing file must be refused, never overwritten"
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), "do not clobber");
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn write_password_file_creates_its_own_0600_tmp_file() {
+        let secret = generate_password().unwrap();
+        let written = write_password_file(None, &secret).expect("self-chosen path must succeed");
+        assert!(written.starts_with(env::temp_dir()));
+        assert_eq!(fs::read_to_string(&written).unwrap(), secret);
+        #[cfg(unix)]
+        assert_eq!(
+            fs::metadata(&written).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let _ = fs::remove_file(&written);
     }
 }

@@ -1,0 +1,185 @@
+//! Runs the real `provision-host create` against a loopback fake homeserver
+//! whose admin room answers two commands: this run's and another's. Only the
+//! reply tagged with this run's command may decide whether the password
+//! handoff file survives, in either arrival order.
+
+use std::{
+    fs,
+    io::{BufRead, BufReader, Read, Write},
+    net::{TcpListener, TcpStream},
+    path::PathBuf,
+    process::{Command, Output},
+    sync::{Arc, Mutex},
+};
+
+const ROOM: &str = "!admin:example.test";
+const OURS: &str = "$ours";
+const CREATED: &str =
+    "Created user with user_id: @safehoused-t:example.test and password: `fixture`";
+const DUPLICATE: &str =
+    "Command failed with error:\n```\nUser @safehoused-t:example.test already exists\n```";
+
+/// A server reply: the event it answers, and its body.
+type Reply = (&'static str, &'static str);
+
+fn sync_body(since: usize, replies: &[Reply]) -> String {
+    let events: Vec<_> = replies
+        .iter()
+        .enumerate()
+        .map(|(i, (answers, body))| {
+            serde_json::json!({
+                "type": "m.room.message",
+                "event_id": format!("$reply{i}"),
+                "sender": "@server:example.test",
+                "origin_server_ts": 1,
+                "content": {
+                    "msgtype": "m.notice",
+                    "body": body,
+                    "m.relates_to": {"m.in_reply_to": {"event_id": answers}},
+                },
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "next_batch": format!("s{}", since + 1),
+        "rooms": {"join": {ROOM: {"timeline": {"events": events}}}},
+    })
+    .to_string()
+}
+
+fn serve(stream: TcpStream, sent: Arc<Mutex<(bool, bool, usize)>>, replies: Vec<Reply>) {
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut stream = stream;
+    loop {
+        let mut request = String::new();
+        if reader.read_line(&mut request).unwrap_or(0) == 0 {
+            return;
+        }
+        let mut length = 0;
+        loop {
+            let mut header = String::new();
+            if reader.read_line(&mut header).unwrap_or(0) == 0 {
+                return;
+            }
+            let header = header.to_ascii_lowercase();
+            if let Some(value) = header.strip_prefix("content-length:") {
+                length = value.trim().parse().unwrap();
+            }
+            if header == "\r\n" {
+                break;
+            }
+        }
+        let mut body = vec![0; length];
+        if reader.read_exact(&mut body).is_err() {
+            return;
+        }
+        let path = request.split(' ').nth(1).unwrap_or("");
+        let (status, response) = if path.ends_with("/versions") {
+            ("200 OK", r#"{"versions":["v1.11"]}"#.to_owned())
+        } else if path.contains("/login") {
+            (
+                "200 OK",
+                r#"{"user_id":"@admin:example.test","access_token":"t","device_id":"D"}"#
+                    .to_owned(),
+            )
+        } else if path.contains("/send/m.room.message/") {
+            sent.lock().unwrap().0 = true;
+            ("200 OK", format!(r#"{{"event_id":"{OURS}"}}"#))
+        } else if path.contains("/sync") {
+            let mut state = sent.lock().unwrap();
+            // The replies go out once, on the first sync after the command.
+            let due = state.0 && !state.1;
+            state.1 |= due;
+            state.2 += 1;
+            let replies = if due { &replies[..] } else { &[] };
+            ("200 OK", sync_body(state.2, replies))
+        } else {
+            (
+                "404 Not Found",
+                r#"{"errcode":"M_NOT_FOUND","error":"not in this fixture"}"#.to_owned(),
+            )
+        };
+        let written = write!(
+            stream,
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{response}",
+            response.len()
+        );
+        if written.is_err() {
+            return;
+        }
+    }
+}
+
+/// Runs `create` against a homeserver that answers with `replies`, in order.
+fn create(name: &str, password: &str, replies: &[Reply]) -> (Output, PathBuf) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let replies = replies.to_vec();
+    std::thread::spawn(move || {
+        let sent = Arc::default();
+        for stream in listener.incoming().flatten() {
+            let (sent, replies) = (Arc::clone(&sent), replies.clone());
+            std::thread::spawn(move || serve(stream, sent, replies));
+        }
+    });
+    let file = std::env::temp_dir().join(format!("ph-reply-{}-{name}", std::process::id()));
+    let _ = fs::remove_file(&file);
+    let output = Command::new(env!("CARGO_BIN_EXE_provision-host"))
+        .arg("create")
+        .env_clear()
+        .env("PROVISION_HOMESERVER", url)
+        .env("PROVISION_ADMIN_USERNAME", "admin")
+        .env("PROVISION_ADMIN_PASSWORD", "admin-fixture")
+        .env("PROVISION_ADMIN_ROOM", ROOM)
+        .env("PROVISION_HOST", "t")
+        .env("PROVISION_NEW_PASSWORD", password)
+        .env("PROVISION_PASSWORD_FILE", &file)
+        .env("PROVISION_ACK_TIMEOUT_SECS", "20")
+        .output()
+        .unwrap();
+    (output, file)
+}
+
+fn assert_kept(name: &str, password: &str, replies: &[Reply]) {
+    let (output, file) = create(name, password, replies);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{output:?}");
+    assert!(stdout.contains("treating as success"), "{stdout}");
+    assert_eq!(fs::read_to_string(&file).unwrap(), password);
+    fs::remove_file(file).unwrap();
+}
+
+fn assert_rejected(name: &str, password: &str, replies: &[Reply]) {
+    let (output, file) = create(name, password, replies);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!output.status.success(), "{output:?}");
+    assert!(!stdout.contains("PASSWORD_FILE="), "{stdout}");
+    assert!(!file.exists(), "a rejected handoff must be removed");
+}
+
+#[test]
+fn another_commands_rejection_first_keeps_our_handoff() {
+    assert_kept("a", "fixture-pw", &[("$other", DUPLICATE), (OURS, CREATED)]);
+}
+
+#[test]
+fn another_commands_rejection_second_keeps_our_handoff() {
+    assert_kept("b", "fixture-pw", &[(OURS, CREATED), ("$other", DUPLICATE)]);
+}
+
+#[test]
+fn our_rejection_after_another_commands_success_removes_the_handoff() {
+    assert_rejected("c", "fixture-pw", &[("$other", CREATED), (OURS, DUPLICATE)]);
+}
+
+#[test]
+fn our_rejection_before_another_commands_success_removes_the_handoff() {
+    assert_rejected("d", "fixture-pw", &[(OURS, DUPLICATE), ("$other", CREATED)]);
+}
+
+#[test]
+fn a_password_overlapping_the_rejection_wording_cannot_hide_it() {
+    // Unwrapped, so that no other rejection phrase can carry the verdict.
+    let bare = "User @safehoused-t:example.test already exists";
+    assert_rejected("e", "exists", &[(OURS, bare)]);
+}
