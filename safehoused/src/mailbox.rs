@@ -180,7 +180,7 @@ fn is_ephemeral_body(body: &str) -> bool {
 /// it drops is added to `persona`'s pending count in the `evicted` table
 /// (#321) — in the same transaction as the delete, so an eviction can never
 /// happen uncounted — and surfaced as `evicted_unread` by [`Mailbox::check`]
-/// until a consuming check acknowledges it. Rows dropped by step 1 were
+/// until a consuming check or an `ack` acknowledges it. Rows dropped by step 1 were
 /// already read and are not a loss.
 ///
 /// Any rows actually dropped are logged (`safehoused: mailbox GC …`) so the
@@ -233,6 +233,43 @@ fn gc_persona(conn: &Connection, persona: &str, cap: i64) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Move `persona`'s cursor up to `seq` and clear evictions up to the running
+/// total `evicted_total` (#321, #364), in one transaction, so a restart can
+/// never land between "mail consumed" and "loss acknowledged". Neither value
+/// ever moves backward. Returns whether the cursor moved.
+fn acknowledge(conn: &Connection, persona: &str, seq: i64, evicted_total: i64) -> Result<bool> {
+    let tx = conn
+        .unchecked_transaction()
+        .context("beginning mailbox cursor transaction")?;
+    let moved = tx
+        .execute(
+            "INSERT INTO cursors (persona, seq) VALUES (?1, ?2) \
+             ON CONFLICT(persona) DO UPDATE SET seq = excluded.seq \
+             WHERE excluded.seq > cursors.seq",
+            params![persona, seq],
+        )
+        .context("advancing mailbox cursor")?;
+    tx.execute(
+        "UPDATE evicted SET \
+             acked = acked + MIN(unread, MAX(?2 - acked, 0)), \
+             unread = unread - MIN(unread, MAX(?2 - acked, 0)) \
+         WHERE persona = ?1",
+        params![persona, evicted_total],
+    )
+    .context("acknowledging evicted unread count")?;
+    tx.commit().context("committing mailbox cursor")?;
+    Ok(moved > 0)
+}
+
+/// The random id written when this mailbox store was created. Sequence numbers
+/// mean nothing in a rebuilt store, so an `ack` token carries it.
+fn store_identity(conn: &Connection) -> Result<String> {
+    conn.query_row("SELECT value FROM store_identity WHERE id = 1", [], |row| {
+        row.get(0)
+    })
+    .context("reading mailbox store identity")
 }
 
 /// One delivered-and-stored envelope, as returned by [`Mailbox::check`].
@@ -297,6 +334,8 @@ pub struct MailboxCheckResult {
     /// caller is being told now. Never counts rows dropped because the
     /// cursor already covered them, nor rows a `limit` merely paged past.
     pub evicted_unread: i64,
+    /// Opaque token for [`Mailbox::ack`]; `None` when `entries` is empty (#364).
+    pub ack_token: Option<String>,
 }
 
 impl std::ops::Deref for MailboxCheckResult {
@@ -413,8 +452,15 @@ impl Mailbox {
             );
             CREATE TABLE IF NOT EXISTS evicted (
                 persona TEXT PRIMARY KEY,
-                unread  INTEGER NOT NULL
+                unread  INTEGER NOT NULL,
+                acked   INTEGER NOT NULL DEFAULT 0
             );
+            CREATE TABLE IF NOT EXISTS store_identity (
+                id    INTEGER PRIMARY KEY CHECK (id = 1),
+                value TEXT NOT NULL
+            );
+            INSERT OR IGNORE INTO store_identity (id, value)
+                VALUES (1, lower(hex(randomblob(16))));
             ",
         )
         .context("creating mailbox schema")?;
@@ -425,6 +471,20 @@ impl Mailbox {
         // at zero and only evictions after the upgrade are counted — rows the
         // cap dropped before then cannot be reconstructed and are not
         // reported.
+        // #364: `acked` is the running total of evictions already acknowledged,
+        // so `acked + unread` only ever grows and an `ack` token can name the
+        // point it covers. `unread` keeps its meaning.
+        let has_acked: bool = conn
+            .prepare("SELECT 1 FROM pragma_table_info('evicted') WHERE name = 'acked'")
+            .and_then(|mut s| s.exists([]))
+            .context("inspecting mailbox schema")?;
+        if !has_acked {
+            conn.execute(
+                "ALTER TABLE evicted ADD COLUMN acked INTEGER NOT NULL DEFAULT 0",
+                [],
+            )
+            .context("adding acked column to mailbox schema")?;
+        }
         // #194: `CREATE TABLE IF NOT EXISTS` won't add a column to a mailbox
         // store created before it existed, so add the nullable `matrix`
         // column explicitly when missing. Old rows read back as NULL.
@@ -755,15 +815,16 @@ impl Mailbox {
         // is the one this call is clearing (when it clears it at all). No
         // row means nothing has been evicted — or the last advancing check
         // already acknowledged it.
-        let evicted_unread: i64 = conn
+        let (evicted_unread, evicted_acked): (i64, i64) = conn
             .query_row(
-                "SELECT unread FROM evicted WHERE persona = ?1",
+                "SELECT unread, acked FROM evicted WHERE persona = ?1",
                 params![persona],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
             .context("reading evicted unread count")?
-            .unwrap_or(0);
+            .unwrap_or((0, 0));
+        let evicted_total = evicted_acked + evicted_unread;
 
         let cap: i64 = limit
             .map(i64::from)
@@ -844,28 +905,57 @@ impl Mailbox {
             .context("counting remaining unread mailbox rows")?;
 
         if advance && max_seq > cursor {
-            // #321: advancing the cursor acknowledges the eviction count this
-            // reply reports — same transaction, so a restart can never land
-            // between "mail consumed" and "loss acknowledged" either way.
-            let tx = conn
-                .unchecked_transaction()
-                .context("beginning mailbox cursor transaction")?;
-            tx.execute(
-                "INSERT INTO cursors (persona, seq) VALUES (?1, ?2) \
-                 ON CONFLICT(persona) DO UPDATE SET seq = excluded.seq",
-                params![persona, max_seq],
-            )
-            .context("advancing mailbox cursor")?;
-            tx.execute("DELETE FROM evicted WHERE persona = ?1", params![persona])
-                .context("acknowledging evicted unread count")?;
-            tx.commit().context("committing mailbox cursor")?;
+            acknowledge(&conn, persona, max_seq, evicted_total)?;
         }
+        // #364: names what this reply covers, for a later `ack`. A reply with
+        // no entries covers nothing and carries none.
+        let ack_token = if entries.is_empty() {
+            None
+        } else {
+            let store = store_identity(&conn)?;
+            Some(format!("v1.{store}.{max_seq}.{evicted_total}.{persona}"))
+        };
         Ok(MailboxCheckResult {
             entries,
             more_available: remaining > 0,
             remaining,
             evicted_unread,
+            ack_token,
         })
+    }
+
+    /// Acknowledge a [`Self::check`] reply by its `ack_token` (#364): move
+    /// `persona`'s cursor to the last entry that reply returned and clear the
+    /// eviction count it reported. The cursor never moves backward, and mail
+    /// or evictions newer than the reply are left alone, so repeating a token
+    /// changes nothing. A token that is malformed, or was issued for another
+    /// persona or mailbox store, is an error and changes nothing. Returns
+    /// whether the cursor moved.
+    pub async fn ack(&self, persona: &str, token: &str) -> Result<bool> {
+        let conn = self.conn.lock().await;
+        let mut parts = token.splitn(5, '.');
+        let (Some("v1"), Some(store), Some(seq), Some(evicted), Some(owner)) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) else {
+            anyhow::bail!("malformed ack token");
+        };
+        let number = |raw: &str| {
+            raw.parse::<i64>()
+                .ok()
+                .filter(|n| *n >= 0)
+                .context("malformed ack token")
+        };
+        let (seq, evicted) = (number(seq)?, number(evicted)?);
+        anyhow::ensure!(owner == persona, "ack token was issued for another persona");
+        anyhow::ensure!(
+            store == store_identity(&conn)?,
+            "ack token was issued by another mailbox store"
+        );
+        acknowledge(&conn, persona, seq, evicted)
     }
 
     /// [`gc_persona`] at an arbitrary cap — tests only. The production path
@@ -2214,5 +2304,36 @@ mod tests {
         assert!(got[0].matrix.is_none());
         assert_eq!(got[1].matrix.as_ref().unwrap().mentions, vec!["@bot:x"]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #364: a store written before `evicted.acked` existed keeps its pending
+    /// count, and that count can be acknowledged.
+    #[tokio::test]
+    async fn an_older_evicted_table_gains_the_acknowledged_column() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE evicted (persona TEXT PRIMARY KEY, unread INTEGER NOT NULL);
+             INSERT INTO evicted VALUES ('writer_agent', 3);",
+        )
+        .unwrap();
+        let mailbox = Mailbox::from_connection(conn).unwrap();
+        mailbox
+            .deliver(
+                "writer_agent",
+                "!room:x",
+                "$event",
+                "@robb:x",
+                &env("@robb:x", "writer_agent", "hi"),
+            )
+            .await
+            .unwrap();
+        let reply = mailbox.check("writer_agent", false, None).await.unwrap();
+        assert_eq!(reply.evicted_unread, 3);
+        mailbox
+            .ack("writer_agent", &reply.ack_token.unwrap())
+            .await
+            .unwrap();
+        let reply = mailbox.check("writer_agent", false, None).await.unwrap();
+        assert_eq!(reply.evicted_unread, 0);
     }
 }

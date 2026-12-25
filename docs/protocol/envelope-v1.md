@@ -555,7 +555,7 @@ therefore carries one more field beside them:
 ```
 
 - **`evicted_unread`** is a per-persona count of unread rows the retention cap evicted since the
-  last consuming check that reported a loss. Only the over-cap eviction counts: rows deleted because
+  last consuming check or `ack` (§7e) that covered a loss. Only the over-cap eviction counts: rows deleted because
   the persona's cursor already covered them were read and are not a loss, and a `limit` that merely
   pages a backlog drops nothing, so both report `0`.
 - **A peek reports the count and leaves it standing.** Repeated peeks report the same number.
@@ -564,6 +564,8 @@ therefore carries one more field beside them:
   it: a client that only peeks keeps being told, and a client that consumes must act on the count the
   first time it sees it. A consuming check with nothing new to return advances nothing and clears
   nothing.
+- **An `ack` clears only what its reply reported** (§7e). Evictions after that reply are still
+  reported by the next `check`.
 - **The count is recorded atomically with the eviction**, per persona, and survives a daemon restart.
   One persona's count is neither reported nor cleared by another persona's check.
 - **Nonzero means the reply is incomplete.** Mail may exist in the room that is no longer in the
@@ -575,6 +577,31 @@ every persona starts at `0` and only evictions after the upgrade are counted —
 before then are not reconstructed. A daemon older than this field omits the key; a client should
 treat a missing key as unknown, not as `0`. Purely additive: `messages`, `advanced`, `more_available`
 and `remaining` are unchanged.
+
+### 7e. Acknowledging after delivery — `ack_token` and the `ack` op
+
+A consuming `check` (`peek` absent or `false`) advances the cursor before its reply is sent. If the
+reply does not arrive, the mail is gone from the mailbox. That op is unchanged; `ack` (#364) is the
+additive way to mark mail as read only once it is safe.
+
+- A `check` reply with at least one entry carries **`ack_token`**, an opaque string that covers the
+  entries it returned and the `evicted_unread` it reported. Do not parse it. A reply with no entries
+  has none, and so, as with a consuming check, an eviction count stays until there is mail to cover.
+- `{"op": "ack", "token": "…"}` moves the connection persona's cursor to the last covered entry and
+  clears the covered eviction count, in one transaction. The reply is
+  `{"ok": true, "advanced": <bool>}`; `advanced` says whether the cursor moved.
+- The cursor **never moves backward**, and mail or evictions newer than the reply stay unread.
+  Repeating a token changes nothing.
+- A token that is malformed, was issued for **another persona**, or comes from another mailbox store
+  (the database was rebuilt) is refused and changes nothing.
+- **Delivery is at-least-once.** Without an `ack`, the same entries come again; each carries an
+  `event_id` to recognise a repeat. Unacknowledged entries still count against the retention cap, so
+  one that is evicted before its `ack` can be reported in `evicted_unread` although it was received.
+
+The client sequence is: `check` with `peek: true`, store the result, `ack`. The `safehouse_check`
+MCP tool and `safehouse-mcp check --consume` do this, acknowledging only after the output is written
+and flushed. Their output omits `ack_token` and says `advanced: true`. A daemon that does not list
+`ack` in `ops` gets the consuming `check`.
 
 ## 8. Rendering rules
 

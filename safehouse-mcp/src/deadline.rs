@@ -134,6 +134,9 @@ impl Deadline {
             (Phase::Request, "send") => "The result is unknown: the message may have been \
                  sent. Read the room before trying again."
                 .to_owned(),
+            (Phase::Request, "ack") => "The result is unknown: the delivered mail may \
+                 come again."
+                .to_owned(),
             // The daemon consumes unless `peek` is true.
             (Phase::Request, "check") if op.get("peek") != Some(&Value::Bool(true)) => {
                 "The result is unknown: the mail may already be marked as read. Look in \
