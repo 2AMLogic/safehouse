@@ -438,6 +438,23 @@ the one subcommand that works before `SAFEHOUSE_PERSONA` is exported — or with
 no longer allowlists — and the first thing to run after pointing `SAFEHOUSED_SOCKET` at a socket.
 Every other subcommand still requires the persona and an accepted `hello`.
 
+**Timeouts (#367):** `safehouse-mcp` gives each daemon call, from the CLI or an MCP tool, one
+deadline covering the connection, the handshake, the request and the reply. Pushed event lines and
+partial replies do not extend it.
+
+| Op | Deadline |
+|---|---|
+| `status` | 5s |
+| `send` | 180s, to leave room for speech synthesis and upload |
+| all others | 60s |
+
+`SAFEHOUSE_TIMEOUT_SECS` replaces all three with one value in seconds; it must be a positive number.
+Raise it if the daemon's `tts.timeout_seconds` is well above the default of 30. A timeout does not
+cancel work the daemon has started, and the shim never retries. If a `send`, `create_room`,
+`add_to_space`, `invite` or `leave` times out after the request went out, it may still have
+happened, so look before trying again. A consuming `check` may already have marked the mail as
+read; find it in the room history with `read`.
+
 `unfilled_sync_gaps` counts truncated room timelines the daemon could not fully recover since
 startup, including failures to read or save a room's routing position. When this count increases, the daemon log names the room and the reason. The newest sync
 events still reach the mailbox. Consult room history for earlier mail.
