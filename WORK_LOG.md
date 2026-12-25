@@ -14,6 +14,8 @@ triage agent. Newest first.
 
 ### 2026-12-25
 
+- **PR #371**: fix(safehouse-mcp): give daemon calls a deadline so status cannot hang
+- **Issue #367** (closed): Give safehouse-mcp daemon calls a deadline so status cannot hang on a stuck daemon
 - **PR #275**: fix: hand the minted bot password over by exclusive 0600 file, never a stream
 - **Issue #274** (closed): provision-host prints the new bot password on stdout, and the provisioning script tees it: deliver it without the terminal
 
