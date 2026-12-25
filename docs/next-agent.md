@@ -234,6 +234,12 @@ If ten history pages or a paging error leave the boundary unknown, the
 daemon delivers the response, logs the room ID, and increments `status.unfilled_sync_gaps`.
 The same applies to a truncated response for a previously synced room with no marker after upgrade.
 
+**Late room keys (#377).** An event that cannot be decrypted is kept, still encrypted, in the
+mailbox database and tried again after every sync response, across restarts. Once it decrypts it
+goes through the normal delivery path, behind any newer mail already filed. It is dropped if it is
+redacted, if the daemon leaves the room, after 7 days, or when more than 500 are waiting.
+`status.undecryptable_waiting` is the number still waiting.
+
 **Redaction notifications (#229).** A synced `m.room.redaction` now also files a durable deletion
 notification into *every* local persona's mailbox — regardless of egress config or room allowlists,
 and including redactions by the daemon's own account — so an archive-keeping client draining its

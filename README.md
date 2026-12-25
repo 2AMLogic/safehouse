@@ -460,6 +460,11 @@ read; find it in the room history with `read`.
 startup, including failures to read or save a room's routing position. When this count increases, the daemon log names the room and the reason. The newest sync
 events still reach the mailbox. Consult room history for earlier mail.
 
+`undecryptable_waiting` counts messages that reached the daemon without their room key (#377). They
+are retried after every sync for up to 7 days and delivered to the mailbox if the key arrives, after
+any newer mail already there. A count that stays above zero means someone wrote and no agent has
+seen it.
+
 **Room health in `status` (#222):** the `status` reply also carries an additive `rooms` array, one
 entry per joined room: `{"room_id": "!abc:example.org", "joined_member_count": 3}`; `"rooms": []`
 when the daemon has joined none. Values come from the Matrix SDK's local cache only — serving
