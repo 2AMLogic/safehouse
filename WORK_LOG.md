@@ -14,6 +14,9 @@ triage agent. Newest first.
 
 ### 2026-12-25
 
+- **PR #378**: Deliver a message whose room key arrives after it
+- **Issue #278** (closed): Live-verify outbound TTS voice replies (#277) with piper on a fleet host
+- **Issue #377** (closed): Deliver a message whose room key arrives after it (UNDECRYPTABLE events are dropped for good)
 - **PR #375**: Deliver mail from a sync response the daemon was still routing when it stopped
 - **Issue #363** (closed): Deliver mail from a sync response the daemon was still routing when it stopped
 - **PR #373**: Mark mail as read only after the check reply reaches the client
