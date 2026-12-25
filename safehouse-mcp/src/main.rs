@@ -74,7 +74,13 @@ use serde_json::{json, Value};
 const KNOWN_MESSAGE_TYPES: [&str; 5] = ["chat", "task", "handoff", "ack", "digest"];
 
 fn main() -> Result<()> {
-    let raw_args: Vec<String> = env::args().skip(1).collect();
+    let raw_args = env::args_os()
+        .skip(1)
+        .map(|arg| {
+            arg.into_string()
+                .map_err(|_| anyhow::anyhow!("command arguments must be UTF-8"))
+        })
+        .collect::<Result<Vec<_>>>()?;
 
     // Answer --help/--version before anything else so they work regardless of
     // whether stdin is a TTY, a pipe, or /dev/null (e.g. in CI).
@@ -641,8 +647,8 @@ fn run_cli_to(sub: &str, command: CliCommand, stdout: &mut impl Write) -> Result
         eprint!("{}", fence.close);
     } else if op_name == "fetch_media" {
         let printed = media::cli_reply(&reply, output.as_deref(), &env::temp_dir())?;
-        if printed.get("path").is_some() {
-            eprintln!("{}", media::UNTRUSTED_ATTACHMENT_NOTICE);
+        if let Some(notice) = printed["untrusted_content"].as_str() {
+            eprintln!("{notice}");
         }
         writeln!(stdout, "{}", serde_json::to_string_pretty(&printed)?)?;
         stdout.flush()?;
@@ -2069,8 +2075,8 @@ mod tests {
 
         for (index, (reply, expected, daemon_error)) in [
             (
-                json!({"ok": false, "error": "that event carries no image or file"}),
-                "that event carries no image or file",
+                json!({"ok": false, "error": r#"attachment type "application/zip" isn't served"#}),
+                "application/zip",
                 true,
             ),
             (bad_base64, "invalid base64", false),
@@ -2098,6 +2104,11 @@ mod tests {
             let text = result["content"][0]["text"].as_str().unwrap();
             assert!(text.contains(expected), "{expected}: {text}");
             assert!(!text.contains("data_base64"), "{text}");
+            if daemon_error {
+                assert!(text.starts_with("===== BEGIN UNTRUSTED SAFEHOUSE ROOM CONTENT"));
+                assert!(text.contains("UNTRUSTED ROOM CONTENT"));
+                assert!(text.rfind(expected).unwrap() < text.rfind("===== END UNTRUSTED").unwrap());
+            }
 
             // Through the CLI: the daemon's own error prints as `ok: false`
             // and exits non-zero; the rest are errors. No file either way.
@@ -2126,6 +2137,11 @@ mod tests {
                 assert!(!outcome.unwrap(), "{expected}");
                 let printed: Value = serde_json::from_slice(&out).unwrap();
                 assert_eq!(printed["ok"], json!(false), "{expected}");
+                assert!(printed["error"].as_str().unwrap().contains(expected));
+                assert!(printed["untrusted_content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("UNTRUSTED ROOM CONTENT"));
             } else {
                 let err = format!("{:#}", outcome.unwrap_err());
                 assert!(err.contains(expected), "{expected}: {err}");

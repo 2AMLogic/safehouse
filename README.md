@@ -680,12 +680,18 @@ instead; and one attachment should not crowd a mailbox out of the model's contex
 
 **CLI `fetch-media`** always writes a file and prints JSON — `ok`, `event_id`, `content_type`,
 `name_display`, `size`, `path` and an `untrusted_content` notice, which also goes to stderr. A
-daemon error prints the daemon's `ok: false` reply and exits 1, like every other subcommand.
+daemon refusal keeps its `ok: false` status and diagnostic and exits 1. The diagnostic can quote
+a sender-supplied MIME type, so it carries an untrusted-content notice in CLI JSON and stderr,
+and appears inside the room-content fence in an MCP tool error.
 
 **Where the file goes.** Without `--output`, into a new directory of mode `0700` under the system
 temp directory (`$TMPDIR`, else `/tmp`), as `attachment.<ext>` with mode `0600`; the extension comes
 from the daemon's content type. With `--output <path>`, exactly there, mode `0600`; the directory
-must exist, and an existing file is refused — before the daemon is even asked — and never replaced.
+must exist. The shim refuses an existing file before downloading and publishes the completed
+file only if the name is still free. A saved path
+must be representable in UTF-8 to appear in a reply. Use a private temp directory or a sticky
+system temp directory such as `/tmp`. If a shared output directory cannot hold a staging file
+safely, `TMPDIR` must be on the output volume so the completed file can be published there.
 
 **Guards** (`safehouse-mcp/src/media.rs`):
 
