@@ -100,6 +100,8 @@ Before posting:
 | `SAFEHOUSE_PERSONA must be set` | The environment isn't configured (`status` alone never says this). Ask the user which persona this agent uses. |
 | `connecting to safehoused at … — is the daemon running?` | The daemon isn't running on this host, or `SAFEHOUSED_SOCKET` points at the wrong path. Run `safehouse-mcp status` and report it. |
 | Persona rejected | The persona isn't in the daemon's `personas` allowlist. That's an operator change to the daemon config, not something to work around. |
+| `timed out after …` from `safehouse-mcp status` | The shim reached for the daemon's socket and got no answer within 5s. The daemon may be stuck. Tell the user. |
+| `timed out after …` from any other call | If the error says the result is unknown, the op may have happened: look (`read`, `list-rooms`, `members`) before sending again. A consuming `check` may have marked mail as read, so find it with `read`. `SAFEHOUSE_TIMEOUT_SECS` changes the limit. |
 | `status` shows `connected: false` and a growing `retry_attempt` | The daemon can't reach the homeserver. Messages you send will not arrive yet. Tell the user. |
 
 ## Setup (for the human)

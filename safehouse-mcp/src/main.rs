@@ -27,6 +27,9 @@
 //! recognize as a subcommand) preserves the original stdio-MCP-server
 //! behavior exactly.
 //!
+//! Every daemon call has one overall deadline (#367, see `deadline.rs`), so a
+//! daemon that stops answering produces an error instead of a hang.
+//!
 //! ## Shim-side guards (#181, see `guard.rs`)
 //!
 //! Three things this binary refuses or annotates on the agent's behalf,
@@ -39,12 +42,12 @@
 //! invariant: the socket is still AF_UNIX-only and `from` is still stamped by
 //! `safehoused`.
 
+mod deadline;
 mod guard;
 
 use std::{
     env,
     io::{BufRead, BufReader, IsTerminal, Write},
-    os::unix::net::UnixStream,
 };
 
 use anyhow::{bail, Context, Result};
@@ -215,6 +218,19 @@ fn print_usage(out: &mut impl Write) {
     let _ = writeln!(
         out,
         "  safehouse-mcp members [--room <id|name|alias>]   # who is in a room: joined and invited (#250)"
+    );
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "Each daemon call has one deadline: {}s for status, {}s for send, {}s otherwise.",
+        deadline::STATUS.as_secs(),
+        deadline::SEND.as_secs(),
+        deadline::OTHER.as_secs()
+    );
+    let _ = writeln!(
+        out,
+        "  ${} overrides all three (seconds, a positive number)",
+        deadline::ENV_VAR
     );
     let _ = writeln!(out);
     let _ = writeln!(out, "Guards (see README \"Shim-side guards\"):");
@@ -604,7 +620,8 @@ fn tool_result(op_name: &str, reply: &Value) -> Result<Value> {
 
 /// One connection per call: hello, op, first non-push reply, close. Push
 /// lines (inbound room events, no "id") are skipped — polling agents use
-/// safehouse_read instead.
+/// safehouse_read instead. One deadline covers all of it (#367); a call that
+/// misses it is reported, never retried.
 ///
 /// `status` is the exception (#300): the daemon answers it before `hello`
 /// (#85), so it is sent alone, with no persona read and no handshake —
@@ -628,16 +645,18 @@ fn daemon_call(mut op: Value) -> Result<Value> {
     } else {
         Some(env::var("SAFEHOUSE_PERSONA").context("SAFEHOUSE_PERSONA must be set")?)
     };
-    let stream = UnixStream::connect(&socket).with_context(|| {
-        format!("connecting to safehoused at {socket} — is the daemon running?")
-    })?;
-    let mut reader = BufReader::new(stream.try_clone()?);
-    let mut writer = stream;
+    let deadline = deadline::Deadline::for_op(&op)?;
+    let stream = deadline
+        .connect(&socket)
+        .map_err(|err| deadline.explain(err, &op, &socket, deadline::Phase::Connect))?;
+    let mut reader = BufReader::new(deadline.wrap(&stream));
+    let mut writer = deadline.wrap(&stream);
 
     if let Some(persona) = persona {
         let hello = json!({"id": 0, "op": "hello", "persona": persona});
-        writeln!(writer, "{hello}")?;
-        let reply = read_reply(&mut reader)?;
+        let reply = send_line(&mut writer, &hello)
+            .and_then(|()| read_reply(&mut reader))
+            .map_err(|err| deadline.explain(err, &op, &socket, deadline::Phase::Hello))?;
         if !reply.get("ok").and_then(Value::as_bool).unwrap_or(false) {
             bail!(
                 "daemon rejected persona {persona:?}: {}",
@@ -652,8 +671,14 @@ fn daemon_call(mut op: Value) -> Result<Value> {
     op.as_object_mut()
         .context("op must be an object")?
         .insert("id".into(), json!(1));
-    writeln!(writer, "{op}")?;
-    read_reply(&mut reader)
+    send_line(&mut writer, &op)
+        .and_then(|()| read_reply(&mut reader))
+        .map_err(|err| deadline.explain(err, &op, &socket, deadline::Phase::Request))
+}
+
+fn send_line(writer: &mut impl Write, value: &Value) -> Result<()> {
+    writer.write_all(format!("{value}\n").as_bytes())?;
+    Ok(())
 }
 
 fn read_reply(reader: &mut impl BufRead) -> Result<Value> {
