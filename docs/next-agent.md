@@ -96,7 +96,7 @@ base64 PNG/JPEG/WebP/GIF, at most 10 MiB, as an `m.image`, optionally a reply to
 always carries `send`'s `<from> → <to> · image` header, D4's attribution), plus inbound push lines. **`safehouse-mcp`**
 (workspace member) is the keyless stdio MCP shim over it — tools `safehouse_send` /
 `safehouse_create_room` / `safehouse_add_to_space` / `safehouse_list_rooms` / `safehouse_read` /
-`safehouse_check` — plus the CLI subcommands `read` / `send` / `check` / `list-rooms` / `status` / `invite` / `leave` / `members` (`build_cli_op` in `safehouse-mcp/src/main.rs`) —
+`safehouse_check` / `safehouse_fetch_media` — plus the CLI subcommands `read` / `send` / `check` / `list-rooms` / `status` / `invite` / `leave` / `members` / `fetch-media` (`build_cli_op` in `safehouse-mcp/src/main.rs`) —
 pulled forward from the v1 plan. Verified live end-to-end: MCP tool call → socket → encrypted room
 → phone, allowlist rejection included. Envelope §7's loop-back rule was refined during
 implementation (own events dispatch to non-author personas; see the note in

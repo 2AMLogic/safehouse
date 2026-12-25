@@ -50,9 +50,10 @@ Direction, each with the question to answer first.
   cross-signing bootstrap (D10), which uses `AuthData::Password` at cold start, work from a token? A
   spike against a disposable homeserver comes first.
 - **CLI and MCP coverage of the newer ops.** `safehouse-mcp` has subcommands for `read`, `send`,
-  `check`, `list-rooms`, `status`, `invite`, `leave` and `members`; `react`, `redact`, `reactions`,
-  `send_image` and `fetch_media` are reachable only over the socket. Question: which of these should
-  the shim expose, and with which guards?
+  `check`, `list-rooms`, `status`, `invite`, `leave`, `members` and `fetch-media`, and `fetch_media`
+  is the `safehouse_fetch_media` tool (#366); `react`, `redact`, `reactions` and `send_image` are
+  reachable only over the socket. Question: which of these should the shim expose, and with which
+  guards?
 - **Push wake through Claude Code Channels** (a v1 item in `next-agent.md`, D16). Question: has the
   Channels protocol contract stabilised enough to build an optional waker on?
 - **Wire the first real agent and retire the copy-paste relay** (step 6 of `next-agent.md`; the

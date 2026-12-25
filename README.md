@@ -84,7 +84,8 @@ backed by eight research passes (2026-07-26) archived under [`docs/research/`](d
 - **Workspace:** [`safehoused/`](safehoused/) (the daemon: boot + recovery, sync v2, decrypt,
   unix-socket RPC, envelope dispatch, per-persona mailbox), [`safehouse-mcp/`](safehouse-mcp/)
   (keyless stdio MCP shim: `safehouse_send` / `safehouse_read` / `safehouse_check` /
-  `safehouse_create_room` / `safehouse_add_to_space` / `safehouse_list_rooms` — also runnable as a
+  `safehouse_create_room` / `safehouse_add_to_space` / `safehouse_list_rooms` /
+  `safehouse_fetch_media` — also runnable as a
   one-shot operator CLI,
   see "Scripting the socket"). Q-J provenance is archived in
   [`docs/research/2026-07-26-qj-integration-test.md`](docs/research/2026-07-26-qj-integration-test.md).
@@ -111,7 +112,10 @@ backed by eight research passes (2026-07-26) archived under [`docs/research/`](d
   data with `send_image`, and can inspect a room attachment's metadata before asking `fetch_media`
   to download and decrypt that one event. The daemon accepts inline bytes rather than agent-chosen
   paths, limits transfers to 10 MiB, refuses executable/archive content, and does not retain a
-  plaintext media copy.
+  plaintext media copy. Through `safehouse-mcp` the same op is one call away (#366): the MCP tool
+  `safehouse_fetch_media` hands an image back as image content and the CLI `fetch-media` saves any
+  attachment to a private file — see
+  [Opening an attachment](#opening-an-attachment-366).
 - ✅ **The Oct 2026 "exclude insecure devices" deadline is cleared**, not just tracked: Element X
   shows no reduced-trust indicator for the self-signed daemon device (verified on a real phone).
 
@@ -280,6 +284,18 @@ same class of invisible-until-it-bites-you problem, just for the binary instead 
    room when `room` is omitted), and is gated by the same persona `hello`. A bot that treats room
    membership as its trust boundary compares this list against its allowlist before it acts.
 
+   **Opening an attachment** (#366) is how an agent reads the screenshot or log file a message
+   carries, having seen it described as `attachment` on a `read` row or `matrix.attachment` on a
+   `check` entry: send a `fetch_media` op —
+   `{"op": "fetch_media", "event_id": "<event id>", "room": "<id|name|alias>"}` — or from a shell,
+   `safehouse-mcp fetch-media --event-id <event id> [--room <id|name|alias>] [--output <path>]` —
+   and through MCP as `safehouse_fetch_media` with `event_id` (and `room` when more than one room
+   is joined). The daemon downloads and decrypts that one event; the shim never prints the bytes.
+   An image comes back as MCP image content, a text attachment inside the untrusted-content fence
+   (cut at 32 KiB, with the full copy saved to a file), and a PDF — or anything too large to show
+   inline — as the path of a private file. The CLI always writes a file and prints its path. See
+   [Opening an attachment](#opening-an-attachment-366) below for the limits and the guards.
+
    **Leaving automatically when nobody else is left** is opt-in: `leave_when_alone = true`
    (default `false`). The daemon watches `m.room.member` changes, and a room that has been down to
    just this daemon for 10 minutes — measured from the event that emptied it, so a quick
@@ -422,6 +438,7 @@ safehouse-mcp check --consume                  # advances the operator persona's
 safehouse-mcp list-rooms
 safehouse-mcp leave --room fleet-ops           # leave AND forget a room (#201)
 safehouse-mcp members --room fleet-ops         # joined + invited members (#250)
+safehouse-mcp fetch-media --event-id '$abc123:example.org'   # save one attachment to a private file; prints its path (#366)
 ```
 
 **Diagnosing "healthy and idle" vs. "cut off" (#85):** `safehouse-mcp status` reports
@@ -604,7 +621,7 @@ Where the table allows `room` to be omitted, the daemon selects its sole joined 
 | `status` | | | no | `status` | [Diagnosing "healthy and idle"](#scripting-the-socket) (#85), `rooms` (#222) |
 | `send` | `to`, `body`, and valid `completion-v1` `meta` when `type` is `completion` (omit `meta` or use `null` for other types) | `room`, `type`, `task_id`, `wake`, `speak`, `thread_root` | yes | `send` | [envelope-v1 §7](docs/protocol/envelope-v1.md), `speak` (#277) |
 | `send_image` | `image_base64`, `content_type` | `room`, `filename`, `caption`, `to`, `width`, `height`, `reply_to` | yes | | [Status](#status) |
-| `fetch_media` | `event_id` | `room` | yes | | [Status](#status) |
+| `fetch_media` | `event_id` | `room` | yes | `fetch-media` | [Opening an attachment (#366)](#opening-an-attachment-366) |
 | `react` | `room` (required), `event_id`, `key` | | yes | | [Reactions (#220)](https://github.com/2AMLogic/safehouse/issues/220) |
 | `redact` | `room` (required), `event_id` | `reason` | yes | | [Reactions (#220)](https://github.com/2AMLogic/safehouse/issues/220) |
 | `reactions` | `room` (required), `event_id` | `key`, `limit` | yes | | [envelope-v1 §7c](docs/protocol/envelope-v1.md#7c-reading-reactions--the-reactions-op) (#252) |
@@ -638,6 +655,56 @@ it yet. **Do not send `create_room` again**: that makes a second room with the s
 `room_id`. It writes whichever half is missing, and ids resolve at once, with no sync needed first.
 Through `safehouse-mcp` the same reply is the text of a tool result marked `isError`.
 
+#### Opening an attachment (#366)
+
+`fetch_media` is the one socket op whose reply the shim does not print as it came: it carries the
+attachment's bytes as base64 (up to about 13 MiB of it), which belongs in a file or an image block,
+not in a tool result or on stdout. Both shim surfaces therefore hand it over instead. Both take
+`event_id` — the `event_id` of a `read` row or `check` entry that carries an `attachment` — and an
+optional `room`.
+
+**MCP tool `safehouse_fetch_media`** (`event_id`, `room`):
+
+- An image (PNG, JPEG, GIF or WebP, as the daemon typed it from the bytes) is returned as MCP image
+  content with that MIME type, preceded by a text block that introduces it.
+- A text attachment is returned inside the same `BEGIN/END UNTRUSTED SAFEHOUSE ROOM CONTENT` fence
+  as `read`, with the attachment's name and type on a line inside the fence. Text longer than 32 KiB
+  is cut on a character boundary, and a `TRUNCATED:` line after the fence says so and names the file
+  that holds the whole attachment.
+- A PDF, an image over 3 MiB, or anything else is saved to a file and only its path is returned,
+  with a line saying why when the reason is size.
+
+The two limits are the shim's own, chosen for the consumer: model APIs refuse images well below the
+daemon's 10 MiB and that refusal is an opaque client error, so a larger image becomes a path
+instead; and one attachment should not crowd a mailbox out of the model's context.
+
+**CLI `fetch-media`** always writes a file and prints JSON — `ok`, `event_id`, `content_type`,
+`name_display`, `size`, `path` and an `untrusted_content` notice, which also goes to stderr. A
+daemon error prints the daemon's `ok: false` reply and exits 1, like every other subcommand.
+
+**Where the file goes.** Without `--output`, into a new directory of mode `0700` under the system
+temp directory (`$TMPDIR`, else `/tmp`), as `attachment.<ext>` with mode `0600`; the extension comes
+from the daemon's content type. With `--output <path>`, exactly there, mode `0600`; the directory
+must exist, and an existing file is refused — before the daemon is even asked — and never replaced.
+
+**Guards** (`safehouse-mcp/src/media.rs`):
+
+- *The attachment's name is the sender's.* It is shown flattened to one line and capped at 64
+  characters, as room names are, and is never used as a path: a file is always called
+  `attachment.<ext>`, so `../../x` or a name with control characters changes nothing about where
+  the bytes land.
+- *Nothing is written until the reply has checked out.* A daemon error, base64 that does not
+  decode, or a `size` that disagrees with the decoded bytes is an error (`isError` through MCP, a
+  non-zero exit through the CLI) and leaves no file behind.
+- *Everything returned is marked as room content.* The image block and every path are introduced by
+  an `UNTRUSTED ROOM CONTENT` notice that covers what an image shows as much as what a file says;
+  inline text sits inside the fence, whose token is derived from the text, so an attachment that
+  spells out a closing marker cannot end the fence early.
+
+A large attachment on a slow link can outlast the 60s deadline every op but `status` and `send`
+gets; `SAFEHOUSE_TIMEOUT_SECS` raises it, and a timed-out `fetch_media` changes nothing, so it can
+simply be tried again.
+
 ### Shim-side guards
 
 Three guards live in `safehouse-mcp` itself (`safehouse-mcp/src/guard.rs`, #181), because the shim —
@@ -662,7 +729,11 @@ that each room's name is the remote-authored `m.room.name` (#185): the shim repl
 control/bidi characters removed and capped at 64 characters), and adds a scoped `untrusted_fields`
 notice — marking the one untrusted field rather than fencing four trustworthy ones. `members`
 replies get the same treatment for `display_name`, which the member chooses (#254): it becomes
-`display_name_untrusted` and `display_name_display`, with its own scoped notice.
+`display_name_untrusted` and `display_name_display`, with its own scoped notice. An attachment
+opened with `fetch-media` / `safehouse_fetch_media` (#366) is marked rather than fenced, since what
+comes back is an image or a file path, not text: an `UNTRUSTED ROOM CONTENT` notice introduces both,
+and text shown from one is inside the fence — see
+[Opening an attachment](#opening-an-attachment-366).
 
 **2. A credential-shaped body is refused before the socket is opened.** `send` scans the outgoing
 body for PEM private-key blocks, AWS access key ids, known vendor token prefixes (GitHub, GitLab,
