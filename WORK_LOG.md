@@ -12,6 +12,11 @@ triage agent. Newest first.
 - [2026-08](work_log/WORK_LOG_2026-08.md)
 - [2026-07](work_log/WORK_LOG_2026-07.md)
 
+### 2026-12-25
+
+- **PR #275**: fix: hand the minted bot password over by exclusive 0600 file, never a stream
+- **Issue #274** (closed): provision-host prints the new bot password on stdout, and the provisioning script tees it: deliver it without the terminal
+
 ### 2026-12-24
 
 - **PR #360**: test: stub cargo reports JSON artifacts in installer verify test
