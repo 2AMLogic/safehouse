@@ -25,7 +25,7 @@ mod tts;
 use std::{
     env, fs,
     future::Future,
-    path::{Path, PathBuf},
+    path::PathBuf,
     process::ExitCode,
     sync::Arc,
     time::{Duration, Instant},
@@ -632,7 +632,7 @@ async fn run() -> Result<()> {
         alone_watch,
     };
     let mut rooms = start_routing(&client, &contexts, catch_up).await;
-    let rpc = tokio::spawn(rpc::serve(client.clone(), registry, socket_path.clone()));
+    let start_rpc = |stop| tokio::spawn(rpc::serve(client.clone(), registry, socket_path, stop));
 
     println!("safehoused: entering sync loop (sync v2); ctrl-c to stop");
     // #52: a transient network hiccup during /sync (timeout, DNS failure,
@@ -643,7 +643,7 @@ async fn run() -> Result<()> {
     // unrecoverable errors (auth/config/unsupported endpoint). ctrl-c / SIGTERM
     // still cancel it mid-backoff via the select! below.
     let sync = resilient_sync(&client, &contexts, &mut rooms);
-    run_until_shutdown(&socket_path, sync, rpc, async {
+    run_until_shutdown(sync, start_rpc, async {
         client
             .encryption()
             .backups()
@@ -659,9 +659,8 @@ async fn run() -> Result<()> {
 const ERROR_FLUSH_TIMEOUT: Duration = Duration::from_secs(15);
 
 async fn run_until_shutdown(
-    socket_path: &Path,
     sync: impl Future<Output = Result<()>>,
-    mut rpc: tokio::task::JoinHandle<Result<()>>,
+    start_rpc: impl FnOnce(tokio::sync::watch::Receiver<()>) -> tokio::task::JoinHandle<Result<()>>,
     flush: impl Future<Output = Result<()>>,
 ) -> Result<()> {
     // SIGTERM is the routine supervised-stop signal (systemd `stop`, launchctl
@@ -673,6 +672,8 @@ async fn run_until_shutdown(
     // before the select! because installation can fail.
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .context("install SIGTERM handler")?;
+    let (stop_connections, connections) = tokio::sync::watch::channel(());
+    let mut rpc = start_rpc(connections);
     let exit = tokio::select! {
         result = sync => result,
         result = &mut rpc => result
@@ -693,7 +694,10 @@ async fn run_until_shutdown(
         rpc.abort();
         let _ = rpc.await;
     }
-    let _ = fs::remove_file(socket_path);
+    // The listener can no longer spawn handlers. Each established handler
+    // holds its receiver until its request future and stream have been dropped.
+    let _ = stop_connections.send(());
+    stop_connections.closed().await;
 
     // A room key minted moments ago may not have reached the server-side
     // backup yet; exiting without flushing makes it unrecoverable after a
@@ -3858,23 +3862,21 @@ mod shutdown_tests {
 
     use super::*;
 
-    /// Drive the real select and cleanup with a socket on disk. Check that
-    /// even a stalled flush starts with the socket already gone.
     async fn shutdown(
         sync: impl Future<Output = Result<()>>,
         rpc: impl Future<Output = Result<()>> + Send + 'static,
         flush: impl Future<Output = Result<()>>,
     ) -> Result<()> {
-        let dir = test_support::tempdir_in(Path::new("/tmp"), "sh-exit");
+        let dir = test_support::tempdir_in(std::path::Path::new("/tmp"), "sh-exit");
         let path = dir.join("sock");
-        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let listener = rpc::BoundListener::bind(&path).await.unwrap();
         let rpc = tokio::spawn(async move {
             let _listener = listener;
             rpc.await
         });
         let task = rpc.abort_handle();
         let mut started = false;
-        let result = run_until_shutdown(&path, sync, rpc, async {
+        let result = run_until_shutdown(sync, |_| rpc, async {
             started = true;
             assert!(task.is_finished(), "RPC listener still running");
             assert!(!path.try_exists().unwrap());
