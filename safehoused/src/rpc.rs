@@ -79,6 +79,7 @@ const OPS: &[&str] = &[
     "members",
     "read",
     "check",
+    "ack",
 ];
 
 /// The longest reaction `key` the `react` op accepts, in UTF-8 bytes (#220):
@@ -793,6 +794,11 @@ impl Registry {
         limit: Option<u32>,
     ) -> anyhow::Result<MailboxCheckResult> {
         self.mailbox.check(persona, advance, limit).await
+    }
+
+    /// Acknowledge a `check` reply — the `ack` op. See [`Mailbox::ack`].
+    pub async fn ack(&self, persona: &str, token: &str) -> anyhow::Result<bool> {
+        self.mailbox.ack(persona, token).await
     }
 }
 
@@ -1545,7 +1551,7 @@ async fn handle_op(
                     entry
                 })
                 .collect();
-            Ok(json!({
+            let mut reply = json!({
                 "ok": true,
                 "advanced": !check.peek,
                 "messages": messages,
@@ -1562,7 +1568,22 @@ async fn handle_op(
                 // A peek leaves the count standing; the advancing check
                 // that reports it clears it. Documented in envelope-v1 §7d.
                 "evicted_unread": evicted_unread,
-            }))
+            });
+            // #364: what `ack` takes; absent when there are no messages.
+            if let Some(token) = result.ack_token {
+                reply["ack_token"] = json!(token);
+            }
+            Ok(reply)
+        }
+        "ack" => {
+            // #364: the second half of a `check` with `peek: true` — sent
+            // once the caller has the reply somewhere safe.
+            let token = req
+                .get("token")
+                .and_then(Value::as_str)
+                .context("ack `token` must be a string")?;
+            let advanced = registry.ack(persona, token).await?;
+            Ok(json!({"ok": true, "advanced": advanced}))
         }
         other => anyhow::bail!("unknown op {other:?}"),
     }
@@ -4759,6 +4780,161 @@ mod tests {
             reply["evicted_unread"], 0,
             "an acknowledged loss is not re-reported"
         );
+    }
+
+    // ---- ack (#364) ----
+
+    async fn deliver(registry: &Registry, persona: &str, event_id: &str) {
+        registry
+            .mailbox_deliver(
+                false,
+                "!room:x",
+                event_id,
+                "@robb:x",
+                &env_to("@robb:x", persona),
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn call(
+        write: &mut tokio::net::unix::OwnedWriteHalf,
+        read: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
+        req: Value,
+    ) -> Value {
+        send(write, req).await;
+        recv(read).await
+    }
+
+    /// A client that goes away between the read and the `ack` loses nothing.
+    #[tokio::test]
+    async fn a_read_that_is_never_acknowledged_is_returned_again() {
+        let (mut write, mut read, registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
+        deliver(&registry, "writer_agent", "$first").await;
+        let hello = json!({"op": "hello", "persona": "writer_agent"});
+        let reply = call(&mut write, &mut read, hello).await;
+        assert!(reply["ops"].as_array().unwrap().contains(&json!("ack")));
+
+        let peek = json!({"op": "check", "peek": true});
+        let reply = call(&mut write, &mut read, peek.clone()).await;
+        assert_eq!(event_ids(&reply), ["$first"]);
+        let token = reply["ack_token"].clone();
+        let reply = call(&mut write, &mut read, peek).await;
+        assert_eq!(event_ids(&reply), ["$first"]);
+
+        // Mail that arrives between the read and the `ack` stays unread.
+        deliver(&registry, "writer_agent", "$second").await;
+        let ack = json!({"op": "ack", "token": token});
+        let reply = call(&mut write, &mut read, ack.clone()).await;
+        assert_eq!(reply["advanced"], true, "{reply}");
+        let reply = call(&mut write, &mut read, ack).await;
+        assert_eq!(reply["ok"], true);
+        assert_eq!(reply["advanced"], false, "{reply}");
+
+        let reply = call(&mut write, &mut read, json!({"op": "check"})).await;
+        assert_eq!(event_ids(&reply), ["$second"]);
+        let reply = call(&mut write, &mut read, json!({"op": "check"})).await;
+        assert!(event_ids(&reply).is_empty());
+        assert!(reply.get("ack_token").is_none(), "{reply}");
+    }
+
+    #[tokio::test]
+    async fn ack_never_moves_back_and_refuses_bad_or_foreign_tokens() {
+        let personas = vec!["writer_agent".to_owned(), "research_agent".to_owned()];
+        let (mut write, mut read, registry) = spawn_conn(personas).await;
+        deliver(&registry, "writer_agent", "$w1").await;
+        deliver(&registry, "writer_agent", "$w2").await;
+        let older = registry
+            .check("writer_agent", false, Some(1))
+            .await
+            .unwrap()
+            .ack_token
+            .unwrap();
+        let newer = registry
+            .check("writer_agent", false, None)
+            .await
+            .unwrap()
+            .ack_token
+            .unwrap();
+        deliver(&registry, "research_agent", "$r1").await;
+
+        // Another persona cannot use it, on either persona's mailbox.
+        let hello = json!({"op": "hello", "persona": "research_agent"});
+        call(&mut write, &mut read, hello).await;
+        let reply = call(&mut write, &mut read, json!({"op": "ack", "token": newer})).await;
+        assert_eq!(reply["ok"], false, "{reply}");
+        for persona in ["writer_agent", "research_agent"] {
+            let unread = registry.check(persona, false, None).await.unwrap();
+            assert!(!unread.entries.is_empty(), "{persona}");
+        }
+
+        let foreign_store = {
+            let mut parts: Vec<&str> = newer.split('.').collect();
+            parts[1] = "0000";
+            parts.join(".")
+        };
+        for token in [
+            json!(null),
+            json!(7),
+            json!(""),
+            json!("nonsense"),
+            json!("v1.a.b.c.writer_agent"),
+            json!(newer.replacen("v1", "v2", 1)),
+            json!(foreign_store),
+        ] {
+            let err = match token.as_str() {
+                Some(t) => registry.ack("writer_agent", t).await.is_err(),
+                None => {
+                    let req = json!({"op": "ack", "token": token});
+                    call(&mut write, &mut read, req).await["ok"] == false
+                }
+            };
+            assert!(err, "{token} must be refused");
+        }
+        let unread = registry.check("writer_agent", false, None).await.unwrap();
+        assert_eq!(unread.entries.len(), 2);
+
+        assert!(registry.ack("writer_agent", &newer).await.unwrap());
+        assert!(!registry.ack("writer_agent", &older).await.unwrap());
+        let unread = registry.check("writer_agent", false, None).await.unwrap();
+        assert!(unread.entries.is_empty());
+    }
+
+    /// `ack` clears only the evictions its reply reported, and only once.
+    #[tokio::test]
+    async fn ack_leaves_evictions_newer_than_its_reply() {
+        let (_write, _read, registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
+        let pending = || async {
+            registry
+                .check("writer_agent", false, None)
+                .await
+                .unwrap()
+                .evicted_unread
+        };
+        for i in 0..5 {
+            deliver(&registry, "writer_agent", &format!("$a{i}")).await;
+        }
+        let gc = || registry.mailbox.gc_with_cap("writer_agent", 3);
+        gc().await.unwrap();
+        let reply = registry.check("writer_agent", false, None).await.unwrap();
+        assert_eq!(reply.evicted_unread, 2);
+        let token = reply.ack_token.unwrap();
+
+        for i in 0..2 {
+            deliver(&registry, "writer_agent", &format!("$b{i}")).await;
+        }
+        gc().await.unwrap();
+        assert_eq!(pending().await, 4);
+
+        registry.ack("writer_agent", &token).await.unwrap();
+        assert_eq!(pending().await, 2);
+        registry.ack("writer_agent", &token).await.unwrap();
+        assert_eq!(pending().await, 2);
+
+        // The consuming check still clears what it reports.
+        let reply = registry.check("writer_agent", true, None).await.unwrap();
+        assert_eq!(reply.evicted_unread, 2);
+        assert_eq!(pending().await, 0);
     }
 
     #[test]

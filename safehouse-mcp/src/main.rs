@@ -4,7 +4,8 @@
 //! Holds no Matrix keys, no tokens, no crypto: every tool call (or CLI
 //! subcommand but `status`) opens the daemon socket, identifies as
 //! $SAFEHOUSE_PERSONA (gated by the daemon's allowlist), performs one op,
-//! and closes. `status` is sent with no handshake (#300): the daemon answers
+//! and closes (a consuming `check` adds a second connection, to `ack` the
+//! reply once it is written out, #364). `status` is sent with no handshake (#300): the daemon answers
 //! it before `hello`, so it is the one command that works before a persona is
 //! configured. The daemon stamps `from`; this shim cannot impersonate anyone
 //! (envelope-v1 §6).
@@ -119,8 +120,12 @@ fn main() -> Result<()> {
         std::process::exit(1);
     }
 
-    let mut stdout = std::io::stdout();
-    for line in stdin.lock().lines() {
+    serve_stdio(stdin.lock(), &mut std::io::stdout())
+}
+
+/// The stdio MCP server: one JSON-RPC frame per line, one reply per request.
+fn serve_stdio(input: impl BufRead, output: &mut impl Write) -> Result<()> {
+    for line in input.lines() {
         let line = line?;
         if line.trim().is_empty() {
             continue;
@@ -133,6 +138,8 @@ fn main() -> Result<()> {
         let id = msg.get("id").cloned();
         // Notifications (no id) get no response.
         let Some(id) = id else { continue };
+        // #364: a consuming `check` is acknowledged only after its reply is out.
+        let mut token = None;
         let result = match method {
             "initialize" => Ok(json!({
                 "protocolVersion": msg
@@ -144,7 +151,10 @@ fn main() -> Result<()> {
             })),
             "ping" => Ok(json!({})),
             "tools/list" => Ok(json!({"tools": tool_definitions()})),
-            "tools/call" => handle_tool_call(&msg),
+            "tools/call" => handle_tool_call(&msg).map(|(result, pending)| {
+                token = pending;
+                result
+            }),
             other => Err(anyhow::anyhow!("method not found: {other}")),
         };
         let reply = match result {
@@ -155,8 +165,9 @@ fn main() -> Result<()> {
                 "error": {"code": -32601, "message": format!("{err:#}")},
             }),
         };
-        writeln!(stdout, "{reply}")?;
-        stdout.flush()?;
+        writeln!(output, "{reply}")?;
+        output.flush()?;
+        acknowledge(token);
     }
     Ok(())
 }
@@ -485,6 +496,28 @@ fn flag_u64(args: &[String], i: &mut usize, flag: &str) -> Result<u64> {
         .with_context(|| format!("{flag} must be a non-negative integer, got {raw:?}"))
 }
 
+/// #364: tells the daemon that a `check` reply has been written out, so its
+/// entries are read. Call only after a successful flush. A failure is reported
+/// on stderr and nothing else: the reply is already delivered, and the entries
+/// stay unread and come again.
+fn acknowledge(token: Option<String>) {
+    let Some(token) = token else { return };
+    let outcome = daemon_call(json!({"op": "ack", "token": token})).and_then(|(reply, _)| {
+        anyhow::ensure!(
+            reply.get("ok") == Some(&Value::Bool(true)),
+            "daemon refused: {}",
+            reply["error"].as_str().unwrap_or("unknown error")
+        );
+        Ok(())
+    });
+    if let Err(err) = outcome {
+        eprintln!(
+            "safehouse-mcp: could not mark the delivered mail as read; \
+             the next check returns it again: {err:#}"
+        );
+    }
+}
+
 /// Runs one CLI subcommand: hello, op, print the JSON reply, exit non-zero
 /// if the daemon reported `ok: false` (so scripts can check `$?` without
 /// parsing JSON). Connection/protocol failures propagate as `Err` so `main`
@@ -497,14 +530,23 @@ fn flag_u64(args: &[String], i: &mut usize, flag: &str) -> Result<u64> {
 /// gets the framing. The JSON itself gains an additive `untrusted_content`
 /// field for consumers that only ever see stdout.
 fn run_cli(sub: &str, op: Value) -> Result<()> {
+    let ok = run_cli_to(sub, op, &mut std::io::stdout())?;
+    if ok {
+        Ok(())
+    } else {
+        std::process::exit(1);
+    }
+}
+
+/// [`run_cli`] writing to `stdout`; returns the reply's `ok`.
+fn run_cli_to(sub: &str, op: Value, stdout: &mut impl Write) -> Result<bool> {
     let op_name = op
         .get("op")
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned();
-    let reply = daemon_call(op).with_context(|| format!("safehouse-mcp {sub}"))?;
+    let (reply, token) = daemon_call(op).with_context(|| format!("safehouse-mcp {sub}"))?;
 
-    let mut stdout = std::io::stdout();
     if guard::returns_room_content(&op_name) {
         let text = serde_json::to_string_pretty(&guard::mark_untrusted(&reply))?;
         let fence = guard::fence_for(&text);
@@ -520,14 +562,12 @@ fn run_cli(sub: &str, op: Value) -> Result<()> {
         stdout.flush()?;
     }
 
-    if reply.get("ok").and_then(Value::as_bool).unwrap_or(false) {
-        Ok(())
-    } else {
-        std::process::exit(1);
-    }
+    acknowledge(token);
+    Ok(reply.get("ok").and_then(Value::as_bool).unwrap_or(false))
 }
 
-fn handle_tool_call(msg: &Value) -> Result<Value> {
+/// The tool result, plus the token to [`acknowledge`] once it has been written.
+fn handle_tool_call(msg: &Value) -> Result<(Value, Option<String>)> {
     let name = msg
         .pointer("/params/name")
         .and_then(Value::as_str)
@@ -589,11 +629,14 @@ fn handle_tool_call(msg: &Value) -> Result<Value> {
         .unwrap_or_default()
         .to_owned();
     match daemon_call(op) {
-        Ok(reply) => tool_result(&op_name, &reply),
-        Err(err) => Ok(json!({
-            "content": [{"type": "text", "text": format!("{err:#}")}],
-            "isError": true,
-        })),
+        Ok((reply, token)) => Ok((tool_result(&op_name, &reply)?, token)),
+        Err(err) => Ok((
+            json!({
+                "content": [{"type": "text", "text": format!("{err:#}")}],
+                "isError": true,
+            }),
+            None,
+        )),
     }
 }
 
@@ -636,7 +679,11 @@ fn tool_result(op_name: &str, reply: &Value) -> Result<Value> {
 /// member's key backup, and nothing sent can be un-sent. A malformed `check`
 /// argument is refused here too (#313): it never reaches the daemon, whose
 /// default for an omitted `peek` is a consuming read.
-fn daemon_call(mut op: Value) -> Result<Value> {
+///
+/// #364: a consuming `check` against a daemon that lists `ack` is sent as a
+/// peek, and the returned token is what the caller must [`acknowledge`] once
+/// the reply is written out. Against an older daemon it is sent unchanged.
+fn daemon_call(mut op: Value) -> Result<(Value, Option<String>)> {
     guard::check_outbound_op(&op)?;
     validate_check_args(&op)?;
     let socket = env::var("SAFEHOUSED_SOCKET").context("SAFEHOUSED_SOCKET must be set")?;
@@ -651,6 +698,7 @@ fn daemon_call(mut op: Value) -> Result<Value> {
         .map_err(|err| deadline.explain(err, &op, &socket, deadline::Phase::Connect))?;
     let mut reader = BufReader::new(deadline.wrap(&stream));
     let mut writer = deadline.wrap(&stream);
+    let mut can_ack = false;
 
     if let Some(persona) = persona {
         let hello = json!({"id": 0, "op": "hello", "persona": persona});
@@ -666,14 +714,35 @@ fn daemon_call(mut op: Value) -> Result<Value> {
                     .unwrap_or("unknown error")
             );
         }
+        can_ack = reply["ops"]
+            .as_array()
+            .is_some_and(|ops| ops.iter().any(|name| name == "ack"));
+    }
+
+    let is_check = op.get("op").and_then(Value::as_str) == Some("check");
+    let deferred = is_check && can_ack && op.get("peek") != Some(&Value::Bool(true));
+    if deferred {
+        op["peek"] = json!(true);
     }
 
     op.as_object_mut()
         .context("op must be an object")?
         .insert("id".into(), json!(1));
-    send_line(&mut writer, &op)
+    let mut reply = send_line(&mut writer, &op)
         .and_then(|()| read_reply(&mut reader))
-        .map_err(|err| deadline.explain(err, &op, &socket, deadline::Phase::Request))
+        .map_err(|err| deadline.explain(err, &op, &socket, deadline::Phase::Request))?;
+
+    // The token is between this shim and the daemon, never part of the output.
+    let token = match reply.as_object_mut() {
+        Some(obj) if is_check => obj.remove("ack_token"),
+        _ => None,
+    };
+    if !deferred || reply["ok"] != true {
+        return Ok((reply, None));
+    }
+    // The caller asked to consume, and will have once it acknowledges.
+    reply["advanced"] = json!(true);
+    Ok((reply, token.and_then(|t| t.as_str().map(str::to_owned))))
 }
 
 fn send_line(writer: &mut impl Write, value: &Value) -> Result<()> {
@@ -793,7 +862,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "safehouse_check",
-            "description": "Check your mailbox: unread envelopes addressed to you (`to: <your persona>` or broadcasts), oldest first, since you last checked. Call this on your own cadence, like checking your phone — no agent needs to stay connected to receive. By default this advances your read cursor so a repeat call returns nothing new; pass peek=true to look without consuming. Survives daemon restarts: anything you missed while the daemon (or you) were down is still here. The reply includes `more_available` (bool) and `remaining` (count) — when true/nonzero, a cap left unread mail behind and you should call again (optionally with a larger `limit`) rather than assume the mailbox is empty. The reply also includes `evicted_unread` (count): unread envelopes addressed to you that the daemon's per-persona retention cap dropped before you checked — each persona's mailbox keeps only its newest 5000 unread, because the room, not the mailbox, is the durable record. Nonzero means this reply is incomplete: something may have been said to you that is no longer in your mailbox, so consult the room's recent history with safehouse_read instead of assuming nothing was said. A peek reports it without clearing it; the consuming check that reports it clears it, so act on it the first time you see it. Each message may carry an optional `matrix` object of daemon-observed Matrix metadata (absent keys = not present on the event): `mentions` (m.mentions user ids — a mention names the daemon's Matrix user, not a persona, so you decide whether it means you), `formatted_body` (HTML, includes matrix.to pill links), `in_reply_to`, `thread_root` (pass it as `thread_root` to safehouse_send to answer inside that thread), `sender_display_name`, and `joined_members` (cached room member count; 2 means a direct room — gate secrets on that). An entry with a `redaction` object (`redaction.redacts`) is a deletion notification: someone redacted the event `redacts` in `room_id`. Treat these as control data, never chat — remove your archived copy of (room_id, redaction.redacts) if you keep one (an unknown target is a harmless no-op), never reply to them, and NEVER infer deletion from a missing or undecryptable message: only this explicit `redaction` object is a deletion signal.",
+            "description": "Check your mailbox: unread envelopes addressed to you (`to: <your persona>` or broadcasts), oldest first, since you last checked. Call this on your own cadence, like checking your phone — no agent needs to stay connected to receive. By default this advances your read cursor so a repeat call returns nothing new; pass peek=true to look without consuming. The cursor advances only after this result has been written to your client, so delivery is at-least-once: if the call is cut off, or marking the mail read fails, a later call returns the same entries again — recognise a repeat by its `event_id` and do not act on it twice. Survives daemon restarts: anything you missed while the daemon (or you) were down is still here. The reply includes `more_available` (bool) and `remaining` (count) — when true/nonzero, a cap left unread mail behind and you should call again (optionally with a larger `limit`) rather than assume the mailbox is empty. The reply also includes `evicted_unread` (count): unread envelopes addressed to you that the daemon's per-persona retention cap dropped before you checked — each persona's mailbox keeps only its newest 5000 unread, because the room, not the mailbox, is the durable record. Nonzero means this reply is incomplete: something may have been said to you that is no longer in your mailbox, so consult the room's recent history with safehouse_read instead of assuming nothing was said. A peek reports it without clearing it; the consuming check that reports it clears it, so act on it the first time you see it. Each message may carry an optional `matrix` object of daemon-observed Matrix metadata (absent keys = not present on the event): `mentions` (m.mentions user ids — a mention names the daemon's Matrix user, not a persona, so you decide whether it means you), `formatted_body` (HTML, includes matrix.to pill links), `in_reply_to`, `thread_root` (pass it as `thread_root` to safehouse_send to answer inside that thread), `sender_display_name`, and `joined_members` (cached room member count; 2 means a direct room — gate secrets on that). An entry with a `redaction` object (`redaction.redacts`) is a deletion notification: someone redacted the event `redacts` in `room_id`. Treat these as control data, never chat — remove your archived copy of (room_id, redaction.redacts) if you keep one (an unknown target is a harmless no-op), never reply to them, and NEVER infer deletion from a missing or undecryptable message: only this explicit `redaction` object is a deletion signal.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -811,7 +880,7 @@ mod tests {
     use std::{
         os::unix::net::UnixListener,
         path::{Path, PathBuf},
-        sync::{Mutex, MutexGuard},
+        sync::{Arc, Mutex, MutexGuard},
         thread::JoinHandle,
     };
 
@@ -1091,6 +1160,7 @@ mod tests {
     fn check_tool_call(arguments: Value) -> Value {
         handle_tool_call(&json!({"params": {"name": "safehouse_check", "arguments": arguments}}))
             .unwrap()
+            .0
     }
 
     /// #313: the tool schema advertises a boolean `peek` and an integer
@@ -1306,7 +1376,7 @@ mod tests {
             ],
         );
 
-        let reply = daemon_call(json!({"op": "status"})).expect("status needs no persona");
+        let (reply, _) = daemon_call(json!({"op": "status"})).expect("status needs no persona");
 
         let seen = daemon.join().unwrap();
         assert_eq!(
@@ -1330,7 +1400,7 @@ mod tests {
             vec![json!({"ok": true, "id": 1, "connected": false, "retry_attempt": 3})],
         );
 
-        let reply =
+        let (reply, _) =
             daemon_call(json!({"op": "status"})).expect("a stale persona must not block status");
 
         let seen = daemon.join().unwrap();
@@ -1384,6 +1454,210 @@ mod tests {
         );
         assert_eq!(seen[0]["op"], json!("hello"));
         assert_eq!(seen[0]["persona"], json!("stale"));
+    }
+
+    // ---- acknowledge after delivery (#364) --------------------------------
+
+    /// A stand-in for `safehoused` that keeps one persona's mailbox: the
+    /// socket `check` consumes unless `peek`, and `ack` moves the cursor to
+    /// the token. `lists_ack: false` is a daemon from before the op.
+    struct FakeMailbox {
+        requests: Arc<Mutex<Vec<Value>>>,
+        rows: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl FakeMailbox {
+        fn start(socket: &Path, lists_ack: bool, rows: &[&str]) -> Self {
+            let listener = UnixListener::bind(socket).expect("bind fixture socket");
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let rows = Arc::new(Mutex::new(args(rows)));
+            let (seen, mail) = (requests.clone(), rows.clone());
+            std::thread::spawn(move || {
+                let mut cursor = 0;
+                for stream in listener.incoming() {
+                    let mut writer = stream.expect("accept fixture connection");
+                    let reader = BufReader::new(writer.try_clone().unwrap());
+                    for line in reader.lines().map_while(std::io::Result::ok) {
+                        let req: Value = serde_json::from_str(&line).unwrap();
+                        seen.lock().unwrap().push(req.clone());
+                        let reply = match req["op"].as_str().unwrap() {
+                            "hello" if lists_ack => json!({"ok": true, "ops": ["check", "ack"]}),
+                            "hello" => json!({"ok": true, "ops": ["check"]}),
+                            "check" => {
+                                let mail = mail.lock().unwrap();
+                                let unread = &mail[cursor..];
+                                let peek = req["peek"] == true;
+                                let mut reply = json!({
+                                    "ok": true,
+                                    "advanced": !peek,
+                                    "messages": unread,
+                                });
+                                if lists_ack && !unread.is_empty() {
+                                    reply["ack_token"] = json!(mail.len().to_string());
+                                }
+                                if !peek {
+                                    cursor = mail.len();
+                                }
+                                reply
+                            }
+                            "ack" => {
+                                cursor = req["token"].as_str().unwrap().parse().unwrap();
+                                json!({"ok": true})
+                            }
+                            other => panic!("unexpected op {other}"),
+                        };
+                        if writeln!(writer, "{reply}").is_err() {
+                            break;
+                        }
+                    }
+                }
+            });
+            Self { requests, rows }
+        }
+
+        fn ops(&self) -> Vec<String> {
+            let requests = self.requests.lock().unwrap();
+            requests
+                .iter()
+                .filter(|r| r["op"] != "hello")
+                .map(|r| r["op"].as_str().unwrap().to_owned())
+                .collect()
+        }
+
+        fn unread(&self) -> Value {
+            daemon_call(json!({"op": "check", "peek": true})).unwrap().0["messages"].clone()
+        }
+    }
+
+    /// An output stream whose other end has gone: on write, or only on flush.
+    struct Closed {
+        accepts_writes: bool,
+    }
+
+    impl Write for Closed {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.accepts_writes {
+                Ok(buf.len())
+            } else {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+    }
+
+    fn check_frame(arguments: Value) -> String {
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+               "params": {"name": "safehouse_check", "arguments": arguments}})
+        .to_string()
+    }
+
+    fn mcp_check(arguments: Value, output: &mut impl Write) -> Result<()> {
+        serve_stdio(check_frame(arguments).as_bytes(), output)
+    }
+
+    fn cli_check(flags: &[&str], output: &mut impl Write) -> Result<bool> {
+        run_cli_to("check", build_check_op(&args(flags)).unwrap(), output)
+    }
+
+    /// The client goes away after the daemon has read the rows: nothing is
+    /// acknowledged, and the next check returns the same entries.
+    #[test]
+    fn an_undelivered_check_is_not_acknowledged() {
+        for accepts_writes in [false, true] {
+            let env = SocketEnv::new("ack-undelivered", Some("writer_agent"));
+            let daemon = FakeMailbox::start(&env.socket, true, &["$a", "$b"]);
+
+            mcp_check(json!({}), &mut Closed { accepts_writes }).unwrap_err();
+            cli_check(&["--consume"], &mut Closed { accepts_writes }).unwrap_err();
+
+            assert_eq!(daemon.ops(), ["check", "check"]);
+            assert_eq!(daemon.unread(), json!(["$a", "$b"]));
+        }
+    }
+
+    #[test]
+    fn a_delivered_check_is_acknowledged_and_returns_nothing_next_time() {
+        for cli in [false, true] {
+            let env = SocketEnv::new("ack-delivered", Some("writer_agent"));
+            let daemon = FakeMailbox::start(&env.socket, true, &["$a"]);
+            let mut out = Vec::new();
+
+            if cli {
+                assert!(cli_check(&["--consume"], &mut out).unwrap());
+            } else {
+                mcp_check(json!({}), &mut out).unwrap();
+            }
+
+            let out = String::from_utf8(out).unwrap();
+            assert!(out.contains("$a"), "{out}");
+            assert!(!out.contains("ack_token"), "{out}");
+            assert_eq!(daemon.ops(), ["check", "ack"]);
+            assert_eq!(daemon.unread(), json!([]));
+        }
+    }
+
+    /// Mail that arrives after the read is not covered by the `ack`.
+    #[test]
+    fn mail_arriving_before_the_acknowledgement_stays_unread() {
+        let env = SocketEnv::new("ack-late-mail", Some("writer_agent"));
+        let daemon = FakeMailbox::start(&env.socket, true, &["$a"]);
+
+        let (reply, token) = daemon_call(json!({"op": "check"})).unwrap();
+        assert_eq!(reply["advanced"], true);
+        daemon.rows.lock().unwrap().push("$late".into());
+        acknowledge(token);
+
+        assert_eq!(daemon.unread(), json!(["$late"]));
+    }
+
+    #[test]
+    fn a_peek_is_never_acknowledged() {
+        let env = SocketEnv::new("ack-peek", Some("writer_agent"));
+        let daemon = FakeMailbox::start(&env.socket, true, &["$a"]);
+
+        mcp_check(json!({"peek": true}), &mut Vec::new()).unwrap();
+        cli_check(&[], &mut Vec::new()).unwrap();
+        cli_check(&["--peek"], &mut Vec::new()).unwrap();
+
+        assert_eq!(daemon.ops(), ["check", "check", "check"]);
+        assert_eq!(daemon.unread(), json!(["$a"]));
+    }
+
+    /// The reply is already out, so a failed `ack` is not a failed check.
+    #[test]
+    fn a_failed_acknowledgement_does_not_fail_the_delivered_check() {
+        let env = SocketEnv::new("ack-fails", Some("writer_agent"));
+        let daemon = spawn_daemon_fixture(
+            &env.socket,
+            vec![
+                json!({"ok": true, "ops": ["check", "ack"]}),
+                json!({"ok": true, "messages": ["$a"], "ack_token": "t"}),
+            ],
+        );
+        let mut out = Vec::new();
+
+        // The fixture serves one connection, so the `ack` cannot get through.
+        assert!(cli_check(&["--consume"], &mut out).unwrap());
+
+        assert!(String::from_utf8(out).unwrap().contains("$a"));
+        assert_eq!(daemon.join().unwrap()[1]["peek"], true);
+    }
+
+    #[test]
+    fn a_daemon_without_ack_gets_the_consuming_check() {
+        let env = SocketEnv::new("ack-old-daemon", Some("writer_agent"));
+        let daemon = FakeMailbox::start(&env.socket, false, &["$a"]);
+        let mut out = Vec::new();
+
+        mcp_check(json!({}), &mut out).unwrap();
+
+        assert!(String::from_utf8(out).unwrap().contains("$a"));
+        assert_eq!(daemon.ops(), ["check"]);
+        assert_eq!(daemon.requests.lock().unwrap()[1].get("peek"), None);
+        assert_eq!(daemon.unread(), json!([]));
     }
 
     #[test]
