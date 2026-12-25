@@ -26,6 +26,9 @@
 //! back to this record only for an event whose content has been redacted
 //! (see [`Mailbox::record_thread_target`]).
 //!
+//! **Undecryptable events (#377)** wait here, still encrypted, for a room key
+//! that arrives after the message did (see [`Mailbox::keep_undecryptable`]).
+//!
 //! **Storage is bounded, not unbounded (#60).** Being a derived/rebuildable
 //! view (above) means it is always safe for `safehoused` to be *lossy* about
 //! what it retains locally — the room, not the mailbox, is the durable
@@ -389,6 +392,22 @@ pub fn redaction_envelope(sender: &str, room_id: &str, redacts: &str) -> Envelop
 /// row older than the newest this-many can never be looked up again.
 const MAX_THREAD_TARGETS_PER_ROOM: i64 = crate::THREAD_REPLAY_MAX_EVENTS as i64;
 
+/// Cap on the events waiting for a room key, across all rooms (#377). Each is
+/// tried again after every sync, so this bounds that work too.
+const MAX_UNDECRYPTABLE: i64 = 500;
+
+/// How long an event waits for its room key before the daemon gives up (#377).
+const UNDECRYPTABLE_MAX_AGE_SECS: i64 = 7 * 24 * 60 * 60;
+
+/// An event kept by [`Mailbox::keep_undecryptable`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UndecryptableEvent {
+    pub room_id: String,
+    pub event_id: String,
+    /// The `m.room.encrypted` event's JSON, as synced.
+    pub event: String,
+}
+
 /// The route saved for an event by the thread-target record or a mailbox
 /// delivery. A delivery predating Matrix metadata has only its recipient.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -442,6 +461,13 @@ impl Mailbox {
             CREATE TABLE IF NOT EXISTS routing_positions (
                 room_id TEXT PRIMARY KEY,
                 event_id TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS undecryptable (
+                room_id  TEXT NOT NULL,
+                event_id TEXT NOT NULL,
+                event    TEXT NOT NULL,
+                kept_at  INTEGER NOT NULL DEFAULT (unixepoch()),
+                PRIMARY KEY (room_id, event_id)
             );
             CREATE TABLE IF NOT EXISTS thread_targets (
                 room_id     TEXT NOT NULL,
@@ -608,6 +634,83 @@ impl Mailbox {
                 [room_id],
             )?;
         }
+        Ok(())
+    }
+
+    /// #377: keep an event that could not be decrypted, as the encrypted JSON
+    /// it arrived in, so it can be delivered once its room key turns up.
+    /// Bounded by [`MAX_UNDECRYPTABLE`], oldest first.
+    pub async fn keep_undecryptable(
+        &self,
+        room_id: &str,
+        event_id: &str,
+        event: &str,
+    ) -> Result<()> {
+        let conn = self.conn.lock().await;
+        conn.execute(
+            "INSERT OR IGNORE INTO undecryptable (room_id, event_id, event) VALUES (?1, ?2, ?3)",
+            params![room_id, event_id, event],
+        )
+        .context("keeping undecryptable event")?;
+        let dropped = conn
+            .execute(
+                "DELETE FROM undecryptable WHERE rowid NOT IN ( \
+                     SELECT rowid FROM undecryptable ORDER BY rowid DESC LIMIT ?1 \
+                 )",
+                [MAX_UNDECRYPTABLE],
+            )
+            .context("capping undecryptable events")?;
+        if dropped > 0 {
+            eprintln!(
+                "safehoused: gave up on {dropped} undecryptable event(s): \
+                 more than {MAX_UNDECRYPTABLE} waiting"
+            );
+        }
+        Ok(())
+    }
+
+    /// The events still waiting for a room key, oldest first, after giving up
+    /// on any kept longer than [`UNDECRYPTABLE_MAX_AGE_SECS`].
+    pub async fn undecryptable(&self) -> Result<Vec<UndecryptableEvent>> {
+        let conn = self.conn.lock().await;
+        let expired = conn
+            .execute(
+                "DELETE FROM undecryptable WHERE kept_at < unixepoch() - ?1",
+                [UNDECRYPTABLE_MAX_AGE_SECS],
+            )
+            .context("expiring undecryptable events")?;
+        if expired > 0 {
+            eprintln!(
+                "safehoused: gave up on {expired} undecryptable event(s): no room key in {} days",
+                UNDECRYPTABLE_MAX_AGE_SECS / 86_400
+            );
+        }
+        let mut stmt = conn
+            .prepare("SELECT room_id, event_id, event FROM undecryptable ORDER BY rowid")
+            .context("preparing undecryptable query")?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(UndecryptableEvent {
+                    room_id: row.get(0)?,
+                    event_id: row.get(1)?,
+                    event: row.get(2)?,
+                })
+            })
+            .context("reading undecryptable events")?;
+        rows.collect::<rusqlite::Result<_>>()
+            .context("reading undecryptable event row")
+    }
+
+    /// Stop waiting for a key: the event was read, redacted, or its room left.
+    pub async fn forget_undecryptable(&self, room_id: &str, event_id: &str) -> Result<()> {
+        self.conn
+            .lock()
+            .await
+            .execute(
+                "DELETE FROM undecryptable WHERE room_id = ?1 AND event_id = ?2",
+                [room_id, event_id],
+            )
+            .context("forgetting undecryptable event")?;
         Ok(())
     }
 
@@ -975,6 +1078,31 @@ mod tests {
 
     fn env(from: &str, to: &str, body: &str) -> Envelope {
         crate::test_support::envelope(from, to, "chat", body)
+    }
+
+    /// #377: the wait for a room key is bounded in number and in time.
+    #[tokio::test]
+    async fn undecryptable_events_are_capped_and_expire() {
+        let mb = Mailbox::open_in_memory().unwrap();
+        for i in 0..=MAX_UNDECRYPTABLE {
+            mb.keep_undecryptable("!r", &format!("$e{i}"), "{}")
+                .await
+                .unwrap();
+        }
+        let kept = mb.undecryptable().await.unwrap();
+        assert_eq!(kept.len() as i64, MAX_UNDECRYPTABLE);
+        assert_eq!(kept[0].event_id, "$e1");
+        mb.conn
+            .lock()
+            .await
+            .execute(
+                "UPDATE undecryptable SET kept_at = kept_at - ?1 WHERE event_id != '$e9'",
+                [UNDECRYPTABLE_MAX_AGE_SECS + 60],
+            )
+            .unwrap();
+        let kept = mb.undecryptable().await.unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].event_id, "$e9");
     }
 
     #[tokio::test]

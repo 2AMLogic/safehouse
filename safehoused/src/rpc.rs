@@ -166,6 +166,8 @@ pub struct Registry {
     last_sync_completed_at: std::sync::Mutex<Option<Instant>>,
     /// Limited joined-room timelines that could not be recovered since startup.
     unfilled_sync_gaps: std::sync::atomic::AtomicU64,
+    /// Events waiting for a room key as of the last sync (#377).
+    undecryptable_waiting: std::sync::atomic::AtomicU64,
     /// The in-progress sync retry/backoff attempt, if any (#85) — mirrors the
     /// existing `"sync error (attempt N), retrying in Ms"` log line
     /// (`main.rs`'s `retry_sync_attempts`). Cleared back to `None` the moment
@@ -532,6 +534,7 @@ impl Registry {
             last_event_received_at: std::sync::Mutex::new(None),
             last_sync_completed_at: std::sync::Mutex::new(None),
             unfilled_sync_gaps: Default::default(),
+            undecryptable_waiting: Default::default(),
             retry_state: std::sync::Mutex::new(None),
             voice: std::sync::OnceLock::new(),
             tts: std::sync::OnceLock::new(),
@@ -571,6 +574,11 @@ impl Registry {
         eprintln!("safehoused: unfilled sync gap in {room}: {reason:#}");
     }
 
+    pub fn record_undecryptable_waiting(&self, count: usize) {
+        self.undecryptable_waiting
+            .store(count as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Record that the sync loop is about to sleep before retry attempt
     /// `attempt`, backing off for `backoff_secs` (#85) — called alongside the
     /// existing `"sync error (attempt N), retrying in Ms"` log line in
@@ -601,6 +609,7 @@ impl Registry {
             "last_event_received_secs_ago": last_event,
             "last_sync_completed_secs_ago": last_sync,
             "unfilled_sync_gaps": self.unfilled_sync_gaps.load(std::sync::atomic::Ordering::Relaxed),
+            "undecryptable_waiting": self.undecryptable_waiting.load(std::sync::atomic::Ordering::Relaxed),
             "retry_attempt": retry.map(|r| r.attempt),
             "retry_backoff_secs": retry.map(|r| r.backoff_secs),
             // #95: same advertisement as the `hello` reply, on the one op that
