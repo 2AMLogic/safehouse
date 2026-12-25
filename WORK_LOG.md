@@ -14,6 +14,8 @@ triage agent. Newest first.
 
 ### 2026-12-25
 
+- **PR #375**: Deliver mail from a sync response the daemon was still routing when it stopped
+- **Issue #363** (closed): Deliver mail from a sync response the daemon was still routing when it stopped
 - **PR #373**: Mark mail as read only after the check reply reaches the client
 - **Issue #364** (closed): Mark mail as read only after the check reply reaches the client
 - **PR #371**: fix(safehouse-mcp): give daemon calls a deadline so status cannot hang
