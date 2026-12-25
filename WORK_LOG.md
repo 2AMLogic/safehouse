@@ -14,6 +14,8 @@ triage agent. Newest first.
 
 ### 2026-12-25
 
+- **PR #373**: Mark mail as read only after the check reply reaches the client
+- **Issue #364** (closed): Mark mail as read only after the check reply reaches the client
 - **PR #371**: fix(safehouse-mcp): give daemon calls a deadline so status cannot hang
 - **Issue #367** (closed): Give safehouse-mcp daemon calls a deadline so status cannot hang on a stuck daemon
 - **PR #275**: fix: hand the minted bot password over by exclusive 0600 file, never a stream
