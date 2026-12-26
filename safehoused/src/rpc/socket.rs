@@ -4,14 +4,18 @@ use std::{
     ffi::{OsStr, OsString},
     fs::{File, TryLockError},
     io,
-    os::unix::{ffi::OsStrExt, fs::MetadataExt, net::SocketAddr},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, PermissionsExt},
+        net::SocketAddr,
+    },
     path::Path,
 };
 
 use rustix::fs::{
     fstat, linkat, mkdirat, openat, statat, unlinkat, AtFlags, FileType, Mode, OFlags, Stat, CWD,
 };
-use tokio::net::{UnixListener, UnixStream};
+use tokio::net::{UnixListener, UnixSocket, UnixStream};
 
 pub(crate) struct BoundListener {
     _path: Option<SocketPath>,
@@ -62,20 +66,14 @@ impl SocketPath {
             Ok(()) | Err(rustix::io::Errno::EXIST) => {}
             Err(e) => return Err(e.into()),
         }
+        let anchor = open_private_dir(&parent, &sidecar, 0o700)?;
+        // flock needs a readable descriptor. Reopen the directory we checked.
         let private = File::from(openat(
-            &parent,
-            &sidecar,
-            directory | OFlags::RDONLY | OFlags::NOFOLLOW,
+            &anchor,
+            ".",
+            directory | OFlags::RDONLY,
             Mode::empty(),
         )?);
-        let metadata = private.metadata()?;
-        // SAFETY: geteuid takes no arguments and has no preconditions.
-        if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o077 != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "RPC ownership directory must be owner-only",
-            ));
-        }
         private.try_lock().map_err(|e| match e {
             TryLockError::WouldBlock => io::Error::from(io::ErrorKind::AddrInUse),
             TryLockError::Error(err) => err,
@@ -112,18 +110,18 @@ impl SocketPath {
             (&self.parent, self.name.as_os_str()),
             (&self.private, private_name),
         ] {
-            if same_entry(dir, name, id)? {
-                unlinkat(dir, name, AtFlags::empty())?;
-            }
+            unlink_if_same(dir, name, id, AtFlags::empty())?;
         }
         Ok(())
     }
 
     fn publish(&mut self) -> io::Result<UnixListener> {
         self.reclaim()?;
-        let stage = Staging::create(&self.parent, &self.name)?;
-        let listener = bind_private(&stage.dir, STAGED)?;
-        let id = statat(&stage.dir, STAGED, AtFlags::SYMLINK_NOFOLLOW)?;
+        let socket = UnixSocket::new_stream()?;
+        let mut stage = Staging::create(&self.parent, &self.name)?;
+        let id = stage.bind(&socket)?;
+        // Ask for the kernel's maximum queue, as UnixListener::bind does.
+        let listener = socket.listen(i32::MAX as u32)?;
         let owned = ownership_link(&id);
         linkat(&stage.dir, STAGED, &self.private, &owned, AtFlags::empty())?;
         self.bound = Some((owned.clone(), id));
@@ -153,6 +151,45 @@ fn search_access() -> OFlags {
     search
 }
 
+/// A socket's inherited ACL or the daemon's umask may omit owner permissions
+/// that directories need. Repair only the opened, owner-only helper. Its
+/// default ACL still applies when the socket is created inside it.
+fn open_private_dir(parent: &File, name: &OsStr, owner_mode: u32) -> io::Result<File> {
+    let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let opened = openat(parent, name, flags | search_access(), Mode::empty());
+    // Darwin checks search access at open. A readable directory can still
+    // be opened for fchmod when its inherited mode lacks search permission.
+    #[cfg(target_vendor = "apple")]
+    let opened = match opened {
+        Err(rustix::io::Errno::ACCESS) => {
+            openat(parent, name, flags | OFlags::RDONLY, Mode::empty())
+        }
+        result => result,
+    };
+    let dir = File::from(opened?);
+    let metadata = dir.metadata()?;
+    // SAFETY: geteuid takes no arguments and has no preconditions.
+    if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o077 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "RPC helper directory must be owner-only",
+        ));
+    }
+    if metadata.mode() & owner_mode != owner_mode {
+        let permissions = std::fs::Permissions::from_mode(metadata.mode() | owner_mode);
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            use std::os::fd::AsRawFd;
+            // O_PATH can open even mode 0000. chmod through procfs targets
+            // that inode, including on kernels that lack fchmodat2.
+            std::fs::set_permissions(format!("/proc/self/fd/{}", dir.as_raw_fd()), permissions)?;
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        dir.set_permissions(permissions)?;
+    }
+    Ok(dir)
+}
+
 const STAGED: &str = "listener";
 
 /// An owner-only directory, new for each bind, where the socket inode is made.
@@ -163,6 +200,7 @@ struct Staging<'a> {
     parent: &'a File,
     name: OsString,
     dir: File,
+    bound: Option<Stat>,
 }
 
 impl<'a> Staging<'a> {
@@ -170,33 +208,52 @@ impl<'a> Staging<'a> {
         for slot in 0_u64.. {
             let mut name = socket.to_owned();
             name.push(format!(".safehoused-rpc-new-{slot}"));
-            // Only a successful mkdir establishes ownership of this slot.
             match mkdirat(parent, &name, Mode::RWXU) {
-                Ok(()) => {}
+                Ok(()) => return Self::open(parent, name),
                 Err(rustix::io::Errno::EXIST) => continue,
                 Err(err) => return Err(err.into()),
             }
-            let flags = OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
-            let dir = File::from(openat(
-                parent,
-                &name,
-                flags | search_access(),
-                Mode::empty(),
-            )?);
-            return Ok(Self { parent, name, dir });
         }
         Err(io::Error::other("no free RPC staging directory name"))
+    }
+
+    fn open(parent: &'a File, name: OsString) -> io::Result<Self> {
+        let dir = open_private_dir(parent, &name, 0o300)?;
+        Ok(Self {
+            parent,
+            name,
+            dir,
+            bound: None,
+        })
+    }
+
+    fn bind(&mut self, socket: &UnixSocket) -> io::Result<Stat> {
+        bind_private(socket, &self.dir)?;
+        let id = statat(&self.dir, STAGED, AtFlags::SYMLINK_NOFOLLOW)?;
+        // bind created the entry. A later listen or publication failure can
+        // now clean it up using the same identity check as normal shutdown.
+        self.bound = Some(id);
+        // chmod can clear setgid on a helper whose group the daemon does
+        // not belong to. Publishing a group-writable socket with a different
+        // owning group would grant access to the wrong clients.
+        let parent = self.parent.metadata()?;
+        if parent.mode() & 0o2000 != 0 && id.st_gid != parent.gid() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "RPC socket did not inherit the socket directory's group",
+            ));
+        }
+        Ok(id)
     }
 }
 
 impl Drop for Staging<'_> {
     fn drop(&mut self) {
-        let _ = unlinkat(&self.dir, STAGED, AtFlags::empty());
-        let Ok(id) = fstat(&self.dir) else {
-            return;
-        };
-        if matches!(same_entry(self.parent, &self.name, &id), Ok(true)) {
-            let _ = unlinkat(self.parent, &self.name, AtFlags::REMOVEDIR);
+        if let Some(id) = &self.bound {
+            let _ = unlink_if_same(&self.dir, OsStr::new(STAGED), id, AtFlags::empty());
+        }
+        if let Ok(id) = fstat(&self.dir) {
+            let _ = unlink_if_same(self.parent, &self.name, &id, AtFlags::REMOVEDIR);
         }
     }
 }
@@ -207,6 +264,13 @@ fn same_entry(dir: &File, name: &OsStr, expected: &Stat) -> io::Result<bool> {
         Err(rustix::io::Errno::NOENT) => Ok(false),
         Err(err) => Err(err.into()),
     }
+}
+
+fn unlink_if_same(dir: &File, name: &OsStr, id: &Stat, flags: AtFlags) -> io::Result<()> {
+    if same_entry(dir, name, id)? {
+        unlinkat(dir, name, flags)?;
+    }
+    Ok(())
 }
 
 impl Drop for SocketPath {
@@ -224,34 +288,32 @@ impl Drop for SocketPath {
 // Linux has no bindat(2). procfs resolves the directory descriptor at bind,
 // including when an operator has renamed the directory in the meantime.
 #[cfg(not(target_vendor = "apple"))]
-fn bind_private(dir: &File, name: &str) -> io::Result<UnixListener> {
+fn bind_private(socket: &UnixSocket, dir: &File) -> io::Result<()> {
     use std::os::fd::AsRawFd;
-    UnixListener::bind(format!("/proc/self/fd/{}/{name}", dir.as_raw_fd()))
+    socket.bind(format!("/proc/self/fd/{}/{STAGED}", dir.as_raw_fd()))
 }
 
 #[cfg(target_vendor = "apple")]
-fn bind_private(dir: &File, name: &str) -> io::Result<UnixListener> {
-    use std::os::{fd::AsRawFd, unix::net::UnixListener as StdListener};
+fn bind_private(socket: &UnixSocket, dir: &File) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
 
     unsafe extern "C" {
         fn pthread_fchdir_np(fd: libc::c_int) -> libc::c_int;
     }
     // Darwin has a per-thread working directory. Use a dedicated thread so
     // the relative bind never changes a Tokio worker's or the process's cwd.
-    let listener = std::thread::scope(|s| -> io::Result<_> {
+    std::thread::scope(|s| {
         std::thread::Builder::new()
             .spawn_scoped(s, || {
                 // SAFETY: the scope keeps the open directory alive through bind.
                 if unsafe { pthread_fchdir_np(dir.as_raw_fd()) } == -1 {
                     return Err(io::Error::last_os_error());
                 }
-                StdListener::bind(name)
+                socket.bind(STAGED)
             })?
             .join()
             .map_err(|_| io::Error::other("RPC bind thread panicked"))?
-    })?;
-    listener.set_nonblocking(true)?;
-    UnixListener::from_std(listener)
+    })
 }
 
 impl BoundListener {
@@ -395,6 +457,55 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    #[tokio::test]
+    async fn failed_staged_bind_preserves_the_existing_entry() {
+        let dir = crate::test_support::tempdir_in(Path::new("/tmp"), "sh-bind-occupied");
+        let parent = File::open(&dir).unwrap();
+        // The name can already refer to a populated directory when open
+        // follows mkdir. Exercise that state without a timing-dependent race.
+        let name = OsString::from("sock.safehoused-rpc-new-0");
+        mkdirat(&parent, &name, Mode::RWXU).unwrap();
+        let occupied = dir.join(&name).join(STAGED);
+        let existing = UnixListener::bind(&occupied).unwrap();
+
+        let mut stage = Staging::open(&parent, name).unwrap();
+        let socket = UnixSocket::new_stream().unwrap();
+        assert!(matches!(stage.bind(&socket), Err(err) if err.kind() == io::ErrorKind::AddrInUse));
+        drop(stage);
+        assert_accepts(&occupied, existing.accept()).await;
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn staged_cleanup_preserves_a_replacement_socket() {
+        let dir = crate::test_support::tempdir_in(Path::new("/tmp"), "sh-stage-socket");
+        let parent = File::open(&dir).unwrap();
+        let mut stage = Staging::create(&parent, OsStr::new("sock")).unwrap();
+        let path = dir.join(&stage.name).join(STAGED);
+        let socket = UnixSocket::new_stream().unwrap();
+        stage.bind(&socket).unwrap();
+        fs::remove_file(&path).unwrap();
+        let replacement = UnixListener::bind(&path).unwrap();
+
+        drop(stage);
+        assert_accepts(&path, replacement.accept()).await;
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_listen_cleans_up_the_successful_bind() {
+        let dir = crate::test_support::tempdir_in(Path::new("/tmp"), "sh-listen");
+        let parent = File::open(&dir).unwrap();
+        let mut stage = Staging::create(&parent, OsStr::new("sock")).unwrap();
+        let path = dir.join(&stage.name);
+        let socket = UnixSocket::new_datagram().unwrap();
+        stage.bind(&socket).unwrap();
+        assert!(socket.listen(1).is_err());
+        drop(stage);
+        assert!(!path.try_exists().unwrap());
+        fs::remove_dir(dir).unwrap();
+    }
+
     /// A restart must apply the parent's policy as it is now, as a direct bind
     /// would, rather than the one in force at the first boot.
     #[cfg(target_os = "linux")]
@@ -404,7 +515,7 @@ mod tests {
         // other tests creating files can affect one another's permissions.
         const CHILD_UMASK: &str = "SAFEHOUSE_TEST_SOCKET_UMASK";
         let Ok(mask) = std::env::var(CHILD_UMASK) else {
-            for mask in ["0022", "0002"] {
+            for mask in ["0007", "0022", "0002"] {
                 let status = std::process::Command::new(std::env::current_exe().unwrap())
                     .args([
                         "--exact",
@@ -423,9 +534,9 @@ mod tests {
 
         /// `system.posix_acl_default` in its on-disk form: version 2, then
         /// (tag, permissions, id) for owner, owning group and other.
-        fn set_default_acl(dir: &Path, group: u16) {
+        fn set_default_acl(dir: &Path, owner: u16, group: u16) {
             let mut acl = 2_u32.to_le_bytes().to_vec();
-            for (tag, perm) in [(0x01_u16, 7_u16), (0x04, group), (0x20, 0)] {
+            for (tag, perm) in [(0x01_u16, owner), (0x04, group), (0x20, 0)] {
                 acl.extend(tag.to_le_bytes());
                 acl.extend(perm.to_le_bytes());
                 acl.extend(u32::MAX.to_le_bytes());
@@ -440,23 +551,34 @@ mod tests {
         }
 
         let dir = crate::test_support::tempdir_in(Path::new("/tmp"), "sh-acl");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o2770)).unwrap();
         let path = dir.join("sock");
         let direct = dir.join("direct");
-        for group in [0, 7, 0] {
-            set_default_acl(&dir, group);
+        // An ACL for sockets may omit directory search or even read access.
+        // Exercise the first bind and a restart under the same policy.
+        for (owner_acl, group) in [(6, 6), (6, 6), (2, 6), (7, 0), (7, 7), (7, 0)] {
+            set_default_acl(&dir, owner_acl, group);
             let reference = UnixListener::bind(&direct).unwrap();
-            let expected = fs::metadata(&direct).unwrap().mode() & 0o777;
+            let expected = fs::metadata(&direct).unwrap();
             drop(reference);
             fs::remove_file(&direct).unwrap();
 
             let owner = BoundListener::bind(&path).unwrap();
-            let mode = fs::metadata(&path).unwrap().mode() & 0o777;
-            assert_eq!(mode, expected, "umask {mask:04o}, group ACL {group:o}");
-            assert_eq!(mode & 0o020 != 0, group == 7 && mask == 0o002);
+            let published = fs::metadata(&path).unwrap();
+            let mode = published.mode() & 0o777;
+            assert_eq!(
+                mode,
+                expected.mode() & 0o777,
+                "umask {mask:04o}, ACL {owner_acl:o}/{group:o}"
+            );
+            assert_eq!(published.gid(), expected.gid());
+            assert_eq!(mode & 0o020 != 0, group & 2 != 0 && mask & 0o020 == 0);
             assert_accepts(&path, owner.accept()).await;
             drop(owner);
         }
         // Only the persistent ownership directory is left behind.
+        let sidecar = fs::metadata(dir.join("sock.safehoused-rpc")).unwrap();
+        assert_eq!(sidecar.mode() & 0o777, 0o700);
         let left: Vec<_> = fs::read_dir(&dir)
             .unwrap()
             .map(|e| e.unwrap().file_name())

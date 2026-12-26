@@ -226,7 +226,9 @@ same class of invisible-until-it-bites-you problem, just for the binary instead 
    To grant group access across restarts, set a default ACL on the socket's directory and check
    the daemon's umask. On Linux, the umask limits socket permissions even with a default ACL.
    If the ACL grants group write access, a umask of `0022` removes it and `0002` preserves it.
-   You can also use a setgid directory with the desired group and a suitable umask.
+   You can also use a setgid directory with the desired group and a suitable umask. If Linux
+   clears setgid while the daemon restores access to its private staging directory, startup
+   checks the socket's group and reports a mismatch before publishing it.
 
    **Stop the daemon before anything else takes over its socket path.** Shutdown checks that
    the path is still this daemon's socket and then removes it; a replacement published between
