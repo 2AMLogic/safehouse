@@ -69,7 +69,7 @@ impl SocketPath {
             Ok(()) | Err(rustix::io::Errno::EXIST) => {}
             Err(e) => return Err(e.into()),
         }
-        let anchor = open_private_dir(&parent, &sidecar, 0o700)?;
+        let anchor = open_private_dir(&parent, &sidecar, 0o700, None)?;
         // flock needs a readable descriptor. Reopen the directory we checked.
         let private = File::from(openat(
             &anchor,
@@ -156,7 +156,12 @@ fn search_access() -> OFlags {
 
 /// Repair missing owner permissions only after checking the opened helper.
 /// On Linux the directory's default ACL still applies to the socket.
-fn open_private_dir(parent: &File, name: &OsStr, owner_mode: u32) -> io::Result<File> {
+fn open_private_dir(
+    parent: &File,
+    name: &OsStr,
+    owner_mode: u32,
+    expected: Option<&Stat>,
+) -> io::Result<File> {
     let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let opened = openat(parent, name, flags | search_access(), Mode::empty());
     // Darwin checks search access at open. A readable directory can still
@@ -169,6 +174,11 @@ fn open_private_dir(parent: &File, name: &OsStr, owner_mode: u32) -> io::Result<
         result => result,
     };
     let dir = File::from(opened?);
+    if let Some(id) = expected {
+        if !same_inode(&fstat(&dir)?, id) {
+            return Err(io::ErrorKind::AddrInUse.into());
+        }
+    }
     let metadata = dir.metadata()?;
     // SAFETY: geteuid takes no arguments and has no preconditions.
     if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o077 != 0 {
@@ -203,6 +213,7 @@ const STAGED: &str = "listener";
 struct Staging<'a> {
     parent: &'a File,
     name: OsString,
+    id: Stat,
     dir: File,
     bound: Option<Stat>,
 }
@@ -222,10 +233,16 @@ impl<'a> Staging<'a> {
     }
 
     fn open(parent: &'a File, name: OsString) -> io::Result<Self> {
-        let dir = open_private_dir(parent, &name, 0o300)?;
+        // Record the new slot before open: even with no descriptors left,
+        // statat and unlinkat can use the parent we already hold.
+        let id = statat(parent, &name, AtFlags::SYMLINK_NOFOLLOW)?;
+        let dir = open_private_dir(parent, &name, 0o300, Some(&id)).inspect_err(|_| {
+            let _ = unlink_if_same(parent, &name, &id, AtFlags::REMOVEDIR);
+        })?;
         let stage = Self {
             parent,
             name,
+            id,
             dir,
             bound: None,
         };
@@ -259,15 +276,17 @@ impl Drop for Staging<'_> {
         if let Some(id) = &self.bound {
             let _ = unlink_if_same(&self.dir, OsStr::new(STAGED), id, AtFlags::empty());
         }
-        if let Ok(id) = fstat(&self.dir) {
-            let _ = unlink_if_same(self.parent, &self.name, &id, AtFlags::REMOVEDIR);
-        }
+        let _ = unlink_if_same(self.parent, &self.name, &self.id, AtFlags::REMOVEDIR);
     }
+}
+
+fn same_inode(a: &Stat, b: &Stat) -> bool {
+    (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
 }
 
 fn same_entry(dir: &File, name: &OsStr, expected: &Stat) -> io::Result<bool> {
     match statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
-        Ok(st) => Ok((st.st_dev, st.st_ino) == (expected.st_dev, expected.st_ino)),
+        Ok(st) => Ok(same_inode(&st, expected)),
         Err(rustix::io::Errno::NOENT) => Ok(false),
         Err(err) => Err(err.into()),
     }
@@ -435,11 +454,39 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bind_preserves_an_existing_empty_staging_directory() {
-        let dir = crate::test_support::tempdir_in(Path::new("/tmp"), "sh-stage");
+    async fn staging_retries_preserve_the_occupied_slot() {
+        // Exhaust descriptors only in a child, after opening the parent. This
+        // lets mkdirat succeed but makes the next directory open fail.
+        const CHILD_DIR: &str = "SAFEHOUSE_TEST_STAGE_EMFILE";
+        if let Some(dir) = std::env::var_os(CHILD_DIR) {
+            let parent = File::open(dir).unwrap();
+            let limit = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            // SAFETY: limit is initialized and valid for the duration of the call.
+            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+            for _ in 0..3 {
+                let result = Staging::create(&parent, OsStr::new("sock"));
+                assert!(matches!(result, Err(e) if e.raw_os_error() == Some(libc::EMFILE)));
+            }
+            return;
+        }
+
+        let dir = crate::test_support::tempdir_in(Path::new("/tmp"), "sh-emfile");
         let occupied = dir.join("sock.safehoused-rpc-new-0");
         fs::create_dir(&occupied).unwrap();
         let inode = fs::metadata(&occupied).unwrap().ino();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "rpc::socket::tests::staging_retries_preserve_the_occupied_slot",
+            ])
+            .env(CHILD_DIR, &dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
 
         let path = dir.join("sock");
         let owner = BoundListener::bind(&path).unwrap();
@@ -447,8 +494,9 @@ mod tests {
         assert_accepts(&path, owner.accept()).await;
         drop(owner);
         assert_eq!(fs::metadata(&occupied).unwrap().ino(), inode);
-        assert!(!dir.join("sock.safehoused-rpc-new-1").try_exists().unwrap());
-        fs::remove_dir_all(dir).unwrap();
+        fs::remove_dir(&occupied).unwrap();
+        fs::remove_dir(dir.join("sock.safehoused-rpc")).unwrap();
+        fs::remove_dir(dir).unwrap();
     }
 
     #[test]
@@ -601,6 +649,7 @@ mod tests {
 
             // A new sidecar inherits the same grant despite its owner-only mode.
             fs::remove_dir(&sidecar).unwrap();
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
             assert!(
                 matches!(SocketPath::acquire(&path), Err(e) if e.kind() == io::ErrorKind::PermissionDenied)
             );
