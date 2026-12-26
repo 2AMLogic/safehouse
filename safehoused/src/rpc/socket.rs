@@ -18,6 +18,12 @@ pub(crate) struct BoundListener {
     listener: UnixListener,
 }
 
+// Writers of the public name must be serialized. POSIX has no "unlink only if
+// this is still my inode", so cleanup's check and unlink are two syscalls. A
+// daemon holds an exclusive flock on `<socket>.safehoused-rpc` from before bind
+// until after cleanup. Anything else that publishes at the same path must take
+// that lock too, or start only after this daemon has exited.
+//
 // Bind privately, then publish a hard link without overwriting anything. The
 // private link pins the socket inode even across a crash and is the evidence
 // a later lock holder needs to distinguish our stale address from a live peer.
@@ -44,14 +50,12 @@ impl SocketPath {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
         let directory = OFlags::DIRECTORY | OFlags::CLOEXEC;
-        // Traversing a configured socket directory requires search permission.
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        let search = OFlags::PATH;
-        #[cfg(target_vendor = "apple")]
-        let search = OFlags::from_bits_retain(libc::O_SEARCH as _);
-        #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
-        let search = OFlags::RDONLY;
-        let parent = File::from(openat(CWD, parent, directory | search, Mode::empty())?);
+        let parent = File::from(openat(
+            CWD,
+            parent,
+            directory | search_access(),
+            Mode::empty(),
+        )?);
         let mut sidecar = name.to_owned();
         sidecar.push(".safehoused-rpc");
         match mkdirat(&parent, &sidecar, Mode::RWXU) {
@@ -117,40 +121,80 @@ impl SocketPath {
 
     fn publish(&mut self) -> io::Result<UnixListener> {
         self.reclaim()?;
-        // An interrupted bind or a replaced public socket can leave an
-        // unpaired private entry. Leave it alone and use the next free name.
+        let stage = Staging::create(&self.parent, &self.name)?;
+        let listener = bind_private(&stage.dir, STAGED)?;
+        let id = statat(&stage.dir, STAGED, AtFlags::SYMLINK_NOFOLLOW)?;
+        let owned = ownership_link(&id);
+        linkat(&stage.dir, STAGED, &self.private, &owned, AtFlags::empty())?;
+        self.bound = Some((owned.clone(), id));
+        linkat(
+            &self.private,
+            &owned,
+            &self.parent,
+            &self.name,
+            AtFlags::empty(),
+        )
+        .map_err(|err| match err {
+            rustix::io::Errno::EXIST => io::Error::from(io::ErrorKind::AddrInUse),
+            err => err.into(),
+        })?;
+        Ok(listener)
+    }
+}
+
+// Traversing a configured socket directory requires search permission only.
+fn search_access() -> OFlags {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let search = OFlags::PATH;
+    #[cfg(target_vendor = "apple")]
+    let search = OFlags::from_bits_retain(libc::O_SEARCH as _);
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+    let search = OFlags::RDONLY;
+    search
+}
+
+const STAGED: &str = "listener";
+
+/// An owner-only directory, new for each bind, where the socket inode is made.
+/// A socket takes its ACL and group from the directory it is created in, and
+/// keeps them when linked elsewhere. A new child of the public parent carries
+/// the parent's current policy; a directory kept across restarts would not.
+struct Staging<'a> {
+    parent: &'a File,
+    name: OsString,
+    dir: File,
+}
+
+impl<'a> Staging<'a> {
+    fn create(parent: &'a File, socket: &OsStr) -> io::Result<Self> {
         for slot in 0_u64.. {
-            let name = format!("listener-{slot}");
-            let listener = match bind_private(&self.private, &name) {
-                Err(err) if err.kind() == io::ErrorKind::AddrInUse => continue,
-                result => result?,
-            };
-            let id = statat(&self.private, &name, AtFlags::SYMLINK_NOFOLLOW)?;
-            let owned = ownership_link(&id);
-            self.bound = Some((name.clone(), id));
-            linkat(
-                &self.private,
+            let mut name = socket.to_owned();
+            name.push(format!(".safehoused-rpc-new-{slot}"));
+            // Clear an empty leftover from an interrupted bind. This fails on
+            // anything with contents, which is left alone.
+            let _ = unlinkat(parent, &name, AtFlags::REMOVEDIR);
+            match mkdirat(parent, &name, Mode::RWXU) {
+                Ok(()) => {}
+                Err(rustix::io::Errno::EXIST) => continue,
+                Err(err) => return Err(err.into()),
+            }
+            let flags = OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+            let dir = File::from(openat(
+                parent,
                 &name,
-                &self.private,
-                &owned,
-                AtFlags::empty(),
-            )?;
-            self.bound = Some((owned.clone(), id));
-            unlinkat(&self.private, &name, AtFlags::empty())?;
-            linkat(
-                &self.private,
-                &owned,
-                &self.parent,
-                &self.name,
-                AtFlags::empty(),
-            )
-            .map_err(|err| match err {
-                rustix::io::Errno::EXIST => io::Error::from(io::ErrorKind::AddrInUse),
-                err => err.into(),
-            })?;
-            return Ok(listener);
+                flags | search_access(),
+                Mode::empty(),
+            )?);
+            return Ok(Self { parent, name, dir });
         }
-        Err(io::Error::other("no free private RPC socket name"))
+        Err(io::Error::other("no free RPC staging directory name"))
+    }
+}
+
+impl Drop for Staging<'_> {
+    fn drop(&mut self) {
+        let _ = unlinkat(&self.dir, STAGED, AtFlags::empty());
+        let _ = unlinkat(self.parent, &self.name, AtFlags::REMOVEDIR);
     }
 }
 
@@ -315,6 +359,75 @@ mod tests {
         assert_accepts(&dir.join("sock"), owner.accept()).await;
         drop(owner);
         assert_accepts(&other, listener.accept()).await;
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A restart must apply the parent's policy as it is now, as a direct bind
+    /// would, rather than the one in force at the first boot.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn every_bind_applies_the_parents_current_default_acl() {
+        use std::os::unix::fs::PermissionsExt;
+
+        /// `system.posix_acl_default` in its on-disk form: version 2, then
+        /// (tag, permissions, id) for owner, owning group and other.
+        fn set_default_acl(dir: &Path, group: u16) {
+            let mut acl = 2_u32.to_le_bytes().to_vec();
+            for (tag, perm) in [(0x01_u16, 7_u16), (0x04, group), (0x20, 0)] {
+                acl.extend(tag.to_le_bytes());
+                acl.extend(perm.to_le_bytes());
+                acl.extend(u32::MAX.to_le_bytes());
+            }
+            rustix::fs::setxattr(
+                dir,
+                "system.posix_acl_default",
+                &acl,
+                rustix::fs::XattrFlags::empty(),
+            )
+            .unwrap();
+        }
+
+        let dir = crate::test_support::tempdir_in(Path::new("/tmp"), "sh-acl");
+        let path = dir.join("sock");
+        for group in [0, 7, 0] {
+            set_default_acl(&dir, group);
+            let owner = BoundListener::bind(&path).unwrap();
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700 | u32::from(group) << 3);
+            assert_accepts(&path, owner.accept()).await;
+            drop(owner);
+        }
+        // Only the persistent ownership directory is left behind.
+        let left: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["sock.safehoused-rpc"]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The handoff an external writer of the public name has to follow.
+    #[tokio::test]
+    async fn a_writer_holding_the_sidecar_lock_publishes_after_cleanup() {
+        let dir = crate::test_support::tempdir_in(Path::new("/tmp"), "sh-lock");
+        let path = dir.join("sock");
+        let owner = BoundListener::bind(&path).unwrap();
+        let sidecar = File::open(dir.join("sock.safehoused-rpc")).unwrap();
+        assert!(matches!(sidecar.try_lock(), Err(TryLockError::WouldBlock)));
+        let writer = std::thread::spawn({
+            let path = path.clone();
+            move || {
+                sidecar.lock().unwrap();
+                // Cleanup is complete by the time the lock is granted.
+                let listener = std::os::unix::net::UnixListener::bind(path).unwrap();
+                (sidecar, listener)
+            }
+        });
+        drop(owner);
+        let (_lock, replacement) = writer.join().unwrap();
+        replacement.set_nonblocking(true).unwrap();
+        let replacement = UnixListener::from_std(replacement).unwrap();
+        assert_accepts(&path, replacement.accept()).await;
         fs::remove_dir_all(dir).unwrap();
     }
 

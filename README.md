@@ -223,6 +223,13 @@ same class of invisible-until-it-bites-you problem, just for the binary instead 
    without a matching link prevents startup. For a stale socket from an older
    version, confirm its service has stopped before removing it.
 
+   A default ACL (or setgid group and umask) on the socket's directory applies to each new socket,
+   so it is the way to grant access that survives restarts. **Stop the daemon before anything else
+   takes over its socket path.** Shutdown checks that the path is still this daemon's socket and
+   then removes it; a replacement published between those two steps is removed too. Another
+   supervisor, service or older daemon must either start after this process has exited, or hold an
+   exclusive `flock` on `<socket_path>.safehoused-rpc` while publishing.
+
 3. **Run the daemon:**
 
    ```bash
