@@ -3869,7 +3869,7 @@ mod shutdown_tests {
     ) -> Result<()> {
         let dir = test_support::tempdir_in(std::path::Path::new("/tmp"), "sh-exit");
         let path = dir.join("sock");
-        let listener = rpc::BoundListener::bind(&path).await.unwrap();
+        let listener = rpc::BoundListener::bind(&path).unwrap();
         let rpc = tokio::spawn(async move {
             let _listener = listener;
             rpc.await

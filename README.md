@@ -212,9 +212,11 @@ same class of invisible-until-it-bites-you problem, just for the binary instead 
    own the path). An existing `session.json` must be a regular file. The default socket inside
    `state_dir` is reachable only by the daemon's user. For access by other users, configure
    `socket_path` outside that directory. Permission repair skips the socket. The RPC listener
-   reclaims a stale socket on startup, so a mode set on the old socket can be lost. Each daemon
-   needs its own socket path. The listener holds an advisory lock on `<socket_path>.rpc.lock`
-   and leaves that file in place for the next start.
+   creates a new socket on startup, so a mode set on the old socket can be lost. Give each daemon
+   its own socket path. The listener locks a private sibling directory, `<socket_path>.safehoused-rpc`,
+   and keeps a hard link there to identify its socket after a crash. Leave this directory in place.
+   An existing socket without a matching link prevents startup. For a stale socket from an older
+   version, confirm its service has stopped before removing it.
 
 3. **Run the daemon:**
 

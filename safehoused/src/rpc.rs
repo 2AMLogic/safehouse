@@ -835,7 +835,6 @@ pub async fn serve(
     stop: watch::Receiver<()>,
 ) -> Result<()> {
     let listener = BoundListener::bind(&socket_path)
-        .await
         .with_context(|| format!("binding {}", socket_path.display()))?;
     println!("safehoused: rpc listening on {}", socket_path.display());
     serve_connections(client, registry, stop, async move || {

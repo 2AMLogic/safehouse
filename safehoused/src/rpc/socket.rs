@@ -1,61 +1,205 @@
 //! Ownership of the listening socket's filesystem entry.
 
 use std::{
-    fs::{self, File, OpenOptions},
+    ffi::{OsStr, OsString},
+    fs::{File, TryLockError},
     io,
-    os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
-    path::{Path, PathBuf},
+    os::unix::{ffi::OsStrExt, fs::MetadataExt, net::SocketAddr},
+    path::Path,
 };
 
+use rustix::fs::{
+    linkat, mkdirat, openat, statat, unlinkat, AtFlags, Dir, FileType, Mode, OFlags, Stat, CWD,
+};
 use tokio::net::{UnixListener, UnixStream};
 
 pub(crate) struct BoundListener {
-    // Drop the pathname guard while the listener still holds its inode.
     _path: Option<SocketPath>,
     listener: UnixListener,
 }
 
+// Bind privately, then publish a hard link without overwriting anything. The
+// private link pins the socket inode even across a crash and is the evidence
+// a later lock holder needs to distinguish our stale address from a live peer.
+const PRIVATE_PREFIX: &str = "listener-";
+
 struct SocketPath {
-    path: PathBuf,
-    identity: (u64, u64),
-    // Keep cooperating daemons out of both the stale-socket reclaim and the
-    // check/unlink at shutdown. An explicit socket may span state directories.
-    lock: File,
+    parent: File,
+    name: OsString,
+    private: File,
+    bound: Option<(String, Stat)>,
 }
 
-fn socket_identity(path: &Path) -> io::Result<Option<(u64, u64)>> {
-    let meta = fs::symlink_metadata(path)?;
-    Ok(meta
-        .file_type()
-        .is_socket()
-        .then(|| (meta.dev(), meta.ino())))
-}
-
-// Leave the lock file in place. Removing it would let the next binder lock
-// a new inode while another process still holds the old one.
-fn lock_socket(path: &Path) -> io::Result<File> {
-    let mut name = path.as_os_str().to_owned();
-    name.push(".rpc.lock");
-    let file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(name)?;
-    if !file.metadata()?.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "RPC socket lock must be a regular file",
-        ));
-    }
-    file.try_lock().map_err(|err| match err {
-        fs::TryLockError::WouldBlock => {
-            io::Error::new(io::ErrorKind::AddrInUse, "RPC socket is already in use")
+impl SocketPath {
+    fn acquire(path: &Path) -> io::Result<Self> {
+        let name = path
+            .file_name()
+            .filter(|name| {
+                path.as_os_str()
+                    .as_encoded_bytes()
+                    .ends_with(name.as_encoded_bytes())
+            })
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let directory = OFlags::DIRECTORY | OFlags::CLOEXEC;
+        // Traversing a configured socket directory requires search permission.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let search = OFlags::PATH;
+        #[cfg(target_vendor = "apple")]
+        let search = OFlags::from_bits_retain(libc::O_SEARCH as _);
+        #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+        let search = OFlags::RDONLY;
+        let parent = File::from(openat(CWD, parent, directory | search, Mode::empty())?);
+        let mut sidecar = name.to_owned();
+        sidecar.push(".safehoused-rpc");
+        match mkdirat(&parent, &sidecar, Mode::RWXU) {
+            Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+            Err(e) => return Err(e.into()),
         }
-        fs::TryLockError::Error(err) => err,
+        let private = File::from(openat(
+            &parent,
+            &sidecar,
+            directory | OFlags::RDONLY | OFlags::NOFOLLOW,
+            Mode::empty(),
+        )?);
+        let metadata = private.metadata()?;
+        // SAFETY: geteuid takes no arguments and has no preconditions.
+        if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o077 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "RPC ownership directory must be owner-only",
+            ));
+        }
+        private.try_lock().map_err(|e| match e {
+            TryLockError::WouldBlock => io::Error::from(io::ErrorKind::AddrInUse),
+            TryLockError::Error(err) => err,
+        })?;
+        Ok(Self {
+            parent,
+            name: name.to_owned(),
+            private,
+            bound: None,
+        })
+    }
+
+    fn reclaim(&self) -> io::Result<()> {
+        let public = match statat(&self.parent, &self.name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) if FileType::from_raw_mode(st.st_mode) == FileType::Socket => st,
+            Ok(_) => return Err(io::ErrorKind::AddrInUse.into()),
+            Err(rustix::io::Errno::NOENT) => return Ok(()),
+            Err(err) => return Err(err.into()),
+        };
+        // Neither a refused connect nor the mere presence of a sidecar proves
+        // ownership. A hard link can match only this very filesystem object.
+        for entry in Dir::read_from(&self.private)? {
+            let entry = entry?;
+            let name = OsStr::from_bytes(entry.file_name().to_bytes());
+            if name.as_bytes().starts_with(PRIVATE_PREFIX.as_bytes())
+                && same_entry(&self.private, name, &public)?
+            {
+                return self.remove_pair(name, &public);
+            }
+        }
+        Err(io::ErrorKind::AddrInUse.into())
+    }
+
+    fn remove_pair(&self, private_name: &OsStr, id: &Stat) -> io::Result<()> {
+        // Keep the private link if unlinking the public entry fails. A restart
+        // can then reclaim it once access to the socket directory is restored.
+        for (dir, name) in [
+            (&self.parent, self.name.as_os_str()),
+            (&self.private, private_name),
+        ] {
+            if same_entry(dir, name, id)? {
+                unlinkat(dir, name, AtFlags::empty())?;
+            }
+        }
+        Ok(())
+    }
+
+    fn publish(&mut self) -> io::Result<UnixListener> {
+        self.reclaim()?;
+        // An interrupted bind or a replaced public socket can leave an
+        // unpaired private entry. Leave it alone and use the next free name.
+        for slot in 0_u64.. {
+            let name = format!("{PRIVATE_PREFIX}{slot}");
+            let listener = match bind_private(&self.private, &name) {
+                Err(err) if err.kind() == io::ErrorKind::AddrInUse => continue,
+                result => result?,
+            };
+            let id = statat(&self.private, &name, AtFlags::SYMLINK_NOFOLLOW)?;
+            self.bound = Some((name.clone(), id));
+            linkat(
+                &self.private,
+                &name,
+                &self.parent,
+                &self.name,
+                AtFlags::empty(),
+            )
+            .map_err(|err| match err {
+                rustix::io::Errno::EXIST => io::Error::from(io::ErrorKind::AddrInUse),
+                err => err.into(),
+            })?;
+            return Ok(listener);
+        }
+        Err(io::Error::other("no free private RPC socket name"))
+    }
+}
+
+fn same_entry(dir: &File, name: &OsStr, expected: &Stat) -> io::Result<bool> {
+    match statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) => Ok((st.st_dev, st.st_ino) == (expected.st_dev, expected.st_ino)),
+        Err(rustix::io::Errno::NOENT) => Ok(false),
+        Err(err) => Err(err.into()),
+    }
+}
+
+impl Drop for SocketPath {
+    fn drop(&mut self) {
+        if let Some((private_name, id)) = &self.bound {
+            if let Err(err) = self.remove_pair(OsStr::new(private_name), id) {
+                eprintln!("safehoused: removing RPC socket {:?}: {err}", self.name);
+            }
+        }
+        // A forked child may still hold a copy of the descriptor until exec.
+        let _ = self.private.unlock();
+    }
+}
+
+// Linux has no bindat(2). procfs resolves the directory descriptor at bind,
+// including when an operator has renamed the directory in the meantime.
+#[cfg(not(target_vendor = "apple"))]
+fn bind_private(dir: &File, name: &str) -> io::Result<UnixListener> {
+    use std::os::fd::AsRawFd;
+    UnixListener::bind(format!("/proc/self/fd/{}/{name}", dir.as_raw_fd()))
+}
+
+#[cfg(target_vendor = "apple")]
+fn bind_private(dir: &File, name: &str) -> io::Result<UnixListener> {
+    use std::os::{fd::AsRawFd, unix::net::UnixListener as StdListener};
+
+    unsafe extern "C" {
+        fn pthread_fchdir_np(fd: libc::c_int) -> libc::c_int;
+    }
+    // Darwin has a per-thread working directory. Use a dedicated thread so
+    // the relative bind never changes a Tokio worker's or the process's cwd.
+    let listener = std::thread::scope(|s| -> io::Result<_> {
+        std::thread::Builder::new()
+            .spawn_scoped(s, || {
+                // SAFETY: the scope keeps the open directory alive through bind.
+                if unsafe { pthread_fchdir_np(dir.as_raw_fd()) } == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                StdListener::bind(name)
+            })?
+            .join()
+            .map_err(|_| io::Error::other("RPC bind thread panicked"))?
     })?;
-    Ok(file)
+    listener.set_nonblocking(true)?;
+    UnixListener::from_std(listener)
 }
 
 impl BoundListener {
@@ -63,7 +207,7 @@ impl BoundListener {
         self.listener.accept().await.map(|(stream, _)| stream)
     }
 
-    pub(crate) async fn bind(path: &Path) -> io::Result<Self> {
+    pub(crate) fn bind(path: &Path) -> io::Result<Self> {
         // Tokio also accepts Linux abstract addresses, which the kernel owns.
         if path.as_os_str().as_encoded_bytes().starts_with(b"\0") {
             return Ok(Self {
@@ -71,79 +215,121 @@ impl BoundListener {
                 _path: None,
             });
         }
-
-        let lock = lock_socket(path)?;
-        let listener = match UnixListener::bind(path) {
-            Ok(listener) => listener,
-            Err(err) if err.kind() == io::ErrorKind::AddrInUse => {
-                let Some(id) = socket_identity(path)? else {
-                    return Err(err);
-                };
-                // A listener from another application (or an older daemon)
-                // may own this address without holding our lock.
-                let refused = UnixStream::connect(path)
-                    .await
-                    .is_err_and(|e| e.kind() == io::ErrorKind::ConnectionRefused);
-                if !refused || socket_identity(path)? != Some(id) {
-                    return Err(err);
-                }
-                fs::remove_file(path)?;
-                UnixListener::bind(path)?
-            }
-            Err(err) => return Err(err),
-        };
-        let identity =
-            socket_identity(path)?.ok_or_else(|| io::Error::other("bound socket was replaced"))?;
+        // The published pathname must itself be a valid client address.
+        SocketAddr::from_pathname(path)?;
+        let mut guard = SocketPath::acquire(path)?;
+        let listener = guard.publish()?;
         Ok(Self {
-            _path: Some(SocketPath {
-                path: path.to_owned(),
-                identity,
-                lock,
-            }),
+            _path: Some(guard),
             listener,
         })
-    }
-}
-
-impl Drop for SocketPath {
-    fn drop(&mut self) {
-        if socket_identity(&self.path).ok().flatten() == Some(self.identity) {
-            if let Err(err) = fs::remove_file(&self.path) {
-                eprintln!("safehoused: removing {}: {err}", self.path.display());
-            }
-        }
-        // A forked child may still hold a copy of the descriptor until exec.
-        let _ = self.lock.unlock();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[tokio::test]
-    async fn bind_reclaims_only_stale_sockets() {
+    async fn refused_connection_does_not_displace_a_live_owner() {
+        let dir = crate::test_support::tempdir_in(Path::new("/tmp"), "sh-refused");
+        let path = dir.join("sock");
+        // Between bind and listen, a live stream socket refuses connections on
+        // both Linux and macOS. This gives the same errno as a full macOS queue.
+        let owner = tokio::net::UnixSocket::new_stream().unwrap();
+        owner.bind(&path).unwrap();
+        assert_eq!(
+            UnixStream::connect(&path).await.unwrap_err().kind(),
+            io::ErrorKind::ConnectionRefused
+        );
+        assert!(
+            matches!(BoundListener::bind(&path), Err(e) if e.kind() == io::ErrorKind::AddrInUse)
+        );
+        let listener = owner.listen(1).unwrap();
+        tokio::try_join!(UnixStream::connect(&path), listener.accept()).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn cleanup_follows_the_bound_directory_across_a_handoff() {
+        use std::os::unix::fs::symlink;
+
+        let dir = crate::test_support::tempdir_in(Path::new("/tmp"), "sh-handoff");
+        let state = dir.join("state");
+        let link = dir.join("current");
+        fs::create_dir(&state).unwrap();
+        symlink(&state, &link).unwrap();
+        let owner = BoundListener::bind(&link.join("sock")).unwrap();
+        let retired = dir.join("retired");
+        fs::rename(&state, &retired).unwrap();
+        let next = dir.join("next");
+        fs::create_dir(&next).unwrap();
+        fs::remove_file(&link).unwrap();
+        symlink(&next, &link).unwrap();
+        let replacement = UnixListener::bind(next.join("sock")).unwrap();
+
+        drop(owner);
+        assert!(!retired.join("sock").try_exists().unwrap());
+        tokio::try_join!(UnixStream::connect(link.join("sock")), replacement.accept()).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_foreign_sidecar_directory_keeps_its_listener() {
+        use std::os::unix::fs::DirBuilderExt;
+        let dir = crate::test_support::tempdir_in(Path::new("/tmp"), "sh-sidecar");
+        let private = dir.join("sock.safehoused-rpc");
+        fs::DirBuilder::new().mode(0o700).create(&private).unwrap();
+        let other = private.join("listener-0");
+        let listener = UnixListener::bind(&other).unwrap();
+        let owner = BoundListener::bind(&dir.join("sock")).unwrap();
+        tokio::try_join!(UnixStream::connect(dir.join("sock")), owner.accept()).unwrap();
+        drop(owner);
+        tokio::try_join!(UnixStream::connect(&other), listener.accept()).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn restart_reclaims_only_its_own_stale_socket() {
+        // Exit without running Drop, like a daemon killed by its supervisor.
+        const CHILD_PATH: &str = "SAFEHOUSE_TEST_CRASH_SOCKET";
+        if let Some(path) = std::env::var_os(CHILD_PATH) {
+            let _owner = BoundListener::bind(Path::new(&path)).unwrap();
+            std::process::exit(0);
+        }
+
         let dir = crate::test_support::tempdir_in(Path::new("/tmp"), "sh-stale");
         let path = dir.join("sock");
-
-        // A live listener from an older daemon does not hold the socket lock.
-        let original = UnixListener::bind(&path).unwrap();
-        let id = socket_identity(&path).unwrap();
+        let crash = || {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "rpc::socket::tests::restart_reclaims_only_its_own_stale_socket",
+                ])
+                .env(CHILD_PATH, &path)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            assert!(path.exists());
+        };
+        crash();
+        let owner = BoundListener::bind(&path).unwrap();
         assert!(
-            matches!(BoundListener::bind(&path).await, Err(e) if e.kind() == io::ErrorKind::AddrInUse)
-        );
-        assert_eq!(socket_identity(&path).unwrap(), id);
-        drop(original);
-
-        // An unclean exit leaves a socket on disk with no listener.
-        let owner = BoundListener::bind(&path).await.unwrap();
-        assert!(
-            matches!(BoundListener::bind(&path).await, Err(e) if e.kind() == io::ErrorKind::AddrInUse)
+            matches!(BoundListener::bind(&path), Err(e) if e.kind() == io::ErrorKind::AddrInUse)
         );
         tokio::try_join!(UnixStream::connect(&path), owner.accept()).unwrap();
         drop(owner);
         assert!(!path.try_exists().unwrap());
-        drop(BoundListener::bind(&path).await.unwrap());
+
+        // Even our own crash record cannot authorize removing a replacement.
+        crash();
+        fs::remove_file(&path).unwrap();
+        let foreign = UnixListener::bind(&path).unwrap();
+        assert!(
+            matches!(BoundListener::bind(&path), Err(e) if e.kind() == io::ErrorKind::AddrInUse)
+        );
+        tokio::try_join!(UnixStream::connect(&path), foreign.accept()).unwrap();
         fs::remove_dir_all(dir).unwrap();
     }
 }
