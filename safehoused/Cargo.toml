@@ -30,3 +30,9 @@ reqwest = { workspace = true }
 # directly by transcribe.rs to signal a transcriber's whole process group
 # (`killpg`), so a wrapper's ffmpeg/whisper-cli children stop with it (#231).
 libc = "0.2"
+
+# Already in the tree via matrix-sdk (Apache-2.0). The #377 tests encrypt an
+# event and hand its room key over separately.
+[dev-dependencies]
+matrix-sdk-crypto = "0.19"
+vodozemac = "0.11"

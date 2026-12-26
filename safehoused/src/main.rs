@@ -49,17 +49,17 @@ use matrix_sdk::{
             AnySyncTimelineEvent,
         },
         serde::Raw,
-        UserId,
+        RoomId, UserId,
     },
     Client, Error as MatrixError, Room, RoomState,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{json, value::RawValue, Value};
 
 use crate::{
     egress::{Egress, EgressConfig},
     leave::AloneWatch,
-    mailbox::Mailbox,
+    mailbox::{Mailbox, UndecryptableEvent},
     rpc::Registry,
     state_lock::StateDirLock,
     timeline::{initial_sync, route_response, InitialSync, Pass, RoomTracking},
@@ -733,6 +733,7 @@ async fn start_routing(
         Pass::ColdBoot
     };
     route_response(client, contexts, response, &mut rooms, pass).await;
+    retry_undecryptable(client, contexts).await;
     // Reconciliation and the boot sweep may have left rooms omitted by /sync.
     rooms.joined.retain(|id| {
         client
@@ -783,6 +784,10 @@ async fn route_timeline_event(
     }
     match shape.event_type.as_str() {
         "m.room.message" => {
+            // A restart can route an event again, and by then it may decrypt.
+            if let Ok(Some(id)) = raw.get_field::<String>("event_id") {
+                stop_waiting_for_key(room, contexts, &id).await;
+            }
             if let Err(err) = on_message(
                 Raw::from_json(json.to_owned()),
                 room.clone(),
@@ -805,6 +810,9 @@ async fn route_timeline_event(
             else {
                 return;
             };
+            if let Some(target) = redaction_target(json.get()) {
+                stop_waiting_for_key(room, contexts, &target).await;
+            }
             on_redaction(
                 event,
                 room.clone(),
@@ -816,7 +824,7 @@ async fn route_timeline_event(
         }
         "m.room.encrypted" => {
             if let Ok(event) = serde_json::from_str::<OriginalSyncRoomEncryptedEvent>(json.get()) {
-                on_undecryptable(event, room.clone(), Ctx(contexts.registry.clone())).await;
+                on_undecryptable(&event, room, json.get(), &contexts.registry).await;
             }
         }
         _ => {}
@@ -962,6 +970,8 @@ async fn resilient_sync(
             let mut stream = Box::pin(client.sync_stream(SyncSettings::default()).await);
             while let Some(response) = stream.next().await {
                 route_response(client, contexts, response?, rooms, Pass::Live).await;
+                // A late room key comes in a sync response of its own.
+                retry_undecryptable(client, contexts).await;
                 registry.record_sync_completed();
             }
             Ok(())
@@ -2040,11 +2050,13 @@ async fn surface_unsupported_version(room: &Room, client: &Client, sender: &str,
 }
 
 /// An event that reaches this handler stayed encrypted after decryption was
-/// attempted. Surface it — silence is how key bugs go unnoticed.
+/// attempted. Surface it — silence is how key bugs go unnoticed — and keep it
+/// for [`retry_undecryptable`]: the room key can arrive after the message (#377).
 async fn on_undecryptable(
-    event: OriginalSyncRoomEncryptedEvent,
-    room: Room,
-    Ctx(registry): Ctx<Arc<Registry>>,
+    event: &OriginalSyncRoomEncryptedEvent,
+    room: &Room,
+    json: &str,
+    registry: &Registry,
 ) {
     // #85: counts as liveness too — see `on_message`'s doc comment. Arguably
     // the *most* important of the three non-`on_message` handlers to count:
@@ -2057,6 +2069,81 @@ async fn on_undecryptable(
         event.sender,
         room.room_id()
     );
+    if let Err(err) = registry
+        .mailbox
+        .keep_undecryptable(room.room_id().as_str(), event.event_id.as_str(), json)
+        .await
+    {
+        eprintln!(
+            "safehoused: {} will not be delivered if its key arrives: {err:#}",
+            event.event_id
+        );
+    }
+}
+
+/// An event that was read or redacted must not be delivered by a later
+/// [`retry_undecryptable`].
+async fn stop_waiting_for_key(room: &Room, contexts: &HandlerContexts, event_id: &str) {
+    let mailbox = &contexts.registry.mailbox;
+    if let Err(err) = mailbox
+        .forget_undecryptable(room.room_id().as_str(), event_id)
+        .await
+    {
+        eprintln!("safehoused: {event_id} may be delivered by a later retry: {err:#}");
+    }
+}
+
+/// Try the events kept by [`on_undecryptable`] again and deliver the ones that
+/// decrypt now, oldest first (#377). Runs between sync responses, so nothing
+/// else is being routed. A failed attempt also has the SDK look for the key in
+/// the server-side backup, which a later pass then finds.
+async fn retry_undecryptable(client: &Client, contexts: &HandlerContexts) {
+    let registry = &contexts.registry;
+    let kept = match registry.mailbox.undecryptable().await {
+        Ok(kept) => kept,
+        Err(err) => {
+            eprintln!("safehoused: could not retry undecryptable events: {err:#}");
+            return;
+        }
+    };
+    let mut waiting = 0;
+    for UndecryptableEvent {
+        room_id,
+        event_id,
+        event,
+    } in kept
+    {
+        let room = RoomId::parse(&room_id)
+            .ok()
+            .and_then(|id| client.get_room(&id))
+            .filter(|room| room.state() == RoomState::Joined);
+        let decrypted = match (&room, RawValue::from_string(event)) {
+            (Some(room), Ok(json)) => match room.decrypt_event(&Raw::from_json(json), None).await {
+                Ok(event) if !event.kind.is_utd() => Some(event.into_raw()),
+                _ => {
+                    waiting += 1;
+                    continue;
+                }
+            },
+            // No longer in the room: not mail for this daemon any more.
+            _ => None,
+        };
+        // Forgotten first: if this fails, delivering would repeat every sync.
+        if let Err(err) = registry
+            .mailbox
+            .forget_undecryptable(&room_id, &event_id)
+            .await
+        {
+            eprintln!("safehoused: {event_id} not delivered yet: {err:#}");
+            waiting += 1;
+            continue;
+        }
+        if let (Some(room), Some(event)) = (room, decrypted) {
+            println!("safehoused: room key arrived for {event_id} in {room_id}; delivering it");
+            route_timeline_event(client, &room, contexts, &event).await;
+        }
+    }
+    registry.record_undecryptable_waiting(waiting);
 }
 
 /// Config parsing — in particular the #30 `egress` block. These lock in the
@@ -4056,6 +4143,14 @@ mod catch_up_tests {
         before_join: bool,
         /// An event for a second room, sent with the next batch of [`ROOM`].
         beside: Option<Value>,
+        /// [`OTHER_ROOM`]'s history: what `beside` has sent so far.
+        other: Vec<Value>,
+        /// Leave [`ROOM`] out of a response that has nothing new for it.
+        omit_quiet_room: bool,
+        /// Never answer the next message the daemon sends.
+        stall_next_send: bool,
+        /// Set once such a send is waiting.
+        stalled: bool,
         /// Every room the daemon has sent `/join` for, in arrival order.
         joins: Vec<String>,
         /// Whether `/join` is refused, as it is for an invite the server has
@@ -4195,6 +4290,18 @@ mod catch_up_tests {
             .expect("the daemon never joined");
         }
 
+        /// Wait for the daemon to be stuck in the send named by
+        /// `stall_next_send`.
+        async fn wait_until_stalled(&self) {
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while !self.log.lock().unwrap().stalled {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("the daemon never sent");
+        }
+
         /// Wait for the daemon to come back for more after an *empty* reply
         /// at the room's current end: its second request from that position
         /// is only sent once every earlier response, the empty one included,
@@ -4232,6 +4339,12 @@ mod catch_up_tests {
         let seen = since
             .as_deref()
             .map_or(0, |s| s[1..].parse::<usize>().expect("sync token"));
+        let beside = if seen < log.items.len() {
+            log.beside.take()
+        } else {
+            None
+        };
+        log.other.extend(beside.clone());
         let fresh = &log.items[seen..];
         let first_request_here = log.syncs.iter().filter(|s| **s == since).count() == 1;
         let fresh_is_empty = fresh.is_empty();
@@ -4258,7 +4371,7 @@ mod catch_up_tests {
             ]});
         }
         let mut rooms = json!({"join": {}});
-        if !log.before_join {
+        if !log.before_join && !(log.omit_quiet_room && fresh_is_empty) {
             rooms["join"][ROOM] = room;
         }
         let invites: Vec<(&str, &str)> = fresh
@@ -4274,11 +4387,8 @@ mod catch_up_tests {
                 .map(|(room, inviter)| (room, invite_state(inviter)))
                 .collect::<std::collections::BTreeMap<_, _>>());
         }
-        if !fresh_is_empty {
-            if let Some(event) = log.beside.take() {
-                rooms["join"][OTHER_ROOM] =
-                    json!({"timeline": {"events": [event], "limited": false}});
-            }
+        if let Some(event) = beside {
+            rooms["join"][OTHER_ROOM] = json!({"timeline": {"events": [event], "limited": false}});
         }
         (
             json!({
@@ -4349,6 +4459,9 @@ mod catch_up_tests {
             ("GET", "/_matrix/client/v3/joined_rooms") => {
                 let log = log.lock().unwrap();
                 let mut joined = vec![ROOM.to_owned()];
+                if !log.other.is_empty() {
+                    joined.push(OTHER_ROOM.to_owned());
+                }
                 for room in &log.joins {
                     if !joined.contains(room) {
                         joined.push(room.clone());
@@ -4403,12 +4516,20 @@ mod catch_up_tests {
                 let (mut chunk, delay, from, end) = {
                     let mut log = log.lock().unwrap();
                     log.history_requests += 1;
-                    let history = if room_of(p, "/messages") == ROOM {
-                        log.history()
-                    } else {
-                        Vec::new()
+                    let room = room_of(p, "/messages").to_owned();
+                    let history = match room.as_str() {
+                        ROOM => log.history(),
+                        OTHER_ROOM => log.other.clone(),
+                        _ => Vec::new(),
                     };
-                    let from = param("from=t").map_or(history.len(), |n| n.parse().unwrap());
+                    // `t<n>` counts room events, a sync token `s<n>` counts items.
+                    let from = param("from=t").map(|n| n.parse().unwrap());
+                    let from = from.or_else(|| {
+                        let seen: usize = param("from=s")?.parse().unwrap();
+                        (room == ROOM)
+                            .then(|| log.items[..seen].iter().filter_map(Item::event).count())
+                    });
+                    let from: usize = from.unwrap_or(history.len());
                     let limit = param("limit=").unwrap().parse::<usize>().unwrap();
                     let end =
                         from.saturating_sub(limit.min(log.history_page_size.unwrap_or(limit)));
@@ -4417,13 +4538,31 @@ mod catch_up_tests {
                 tokio::time::sleep(delay).await;
                 chunk.reverse();
                 for event in &mut chunk {
-                    event["room_id"] = json!(ROOM);
+                    event["room_id"] = json!(room_of(p, "/messages"));
                 }
                 let mut page = json!({"start": format!("t{from}"), "chunk": chunk});
                 if end > 0 {
                     page["end"] = json!(format!("t{end}"));
                 }
                 (200, page)
+            }
+            // Asked before the first send: the room is not encrypted.
+            ("GET", p) if p.ends_with("/state/m.room.encryption/") => {
+                (404, json!({"errcode": "M_NOT_FOUND", "error": "not found"}))
+            }
+            ("PUT", p) if p.contains("/send/") => {
+                let stall = {
+                    let mut log = log.lock().unwrap();
+                    let stall = std::mem::take(&mut log.stall_next_send);
+                    log.stalled |= stall;
+                    stall
+                };
+                if stall {
+                    // Until the daemon is dropped.
+                    let _ = stream.read(&mut [0u8; 1]).await;
+                    return Ok(());
+                }
+                (200, json!({"event_id": "$sent"}))
             }
             _ => (
                 404,
@@ -4527,6 +4666,18 @@ mod catch_up_tests {
             }
         }
 
+        /// Run the sync loop until routing is stuck in the unknown-persona
+        /// ack of a message it has just filed, and abandon it there, as a
+        /// signal does.
+        async fn sync_until_stalled(&mut self, hs: &Homeserver) {
+            tokio::select! {
+                result = resilient_sync(&self.client, &self.contexts, &mut self.rooms) => {
+                    panic!("the sync loop exited: {result:?}")
+                }
+                () = hs.wait_until_stalled() => {}
+            }
+        }
+
         /// A consuming `check`, as the `check` op runs it: `(event_id, to,
         /// body)` of each entry, plus the redaction target when the entry is
         /// a redaction notification.
@@ -4580,6 +4731,170 @@ mod catch_up_tests {
             "type": "m.room.message", "event_id": event_id, "sender": HUMAN,
             "origin_server_ts": 3, "content": content,
         })
+    }
+
+    /// `event` as its sender's client encrypts it, and that session's key as a
+    /// key-export file: importing it stands in for the key arriving.
+    fn encrypted(event: &Value, key_file: &Path) -> Value {
+        use vodozemac::megolm::{GroupSession, InboundGroupSession, SessionConfig};
+        let config = SessionConfig::version_1();
+        let mut session = GroupSession::new(config);
+        let key =
+            InboundGroupSession::new(&session.session_key(), config).export_at_first_known_index();
+        let sender_key =
+            vodozemac::Curve25519PublicKey::from(&vodozemac::Curve25519SecretKey::new());
+        let exported = serde_json::from_value(json!({
+            "algorithm": "m.megolm.v1.aes-sha2", "room_id": ROOM,
+            "sender_key": sender_key.to_base64(), "session_id": session.session_id(),
+            "session_key": key.to_base64(), "sender_claimed_keys": {},
+            "forwarding_curve25519_key_chain": [],
+        }))
+        .expect("exported key");
+        let export =
+            matrix_sdk_crypto::encrypt_room_key_export(&[exported], "pw", 1).expect("export");
+        std::fs::write(key_file, export).expect("key file");
+        let plaintext = json!({
+            "type": event["type"], "content": event["content"], "room_id": ROOM,
+        });
+        let mut event = event.clone();
+        event["type"] = json!("m.room.encrypted");
+        event["content"] = json!({
+            "algorithm": "m.megolm.v1.aes-sha2",
+            "ciphertext": session.encrypt(plaintext.to_string()).to_base64(),
+            "session_id": session.session_id(),
+        });
+        event
+    }
+
+    impl Daemon {
+        async fn receive_key(&self, key_file: &Path) {
+            let imported = self
+                .client
+                .encryption()
+                .import_room_keys(key_file.to_owned(), "pw")
+                .await
+                .expect("import");
+            assert_eq!(imported.imported_count, 1);
+        }
+
+        fn waiting(&self) -> Value {
+            self.contexts.registry.status()["undecryptable_waiting"].clone()
+        }
+    }
+
+    /// #377: a room key that arrives after its message still gets the message
+    /// delivered, once.
+    async fn late_key(restart: bool) {
+        let hs = Homeserver::start().await;
+        let dir = test_support::tempdir("safehoused-late-key");
+        hs.post(human("$old", None, "before startup"));
+        let mut daemon = Daemon::start(&hs, &dir).await;
+        let key = dir.join("key");
+        hs.post(encrypted(
+            &human("$late", None, "@writer_agent are you there?"),
+            &key,
+        ));
+        daemon.sync_until_caught_up(&hs).await;
+        assert!(daemon.check("writer_agent").await.is_empty());
+        assert_eq!(daemon.waiting(), 1);
+
+        if restart {
+            drop(daemon);
+            daemon = Daemon::start(&hs, &dir).await;
+            assert_eq!(daemon.waiting(), 1);
+        }
+        daemon.receive_key(&key).await;
+        hs.post(human("$next", None, "@writer_agent hello?"));
+        daemon.sync_until_caught_up(&hs).await;
+        assert_eq!(
+            daemon.check("writer_agent").await,
+            [
+                mail("$next", "writer_agent", "hello?"),
+                mail("$late", "writer_agent", "are you there?"),
+            ]
+        );
+        assert_eq!(daemon.waiting(), 0);
+
+        hs.post(human("$last", None, "@writer_agent bye"));
+        daemon.sync_until_caught_up(&hs).await;
+        assert_eq!(
+            daemon.check("writer_agent").await,
+            [mail("$last", "writer_agent", "bye")]
+        );
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_message_is_delivered_when_its_key_arrives_late() {
+        late_key(false).await;
+    }
+
+    #[tokio::test]
+    async fn a_message_waits_for_its_key_across_a_restart() {
+        late_key(true).await;
+    }
+
+    /// #363 routes events again from the saved position after a restart. One
+    /// that decrypts by then is delivered there, and not again by the retry.
+    #[tokio::test]
+    async fn a_kept_message_routed_again_after_its_key_arrived_is_delivered_once() {
+        let hs = Homeserver::start().await;
+        let dir = test_support::tempdir("safehoused-late-key-rerouted");
+        hs.post(human("$old", None, "before startup"));
+        let mut daemon = Daemon::start(&hs, &dir).await;
+        let key = dir.join("key");
+        hs.post(encrypted(&human("$late", None, "@writer_agent hi"), &key));
+        daemon.sync_until_caught_up(&hs).await;
+        assert_eq!(daemon.waiting(), 1);
+        daemon.receive_key(&key).await;
+        daemon
+            .contexts
+            .registry
+            .mailbox
+            .set_routing_position(ROOM, Some("$old"))
+            .await
+            .unwrap();
+        drop(daemon);
+
+        let daemon = Daemon::start(&hs, &dir).await;
+        assert_eq!(
+            daemon.check("writer_agent").await,
+            [mail("$late", "writer_agent", "hi")]
+        );
+        assert_eq!(daemon.waiting(), 0);
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_redacted_message_is_not_delivered_when_its_key_arrives() {
+        let hs = Homeserver::start().await;
+        let dir = test_support::tempdir("safehoused-late-key-redacted");
+        hs.post(human("$old", None, "before startup"));
+        let mut daemon = Daemon::start(&hs, &dir).await;
+        let key = dir.join("key");
+        hs.post(encrypted(&human("$oops", None, "@writer_agent oops"), &key));
+        daemon.sync_until_caught_up(&hs).await;
+        assert_eq!(daemon.waiting(), 1);
+        hs.post(json!({
+            "type": "m.room.redaction", "event_id": "$redaction", "sender": HUMAN,
+            "origin_server_ts": 4, "redacts": "$oops", "content": {"redacts": "$oops"},
+        }));
+        daemon.sync_until_caught_up(&hs).await;
+        assert_eq!(daemon.waiting(), 0);
+        daemon.receive_key(&key).await;
+        hs.post(human("$next", None, "@writer_agent hello?"));
+        daemon.sync_until_caught_up(&hs).await;
+        let ids: Vec<_> = daemon
+            .check("writer_agent")
+            .await
+            .into_iter()
+            .map(|(id, ..)| id)
+            .collect();
+        assert_eq!(ids, ["$redaction", "$next"]);
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     async fn busy_room(restart: bool) {
@@ -4883,6 +5198,178 @@ mod catch_up_tests {
         }
         daemon.sync_until_caught_up(&hs).await;
         assert_eq!(daemon.check("writer_agent").await, expected);
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A message whose unknown-persona ack the daemon can be stopped in.
+    fn stopper(event_id: &str) -> Value {
+        human(event_id, None, "@nobody are you there")
+    }
+
+    fn event_ids(entries: &[(String, String, String, Option<String>)]) -> Vec<&str> {
+        entries.iter().map(|entry| entry.0.as_str()).collect()
+    }
+
+    /// #363: the daemon stops part way through a response that is not
+    /// `limited`, and the SDK has already saved the position after it.
+    async fn stopped_mid_response(room_omitted: bool) {
+        let hs = Homeserver::start().await;
+        let dir = test_support::tempdir("safehoused-stop-mid-response");
+        let mut daemon = Daemon::start(&hs, &dir).await;
+        hs.post(handoff("$seen", "writer_agent", "before"));
+        daemon.sync_until_caught_up(&hs).await;
+        assert_eq!(daemon.check("writer_agent").await.len(), 1);
+
+        hs.post(handoff("$one", "writer_agent", "one"));
+        hs.post(stopper("$two"));
+        hs.post(handoff("$three", "writer_agent", "three"));
+        hs.post(handoff("$four", "writer_agent", "four"));
+        hs.log.lock().unwrap().stall_next_send = true;
+        daemon.sync_until_stalled(&hs).await;
+        drop(daemon);
+
+        let mut expected = vec!["$one", "$two", "$three", "$four"];
+        if room_omitted {
+            hs.log.lock().unwrap().omit_quiet_room = true;
+        } else {
+            hs.post(handoff("$down", "writer_agent", "sent while down"));
+            expected.push("$down");
+        }
+        let mut daemon = Daemon::start(&hs, &dir).await;
+        daemon.sync_until_caught_up(&hs).await;
+        assert_eq!(event_ids(&daemon.check("writer_agent").await), expected);
+        assert_eq!(event_ids(&daemon.check("reviewer_agent").await), ["$two"]);
+        assert_eq!(daemon.contexts.registry.status()["unfilled_sync_gaps"], 0);
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_stop_mid_response_loses_and_repeats_no_mail() {
+        stopped_mid_response(false).await;
+    }
+
+    #[tokio::test]
+    async fn a_stop_mid_response_is_recovered_for_a_room_left_out_after_the_restart() {
+        stopped_mid_response(true).await;
+    }
+
+    #[tokio::test]
+    async fn a_stop_between_two_rooms_recovers_the_second() {
+        let hs = Homeserver::start().await;
+        let dir = test_support::tempdir("safehoused-stop-between-rooms");
+        let mut daemon = Daemon::start(&hs, &dir).await;
+        hs.log.lock().unwrap().beside = Some(handoff("$other0", "writer_agent", "other"));
+        hs.post(handoff("$seen", "writer_agent", "before"));
+        daemon.sync_until_caught_up(&hs).await;
+        assert_eq!(daemon.check("writer_agent").await.len(), 2);
+
+        // Rooms are routed in id order, so `ROOM` is first.
+        hs.log.lock().unwrap().beside = Some(handoff("$other1", "writer_agent", "other"));
+        hs.post(handoff("$one", "writer_agent", "one"));
+        hs.post(stopper("$two"));
+        hs.log.lock().unwrap().stall_next_send = true;
+        daemon.sync_until_stalled(&hs).await;
+        assert_eq!(
+            event_ids(&daemon.check("writer_agent").await),
+            ["$one", "$two"],
+            "the second room has not been reached"
+        );
+        drop(daemon);
+
+        hs.log.lock().unwrap().omit_quiet_room = true;
+        let daemon = Daemon::start(&hs, &dir).await;
+        assert_eq!(event_ids(&daemon.check("writer_agent").await), ["$other1"]);
+        assert_eq!(daemon.contexts.registry.status()["unfilled_sync_gaps"], 0);
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The event in flight at a stop is routed again, possibly after its
+    /// mailbox row was consumed and collected.
+    #[tokio::test]
+    async fn a_redelivery_after_a_stop_does_not_refile_consumed_mail() {
+        let hs = Homeserver::start().await;
+        let dir = test_support::tempdir("safehoused-stop-consumed");
+        let mut daemon = Daemon::start(&hs, &dir).await;
+        hs.post(handoff("$seen", "writer_agent", "before"));
+        daemon.sync_until_caught_up(&hs).await;
+        hs.post(stopper("$consumed"));
+        hs.log.lock().unwrap().stall_next_send = true;
+        daemon.sync_until_stalled(&hs).await;
+        assert_eq!(
+            event_ids(&daemon.check("writer_agent").await),
+            ["$seen", "$consumed"]
+        );
+        // Another delivery to the persona collects the consumed rows.
+        daemon
+            .contexts
+            .registry
+            .mailbox_deliver(
+                false,
+                OTHER_ROOM,
+                "$later",
+                PEER,
+                &envelope::unknown_persona_ack("writer_agent", "x", &personas()),
+            )
+            .await
+            .unwrap();
+        let rows: i64 = rusqlite::Connection::open(dir.join("mailbox.sqlite3"))
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE event_id = '$consumed' \
+                 AND persona = 'writer_agent'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 0, "the consumed row is gone");
+        drop(daemon);
+
+        let daemon = Daemon::start(&hs, &dir).await;
+        assert!(!event_ids(&daemon.check("writer_agent").await).contains(&"$consumed"));
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    async fn clean_restart(room_omitted: bool) {
+        let hs = Homeserver::start().await;
+        let dir = test_support::tempdir("safehoused-clean-restart");
+        let mut daemon = Daemon::start(&hs, &dir).await;
+        hs.post(handoff("$one", "writer_agent", "one"));
+        daemon.sync_until_caught_up(&hs).await;
+        drop(daemon);
+        hs.log.lock().unwrap().omit_quiet_room = room_omitted;
+        let daemon = Daemon::start(&hs, &dir).await;
+        assert_eq!(event_ids(&daemon.check("writer_agent").await), ["$one"]);
+        assert_eq!(daemon.contexts.registry.status()["unfilled_sync_gaps"], 0);
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_clean_restart_files_nothing_twice() {
+        clean_restart(false).await;
+        clean_restart(true).await;
+    }
+
+    #[tokio::test]
+    async fn a_position_history_no_longer_reaches_is_counted_at_boot() {
+        let hs = Homeserver::start().await;
+        let dir = test_support::tempdir("safehoused-unreachable-position");
+        let mut daemon = Daemon::start(&hs, &dir).await;
+        hs.post(handoff("$one", "writer_agent", "one"));
+        daemon.sync_until_caught_up(&hs).await;
+        assert_eq!(daemon.check("writer_agent").await.len(), 1);
+        drop(daemon);
+        rusqlite::Connection::open(dir.join("mailbox.sqlite3"))
+            .unwrap()
+            .execute("UPDATE routing_positions SET event_id = '$nowhere'", [])
+            .unwrap();
+        let daemon = Daemon::start(&hs, &dir).await;
+        assert!(daemon.check("writer_agent").await.is_empty());
+        assert_eq!(daemon.contexts.registry.status()["unfilled_sync_gaps"], 1);
         drop(daemon);
         let _ = std::fs::remove_dir_all(dir);
     }

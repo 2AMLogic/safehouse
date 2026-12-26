@@ -211,6 +211,19 @@ room history, not a catch-up, and is still not delivered — that would re-file 
 delivered oldest first, ahead of the response. A room's first timeline establishes its position
 without filing history.
 
+**A stop part way through a response (#363).** matrix-sdk saves the sync position before the
+daemon routes the response, so the next run's first sync starts after events that may never have
+been routed, in a timeline that need not be `limited`. The routing position therefore advances
+after each event (except on a cold start), and a warm boot pages **every** known joined room with a
+position back to it, including rooms the first response leaves out (paged from the response's
+`next_batch`). This costs at least one `/messages` request per such room at boot. The same ten-page
+bound and `unfilled_sync_gaps` count apply. The event in flight at the stop is routed again: the
+`filed` table, written in the same transaction as each mailbox row, keeps it from being filed
+twice even after the row was consumed and collected, but its live push, egress call,
+unknown-persona ack, transcript notice and transcription can repeat. Not covered: a room with no
+saved position (joined since the last completed response, stopped before its first event was
+routed), and a room the interrupted response reported as left.
+
 **Membership bounds mail.** The daemon's own `m.room.member` transitions in a timeline decide what
 was sent to it: nothing before a join or between a leave and a rejoin is filed, though it still
 seeds §5.2 thread state. A room joined since the last sync pages back to the join instead of to a
@@ -220,6 +233,12 @@ stored position. A position that cannot be read or saved affects only its room, 
 If ten history pages or a paging error leave the boundary unknown, the
 daemon delivers the response, logs the room ID, and increments `status.unfilled_sync_gaps`.
 The same applies to a truncated response for a previously synced room with no marker after upgrade.
+
+**Late room keys (#377).** An event that cannot be decrypted is kept, still encrypted, in the
+mailbox database and tried again after every sync response, across restarts. Once it decrypts it
+goes through the normal delivery path, behind any newer mail already filed. It is dropped if it is
+redacted, if the daemon leaves the room, after 7 days, or when more than 500 are waiting.
+`status.undecryptable_waiting` is the number still waiting.
 
 **Redaction notifications (#229).** A synced `m.room.redaction` now also files a durable deletion
 notification into *every* local persona's mailbox — regardless of egress config or room allowlists,

@@ -41,6 +41,10 @@ mailbox, so it's the safe choice when you only need context. It is a window,
 not a search: one page of the room's newest events, 20 by default and 100 at
 most, with no token for anything older.
 
+A consuming `check` marks mail as read only after its output is written, so
+delivery is at-least-once: after a cut-off call you may see the same entries
+again. Recognise a repeat by its `event_id` and don't act on it twice.
+
 If a `check` reply shows `evicted_unread` above zero, mail sent to you was
 dropped from the mailbox before you read it (each persona keeps only its newest
 5,000 unread). That means the mailbox is incomplete, not that nothing was said.
@@ -100,6 +104,8 @@ Before posting:
 | `SAFEHOUSE_PERSONA must be set` | The environment isn't configured (`status` alone never says this). Ask the user which persona this agent uses. |
 | `connecting to safehoused at … — is the daemon running?` | The daemon isn't running on this host, or `SAFEHOUSED_SOCKET` points at the wrong path. Run `safehouse-mcp status` and report it. |
 | Persona rejected | The persona isn't in the daemon's `personas` allowlist. That's an operator change to the daemon config, not something to work around. |
+| `timed out after …` from `safehouse-mcp status` | The shim reached for the daemon's socket and got no answer within 5s. The daemon may be stuck. Tell the user. |
+| `timed out after …` from any other call | If the error says the result is unknown, the op may have happened: look (`read`, `list-rooms`, `members`) before sending again. A timed-out `check` normally leaves the mail unread, so try it again; if the error says it may be marked as read (an older daemon), find it with `read`. `SAFEHOUSE_TIMEOUT_SECS` changes the limit. |
 | `status` shows `connected: false` and a growing `retry_attempt` | The daemon can't reach the homeserver. Messages you send will not arrive yet. Tell the user. |
 
 ## Setup (for the human)

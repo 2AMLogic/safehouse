@@ -11,13 +11,19 @@
 //! **This is a derived view, not a second source of truth (D6).** Every row
 //! here is reconstructible from the room: if this database were deleted, a
 //! fresh mailbox would repopulate correctly as the daemon resyncs (matrix-sdk
-//! persists its own sync position, so a restart resumes with exactly the
-//! events the daemon hadn't processed yet; the first of those responses is
+//! persists its own sync position; the first response after a restart is
 //! consumed by `boot` before any handler exists and is routed here right
-//! after). Alongside each persona's read cursor, `routing_positions` keeps
-//! the newest timeline event ID processed in each room. When /sync skips
-//! older events, that ID bounds how far back to read without refiling
-//! consumed mail (`timeline.rs`, #325).
+//! after). The SDK saves that position *before* the daemon routes the
+//! response, so it does not say what was processed. `routing_positions` does:
+//! the newest timeline event ID routed in each room, advanced after every
+//! event. When /sync skips older events (#325), or a restart finds a room
+//! behind because the daemon stopped mid-response (#363), that ID bounds how
+//! far back to read (`timeline.rs`).
+//!
+//! The event being routed at a stop is routed again. `filed` records each
+//! (room, event, persona) delivery in the same transaction as its mailbox
+//! row, so the repeat files nothing even if the row has since been consumed
+//! and collected. A room's records are dropped when its position advances.
 //!
 //! **Thread targets (#302)** are also kept here, and only
 //! because a redaction takes them out of the room: which persona a thread
@@ -25,6 +31,9 @@
 //! of its content. The boot thread replay reads the room first and falls
 //! back to this record only for an event whose content has been redacted
 //! (see [`Mailbox::record_thread_target`]).
+//!
+//! **Undecryptable events (#377)** wait here, still encrypted, for a room key
+//! that arrives after the message did (see [`Mailbox::keep_undecryptable`]).
 //!
 //! **Storage is bounded, not unbounded (#60).** Being a derived/rebuildable
 //! view (above) means it is always safe for `safehoused` to be *lossy* about
@@ -180,7 +189,7 @@ fn is_ephemeral_body(body: &str) -> bool {
 /// it drops is added to `persona`'s pending count in the `evicted` table
 /// (#321) — in the same transaction as the delete, so an eviction can never
 /// happen uncounted — and surfaced as `evicted_unread` by [`Mailbox::check`]
-/// until a consuming check acknowledges it. Rows dropped by step 1 were
+/// until a consuming check or an `ack` acknowledges it. Rows dropped by step 1 were
 /// already read and are not a loss.
 ///
 /// Any rows actually dropped are logged (`safehoused: mailbox GC …`) so the
@@ -233,6 +242,55 @@ fn gc_persona(conn: &Connection, persona: &str, cap: i64) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Note that `event_id` is being filed for `persona`; `false` if it already
+/// was since the room's routing position last advanced (#363).
+fn mark_filed(conn: &Connection, persona: &str, room_id: &str, event_id: &str) -> Result<bool> {
+    let added = conn
+        .execute(
+            "INSERT OR IGNORE INTO filed (room_id, event_id, persona) VALUES (?1, ?2, ?3)",
+            params![room_id, event_id, persona],
+        )
+        .context("recording mailbox delivery")?;
+    Ok(added > 0)
+}
+
+/// Move `persona`'s cursor up to `seq` and clear evictions up to the running
+/// total `evicted_total` (#321, #364), in one transaction, so a restart can
+/// never land between "mail consumed" and "loss acknowledged". Neither value
+/// ever moves backward. Returns whether the cursor moved.
+fn acknowledge(conn: &Connection, persona: &str, seq: i64, evicted_total: i64) -> Result<bool> {
+    let tx = conn
+        .unchecked_transaction()
+        .context("beginning mailbox cursor transaction")?;
+    let moved = tx
+        .execute(
+            "INSERT INTO cursors (persona, seq) VALUES (?1, ?2) \
+             ON CONFLICT(persona) DO UPDATE SET seq = excluded.seq \
+             WHERE excluded.seq > cursors.seq",
+            params![persona, seq],
+        )
+        .context("advancing mailbox cursor")?;
+    tx.execute(
+        "UPDATE evicted SET \
+             acked = acked + MIN(unread, MAX(?2 - acked, 0)), \
+             unread = unread - MIN(unread, MAX(?2 - acked, 0)) \
+         WHERE persona = ?1",
+        params![persona, evicted_total],
+    )
+    .context("acknowledging evicted unread count")?;
+    tx.commit().context("committing mailbox cursor")?;
+    Ok(moved > 0)
+}
+
+/// The random id written when this mailbox store was created. Sequence numbers
+/// mean nothing in a rebuilt store, so an `ack` token carries it.
+fn store_identity(conn: &Connection) -> Result<String> {
+    conn.query_row("SELECT value FROM store_identity WHERE id = 1", [], |row| {
+        row.get(0)
+    })
+    .context("reading mailbox store identity")
 }
 
 /// One delivered-and-stored envelope, as returned by [`Mailbox::check`].
@@ -297,6 +355,8 @@ pub struct MailboxCheckResult {
     /// caller is being told now. Never counts rows dropped because the
     /// cursor already covered them, nor rows a `limit` merely paged past.
     pub evicted_unread: i64,
+    /// Opaque token for [`Mailbox::ack`]; `None` when `entries` is empty (#364).
+    pub ack_token: Option<String>,
 }
 
 impl std::ops::Deref for MailboxCheckResult {
@@ -349,6 +409,22 @@ pub fn redaction_envelope(sender: &str, room_id: &str, redacts: &str) -> Envelop
 /// (`THREAD_REPLAY_MAX_EVENTS`), and each row names a distinct event, so a
 /// row older than the newest this-many can never be looked up again.
 const MAX_THREAD_TARGETS_PER_ROOM: i64 = crate::THREAD_REPLAY_MAX_EVENTS as i64;
+
+/// Cap on the events waiting for a room key, across all rooms (#377). Each is
+/// tried again after every sync, so this bounds that work too.
+const MAX_UNDECRYPTABLE: i64 = 500;
+
+/// How long an event waits for its room key before the daemon gives up (#377).
+const UNDECRYPTABLE_MAX_AGE_SECS: i64 = 7 * 24 * 60 * 60;
+
+/// An event kept by [`Mailbox::keep_undecryptable`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UndecryptableEvent {
+    pub room_id: String,
+    pub event_id: String,
+    /// The `m.room.encrypted` event's JSON, as synced.
+    pub event: String,
+}
 
 /// The route saved for an event by the thread-target record or a mailbox
 /// delivery. A delivery predating Matrix metadata has only its recipient.
@@ -404,6 +480,19 @@ impl Mailbox {
                 room_id TEXT PRIMARY KEY,
                 event_id TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS undecryptable (
+                room_id  TEXT NOT NULL,
+                event_id TEXT NOT NULL,
+                event    TEXT NOT NULL,
+                kept_at  INTEGER NOT NULL DEFAULT (unixepoch()),
+                PRIMARY KEY (room_id, event_id)
+            );
+            CREATE TABLE IF NOT EXISTS filed (
+                room_id  TEXT NOT NULL,
+                event_id TEXT NOT NULL,
+                persona  TEXT NOT NULL,
+                PRIMARY KEY (room_id, event_id, persona)
+            );
             CREATE TABLE IF NOT EXISTS thread_targets (
                 room_id     TEXT NOT NULL,
                 thread_root TEXT NOT NULL,
@@ -413,8 +502,15 @@ impl Mailbox {
             );
             CREATE TABLE IF NOT EXISTS evicted (
                 persona TEXT PRIMARY KEY,
-                unread  INTEGER NOT NULL
+                unread  INTEGER NOT NULL,
+                acked   INTEGER NOT NULL DEFAULT 0
             );
+            CREATE TABLE IF NOT EXISTS store_identity (
+                id    INTEGER PRIMARY KEY CHECK (id = 1),
+                value TEXT NOT NULL
+            );
+            INSERT OR IGNORE INTO store_identity (id, value)
+                VALUES (1, lower(hex(randomblob(16))));
             ",
         )
         .context("creating mailbox schema")?;
@@ -425,6 +521,20 @@ impl Mailbox {
         // at zero and only evictions after the upgrade are counted — rows the
         // cap dropped before then cannot be reconstructed and are not
         // reported.
+        // #364: `acked` is the running total of evictions already acknowledged,
+        // so `acked + unread` only ever grows and an `ack` token can name the
+        // point it covers. `unread` keeps its meaning.
+        let has_acked: bool = conn
+            .prepare("SELECT 1 FROM pragma_table_info('evicted') WHERE name = 'acked'")
+            .and_then(|mut s| s.exists([]))
+            .context("inspecting mailbox schema")?;
+        if !has_acked {
+            conn.execute(
+                "ALTER TABLE evicted ADD COLUMN acked INTEGER NOT NULL DEFAULT 0",
+                [],
+            )
+            .context("adding acked column to mailbox schema")?;
+        }
         // #194: `CREATE TABLE IF NOT EXISTS` won't add a column to a mailbox
         // store created before it existed, so add the nullable `matrix`
         // column explicitly when missing. Old rows read back as NULL.
@@ -508,12 +618,19 @@ impl Mailbox {
             None => None,
         };
         let conn = self.conn.lock().await;
-        conn.execute(
+        let tx = conn
+            .unchecked_transaction()
+            .context("beginning mailbox delivery transaction")?;
+        if !mark_filed(&tx, persona, room_id, event_id)? {
+            return Ok(());
+        }
+        tx.execute(
             "INSERT INTO messages (persona, room_id, event_id, sender, envelope, matrix) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![persona, room_id, event_id, sender, payload, matrix_json],
         )
         .context("inserting mailbox row")?;
+        tx.commit().context("committing mailbox delivery")?;
         gc_persona(&conn, persona, MAX_UNCONSUMED_PER_PERSONA)
             .context("garbage-collecting mailbox after delivery")?;
         Ok(())
@@ -537,17 +654,98 @@ impl Mailbox {
     /// marker from a previous membership.
     pub async fn set_routing_position(&self, room_id: &str, event_id: Option<&str>) -> Result<()> {
         let conn = self.conn.lock().await;
+        let tx = conn.unchecked_transaction()?;
         if let Some(id) = event_id {
-            conn.execute(
+            tx.execute(
                 "INSERT OR REPLACE INTO routing_positions (room_id, event_id) VALUES (?1, ?2)",
                 params![room_id, id],
             )?;
         } else {
-            conn.execute(
+            tx.execute(
                 "DELETE FROM routing_positions WHERE room_id = ?1",
                 [room_id],
             )?;
         }
+        // Nothing up to the new position is routed again.
+        tx.execute("DELETE FROM filed WHERE room_id = ?1", [room_id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// #377: keep an event that could not be decrypted, as the encrypted JSON
+    /// it arrived in, so it can be delivered once its room key turns up.
+    /// Bounded by [`MAX_UNDECRYPTABLE`], oldest first.
+    pub async fn keep_undecryptable(
+        &self,
+        room_id: &str,
+        event_id: &str,
+        event: &str,
+    ) -> Result<()> {
+        let conn = self.conn.lock().await;
+        conn.execute(
+            "INSERT OR IGNORE INTO undecryptable (room_id, event_id, event) VALUES (?1, ?2, ?3)",
+            params![room_id, event_id, event],
+        )
+        .context("keeping undecryptable event")?;
+        let dropped = conn
+            .execute(
+                "DELETE FROM undecryptable WHERE rowid NOT IN ( \
+                     SELECT rowid FROM undecryptable ORDER BY rowid DESC LIMIT ?1 \
+                 )",
+                [MAX_UNDECRYPTABLE],
+            )
+            .context("capping undecryptable events")?;
+        if dropped > 0 {
+            eprintln!(
+                "safehoused: gave up on {dropped} undecryptable event(s): \
+                 more than {MAX_UNDECRYPTABLE} waiting"
+            );
+        }
+        Ok(())
+    }
+
+    /// The events still waiting for a room key, oldest first, after giving up
+    /// on any kept longer than [`UNDECRYPTABLE_MAX_AGE_SECS`].
+    pub async fn undecryptable(&self) -> Result<Vec<UndecryptableEvent>> {
+        let conn = self.conn.lock().await;
+        let expired = conn
+            .execute(
+                "DELETE FROM undecryptable WHERE kept_at < unixepoch() - ?1",
+                [UNDECRYPTABLE_MAX_AGE_SECS],
+            )
+            .context("expiring undecryptable events")?;
+        if expired > 0 {
+            eprintln!(
+                "safehoused: gave up on {expired} undecryptable event(s): no room key in {} days",
+                UNDECRYPTABLE_MAX_AGE_SECS / 86_400
+            );
+        }
+        let mut stmt = conn
+            .prepare("SELECT room_id, event_id, event FROM undecryptable ORDER BY rowid")
+            .context("preparing undecryptable query")?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(UndecryptableEvent {
+                    room_id: row.get(0)?,
+                    event_id: row.get(1)?,
+                    event: row.get(2)?,
+                })
+            })
+            .context("reading undecryptable events")?;
+        rows.collect::<rusqlite::Result<_>>()
+            .context("reading undecryptable event row")
+    }
+
+    /// Stop waiting for a key: the event was read, redacted, or its room left.
+    pub async fn forget_undecryptable(&self, room_id: &str, event_id: &str) -> Result<()> {
+        self.conn
+            .lock()
+            .await
+            .execute(
+                "DELETE FROM undecryptable WHERE room_id = ?1 AND event_id = ?2",
+                [room_id, event_id],
+            )
+            .context("forgetting undecryptable event")?;
         Ok(())
     }
 
@@ -684,12 +882,19 @@ impl Mailbox {
         })
         .context("serializing redaction metadata for mailbox")?;
         let conn = self.conn.lock().await;
-        conn.execute(
+        let tx = conn
+            .unchecked_transaction()
+            .context("beginning mailbox redaction transaction")?;
+        if !mark_filed(&tx, persona, room_id, event_id)? {
+            return Ok(());
+        }
+        tx.execute(
             "INSERT OR IGNORE INTO messages (persona, room_id, event_id, sender, envelope, redacts) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![persona, room_id, event_id, sender, payload, meta],
         )
         .context("inserting mailbox redaction row")?;
+        tx.commit().context("committing mailbox redaction")?;
         gc_persona(&conn, persona, MAX_UNCONSUMED_PER_PERSONA)
             .context("garbage-collecting mailbox after redaction delivery")?;
         Ok(())
@@ -755,15 +960,16 @@ impl Mailbox {
         // is the one this call is clearing (when it clears it at all). No
         // row means nothing has been evicted — or the last advancing check
         // already acknowledged it.
-        let evicted_unread: i64 = conn
+        let (evicted_unread, evicted_acked): (i64, i64) = conn
             .query_row(
-                "SELECT unread FROM evicted WHERE persona = ?1",
+                "SELECT unread, acked FROM evicted WHERE persona = ?1",
                 params![persona],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
             .context("reading evicted unread count")?
-            .unwrap_or(0);
+            .unwrap_or((0, 0));
+        let evicted_total = evicted_acked + evicted_unread;
 
         let cap: i64 = limit
             .map(i64::from)
@@ -844,28 +1050,57 @@ impl Mailbox {
             .context("counting remaining unread mailbox rows")?;
 
         if advance && max_seq > cursor {
-            // #321: advancing the cursor acknowledges the eviction count this
-            // reply reports — same transaction, so a restart can never land
-            // between "mail consumed" and "loss acknowledged" either way.
-            let tx = conn
-                .unchecked_transaction()
-                .context("beginning mailbox cursor transaction")?;
-            tx.execute(
-                "INSERT INTO cursors (persona, seq) VALUES (?1, ?2) \
-                 ON CONFLICT(persona) DO UPDATE SET seq = excluded.seq",
-                params![persona, max_seq],
-            )
-            .context("advancing mailbox cursor")?;
-            tx.execute("DELETE FROM evicted WHERE persona = ?1", params![persona])
-                .context("acknowledging evicted unread count")?;
-            tx.commit().context("committing mailbox cursor")?;
+            acknowledge(&conn, persona, max_seq, evicted_total)?;
         }
+        // #364: names what this reply covers, for a later `ack`. A reply with
+        // no entries covers nothing and carries none.
+        let ack_token = if entries.is_empty() {
+            None
+        } else {
+            let store = store_identity(&conn)?;
+            Some(format!("v1.{store}.{max_seq}.{evicted_total}.{persona}"))
+        };
         Ok(MailboxCheckResult {
             entries,
             more_available: remaining > 0,
             remaining,
             evicted_unread,
+            ack_token,
         })
+    }
+
+    /// Acknowledge a [`Self::check`] reply by its `ack_token` (#364): move
+    /// `persona`'s cursor to the last entry that reply returned and clear the
+    /// eviction count it reported. The cursor never moves backward, and mail
+    /// or evictions newer than the reply are left alone, so repeating a token
+    /// changes nothing. A token that is malformed, or was issued for another
+    /// persona or mailbox store, is an error and changes nothing. Returns
+    /// whether the cursor moved.
+    pub async fn ack(&self, persona: &str, token: &str) -> Result<bool> {
+        let conn = self.conn.lock().await;
+        let mut parts = token.splitn(5, '.');
+        let (Some("v1"), Some(store), Some(seq), Some(evicted), Some(owner)) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) else {
+            anyhow::bail!("malformed ack token");
+        };
+        let number = |raw: &str| {
+            raw.parse::<i64>()
+                .ok()
+                .filter(|n| *n >= 0)
+                .context("malformed ack token")
+        };
+        let (seq, evicted) = (number(seq)?, number(evicted)?);
+        anyhow::ensure!(owner == persona, "ack token was issued for another persona");
+        anyhow::ensure!(
+            store == store_identity(&conn)?,
+            "ack token was issued by another mailbox store"
+        );
+        acknowledge(&conn, persona, seq, evicted)
     }
 
     /// [`gc_persona`] at an arbitrary cap — tests only. The production path
@@ -885,6 +1120,31 @@ mod tests {
 
     fn env(from: &str, to: &str, body: &str) -> Envelope {
         crate::test_support::envelope(from, to, "chat", body)
+    }
+
+    /// #377: the wait for a room key is bounded in number and in time.
+    #[tokio::test]
+    async fn undecryptable_events_are_capped_and_expire() {
+        let mb = Mailbox::open_in_memory().unwrap();
+        for i in 0..=MAX_UNDECRYPTABLE {
+            mb.keep_undecryptable("!r", &format!("$e{i}"), "{}")
+                .await
+                .unwrap();
+        }
+        let kept = mb.undecryptable().await.unwrap();
+        assert_eq!(kept.len() as i64, MAX_UNDECRYPTABLE);
+        assert_eq!(kept[0].event_id, "$e1");
+        mb.conn
+            .lock()
+            .await
+            .execute(
+                "UPDATE undecryptable SET kept_at = kept_at - ?1 WHERE event_id != '$e9'",
+                [UNDECRYPTABLE_MAX_AGE_SECS + 60],
+            )
+            .unwrap();
+        let kept = mb.undecryptable().await.unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].event_id, "$e9");
     }
 
     #[tokio::test]
@@ -1052,7 +1312,10 @@ mod tests {
     }
 
     async fn deliver_bodies(mailbox: &Mailbox, persona: &str, bodies: &[String]) {
-        for (i, body) in bodies.iter().enumerate() {
+        // Matrix event ids are unique, across calls too.
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        for body in bodies {
+            let i = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             mailbox
                 .deliver(
                     persona,
@@ -1064,6 +1327,41 @@ mod tests {
                 .await
                 .unwrap();
         }
+    }
+
+    /// #363: an event routed again after a stop files nothing, for mail and
+    /// redactions alike, though its first row was consumed and collected.
+    #[tokio::test]
+    async fn a_repeated_delivery_stays_filed_until_the_position_advances() {
+        let mailbox = Mailbox::open_in_memory().unwrap();
+        let mail = env("@robb:x", "writer_agent", "hi");
+        let gone = redaction_envelope("@robb:x", "!room:x", "$mail");
+        let route = || async {
+            mailbox
+                .deliver("writer_agent", "!room:x", "$mail", "@robb:x", &mail)
+                .await
+                .unwrap();
+            mailbox
+                .deliver_redaction(
+                    "writer_agent",
+                    "!room:x",
+                    "$gone",
+                    "@robb:x",
+                    "$mail",
+                    &gone,
+                )
+                .await
+                .unwrap();
+        };
+        route().await;
+        let first = mailbox.check("writer_agent", true, None).await.unwrap();
+        assert_eq!(first.len(), 2);
+        // The next delivery collects both consumed rows.
+        deliver_bodies(&mailbox, "writer_agent", &["later".to_owned()]).await;
+        mailbox.check("writer_agent", true, None).await.unwrap();
+        route().await;
+        let repeat = mailbox.check("writer_agent", true, None).await.unwrap();
+        assert!(repeat.is_empty());
     }
 
     /// #190: a backlog of large envelopes is bounded by the byte budget well
@@ -2214,5 +2512,36 @@ mod tests {
         assert!(got[0].matrix.is_none());
         assert_eq!(got[1].matrix.as_ref().unwrap().mentions, vec!["@bot:x"]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #364: a store written before `evicted.acked` existed keeps its pending
+    /// count, and that count can be acknowledged.
+    #[tokio::test]
+    async fn an_older_evicted_table_gains_the_acknowledged_column() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE evicted (persona TEXT PRIMARY KEY, unread INTEGER NOT NULL);
+             INSERT INTO evicted VALUES ('writer_agent', 3);",
+        )
+        .unwrap();
+        let mailbox = Mailbox::from_connection(conn).unwrap();
+        mailbox
+            .deliver(
+                "writer_agent",
+                "!room:x",
+                "$event",
+                "@robb:x",
+                &env("@robb:x", "writer_agent", "hi"),
+            )
+            .await
+            .unwrap();
+        let reply = mailbox.check("writer_agent", false, None).await.unwrap();
+        assert_eq!(reply.evicted_unread, 3);
+        mailbox
+            .ack("writer_agent", &reply.ack_token.unwrap())
+            .await
+            .unwrap();
+        let reply = mailbox.check("writer_agent", false, None).await.unwrap();
+        assert_eq!(reply.evicted_unread, 0);
     }
 }

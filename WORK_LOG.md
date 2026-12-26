@@ -12,6 +12,20 @@ triage agent. Newest first.
 - [2026-08](work_log/WORK_LOG_2026-08.md)
 - [2026-07](work_log/WORK_LOG_2026-07.md)
 
+### 2026-12-25
+
+- **PR #378**: Deliver a message whose room key arrives after it
+- **Issue #278** (closed): Live-verify outbound TTS voice replies (#277) with piper on a fleet host
+- **Issue #377** (closed): Deliver a message whose room key arrives after it (UNDECRYPTABLE events are dropped for good)
+- **PR #375**: Deliver mail from a sync response the daemon was still routing when it stopped
+- **Issue #363** (closed): Deliver mail from a sync response the daemon was still routing when it stopped
+- **PR #373**: Mark mail as read only after the check reply reaches the client
+- **Issue #364** (closed): Mark mail as read only after the check reply reaches the client
+- **PR #371**: fix(safehouse-mcp): give daemon calls a deadline so status cannot hang
+- **Issue #367** (closed): Give safehouse-mcp daemon calls a deadline so status cannot hang on a stuck daemon
+- **PR #275**: fix: hand the minted bot password over by exclusive 0600 file, never a stream
+- **Issue #274** (closed): provision-host prints the new bot password on stdout, and the provisioning script tees it: deliver it without the terminal
+
 ### 2026-12-24
 
 - **PR #360**: test: stub cargo reports JSON artifacts in installer verify test

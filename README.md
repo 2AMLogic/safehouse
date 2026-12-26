@@ -438,9 +438,32 @@ the one subcommand that works before `SAFEHOUSE_PERSONA` is exported — or with
 no longer allowlists — and the first thing to run after pointing `SAFEHOUSED_SOCKET` at a socket.
 Every other subcommand still requires the persona and an accepted `hello`.
 
+**Timeouts (#367):** `safehouse-mcp` gives each daemon call, from the CLI or an MCP tool, one
+deadline covering the connection, the handshake, the request and the reply. Pushed event lines and
+partial replies do not extend it.
+
+| Op | Deadline |
+|---|---|
+| `status` | 5s |
+| `send` | 180s, to leave room for speech synthesis and upload |
+| all others | 60s |
+
+`SAFEHOUSE_TIMEOUT_SECS` replaces all three with one value in seconds; it must be a positive number.
+Raise it if the daemon's `tts.timeout_seconds` is well above the default of 30. A timeout does not
+cancel work the daemon has started, and the shim never retries. If a `send`, `create_room`,
+`add_to_space`, `invite` or `leave` times out after the request went out, it may still have
+happened, so look before trying again. A timed-out `check` from the shim leaves the mail unread
+(#364). Only against a daemon without the `ack` op may a consuming `check` already have marked it as
+read; find it in the room history with `read`.
+
 `unfilled_sync_gaps` counts truncated room timelines the daemon could not fully recover since
 startup, including failures to read or save a room's routing position. When this count increases, the daemon log names the room and the reason. The newest sync
 events still reach the mailbox. Consult room history for earlier mail.
+
+`undecryptable_waiting` counts messages that reached the daemon without their room key (#377). They
+are retried after every sync for up to 7 days and delivered to the mailbox if the key arrives, after
+any newer mail already there. A count that stays above zero means someone wrote and no agent has
+seen it.
 
 **Room health in `status` (#222):** the `status` reply also carries an additive `rooms` array, one
 entry per joined room: `{"room_id": "!abc:example.org", "joined_member_count": 3}`; `"rooms": []`
@@ -535,7 +558,7 @@ envelopes per persona (#60) — the room is the durable record. A `check` reply 
 how many unread envelopes that retention cap dropped before this call and no check has acknowledged
 yet. Nonzero means the reply is incomplete: read the room's recent history (`read`) rather than assume
 nothing was said. A peek reports the count without clearing it; the consuming check that advances the
-cursor reports and clears it. Counting starts at zero on upgrade. A daemon older than the field omits
+cursor, or an `ack` of the reply, clears it. Counting starts at zero on upgrade. A daemon older than the field omits
 it; treat that as unknown, not as zero. See
 [envelope-v1 §7d](docs/protocol/envelope-v1.md#7d-retention-losses--evicted_unread-on-check-results).
 
@@ -549,6 +572,15 @@ and the MCP tool, a supplied `peek` must be a boolean and a supplied `limit` a n
 integer. Invalid values, including explicit JSON `null`, return a field-specific error and leave
 the cursor where it was (#313). Omit `peek` for a consuming read or `limit` for the default page
 size.
+
+**Acknowledging after delivery (#364):** a consuming socket `check` marks mail as read before the
+reply is sent, so a reply that never arrives is mail lost from the mailbox. To avoid that, send
+`check` with `"peek": true`, store the result, then send `{"op": "ack", "token": <ack_token>}`.
+`safehouse_check` and `safehouse-mcp check --consume` do this themselves: they acknowledge only after
+the output is written and flushed. Delivery is therefore **at-least-once**: if the shim stops, or the
+`ack` fails, the same entries come again, so recognise a repeat by its `event_id`. A daemon that does
+not list `ack` in `ops` gets the old consuming `check`. See
+[envelope-v1 §7e](docs/protocol/envelope-v1.md#7e-acknowledging-after-delivery--ack_token-and-the-ack-op).
 
 **Which persona to use:** don't borrow a real fleet agent's identity for ad hoc scripting — that
 persona's mailbox cursor and room presence are supposed to reflect what that agent has actually
@@ -584,6 +616,7 @@ Where the table allows `room` to be omitted, the daemon selects its sole joined 
 | `members` | | `room` | yes | `members` | [Listing room members (#250)](https://github.com/2AMLogic/safehouse/issues/250) |
 | `read` | | `room`, `limit` | yes | `read` | [The read-vs-check cursor trap](#scripting-the-socket), #252 |
 | `check` | | `peek`, `limit` | yes | `check` | [The read-vs-check cursor trap](#scripting-the-socket), #321 |
+| `ack` | `token` | | yes | | [Acknowledging after delivery](#scripting-the-socket), [envelope-v1 §7e](docs/protocol/envelope-v1.md#7e-acknowledging-after-delivery--ack_token-and-the-ack-op) (#364) |
 
 #### A created room whose Space link failed (#303)
 
