@@ -7,4 +7,10 @@ description = "Keyless stdio MCP shim: exposes safehoused's unix-socket RPC as M
 
 [dependencies]
 anyhow = { workspace = true }
+# Decodes `fetch_media`'s `data_base64` (#366) with the same engine the
+# daemon encodes it with. Already in the lock through `safehoused`.
+base64 = "0.22"
 serde_json = { workspace = true }
+# Stage private attachments before publishing their paths without replacement.
+tempfile = { version = "3", default-features = false }
+rustix = { version = "1", features = ["fs", "process"] }

@@ -4,7 +4,7 @@ Prioritized roadmap generated from current GitHub label state, maintained by
 the Guide triage agent. Regenerated whenever label state changes.
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-25T15:18:58Z (snapshot; compare against live labels)_
+_Generated: 2026-12-26T15:36:12Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -22,14 +22,12 @@ _None._
 `loom:important`; taken before unlabelled work.
 
 - **#235**: provision-host: default admin-room command templates are ignored by Tuwunel v1.8.2 (missing !admin prefix) *(held)*
-- **#365**: Flush the room-key backup when the daemon exits on an error, and survive temporary accept() failures
 
 ## Ready
 
 Human-approved issues (`loom:issue`) ready for implementation — excluding held (`loom:blocked`/`loom:operator`/`loom:frozen`), `loom:building`, and issues with an open linked PR (native admission `OPEN_PR`; listed under Issues with Open PRs).
 
-- **#365**: Flush the room-key backup when the daemon exits on an error, and survive temporary accept() failures
-- **#366**: Let agents open image and file attachments through safehouse-mcp (fetch_media)
+_None._
 
 ## Issues with Open PRs (Not Dispatchable)
 
@@ -61,8 +59,6 @@ Issues carrying `loom:curated`.
 
 - **#195**: Run safehoused against a federated homeserver (matrix.org or an org's server) *(curated)* *(held)*
 - **#235**: provision-host: default admin-room command templates are ignored by Tuwunel v1.8.2 (missing !admin prefix) *(curated)* *(held)*
-- **#365**: Flush the room-key backup when the daemon exits on an error, and survive temporary accept() failures *(curated)*
-- **#366**: Let agents open image and file attachments through safehouse-mcp (fetch_media) *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -78,13 +74,13 @@ _None._
 |------|-------|
 | Operator merge-risk holds | 1 |
 | Very important | 0 |
-| Important | 2 |
-| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 2 |
+| Important | 1 |
+| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
 | In Progress (`loom:building`) | 1 |
 | Held, no other bucket | 1 |
 | PRs awaiting review | 0 |
 | Approved PRs awaiting merge | 1 |
-| Curated | 4 |
+| Curated | 2 |
 | Architect / Hermit proposals | 0 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->

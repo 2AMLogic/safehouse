@@ -143,7 +143,7 @@ impl Deadline {
                  the room history (read) for it."
                     .to_owned()
             }
-            (Phase::Request, "check" | "read" | "list_rooms" | "members") => {
+            (Phase::Request, "check" | "read" | "list_rooms" | "members" | "fetch_media") => {
                 format!("`{name}` changes nothing, so it can be tried again.")
             }
             (Phase::Request, _) => format!(
