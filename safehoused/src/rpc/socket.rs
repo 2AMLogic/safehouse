@@ -9,7 +9,7 @@ use std::{
 };
 
 use rustix::fs::{
-    linkat, mkdirat, openat, statat, unlinkat, AtFlags, FileType, Mode, OFlags, Stat, CWD,
+    fstat, linkat, mkdirat, openat, statat, unlinkat, AtFlags, FileType, Mode, OFlags, Stat, CWD,
 };
 use tokio::net::{UnixListener, UnixStream};
 
@@ -170,9 +170,7 @@ impl<'a> Staging<'a> {
         for slot in 0_u64.. {
             let mut name = socket.to_owned();
             name.push(format!(".safehoused-rpc-new-{slot}"));
-            // Clear an empty leftover from an interrupted bind. This fails on
-            // anything with contents, which is left alone.
-            let _ = unlinkat(parent, &name, AtFlags::REMOVEDIR);
+            // Only a successful mkdir establishes ownership of this slot.
             match mkdirat(parent, &name, Mode::RWXU) {
                 Ok(()) => {}
                 Err(rustix::io::Errno::EXIST) => continue,
@@ -194,7 +192,12 @@ impl<'a> Staging<'a> {
 impl Drop for Staging<'_> {
     fn drop(&mut self) {
         let _ = unlinkat(&self.dir, STAGED, AtFlags::empty());
-        let _ = unlinkat(self.parent, &self.name, AtFlags::REMOVEDIR);
+        let Ok(id) = fstat(&self.dir) else {
+            return;
+        };
+        if matches!(same_entry(self.parent, &self.name, &id), Ok(true)) {
+            let _ = unlinkat(self.parent, &self.name, AtFlags::REMOVEDIR);
+        }
     }
 }
 
@@ -362,12 +365,61 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    #[tokio::test]
+    async fn bind_preserves_an_existing_empty_staging_directory() {
+        let dir = crate::test_support::tempdir_in(Path::new("/tmp"), "sh-stage");
+        let occupied = dir.join("sock.safehoused-rpc-new-0");
+        fs::create_dir(&occupied).unwrap();
+        let inode = fs::metadata(&occupied).unwrap().ino();
+
+        let path = dir.join("sock");
+        let owner = BoundListener::bind(&path).unwrap();
+        assert_eq!(fs::metadata(&occupied).unwrap().ino(), inode);
+        assert_accepts(&path, owner.accept()).await;
+        drop(owner);
+        assert_eq!(fs::metadata(&occupied).unwrap().ino(), inode);
+        assert!(!dir.join("sock.safehoused-rpc-new-1").try_exists().unwrap());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn staging_cleanup_preserves_a_replacement_directory() {
+        let dir = crate::test_support::tempdir_in(Path::new("/tmp"), "sh-stage-replaced");
+        let parent = File::open(&dir).unwrap();
+        let stage = Staging::create(&parent, OsStr::new("sock")).unwrap();
+        let path = dir.join(&stage.name);
+        fs::rename(&path, dir.join("retired")).unwrap();
+        fs::create_dir(&path).unwrap();
+        drop(stage);
+        assert!(path.is_dir());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     /// A restart must apply the parent's policy as it is now, as a direct bind
     /// would, rather than the one in force at the first boot.
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn every_bind_applies_the_parents_current_default_acl() {
-        use std::os::unix::fs::PermissionsExt;
+        // A umask is process-wide. Run each case alone so neither this test nor
+        // other tests creating files can affect one another's permissions.
+        const CHILD_UMASK: &str = "SAFEHOUSE_TEST_SOCKET_UMASK";
+        let Ok(mask) = std::env::var(CHILD_UMASK) else {
+            for mask in ["0022", "0002"] {
+                let status = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "rpc::socket::tests::every_bind_applies_the_parents_current_default_acl",
+                    ])
+                    .env(CHILD_UMASK, mask)
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "ACL test failed under umask {mask}");
+            }
+            return;
+        };
+        let mask = u32::from_str_radix(&mask, 8).unwrap();
+        // SAFETY: umask only changes file creation permissions in this child.
+        unsafe { libc::umask(mask) };
 
         /// `system.posix_acl_default` in its on-disk form: version 2, then
         /// (tag, permissions, id) for owner, owning group and other.
@@ -389,11 +441,18 @@ mod tests {
 
         let dir = crate::test_support::tempdir_in(Path::new("/tmp"), "sh-acl");
         let path = dir.join("sock");
+        let direct = dir.join("direct");
         for group in [0, 7, 0] {
             set_default_acl(&dir, group);
+            let reference = UnixListener::bind(&direct).unwrap();
+            let expected = fs::metadata(&direct).unwrap().mode() & 0o777;
+            drop(reference);
+            fs::remove_file(&direct).unwrap();
+
             let owner = BoundListener::bind(&path).unwrap();
-            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o700 | u32::from(group) << 3);
+            let mode = fs::metadata(&path).unwrap().mode() & 0o777;
+            assert_eq!(mode, expected, "umask {mask:04o}, group ACL {group:o}");
+            assert_eq!(mode & 0o020 != 0, group == 7 && mask == 0o002);
             assert_accepts(&path, owner.accept()).await;
             drop(owner);
         }
