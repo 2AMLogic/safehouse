@@ -2667,7 +2667,8 @@ mod tests {
 
     #[tokio::test]
     async fn installer_report_names_bound_socket_byte_for_byte() {
-        let dir = crate::test_support::tempdir("rpc");
+        // A long TMPDIR can exceed the Unix socket address limit.
+        let dir = crate::test_support::tempdir_in(Path::new("/tmp"), "rpc");
         let path = dir.join("agent\nrpc.sock\n");
         let report = dir.join("report");
         assert!(bind_listener(&dir.join("missing/agent.sock"), Some(&report)).is_err());

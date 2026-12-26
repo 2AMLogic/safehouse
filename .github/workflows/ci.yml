@@ -56,6 +56,12 @@ jobs:
         run: cargo build --workspace --verbose
       - name: cargo test
         run: cargo test --workspace --verbose
+      - name: Installer socket report with a long TMPDIR
+        env:
+          TMPDIR: ${{ runner.temp }}/installer-report/socket-fixture-with-a-long-temporary-directory
+        run: |
+          mkdir -p "$TMPDIR"
+          cargo test --locked -p safehoused --bin safehoused rpc::tests::installer_report_names_bound_socket_byte_for_byte -- --exact
 
   room-cutover-dry-run:
     name: room-cutover.sh --dry-run
