@@ -96,13 +96,13 @@ esac
 
 PROV_DIR=
 PROV_PENDING=0
-VERIFY_LOG=
+VERIFY_DIR=
 # Cleanup is limited to what this run created: PROV_DIR is set only by the
 # provisioning branch and starts empty here, so an inherited environment value
 # can never name something to delete. A handoff whose password is not yet in the config
 # (PROV_PENDING=1) is kept so the operator can recover it.
 cleanup() {
-	[ -z "$VERIFY_LOG" ] || rm -f "$VERIFY_LOG"
+	[ -z "$VERIFY_DIR" ] || rm -rf "$VERIFY_DIR"
 	if [ -n "${PROV_DIR:-}" ]; then
 		if [ "${PROV_PENDING:-0}" = 1 ]; then
 			warn "the minted password is not yet in the config — its handoff was kept in $PROV_DIR (0700); delete it once recovered."
@@ -122,7 +122,6 @@ MCP_BIN="$BIN_DIR/safehouse-mcp"
 CONFIG_DIR="$HOME/.config/safehoused"
 CONFIG="$CONFIG_DIR/config.toml"
 STATE_DIR="$HOME/.local/state/safehoused"
-SOCKET_PATH="$STATE_DIR/safehoused.sock"
 SERVICE_LABEL="com.safehouse.safehoused"
 
 OS=$(uname -s)
@@ -237,6 +236,33 @@ toml_escape() {
 	s=${s//\\/\\\\}
 	s=${s//\"/\\\"}
 	printf '%s' "$s"
+}
+
+# JSON string-body escaper (RFC 8259 §7): backslash, double-quote and every
+# C0 control. Same shape as toml_escape — pure bash, no subprocess.
+json_escape() {
+	local s=$1 i raw esc
+	s=${s//\\/\\\\}
+	s=${s//\"/\\\"}
+	s=${s//$'\n'/\\n}
+	s=${s//$'\r'/\\r}
+	s=${s//$'\t'/\\t}
+	for ((i = 1; i < 32; i++)); do
+		case $i in 9 | 10 | 13) continue ;; esac
+		printf -v raw '\\x%02x' "$i"
+		printf -v raw '%b' "$raw"
+		printf -v esc '\\u%04x' "$i"
+		s=${s//"$raw"/$esc}
+	done
+	printf '%s' "$s"
+}
+
+# POSIX single-quote escaper for a shell value: ' becomes '\'' and the whole
+# is wrapped in '...'. Evaluates back to the exact string in sh, bash and zsh.
+shell_quote() {
+	local s=$1
+	s=${s//\'/\'\\\'\'}
+	printf "'%s'" "$s"
 }
 
 gen_passphrase() {
@@ -401,16 +427,26 @@ stop_service() {
 step "Verifying boot (login, cross-signing, recovery)"
 stop_service
 
-VERIFY_LOG=$(mktemp "${TMPDIR:-/tmp}/safehoused-verify.XXXXXX")
+VERIFY_DIR=$(mktemp -d "${TMPDIR:-/tmp}/safehoused-verify.XXXXXX")
+VERIFY_LOG="$VERIFY_DIR/boot.log"
+VERIFY_SOCKET="$VERIFY_DIR/socket"
 
-"$BIN" "$CONFIG" >"$VERIFY_LOG" 2>&1 &
+SAFEHOUSED_INSTALL_SOCKET_REPORT="$VERIFY_SOCKET" "$BIN" "$CONFIG" >"$VERIFY_LOG" 2>&1 &
 VERIFY_PID=$!
 
 boot_ok=0
+rpc_ok=0
 deadline=$((SECONDS + 180))
+# The RPC task can bind after the sync loop starts. Read its NUL-terminated
+# report directly so even a trailing newline in the bound name survives.
 while kill -0 "$VERIFY_PID" 2>/dev/null; do
 	if grep -q "entering sync loop" "$VERIFY_LOG"; then
 		boot_ok=1
+	fi
+	if [ -f "$VERIFY_SOCKET" ] && IFS= read -r -d '' SOCKET_PATH <"$VERIFY_SOCKET"; then
+		rpc_ok=1
+	fi
+	if [ "$boot_ok" -eq 1 ] && [ "$rpc_ok" -eq 1 ]; then
 		break
 	fi
 	if [ "$SECONDS" -gt "$deadline" ]; then
@@ -419,7 +455,7 @@ while kill -0 "$VERIFY_PID" 2>/dev/null; do
 	sleep 1
 done
 
-if [ "$boot_ok" -eq 1 ]; then
+if [ "$boot_ok" -eq 1 ] && [ "$rpc_ok" -eq 1 ]; then
 	# Show the load-bearing "device ... cross-signed; backup ..." line.
 	grep "cross-signed" "$VERIFY_LOG" | sed 's/^/    /' || true
 	# Reaching the sync loop is only half the check. The daemon can still fail
@@ -448,15 +484,31 @@ if [ "$boot_ok" -eq 1 ]; then
      daemon booted, but did not exit cleanly when asked to stop (exit status
      $verify_rc); its own error is shown above. Fix the cause and re-run."
 	fi
+	if [ -z "$SOCKET_PATH" ]; then
+		sed 's/^/    /' "$VERIFY_LOG" >&2
+		die "daemon reported an empty rpc socket path — service NOT installed."
+	fi
+	case "$SOCKET_PATH" in
+	/*) ;;
+	*) die "relative rpc socket path — use an absolute path for socket_path (or for state_dir if socket_path is unset) in $CONFIG and re-run." ;;
+	esac
 	ok "boot verified (device cross-signed, recovery enabled)"
 else
 	# Failed or timed out — reproduce the daemon's own error and stop.
+	running=0
 	if kill -0 "$VERIFY_PID" 2>/dev/null; then
+		running=1
 		kill -INT "$VERIFY_PID" 2>/dev/null || true
 		wait "$VERIFY_PID" 2>/dev/null || true
-		printf '\n%s--- daemon did not reach the sync loop within 180s ---%s\n' "$C_RED" "$C_RESET" >&2
+	fi
+	if [ "$boot_ok" -eq 0 ]; then
+		if [ "$running" -eq 1 ]; then
+			printf '\n%s--- daemon did not reach the sync loop within 180s ---%s\n' "$C_RED" "$C_RESET" >&2
+		else
+			printf '\n%s--- daemon exited before boot completed ---%s\n' "$C_RED" "$C_RESET" >&2
+		fi
 	else
-		printf '\n%s--- daemon exited before boot completed ---%s\n' "$C_RED" "$C_RESET" >&2
+		printf '\n%s--- daemon reached the sync loop but never reported its rpc socket ---%s\n' "$C_RED" "$C_RESET" >&2
 	fi
 	sed 's/^/    /' "$VERIFY_LOG" >&2
 	die "boot verification failed — service NOT installed. Fix the config
@@ -577,7 +629,7 @@ printf 'Wire loom-daemon at this host by adding to its .loom/config.json:\n\n'
 cat <<-JSON
 	  "safehouse": {
 	    "enabled": true,
-	    "socket": "$SOCKET_PATH",
+	    "socket": "$(json_escape "$SOCKET_PATH")",
 	    "room": "$FLEET_ROOM",
 	    "persona": "loom_daemon"
 	  }
@@ -587,7 +639,7 @@ printf '\nEquivalently, loom resolves the socket from (first match wins):\n'
 # shellcheck disable=SC2016  # literal env-var names, must not expand
 printf '    config safehouse.socket  ->  $LOOM_SAFEHOUSE_SOCKET  ->  $SAFEHOUSED_SOCKET\n'
 printf 'so you can instead export:\n\n'
-printf '    export SAFEHOUSED_SOCKET=%s\n' "$SOCKET_PATH"
+printf '    export SAFEHOUSED_SOCKET=%s\n' "$(shell_quote "$SOCKET_PATH")"
 
 printf '\n%sBefore it works end-to-end:%s\n' "$C_BOLD" "$C_RESET"
 printf '  1. The persona allowlist already includes "loom_daemon" in your\n'

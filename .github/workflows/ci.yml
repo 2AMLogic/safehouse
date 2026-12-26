@@ -56,6 +56,12 @@ jobs:
         run: cargo build --workspace --verbose
       - name: cargo test
         run: cargo test --workspace --verbose
+      - name: Installer socket report with a long TMPDIR
+        env:
+          TMPDIR: ${{ runner.temp }}/installer-report/socket-fixture-with-a-long-temporary-directory
+        run: |
+          mkdir -p "$TMPDIR"
+          cargo test --locked -p safehoused --bin safehoused rpc::tests::installer_report_names_bound_socket_byte_for_byte -- --exact
 
   room-cutover-dry-run:
     name: room-cutover.sh --dry-run
@@ -139,6 +145,16 @@ jobs:
         run: shellcheck scripts/install-skill.sh scripts/test-install-skill.sh
       - name: skill frontmatter, documented commands, installer
         run: scripts/test-install-skill.sh
+
+  installer-handoff:
+    name: installer handoff (install.sh)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: shellcheck
+        run: shellcheck scripts/test-install.sh
+      - name: handoff carries the daemon's socket path
+        run: scripts/test-install.sh
 
   host-installer:
     name: host installer (install.sh --binaries-only)

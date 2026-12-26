@@ -9,7 +9,8 @@
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    path::PathBuf,
+    io::Write as _,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -823,10 +824,24 @@ fn rooms_json(rooms: &[(String, u64)]) -> Value {
     )
 }
 
-pub async fn serve(client: Client, registry: Arc<Registry>, socket_path: PathBuf) -> Result<()> {
-    let _ = std::fs::remove_file(&socket_path);
-    let listener = UnixListener::bind(&socket_path)
+fn bind_listener(socket_path: &Path, install_report: Option<&Path>) -> Result<UnixListener> {
+    let _ = std::fs::remove_file(socket_path);
+    let listener = UnixListener::bind(socket_path)
         .with_context(|| format!("binding {}", socket_path.display()))?;
+    // The installer needs the complete bound name, including any newlines.
+    // A final NUL tells its reader that the report is complete.
+    if let Some(report) = install_report {
+        let mut file =
+            std::fs::File::create_new(report).context("creating installer socket report")?;
+        file.write_all(socket_path.as_os_str().as_encoded_bytes())?;
+        file.write_all(&[0])?;
+    }
+    Ok(listener)
+}
+
+pub async fn serve(client: Client, registry: Arc<Registry>, socket_path: PathBuf) -> Result<()> {
+    let report = std::env::var_os("SAFEHOUSED_INSTALL_SOCKET_REPORT").map(PathBuf::from);
+    let listener = bind_listener(&socket_path, report.as_deref())?;
     println!("safehoused: rpc listening on {}", socket_path.display());
     loop {
         let (stream, _) = listener.accept().await?;
@@ -2679,6 +2694,25 @@ mod tests {
     };
 
     use super::*;
+
+    #[tokio::test]
+    async fn installer_report_names_bound_socket_byte_for_byte() {
+        // A long TMPDIR can exceed the Unix socket address limit.
+        let dir = crate::test_support::tempdir_in(Path::new("/tmp"), "rpc");
+        let path = dir.join("agent\nrpc.sock\n");
+        let report = dir.join("report");
+        assert!(bind_listener(&dir.join("missing/agent.sock"), Some(&report)).is_err());
+        assert!(!report.exists());
+
+        let _listener = bind_listener(&path, Some(&report)).unwrap();
+        let bytes = std::fs::read(&report).unwrap();
+        assert_eq!(
+            bytes.strip_suffix(&[0]),
+            Some(path.as_os_str().as_encoded_bytes())
+        );
+        UnixStream::connect(&path).await.unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     /// A `Client` that performs no network I/O: `homeserver_url` skips
     /// server-name discovery, and `build()` does not log in or sync.
