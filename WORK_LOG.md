@@ -12,6 +12,13 @@ triage agent. Newest first.
 - [2026-08](work_log/WORK_LOG_2026-08.md)
 - [2026-07](work_log/WORK_LOG_2026-07.md)
 
+### 2026-12-26
+
+- **PR #381**: fix: flush room keys on fatal exits and retry temporary RPC accept errors
+- **PR #380**: feat(safehouse-mcp): open attachments through fetch-media and safehouse_fetch_media (#366)
+- **Issue #365** (closed): Flush the room-key backup when the daemon exits on an error, and survive temporary accept() failures
+- **Issue #366** (closed): Let agents open image and file attachments through safehouse-mcp (fetch_media)
+
 ### 2026-12-25
 
 - **PR #378**: Deliver a message whose room key arrives after it
