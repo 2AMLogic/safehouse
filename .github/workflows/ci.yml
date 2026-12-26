@@ -57,6 +57,20 @@ jobs:
       - name: cargo test
         run: cargo test --workspace --verbose
 
+  macos:
+    name: macOS / clippy / RPC socket tests
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: RPC socket ownership and ACL inheritance
+        run: cargo test --locked -p safehoused --bin safehoused rpc::socket
+
   room-cutover-dry-run:
     name: room-cutover.sh --dry-run
     runs-on: ubuntu-latest

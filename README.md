@@ -216,7 +216,30 @@ same class of invisible-until-it-bites-you problem, just for the binary instead 
    own the path). An existing `session.json` must be a regular file. The default socket inside
    `state_dir` is reachable only by the daemon's user. For access by other users, configure
    `socket_path` outside that directory. Permission repair skips the socket. The RPC listener
-   recreates it on startup, so a mode set on the old socket can be lost.
+   creates a new socket on startup, so a mode set on the old socket can be lost. Give each daemon
+   its own socket path. The listener locks a private sibling directory, `<socket_path>.safehoused-rpc`,
+   and uses it to stage each bind and keep a hard link that identifies its socket after a crash.
+   Leave this directory in place.
+   Restart skips unpaired private entries left by an interrupted bind. An existing public socket
+   without a matching link prevents startup. For a stale socket from an older
+   version, confirm its service has stopped before removing it.
+
+   To grant group access across restarts, set a default ACL on the socket's directory and check
+   the daemon's umask. On Linux, the umask limits socket permissions even with a default ACL.
+   If the ACL grants group write access, a umask of `0022` removes it and `0002` preserves it.
+   You can also use a setgid directory with the desired group and a suitable umask. If Linux
+   clears setgid while the daemon restores access to its private staging directory, startup
+   checks the socket's group and reports a mismatch before publishing it.
+
+   On macOS, use `file_inherit` for socket ACL entries. The daemon refuses to bind
+   if the sidecar has ACL entries or if the socket directory has a rule with
+   `directory_inherit`, even when the sidecar mode is `0700`.
+
+   **Stop the daemon before anything else takes over its socket path.** Shutdown checks that
+   the path is still this daemon's socket and then removes it; a replacement published between
+   those two steps is removed too. Another supervisor, service or older daemon must either start
+   after this process has exited, or hold an exclusive `flock` on `<socket_path>.safehoused-rpc`
+   while publishing.
 
 3. **Run the daemon:**
 
