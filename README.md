@@ -230,6 +230,10 @@ same class of invisible-until-it-bites-you problem, just for the binary instead 
    clears setgid while the daemon restores access to its private staging directory, startup
    checks the socket's group and reports a mismatch before publishing it.
 
+   On macOS, use `file_inherit` for socket ACL entries. The daemon checks both helper
+   directories before using them and refuses to bind if either already has ACL entries.
+   A rule with `directory_inherit` can cause this refusal even when the mode is `0700`.
+
    **Stop the daemon before anything else takes over its socket path.** Shutdown checks that
    the path is still this daemon's socket and then removes it; a replacement published between
    those two steps is removed too. Another supervisor, service or older daemon must either start

@@ -17,6 +17,9 @@ use rustix::fs::{
 };
 use tokio::net::{UnixListener, UnixSocket, UnixStream};
 
+#[cfg(target_vendor = "apple")]
+mod darwin;
+
 pub(crate) struct BoundListener {
     _path: Option<SocketPath>,
     listener: UnixListener,
@@ -151,9 +154,8 @@ fn search_access() -> OFlags {
     search
 }
 
-/// A socket's inherited ACL or the daemon's umask may omit owner permissions
-/// that directories need. Repair only the opened, owner-only helper. Its
-/// default ACL still applies when the socket is created inside it.
+/// Repair missing owner permissions only after checking the opened helper.
+/// On Linux the directory's default ACL still applies to the socket.
 fn open_private_dir(parent: &File, name: &OsStr, owner_mode: u32) -> io::Result<File> {
     let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let opened = openat(parent, name, flags | search_access(), Mode::empty());
@@ -175,6 +177,8 @@ fn open_private_dir(parent: &File, name: &OsStr, owner_mode: u32) -> io::Result<
             "RPC helper directory must be owner-only",
         ));
     }
+    #[cfg(target_vendor = "apple")]
+    darwin::require_private(&dir)?;
     if metadata.mode() & owner_mode != owner_mode {
         let permissions = std::fs::Permissions::from_mode(metadata.mode() | owner_mode);
         #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -219,12 +223,15 @@ impl<'a> Staging<'a> {
 
     fn open(parent: &'a File, name: OsString) -> io::Result<Self> {
         let dir = open_private_dir(parent, &name, 0o300)?;
-        Ok(Self {
+        let stage = Self {
             parent,
             name,
             dir,
             bound: None,
-        })
+        };
+        #[cfg(target_vendor = "apple")]
+        darwin::inherit_socket_acl(parent, &stage.dir)?;
+        Ok(stage)
     }
 
     fn bind(&mut self, socket: &UnixSocket) -> io::Result<Stat> {
@@ -504,6 +511,107 @@ mod tests {
         drop(stage);
         assert!(!path.try_exists().unwrap());
         fs::remove_dir(dir).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    mod macos {
+        use super::*;
+        use std::process::Command;
+
+        fn add_rule(dir: &Path, rule: &str) {
+            let status = Command::new("/bin/chmod")
+                .args(["+a", rule])
+                .arg(dir)
+                .status()
+                .unwrap();
+            assert!(status.success(), "could not add {rule}");
+        }
+
+        fn acl(path: &Path) -> String {
+            let output = Command::new("/bin/ls")
+                .arg("-lde")
+                .arg(path)
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            // Skip the metadata line, which includes the pathname.
+            let listing = String::from_utf8(output.stdout).unwrap();
+            listing.split_once('\n').unwrap().1.to_owned()
+        }
+
+        #[tokio::test]
+        async fn published_socket_inherits_file_only_rules_like_a_direct_bind() {
+            let dir = crate::test_support::tempdir_in(Path::new("/tmp"), "sh-file-acl");
+            let path = dir.join("sock");
+            let direct = dir.join("direct");
+            // This rule applies to the parent alone. It must not reach the socket.
+            add_rule(&dir, "group:everyone allow readattr");
+            for (rule, effect) in [
+                ("group:staff allow add_file,file_inherit", "allow"),
+                (
+                    "group:everyone deny add_file,file_inherit,only_inherit",
+                    "deny",
+                ),
+            ] {
+                add_rule(&dir, rule);
+                let reference = UnixListener::bind(&direct).unwrap();
+                let expected = acl(&direct);
+                assert!(
+                    expected.contains("inherited") && expected.contains(effect),
+                    "{expected}"
+                );
+
+                // Even a grant active on the parent must be inheritance-only
+                // on the staging directory, including before the bind.
+                let parent = File::open(&dir).unwrap();
+                let stage = Staging::create(&parent, OsStr::new("sock")).unwrap();
+                let rules = acl(&dir.join(&stage.name));
+                assert!(!rules.is_empty());
+                assert!(
+                    rules.lines().all(|line| line.contains("only_inherit")),
+                    "{rules}"
+                );
+                drop(stage);
+
+                let owner = BoundListener::bind(&path).unwrap();
+                assert_eq!(acl(&path), expected);
+                assert!(acl(&dir.join("sock.safehoused-rpc")).is_empty());
+                drop(owner);
+                drop(reference);
+                fs::remove_file(&direct).unwrap();
+            }
+            fs::remove_dir_all(dir).unwrap();
+        }
+
+        #[tokio::test]
+        async fn directory_inherited_grants_disqualify_both_helpers() {
+            let dir = crate::test_support::tempdir_in(Path::new("/tmp"), "sh-dir-acl");
+            let path = dir.join("sock");
+            let sidecar = dir.join("sock.safehoused-rpc");
+            // Start with a private sidecar so the first attempt reaches staging.
+            drop(BoundListener::bind(&path).unwrap());
+            add_rule(
+                &dir,
+                "group:everyone allow search,add_file,delete_child,directory_inherit,only_inherit",
+            );
+            assert!(
+                matches!(BoundListener::bind(&path), Err(e) if e.kind() == io::ErrorKind::PermissionDenied)
+            );
+            assert!(!path.try_exists().unwrap());
+
+            // A new sidecar inherits the same grant despite its owner-only mode.
+            fs::remove_dir(&sidecar).unwrap();
+            assert!(
+                matches!(SocketPath::acquire(&path), Err(e) if e.kind() == io::ErrorKind::PermissionDenied)
+            );
+            assert_eq!(fs::metadata(&sidecar).unwrap().mode() & 0o077, 0);
+            assert!(acl(&sidecar).contains("inherited"));
+            assert!(
+                matches!(BoundListener::bind(&path), Err(e) if e.kind() == io::ErrorKind::PermissionDenied)
+            );
+            assert!(!path.try_exists().unwrap());
+            fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     /// A restart must apply the parent's policy as it is now, as a direct bind
