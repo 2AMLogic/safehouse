@@ -218,7 +218,8 @@ same class of invisible-until-it-bites-you problem, just for the binary instead 
    `socket_path` outside that directory. Permission repair skips the socket. The RPC listener
    creates a new socket on startup, so a mode set on the old socket can be lost. Give each daemon
    its own socket path. The listener locks a private sibling directory, `<socket_path>.safehoused-rpc`,
-   and keeps a hard link there to identify its socket after a crash. Leave this directory in place.
+   and uses it to stage each bind and keep a hard link that identifies its socket after a crash.
+   Leave this directory in place.
    Restart skips unpaired private entries left by an interrupted bind. An existing public socket
    without a matching link prevents startup. For a stale socket from an older
    version, confirm its service has stopped before removing it.
@@ -230,9 +231,9 @@ same class of invisible-until-it-bites-you problem, just for the binary instead 
    clears setgid while the daemon restores access to its private staging directory, startup
    checks the socket's group and reports a mismatch before publishing it.
 
-   On macOS, use `file_inherit` for socket ACL entries. The daemon checks both helper
-   directories before using them and refuses to bind if either already has ACL entries.
-   A rule with `directory_inherit` can cause this refusal even when the mode is `0700`.
+   On macOS, use `file_inherit` for socket ACL entries. The daemon refuses to bind
+   if the sidecar has ACL entries or if the socket directory has a rule with
+   `directory_inherit`, even when the sidecar mode is `0700`.
 
    **Stop the daemon before anything else takes over its socket path.** Shutdown checks that
    the path is still this daemon's socket and then removes it; a replacement published between

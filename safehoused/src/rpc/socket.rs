@@ -69,7 +69,7 @@ impl SocketPath {
             Ok(()) | Err(rustix::io::Errno::EXIST) => {}
             Err(e) => return Err(e.into()),
         }
-        let anchor = open_private_dir(&parent, &sidecar, 0o700, None)?;
+        let anchor = open_private_dir(&parent, &sidecar, 0o700)?;
         // flock needs a readable descriptor. Reopen the directory we checked.
         let private = File::from(openat(
             &anchor,
@@ -121,12 +121,13 @@ impl SocketPath {
     fn publish(&mut self) -> io::Result<UnixListener> {
         self.reclaim()?;
         let socket = UnixSocket::new_stream()?;
-        let mut stage = Staging::create(&self.parent, &self.name)?;
+        let mut stage = Staging::create(self)?;
         let id = stage.bind(&socket)?;
         // Ask for the kernel's maximum queue, as UnixListener::bind does.
         let listener = socket.listen(i32::MAX as u32)?;
         let owned = ownership_link(&id);
         linkat(&stage.dir, STAGED, &self.private, &owned, AtFlags::empty())?;
+        drop(stage);
         self.bound = Some((owned.clone(), id));
         linkat(
             &self.private,
@@ -155,13 +156,7 @@ fn search_access() -> OFlags {
 }
 
 /// Repair missing owner permissions only after checking the opened helper.
-/// On Linux the directory's default ACL still applies to the socket.
-fn open_private_dir(
-    parent: &File,
-    name: &OsStr,
-    owner_mode: u32,
-    expected: Option<&Stat>,
-) -> io::Result<File> {
+fn open_private_dir(parent: &File, name: &OsStr, owner_mode: u32) -> io::Result<File> {
     let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let opened = openat(parent, name, flags | search_access(), Mode::empty());
     // Darwin checks search access at open. A readable directory can still
@@ -174,11 +169,6 @@ fn open_private_dir(
         result => result,
     };
     let dir = File::from(opened?);
-    if let Some(id) = expected {
-        if !same_inode(&fstat(&dir)?, id) {
-            return Err(io::ErrorKind::AddrInUse.into());
-        }
-    }
     let metadata = dir.metadata()?;
     // SAFETY: geteuid takes no arguments and has no preconditions.
     if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o077 != 0 {
@@ -193,10 +183,9 @@ fn open_private_dir(
         let permissions = std::fs::Permissions::from_mode(metadata.mode() | owner_mode);
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {
-            use std::os::fd::AsRawFd;
             // O_PATH can open even mode 0000. chmod through procfs targets
             // that inode, including on kernels that lack fchmodat2.
-            std::fs::set_permissions(format!("/proc/self/fd/{}", dir.as_raw_fd()), permissions)?;
+            std::fs::set_permissions(proc_fd_path(&dir), permissions)?;
         }
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
         dir.set_permissions(permissions)?;
@@ -206,12 +195,11 @@ fn open_private_dir(
 
 const STAGED: &str = "listener";
 
-/// An owner-only directory, new for each bind, where the socket inode is made.
-/// A socket takes its ACL and group from the directory it is created in, and
-/// keeps them when linked elsewhere. A new child of the public parent carries
-/// the parent's current policy; a directory kept across restarts would not.
+/// The bound inode takes its ACL and group from this fresh directory.
+/// Create it in the locked sidecar so creation and cleanup share a namespace
+/// that is owner-only and protected by the publisher's lock.
 struct Staging<'a> {
-    parent: &'a File,
+    path: &'a SocketPath,
     name: OsString,
     id: Stat,
     dir: File,
@@ -219,36 +207,87 @@ struct Staging<'a> {
 }
 
 impl<'a> Staging<'a> {
-    fn create(parent: &'a File, socket: &OsStr) -> io::Result<Self> {
+    fn create(path: &'a SocketPath) -> io::Result<Self> {
+        let private = &path.private;
         for slot in 0_u64.. {
-            let mut name = socket.to_owned();
-            name.push(format!(".safehoused-rpc-new-{slot}"));
-            match mkdirat(parent, &name, Mode::RWXU) {
-                Ok(()) => return Self::open(parent, name),
+            let name = OsString::from(format!("new-{slot}"));
+            match mkdirat(private, &name, Mode::RWXU) {
+                Ok(()) => {}
                 Err(rustix::io::Errno::EXIST) => continue,
                 Err(err) => return Err(err.into()),
             }
+            // A failed open can still remove the slot just created using
+            // the already open, locked sidecar.
+            let (dir, id) = open_private_dir(private, &name, 0o300)
+                .and_then(|dir| {
+                    let id = fstat(&dir)?;
+                    Ok((dir, id))
+                })
+                .inspect_err(|_| {
+                    let _ = unlinkat(private, &name, AtFlags::REMOVEDIR);
+                })?;
+            let stage = Self {
+                path,
+                name,
+                id,
+                dir,
+                bound: None,
+            };
+            stage.inherit_socket_policy()?;
+            return Ok(stage);
         }
         Err(io::Error::other("no free RPC staging directory name"))
     }
 
-    fn open(parent: &'a File, name: OsString) -> io::Result<Self> {
-        // Record the new slot before open: even with no descriptors left,
-        // statat and unlinkat can use the parent we already hold.
-        let id = statat(parent, &name, AtFlags::SYMLINK_NOFOLLOW)?;
-        let dir = open_private_dir(parent, &name, 0o300, Some(&id)).inspect_err(|_| {
-            let _ = unlink_if_same(parent, &name, &id, AtFlags::REMOVEDIR);
-        })?;
-        let stage = Self {
-            parent,
-            name,
-            id,
-            dir,
-            bound: None,
-        };
-        #[cfg(target_vendor = "apple")]
-        darwin::inherit_socket_acl(parent, &stage.dir)?;
-        Ok(stage)
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn inherit_socket_policy(&self) -> io::Result<()> {
+        use rustix::{buffer::spare_capacity, fs::XattrFlags, io::Errno};
+        const DEFAULT_ACL: &str = "system.posix_acl_default";
+        // The sidecar can predate the parent's current ACL. Copy the current
+        // default ACL so the kernel applies it and the umask at bind.
+        let parent = &self.path.parent;
+        let stage = proc_fd_path(&self.dir);
+        let mut acl = Vec::with_capacity(64 * 1024);
+        match rustix::fs::getxattr(proc_fd_path(parent), DEFAULT_ACL, spare_capacity(&mut acl)) {
+            Ok(_) => rustix::fs::setxattr(&stage, DEFAULT_ACL, &acl, XattrFlags::empty())?,
+            Err(Errno::NODATA | Errno::NOTSUP) => {
+                match rustix::fs::removexattr(&stage, DEFAULT_ACL) {
+                    Ok(()) | Err(Errno::NODATA | Errno::NOTSUP) => {}
+                    Err(err) => return Err(err.into()),
+                }
+            }
+            Err(err) => return Err(err.into()),
+        }
+
+        let parent = parent.metadata()?;
+        let current = self.dir.metadata()?;
+        let setgid = parent.mode() & 0o2000;
+        if setgid != 0 && parent.gid() != current.gid() {
+            rustix::fs::chown(&stage, None, Some(rustix::fs::Gid::from_raw(parent.gid())))?;
+        }
+        let mode = self.dir.metadata()?.mode();
+        if mode & 0o2000 != setgid {
+            std::fs::set_permissions(
+                stage,
+                std::fs::Permissions::from_mode((mode & !0o2000) | setgid),
+            )?;
+        }
+        Ok(())
+    }
+
+    #[cfg(target_vendor = "apple")]
+    fn inherit_socket_policy(&self) -> io::Result<()> {
+        let parent = &self.path.parent;
+        let group = parent.metadata()?.gid();
+        if self.dir.metadata()?.gid() != group {
+            rustix::fs::fchown(&self.dir, None, Some(rustix::fs::Gid::from_raw(group)))?;
+        }
+        darwin::inherit_socket_acl(parent, &self.dir)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+    fn inherit_socket_policy(&self) -> io::Result<()> {
+        Ok(())
     }
 
     fn bind(&mut self, socket: &UnixSocket) -> io::Result<Stat> {
@@ -260,7 +299,7 @@ impl<'a> Staging<'a> {
         // chmod can clear setgid on a helper whose group the daemon does
         // not belong to. Publishing a group-writable socket with a different
         // owning group would grant access to the wrong clients.
-        let parent = self.parent.metadata()?;
+        let parent = self.path.parent.metadata()?;
         if parent.mode() & 0o2000 != 0 && id.st_gid != parent.gid() {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -276,7 +315,7 @@ impl Drop for Staging<'_> {
         if let Some(id) = &self.bound {
             let _ = unlink_if_same(&self.dir, OsStr::new(STAGED), id, AtFlags::empty());
         }
-        let _ = unlink_if_same(self.parent, &self.name, &self.id, AtFlags::REMOVEDIR);
+        let _ = unlink_if_same(&self.path.private, &self.name, &self.id, AtFlags::REMOVEDIR);
     }
 }
 
@@ -314,9 +353,14 @@ impl Drop for SocketPath {
 // Linux has no bindat(2). procfs resolves the directory descriptor at bind,
 // including when an operator has renamed the directory in the meantime.
 #[cfg(not(target_vendor = "apple"))]
-fn bind_private(socket: &UnixSocket, dir: &File) -> io::Result<()> {
+fn proc_fd_path(dir: &File) -> String {
     use std::os::fd::AsRawFd;
-    socket.bind(format!("/proc/self/fd/{}/{STAGED}", dir.as_raw_fd()))
+    format!("/proc/self/fd/{}", dir.as_raw_fd())
+}
+
+#[cfg(not(target_vendor = "apple"))]
+fn bind_private(socket: &UnixSocket, dir: &File) -> io::Result<()> {
+    socket.bind(format!("{}/{STAGED}", proc_fd_path(dir)))
 }
 
 #[cfg(target_vendor = "apple")]
@@ -455,11 +499,11 @@ mod tests {
 
     #[tokio::test]
     async fn staging_retries_preserve_the_occupied_slot() {
-        // Exhaust descriptors only in a child, after opening the parent. This
-        // lets mkdirat succeed but makes the next directory open fail.
+        // Exhaust descriptors only in a child, after acquiring the sidecar.
+        // mkdirat can still succeed when opening the new slot fails.
         const CHILD_DIR: &str = "SAFEHOUSE_TEST_STAGE_EMFILE";
         if let Some(dir) = std::env::var_os(CHILD_DIR) {
-            let parent = File::open(dir).unwrap();
+            let path = SocketPath::acquire(&Path::new(&dir).join("sock")).unwrap();
             let limit = libc::rlimit {
                 rlim_cur: 0,
                 rlim_max: 0,
@@ -467,14 +511,17 @@ mod tests {
             // SAFETY: limit is initialized and valid for the duration of the call.
             assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
             for _ in 0..3 {
-                let result = Staging::create(&parent, OsStr::new("sock"));
+                let result = Staging::create(&path);
                 assert!(matches!(result, Err(e) if e.raw_os_error() == Some(libc::EMFILE)));
             }
             return;
         }
 
         let dir = crate::test_support::tempdir_in(Path::new("/tmp"), "sh-emfile");
-        let occupied = dir.join("sock.safehoused-rpc-new-0");
+        let sidecar = dir.join("sock.safehoused-rpc");
+        fs::create_dir(&sidecar).unwrap();
+        fs::set_permissions(&sidecar, fs::Permissions::from_mode(0o700)).unwrap();
+        let occupied = sidecar.join("new-0");
         fs::create_dir(&occupied).unwrap();
         let inode = fs::metadata(&occupied).unwrap().ino();
         let status = std::process::Command::new(std::env::current_exe().unwrap())
@@ -487,6 +534,7 @@ mod tests {
             .unwrap();
         assert!(status.success());
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(&sidecar).unwrap().count(), 1);
 
         let path = dir.join("sock");
         let owner = BoundListener::bind(&path).unwrap();
@@ -494,18 +542,42 @@ mod tests {
         assert_accepts(&path, owner.accept()).await;
         drop(owner);
         assert_eq!(fs::metadata(&occupied).unwrap().ino(), inode);
-        fs::remove_dir(&occupied).unwrap();
-        fs::remove_dir(dir.join("sock.safehoused-rpc")).unwrap();
-        fs::remove_dir(dir).unwrap();
+        assert_eq!(fs::read_dir(&sidecar).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn staging_acquisition_uses_only_the_locked_sidecar() {
+        let dir = crate::test_support::tempdir_in(Path::new("/tmp"), "sh-stage-private");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o770)).unwrap();
+        let slot = dir.join("sock.safehoused-rpc-new-0");
+        let sidecar = dir.join("sock.safehoused-rpc");
+        let guard = SocketPath::acquire(&dir.join("sock")).unwrap();
+        fs::create_dir(&slot).unwrap();
+        fs::rename(&slot, dir.join("retired")).unwrap();
+        fs::create_dir(&slot).unwrap();
+        let slot_id = fs::metadata(&slot).unwrap().ino();
+        let stage = Staging::create(&guard).unwrap();
+        assert_eq!(
+            fs::metadata(sidecar.join(&stage.name)).unwrap().ino(),
+            stage.id.st_ino
+        );
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
+        drop(stage);
+        assert_eq!(fs::metadata(&slot).unwrap().ino(), slot_id);
+        assert_eq!(fs::read_dir(&sidecar).unwrap().count(), 0);
+        drop(guard);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn staging_cleanup_preserves_a_replacement_directory() {
         let dir = crate::test_support::tempdir_in(Path::new("/tmp"), "sh-stage-replaced");
-        let parent = File::open(&dir).unwrap();
-        let stage = Staging::create(&parent, OsStr::new("sock")).unwrap();
-        let path = dir.join(&stage.name);
-        fs::rename(&path, dir.join("retired")).unwrap();
+        let guard = SocketPath::acquire(&dir.join("sock")).unwrap();
+        let stage = Staging::create(&guard).unwrap();
+        let sidecar = dir.join("sock.safehoused-rpc");
+        let path = sidecar.join(&stage.name);
+        fs::rename(&path, sidecar.join("retired")).unwrap();
         fs::create_dir(&path).unwrap();
         drop(stage);
         assert!(path.is_dir());
@@ -513,20 +585,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_staged_bind_preserves_the_existing_entry() {
+    async fn staged_bind_skips_an_occupied_slot() {
         let dir = crate::test_support::tempdir_in(Path::new("/tmp"), "sh-bind-occupied");
-        let parent = File::open(&dir).unwrap();
-        // The name can already refer to a populated directory when open
-        // follows mkdir. Exercise that state without a timing-dependent race.
-        let name = OsString::from("sock.safehoused-rpc-new-0");
-        mkdirat(&parent, &name, Mode::RWXU).unwrap();
-        let occupied = dir.join(&name).join(STAGED);
+        let path = dir.join("sock");
+        let mut guard = SocketPath::acquire(&path).unwrap();
+        let slot = dir.join("sock.safehoused-rpc/new-0");
+        fs::create_dir(&slot).unwrap();
+        let occupied = slot.join(STAGED);
         let existing = UnixListener::bind(&occupied).unwrap();
 
-        let mut stage = Staging::open(&parent, name).unwrap();
-        let socket = UnixSocket::new_stream().unwrap();
-        assert!(matches!(stage.bind(&socket), Err(err) if err.kind() == io::ErrorKind::AddrInUse));
-        drop(stage);
+        let listener = guard.publish().unwrap();
+        assert_accepts(&path, listener.accept()).await;
+        drop(guard);
         assert_accepts(&occupied, existing.accept()).await;
         fs::remove_dir_all(dir).unwrap();
     }
@@ -534,9 +604,12 @@ mod tests {
     #[tokio::test]
     async fn staged_cleanup_preserves_a_replacement_socket() {
         let dir = crate::test_support::tempdir_in(Path::new("/tmp"), "sh-stage-socket");
-        let parent = File::open(&dir).unwrap();
-        let mut stage = Staging::create(&parent, OsStr::new("sock")).unwrap();
-        let path = dir.join(&stage.name).join(STAGED);
+        let guard = SocketPath::acquire(&dir.join("sock")).unwrap();
+        let mut stage = Staging::create(&guard).unwrap();
+        let path = dir
+            .join("sock.safehoused-rpc")
+            .join(&stage.name)
+            .join(STAGED);
         let socket = UnixSocket::new_stream().unwrap();
         stage.bind(&socket).unwrap();
         fs::remove_file(&path).unwrap();
@@ -550,15 +623,15 @@ mod tests {
     #[tokio::test]
     async fn failed_listen_cleans_up_the_successful_bind() {
         let dir = crate::test_support::tempdir_in(Path::new("/tmp"), "sh-listen");
-        let parent = File::open(&dir).unwrap();
-        let mut stage = Staging::create(&parent, OsStr::new("sock")).unwrap();
-        let path = dir.join(&stage.name);
+        let guard = SocketPath::acquire(&dir.join("sock")).unwrap();
+        let mut stage = Staging::create(&guard).unwrap();
+        let path = dir.join("sock.safehoused-rpc").join(&stage.name);
         let socket = UnixSocket::new_datagram().unwrap();
         stage.bind(&socket).unwrap();
         assert!(socket.listen(1).is_err());
         drop(stage);
         assert!(!path.try_exists().unwrap());
-        fs::remove_dir(dir).unwrap();
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(target_os = "macos")]
@@ -611,15 +684,16 @@ mod tests {
 
                 // Even a grant active on the parent must be inheritance-only
                 // on the staging directory, including before the bind.
-                let parent = File::open(&dir).unwrap();
-                let stage = Staging::create(&parent, OsStr::new("sock")).unwrap();
-                let rules = acl(&dir.join(&stage.name));
+                let guard = SocketPath::acquire(&path).unwrap();
+                let stage = Staging::create(&guard).unwrap();
+                let rules = acl(&dir.join("sock.safehoused-rpc").join(&stage.name));
                 assert!(!rules.is_empty());
                 assert!(
                     rules.lines().all(|line| line.contains("only_inherit")),
                     "{rules}"
                 );
                 drop(stage);
+                drop(guard);
 
                 let owner = BoundListener::bind(&path).unwrap();
                 assert_eq!(acl(&path), expected);
@@ -646,6 +720,7 @@ mod tests {
                 matches!(BoundListener::bind(&path), Err(e) if e.kind() == io::ErrorKind::PermissionDenied)
             );
             assert!(!path.try_exists().unwrap());
+            assert_eq!(fs::read_dir(&sidecar).unwrap().count(), 0);
 
             // A new sidecar inherits the same grant despite its owner-only mode.
             fs::remove_dir(&sidecar).unwrap();
@@ -733,6 +808,26 @@ mod tests {
             assert_accepts(&path, owner.accept()).await;
             drop(owner);
         }
+        // The sidecar still carries its original default ACL. A later bind
+        // must also honor removal of the parent's ACL and setgid bit.
+        rustix::fs::removexattr(&dir, "system.posix_acl_default").unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o770)).unwrap();
+        let guard = SocketPath::acquire(&path).unwrap();
+        let stage = Staging::create(&guard).unwrap();
+        assert_eq!(stage.dir.metadata().unwrap().mode() & 0o2000, 0);
+        drop(stage);
+        drop(guard);
+        let reference = UnixListener::bind(&direct).unwrap();
+        let owner = BoundListener::bind(&path).unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            fs::metadata(&direct).unwrap().permissions().mode() & 0o777
+        );
+        assert_accepts(&path, owner.accept()).await;
+        drop(owner);
+        drop(reference);
+        fs::remove_file(&direct).unwrap();
+
         // Only the persistent ownership directory is left behind.
         let sidecar = fs::metadata(dir.join("sock.safehoused-rpc")).unwrap();
         assert_eq!(sidecar.mode() & 0o777, 0o700);

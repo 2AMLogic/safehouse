@@ -5,6 +5,7 @@ use std::{fs::File, io, os::fd::AsRawFd, ptr};
 // Darwin <sys/acl.h>. libc doesn't expose the opaque ACL types or functions.
 type Handle = *mut libc::c_void;
 const FILE_INHERIT: libc::c_int = 1 << 5;
+const DIRECTORY_INHERIT: libc::c_int = 1 << 6;
 const ONLY_INHERIT: libc::c_int = 1 << 8;
 
 unsafe extern "C" {
@@ -73,10 +74,10 @@ pub(super) fn require_private(dir: &File) -> io::Result<()> {
     Ok(())
 }
 
-/// A file-only rule skips the staging directory. Give the fresh directory
-/// just the parent's file rules, in order, with ONLY_INHERIT so they confer
-/// no access to the directory itself. Darwin then applies them to the socket
-/// at bind, including the inherited flag and removal of propagation flags.
+/// Copy the public parent's file rules in order. ONLY_INHERIT keeps them from
+/// granting access to staging, while Darwin applies them to the socket at bind.
+/// Directory-inheritable rules would have disqualified a direct child of the
+/// public parent, so enforce that policy even when the sidecar predates them.
 pub(super) fn inherit_socket_acl(parent: &File, stage: &File) -> io::Result<()> {
     let Some(mut acl) = Acl::read(parent)? else {
         return Ok(());
@@ -89,6 +90,16 @@ pub(super) fn inherit_socket_acl(parent: &File, stage: &File) -> io::Result<()> 
         unsafe {
             if acl_get_flagset_np(entry, &mut flags) != 0 {
                 return Err(io::Error::last_os_error());
+            }
+            match acl_get_flag_np(flags, DIRECTORY_INHERIT) {
+                0 => {}
+                1 => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "RPC socket directory must have no directory-inheritable ACL entries",
+                    ))
+                }
+                _ => return Err(io::Error::last_os_error()),
             }
             match acl_get_flag_np(flags, FILE_INHERIT) {
                 0 => {
