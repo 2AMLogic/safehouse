@@ -9,7 +9,7 @@ use std::{
 };
 
 use rustix::fs::{
-    linkat, mkdirat, openat, statat, unlinkat, AtFlags, Dir, FileType, Mode, OFlags, Stat, CWD,
+    linkat, mkdirat, openat, statat, unlinkat, AtFlags, FileType, Mode, OFlags, Stat, CWD,
 };
 use tokio::net::{UnixListener, UnixStream};
 
@@ -21,7 +21,9 @@ pub(crate) struct BoundListener {
 // Bind privately, then publish a hard link without overwriting anything. The
 // private link pins the socket inode even across a crash and is the evidence
 // a later lock holder needs to distinguish our stale address from a live peer.
-const PRIVATE_PREFIX: &str = "listener-";
+fn ownership_link(socket: &Stat) -> String {
+    format!("owned-{}", socket.st_ino)
+}
 
 struct SocketPath {
     parent: File,
@@ -32,13 +34,10 @@ struct SocketPath {
 
 impl SocketPath {
     fn acquire(path: &Path) -> io::Result<Self> {
+        let bytes = path.as_os_str().as_bytes();
         let name = path
             .file_name()
-            .filter(|name| {
-                path.as_os_str()
-                    .as_encoded_bytes()
-                    .ends_with(name.as_encoded_bytes())
-            })
+            .filter(|name| bytes.ends_with(name.as_bytes()))
             .ok_or(io::ErrorKind::InvalidInput)?;
         let parent = path
             .parent()
@@ -92,18 +91,14 @@ impl SocketPath {
             Err(rustix::io::Errno::NOENT) => return Ok(()),
             Err(err) => return Err(err.into()),
         };
-        // Neither a refused connect nor the mere presence of a sidecar proves
-        // ownership. A hard link can match only this very filesystem object.
-        for entry in Dir::read_from(&self.private)? {
-            let entry = entry?;
-            let name = OsStr::from_bytes(entry.file_name().to_bytes());
-            if name.as_bytes().starts_with(PRIVATE_PREFIX.as_bytes())
-                && same_entry(&self.private, name, &public)?
-            {
-                return self.remove_pair(name, &public);
-            }
+        // Only the inode-specific link installed before publication proves
+        // ownership. A refused connection can still belong to a live process.
+        let owned = ownership_link(&public);
+        if same_entry(&self.private, OsStr::new(&owned), &public)? {
+            self.remove_pair(OsStr::new(&owned), &public)
+        } else {
+            Err(io::ErrorKind::AddrInUse.into())
         }
-        Err(io::ErrorKind::AddrInUse.into())
     }
 
     fn remove_pair(&self, private_name: &OsStr, id: &Stat) -> io::Result<()> {
@@ -125,16 +120,26 @@ impl SocketPath {
         // An interrupted bind or a replaced public socket can leave an
         // unpaired private entry. Leave it alone and use the next free name.
         for slot in 0_u64.. {
-            let name = format!("{PRIVATE_PREFIX}{slot}");
+            let name = format!("listener-{slot}");
             let listener = match bind_private(&self.private, &name) {
                 Err(err) if err.kind() == io::ErrorKind::AddrInUse => continue,
                 result => result?,
             };
             let id = statat(&self.private, &name, AtFlags::SYMLINK_NOFOLLOW)?;
+            let owned = ownership_link(&id);
             self.bound = Some((name.clone(), id));
             linkat(
                 &self.private,
                 &name,
+                &self.private,
+                &owned,
+                AtFlags::empty(),
+            )?;
+            self.bound = Some((owned.clone(), id));
+            unlinkat(&self.private, &name, AtFlags::empty())?;
+            linkat(
+                &self.private,
+                &owned,
                 &self.parent,
                 &self.name,
                 AtFlags::empty(),
@@ -229,7 +234,16 @@ impl BoundListener {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
+    use std::{fs, future::Future, time::Duration};
+
+    async fn assert_accepts<T>(path: &Path, accept: impl Future<Output = io::Result<T>>) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::try_join!(UnixStream::connect(path), accept)
+        })
+        .await
+        .expect("the expected listener did not accept the connection")
+        .unwrap();
+    }
 
     #[tokio::test]
     async fn refused_connection_does_not_displace_a_live_owner() {
@@ -247,12 +261,12 @@ mod tests {
             matches!(BoundListener::bind(&path), Err(e) if e.kind() == io::ErrorKind::AddrInUse)
         );
         let listener = owner.listen(1).unwrap();
-        tokio::try_join!(UnixStream::connect(&path), listener.accept()).unwrap();
+        assert_accepts(&path, listener.accept()).await;
         fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
-    async fn cleanup_follows_the_bound_directory_across_a_handoff() {
+    async fn bind_and_cleanup_follow_the_open_directory_across_a_handoff() {
         use std::os::unix::fs::symlink;
 
         let dir = crate::test_support::tempdir_in(Path::new("/tmp"), "sh-handoff");
@@ -261,6 +275,7 @@ mod tests {
         fs::create_dir(&state).unwrap();
         symlink(&state, &link).unwrap();
         let owner = BoundListener::bind(&link.join("sock")).unwrap();
+        let mut starting = SocketPath::acquire(&link.join("starting")).unwrap();
         let retired = dir.join("retired");
         fs::rename(&state, &retired).unwrap();
         let next = dir.join("next");
@@ -269,9 +284,15 @@ mod tests {
         symlink(&next, &link).unwrap();
         let replacement = UnixListener::bind(next.join("sock")).unwrap();
 
+        let listener = starting.publish().unwrap();
+        assert_accepts(&retired.join("starting"), listener.accept()).await;
+        assert!(!link.join("starting").try_exists().unwrap());
+        drop(starting);
+        assert!(!retired.join("starting").try_exists().unwrap());
+
         drop(owner);
         assert!(!retired.join("sock").try_exists().unwrap());
-        tokio::try_join!(UnixStream::connect(link.join("sock")), replacement.accept()).unwrap();
+        assert_accepts(&link.join("sock"), replacement.accept()).await;
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -283,10 +304,17 @@ mod tests {
         fs::DirBuilder::new().mode(0o700).create(&private).unwrap();
         let other = private.join("listener-0");
         let listener = UnixListener::bind(&other).unwrap();
-        let owner = BoundListener::bind(&dir.join("sock")).unwrap();
-        tokio::try_join!(UnixStream::connect(dir.join("sock")), owner.accept()).unwrap();
+        let path = dir.join("sock");
+        fs::hard_link(&other, &path).unwrap();
+        assert!(
+            matches!(BoundListener::bind(&path), Err(e) if e.kind() == io::ErrorKind::AddrInUse)
+        );
+        assert_accepts(&path, listener.accept()).await;
+        fs::remove_file(&path).unwrap();
+        let owner = BoundListener::bind(&path).unwrap();
+        assert_accepts(&dir.join("sock"), owner.accept()).await;
         drop(owner);
-        tokio::try_join!(UnixStream::connect(&other), listener.accept()).unwrap();
+        assert_accepts(&other, listener.accept()).await;
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -318,7 +346,7 @@ mod tests {
         assert!(
             matches!(BoundListener::bind(&path), Err(e) if e.kind() == io::ErrorKind::AddrInUse)
         );
-        tokio::try_join!(UnixStream::connect(&path), owner.accept()).unwrap();
+        assert_accepts(&path, owner.accept()).await;
         drop(owner);
         assert!(!path.try_exists().unwrap());
 
@@ -329,7 +357,7 @@ mod tests {
         assert!(
             matches!(BoundListener::bind(&path), Err(e) if e.kind() == io::ErrorKind::AddrInUse)
         );
-        tokio::try_join!(UnixStream::connect(&path), foreign.accept()).unwrap();
+        assert_accepts(&path, foreign.accept()).await;
         fs::remove_dir_all(dir).unwrap();
     }
 }

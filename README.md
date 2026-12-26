@@ -219,7 +219,8 @@ same class of invisible-until-it-bites-you problem, just for the binary instead 
    creates a new socket on startup, so a mode set on the old socket can be lost. Give each daemon
    its own socket path. The listener locks a private sibling directory, `<socket_path>.safehoused-rpc`,
    and keeps a hard link there to identify its socket after a crash. Leave this directory in place.
-   An existing socket without a matching link prevents startup. For a stale socket from an older
+   Restart skips unpaired private entries left by an interrupted bind. An existing public socket
+   without a matching link prevents startup. For a stale socket from an older
    version, confirm its service has stopped before removing it.
 
 3. **Run the daemon:**
