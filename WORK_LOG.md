@@ -12,6 +12,10 @@ triage agent. Newest first.
 - [2026-08](work_log/WORK_LOG_2026-08.md)
 - [2026-07](work_log/WORK_LOG_2026-07.md)
 
+### 2026-12-27
+
+- **Issue #384** (closed): Turn code scanning back on
+
 ### 2026-12-26
 
 - **PR #381**: fix: flush room keys on fatal exits and retry temporary RPC accept errors
