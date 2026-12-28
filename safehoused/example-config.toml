@@ -112,10 +112,11 @@ recovery_passphrase = "change-me-as-well"
 # invite/leave — the full list is `ops` in the hello/status reply — see
 # safehoused/src/rpc.rs). AF_UNIX only, by design — never a TCP listener
 # (docs/decisions.md D8). Defaults to "<state_dir>/safehoused.sock" when
-# omitted. state_dir is owner-only (see above), so a socket that other users
-# must reach needs a path outside it. State permission repair skips the
-# socket. The RPC listener recreates it on startup, so a mode set on the
-# old socket can be lost.
+# omitted. For scripts/install.sh, the resulting socket path must be
+# absolute so clients can connect from any working directory. state_dir is
+# owner-only (see above), so a socket that other users must reach needs a path
+# outside it. State permission repair skips the socket. The RPC listener
+# recreates it on startup, so a mode set on the old socket can be lost.
 # socket_path = "/var/lib/safehoused/safehoused.sock"
 
 # Invite-acceptance policy (issue #39). By default the daemon accepts EVERY

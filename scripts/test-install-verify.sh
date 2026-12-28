@@ -66,6 +66,14 @@ $SIG{INT} = sub {
 	exit $shutdown_rc;
 };
 
+# The installer also waits for the bound socket's NUL-terminated report. It is
+# written before the boot lines, so it is already there when the installer's
+# startup probe finds the sync loop.
+open(my $report, '>', $ENV{SAFEHOUSED_INSTALL_SOCKET_REPORT})
+	or die "stand-in: socket report: $!\n";
+print $report "/run/standin/safehoused.sock\0";
+close($report);
+
 print "safehoused: \@bot:example.org device STANDIN cross-signed; backup Enabled\n";
 print "safehoused: entering sync loop (sync v2); ctrl-c to stop\n";
 # Bounded (120s), so a missed signal can never leave a stand-in running.
@@ -157,6 +165,9 @@ run_case() {
 	STANDIN_SHUTDOWN_RC="$2" STANDIN_PIDFILE="$dir/standin.pid" STANDIN_EXIT_WHEN="$dir/exit-now" \
 		HOME="$CASE_HOME" TMPDIR="$dir/tmp" PATH="$dir/stubs:$PATH" \
 		"$dir/repo/scripts/install.sh" <"$dir/stdin" >"$OUT" 2>"$ERR" || RC=$?
+	# Every exit path must remove the private directories the installer made.
+	[ -z "$(ls -A "$dir/tmp")" ] ||
+		fail "the installer left temporary files behind: $(ls -A "$dir/tmp")$(transcript)"
 }
 
 # What the run printed, for a failure message.
