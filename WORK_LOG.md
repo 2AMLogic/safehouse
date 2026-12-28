@@ -12,6 +12,11 @@ triage agent. Newest first.
 - [2026-08](work_log/WORK_LOG_2026-08.md)
 - [2026-07](work_log/WORK_LOG_2026-07.md)
 
+### 2026-12-28
+
+- **PR #317**: fix(install): hand off the socket path the daemon actually bound
+- **Issue #304** (closed): Print the daemon’s configured socket path in the installer handoff
+
 ### 2026-12-27
 
 - **Issue #384** (closed): Turn code scanning back on
