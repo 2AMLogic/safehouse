@@ -4,12 +4,12 @@ Prioritized roadmap generated from current GitHub label state, maintained by
 the Guide triage agent. Regenerated whenever label state changes.
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-27T16:51:23Z (snapshot; compare against live labels)_
+_Generated: 2026-12-28T16:16:46Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
 
-- **#317**: fix(install): hand off the socket path the daemon actually bound *(held: champion merge-risk hold)*
+_None._
 
 ## Very Important
 
@@ -39,7 +39,7 @@ _None._
 
 Issues currently being built (`loom:building`).
 
-- **#304**: Print the daemon’s configured socket path in the installer handoff
+_None._
 
 ## PRs Awaiting Review
 
@@ -51,7 +51,7 @@ _None._
 
 PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-merge, PRs marked `*(held …)*` are not (the hold decides), and PRs marked `*(draft: not queued)*` are drafts the Champion queue skips.
 
-- **#317**: fix(install): hand off the socket path the daemon actually bound — closes #304 *(held: champion merge-risk hold)*
+_None._
 
 ## Proposed
 
@@ -72,14 +72,14 @@ _None._
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 1 |
+| Operator merge-risk holds | 0 |
 | Very important | 0 |
 | Important | 1 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 1 |
+| In Progress (`loom:building`) | 0 |
 | Held, no other bucket | 1 |
 | PRs awaiting review | 0 |
-| Approved PRs awaiting merge | 1 |
+| Approved PRs awaiting merge | 0 |
 | Curated | 2 |
 | Architect / Hermit proposals | 0 |
 | Active epics | 0 |
