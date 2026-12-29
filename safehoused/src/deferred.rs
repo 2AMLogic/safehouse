@@ -22,10 +22,7 @@
 //!   Their egress retraction, and dropping a redacted event's wait for a room
 //!   key, happen as soon as they arrive.
 
-use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex},
-};
+use std::collections::HashMap;
 
 use matrix_sdk::{
     ruma::{events::AnySyncTimelineEvent, serde::Raw, OwnedRoomId, RoomId},
@@ -33,7 +30,7 @@ use matrix_sdk::{
 };
 use serde::Deserialize;
 use serde_json::Value;
-use tokio::task::{AbortHandle, JoinHandle};
+use tokio::task::JoinHandle;
 
 use crate::{
     egress, envelope, fetch_audio, redaction_target, route_timeline_event, stop_waiting_for_key,
@@ -94,27 +91,10 @@ struct Done {
     outcome: Transcription,
 }
 
-/// Cancels the transcription in progress from outside the sync loop.
-#[derive(Clone, Default)]
-pub struct Stop(Arc<Mutex<Option<AbortHandle>>>);
-
-impl Stop {
-    pub fn stop(&self) {
-        if let Some(job) = self.0.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            job.abort();
-        }
-    }
-
-    fn watch(&self, job: AbortHandle) {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(job);
-    }
-}
-
 /// The in-memory side of the queue.
 pub struct Deferred {
     job: Option<Job>,
     done: Option<Done>,
-    stop: Stop,
     /// Handles of rooms with waiting events: a room left and forgotten is no
     /// longer in the SDK store.
     rooms: HashMap<OwnedRoomId, Room>,
@@ -128,7 +108,6 @@ impl Default for Deferred {
         Self {
             job: None,
             done: None,
-            stop: Stop::default(),
             rooms: HashMap::new(),
             live: None,
             limit: MAX_WAITING_PER_ROOM,
@@ -138,13 +117,17 @@ impl Default for Deferred {
 
 impl Drop for Deferred {
     fn drop(&mut self) {
-        self.stop.stop();
+        self.stop();
     }
 }
 
 impl Deferred {
-    pub fn stopper(&self) -> Stop {
-        self.stop.clone()
+    /// Leave the note queued. Shutdown can join the aborted task to know
+    /// its future has been dropped before waiting for subprocess cleanup.
+    pub fn stop(&mut self) -> Option<JoinHandle<Transcription>> {
+        let job = self.job.take()?;
+        job.handle.abort();
+        Some(job.handle)
     }
 
     /// Queue `raw` if it has to wait: it is a note to transcribe, or its room
@@ -302,8 +285,12 @@ impl Deferred {
                                     .as_ref()
                                     .is_some_and(|j| is_this(&j.room_id, &j.event_id))
                                 {
-                                    self.stop.stop();
-                                    self.job = None;
+                                    // Join the cancelled task so it cannot start a
+                                    // command after shutdown checks the slot. The
+                                    // subprocess reaper still runs independently.
+                                    if let Some(job) = self.stop() {
+                                        let _ = job.await;
+                                    }
                                 }
                                 ready = Some(Transcription::abandoned(
                                     &note,
@@ -370,7 +357,6 @@ impl Deferred {
                         .transcribe(&job_note, || fetch_audio(client, content))
                         .await
                 });
-                self.stop.watch(handle.abort_handle());
                 self.job = Some(Job {
                     room_id,
                     event_id,

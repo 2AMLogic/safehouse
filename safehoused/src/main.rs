@@ -578,6 +578,7 @@ async fn run() -> Result<()> {
     // #231: with it comes the encrypted per-event transcript store (in the
     // state store opened with `store_passphrase`) and the background worker
     // that transcribes old voice notes the `read` op queues, one at a time.
+    let mut speech = SpeechShutdown::default();
     let transcriber: TranscribeHandle = match config.transcribe.clone() {
         Some(cfg) => {
             let transcriber = Transcriber::open(cfg).context("initializing transcription")?;
@@ -590,9 +591,12 @@ async fn run() -> Result<()> {
                 .context("opening the transcript store")?;
             let (voice, backfill) = VoiceNotes::new(transcriber, store);
             let media_client = client.clone();
-            tokio::spawn(voice.clone().run_backfill(backfill, move |content| {
-                fetch_audio(media_client.clone(), content)
-            }));
+            speech.transcriber = Some(voice.transcriber().clone());
+            speech.backfill = Some(tokio::spawn(
+                voice.clone().run_backfill(backfill, move |content| {
+                    fetch_audio(media_client.clone(), content)
+                }),
+            ));
             registry.set_voice_notes(voice.clone());
             Some(voice)
         }
@@ -606,7 +610,8 @@ async fn run() -> Result<()> {
     if let Some(cfg) = config.tts.clone() {
         let synth = Synthesizer::open(cfg).context("initializing text-to-speech")?;
         println!("safehoused: text-to-speech enabled: {}", synth.describe());
-        registry.set_tts(synth);
+        registry.set_tts(synth.clone());
+        speech.synth = Some(synth);
     }
 
     // Optional `leave_when_alone` watching (#201). Same shape again: `None`
@@ -633,7 +638,6 @@ async fn run() -> Result<()> {
         alone_watch,
     };
     let mut rooms = start_routing(&client, &contexts, catch_up).await;
-    let transcription = rooms.deferred.stopper();
     let start_rpc = |stop| tokio::spawn(rpc::serve(client.clone(), registry, socket_path, stop));
 
     println!("safehoused: entering sync loop (sync v2); ctrl-c to stop");
@@ -645,27 +649,26 @@ async fn run() -> Result<()> {
     // unrecoverable errors (auth/config/unsupported endpoint). ctrl-c / SIGTERM
     // still cancel it mid-backoff via the select! below.
     let sync = resilient_sync(&client, &contexts, &mut rooms);
-    run_until_shutdown(sync, start_rpc, async {
-        // The note stays queued; the next start transcribes it.
-        transcription.stop();
+    let exit = wait_for_shutdown(sync, start_rpc).await;
+    speech.live = rooms.deferred.stop();
+    let flush = async {
         client
             .encryption()
             .backups()
             .wait_for_steady_state()
             .await?;
         Ok(())
-    })
-    .await
+    };
+    finish_shutdown(exit, flush, speech).await
 }
 
 // A fatal sync error can mean the homeserver is unreachable. Give pending
 // keys a chance to upload without indefinitely delaying a supervised restart.
 const ERROR_FLUSH_TIMEOUT: Duration = Duration::from_secs(15);
 
-async fn run_until_shutdown(
+async fn wait_for_shutdown(
     sync: impl Future<Output = Result<()>>,
     start_rpc: impl FnOnce(tokio::sync::watch::Receiver<()>) -> tokio::task::JoinHandle<Result<()>>,
-    flush: impl Future<Output = Result<()>>,
 ) -> Result<()> {
     // SIGTERM is the routine supervised-stop signal (systemd `stop`, launchctl
     // `bootout`, bare `kill`), so it MUST reach the same clean-shutdown path as
@@ -702,7 +705,53 @@ async fn run_until_shutdown(
     // holds its receiver until its request future and stream have been dropped.
     let _ = stop_connections.send(());
     stop_connections.closed().await;
+    exit
+}
 
+/// The speech tasks and slots the daemon must drain before Tokio shuts down.
+#[derive(Default)]
+struct SpeechShutdown {
+    live: Option<tokio::task::JoinHandle<Transcription>>,
+    backfill: Option<tokio::task::JoinHandle<()>>,
+    transcriber: Option<Arc<Transcriber>>,
+    synth: Option<Arc<Synthesizer>>,
+}
+
+impl SpeechShutdown {
+    async fn stop(self) {
+        // Sync and RPC have stopped. Join the remaining producers before
+        // checking the slots: abort alone can race a task about to start a command.
+        if let Some(worker) = self.backfill {
+            worker.abort();
+            let _ = worker.await;
+        }
+        if let Some(job) = self.live {
+            let _ = job.await;
+        }
+        if let Some(transcriber) = self.transcriber {
+            transcriber.wait_idle().await;
+        }
+        if let Some(synth) = self.synth {
+            synth.wait_idle().await;
+        }
+    }
+}
+
+async fn finish_shutdown(
+    exit: Result<()>,
+    flush: impl Future<Output = Result<()>>,
+    speech: SpeechShutdown,
+) -> Result<()> {
+    // Even a failed or timed-out backup must leave the runtime alive until
+    // the detached reapers have finished draining, killing and reaping.
+    let (result, ()) = tokio::join!(flush_backup(exit, flush), speech.stop());
+    if result.is_ok() {
+        println!("safehoused: bye");
+    }
+    result
+}
+
+async fn flush_backup(exit: Result<()>, flush: impl Future<Output = Result<()>>) -> Result<()> {
     // A room key minted moments ago may not have reached the server-side
     // backup yet; exiting without flushing makes it unrecoverable after a
     // store loss. Found live in Q-J.
@@ -717,7 +766,7 @@ async fn run_until_shutdown(
         return Err(cause);
     }
     flush.await?;
-    println!("safehoused: room-key backup flushed; bye");
+    println!("safehoused: room-key backup flushed");
     Ok(())
 }
 
@@ -3950,16 +3999,84 @@ mod shutdown_tests {
         });
         let task = rpc.abort_handle();
         let mut started = false;
-        let result = run_until_shutdown(sync, |_| rpc, async {
-            started = true;
-            assert!(task.is_finished(), "RPC listener still running");
-            assert!(!path.try_exists().unwrap());
-            flush.await
-        })
+        let exit = wait_for_shutdown(sync, |_| rpc).await;
+        let result = finish_shutdown(
+            exit,
+            async {
+                started = true;
+                assert!(task.is_finished(), "RPC listener still running");
+                assert!(!path.try_exists().unwrap());
+                flush.await
+            },
+            SpeechShutdown::default(),
+        )
         .await;
         fs::remove_dir_all(dir).unwrap();
         assert!(started, "skipped room-key backup");
         result
+    }
+
+    async fn wait_for_file(path: &std::path::Path) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !path.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("wrapper did not reach the expected step");
+    }
+
+    #[tokio::test]
+    async fn shutdown_waits_for_active_and_timed_out_wrappers() {
+        for timed_out in [false, true] {
+            let dir = test_support::tempdir_in(std::path::Path::new("/tmp"), "sh-term");
+            let script = format!(
+                "trap 'echo stopping >&2; touch {d}/term; sleep 0.2; rm {d}/audio; exit 143' TERM; \
+                 touch {d}/audio; sleep 30 & wait",
+                d = dir.display()
+            );
+            let transcriber = Transcriber::open(TranscribeConfig {
+                command: vec!["/bin/sh".into(), "-c".into(), script],
+                timeout_seconds: if timed_out { 1 } else { 30 },
+                max_seconds: 600,
+                max_bytes: transcribe::DEFAULT_MAX_BYTES,
+                post_transcript: false,
+                backfill_per_read: 2,
+            })
+            .unwrap();
+            let worker = transcriber.clone();
+            let job = tokio::spawn(async move {
+                worker
+                    .transcribe(&Default::default(), || ready(Ok(vec![1])))
+                    .await
+            });
+            wait_for_file(&dir.join("audio")).await;
+            let live = if timed_out {
+                let outcome = job.await.unwrap();
+                assert!(matches!(
+                    outcome,
+                    Transcription::Fallback {
+                        kind: transcribe::FailureKind::Killed,
+                        ..
+                    }
+                ));
+                wait_for_file(&dir.join("term")).await;
+                None
+            } else {
+                job.abort();
+                Some(job)
+            };
+            let exit = wait_for_shutdown(ready(Ok(())), |_| tokio::spawn(pending())).await;
+            let speech = SpeechShutdown {
+                live,
+                transcriber: Some(transcriber),
+                ..SpeechShutdown::default()
+            };
+            finish_shutdown(exit, ready(Ok(())), speech).await.unwrap();
+            assert!(dir.join("term").exists(), "wrapper missed TERM");
+            assert!(!dir.join("audio").exists(), "shutdown interrupted cleanup");
+            fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[tokio::test]

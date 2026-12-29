@@ -2893,10 +2893,10 @@ mod tests {
             assert!(!path.try_exists().unwrap());
             Ok(())
         };
-        let err = timeout(
-            Duration::from_secs(5),
-            crate::run_until_shutdown(sync, start_rpc, flush),
-        )
+        let err = timeout(Duration::from_secs(5), async {
+            let exit = crate::wait_for_shutdown(sync, start_rpc).await;
+            crate::finish_shutdown(exit, flush, Default::default()).await
+        })
         .await
         .unwrap()
         .unwrap_err();
@@ -2926,10 +2926,10 @@ mod tests {
                 tokio::try_join!(UnixStream::connect(&path), listener.accept()).unwrap();
             Ok(())
         };
-        let err = timeout(
-            Duration::from_secs(5),
-            crate::run_until_shutdown(sync, start_rpc, flush),
-        )
+        let err = timeout(Duration::from_secs(5), async {
+            let exit = crate::wait_for_shutdown(sync, start_rpc).await;
+            crate::finish_shutdown(exit, flush, Default::default()).await
+        })
         .await
         .unwrap()
         .unwrap_err();
@@ -2949,10 +2949,10 @@ mod tests {
             assert_eq!(std::fs::read_to_string(&path).unwrap(), "existing file");
             Ok(())
         };
-        let err = timeout(
-            Duration::from_secs(5),
-            crate::run_until_shutdown(std::future::pending(), start_rpc, flush),
-        )
+        let err = timeout(Duration::from_secs(5), async {
+            let exit = crate::wait_for_shutdown(std::future::pending(), start_rpc).await;
+            crate::finish_shutdown(exit, flush, Default::default()).await
+        })
         .await
         .unwrap()
         .unwrap_err();

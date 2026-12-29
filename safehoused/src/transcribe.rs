@@ -604,6 +604,12 @@ impl Transcriber {
         }))
     }
 
+    /// Once callers have stopped, the slot can still belong to a reaper
+    /// finishing a timeout or cancellation. Wait for it before runtime exit.
+    pub async fn wait_idle(&self) {
+        drop(self.slot.lock().await);
+    }
+
     /// Whether to echo the transcript back into the room (config
     /// `post_transcript`).
     pub fn post_transcript(&self) -> bool {
