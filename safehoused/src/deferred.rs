@@ -7,6 +7,8 @@
 //! and is routed from there, in order, once the note is ready. Other rooms
 //! are routed as they arrive.
 //!
+//! - **Never inline.** A note the queue cannot take is delivered
+//!   untranscribed at once (a later `read` backfills it).
 //! - **Durable.** An event is committed to the queue before the room's
 //!   routing position moves past it, and leaves only after it has been
 //!   routed. A restart routes what is left, however far back it is.
@@ -203,7 +205,8 @@ impl Deferred {
             )
             .await
         {
-            // Routed now instead: out of order, or stalling, but not lost.
+            // Routed now instead: out of order, and a note untranscribed,
+            // but not lost.
             eprintln!("safehoused: could not queue {event_id} in {room_id}: {err:#}");
             return false;
         }

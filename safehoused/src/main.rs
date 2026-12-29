@@ -657,8 +657,7 @@ async fn run() -> Result<()> {
             speech.live = rooms.deferred.stop();
             exit
         }
-        // Stopped during catch-up: dropping it cancelled any command it was
-        // running, and the slot wait below covers that command's cleanup.
+        // Stopped during catch-up, which runs no speech command of its own.
         Ok(None) => Ok(()),
         Err(err) => Err(err),
     };
@@ -706,9 +705,8 @@ impl StopSignals {
     }
 }
 
-/// Run `startup` with the stop signals already handled: catch-up can run a
-/// speech command (a note the queue could not take), which only the daemon
-/// stops cleanly. `None` when a signal arrived first; `startup` is then dropped.
+/// Run `startup` with the stop signals already handled, so a stop during
+/// catch-up still gets the clean shutdown (the backup flush). `None` when a signal arrived first; `startup` is then dropped.
 async fn start_unless_stopped<T>(
     startup: impl Future<Output = T>,
 ) -> Result<Option<(StopSignals, T)>> {
@@ -1766,7 +1764,6 @@ async fn on_message(
     // an agent". Transcription stays off entirely unless configured.
     let transcript_to_post = transcribe_audio_body(
         transcriber.as_ref(),
-        &client,
         &event,
         room.room_id().as_str(),
         &mut content,
@@ -2039,13 +2036,12 @@ async fn post_transcript_notice(
 /// is stored under the event id so the `read` op returns the same body. A
 /// transient failure (download error, killed or crashed transcriber, ...) is
 /// delivered with its note but not stored, so a later `read` can backfill the
-/// transcript. A live note never waits behind a backfill run: it cancels it
-/// (`Transcriber::transcribe`). An event that already has a stored
+/// transcript. The transcriber is not run here: `ready` is the queue's result
+/// (`deferred.rs`). An event that already has a stored
 /// body (a `read` backfilled it first, or the event is seen again) reuses it
 /// and is not transcribed a second time; its transcript is not re-posted.
 async fn transcribe_audio_body(
     voice: Option<&Arc<VoiceNotes>>,
-    client: &Client,
     event: &OriginalSyncRoomMessageEvent,
     room_id: &str,
     content: &mut Value,
@@ -2062,17 +2058,12 @@ async fn transcribe_audio_body(
         transcribe::apply_body(content, &body);
         return None;
     }
-    // A note that had to wait was transcribed already (`deferred.rs`); this
-    // runs the transcriber only if the queue could not take it.
-    let outcome = match ready {
-        Some(outcome) => outcome,
-        None => {
-            let audio_content = content.clone();
-            transcriber
-                .transcribe(&note, || fetch_audio(client.clone(), audio_content))
-                .await
-        }
-    };
+    // The queue transcribes (`deferred.rs`). Without a result it could not
+    // take the note, which is then delivered as it is: a command run here
+    // would hold up routing, and a stop during it would lose the note.
+    let outcome = ready.unwrap_or_else(|| {
+        Transcription::abandoned(&note, "not transcribed: it could not be queued".to_owned())
+    });
 
     transcribe::apply_to_content(content, &outcome);
     voice.persist(event_id, &outcome).await;
@@ -4396,21 +4387,30 @@ mod live_transcript_tests {
         (event, content)
     }
 
+    /// The transcriber run whose result the queue hands to routing.
+    async fn run(voice: &Arc<VoiceNotes>, client: &Client, content: &Value) -> Transcription {
+        let note = transcribe::audio_note_from_content(content).unwrap();
+        voice
+            .transcriber()
+            .transcribe(&note, || fetch_audio(client.clone(), content.clone()))
+            .await
+    }
+
     #[tokio::test]
     async fn a_transient_live_failure_is_delivered_but_not_stored() {
         let dir = test_support::tempdir("safehoused-live-voice");
         let client = offline_client().await;
         let voice = voice(&client, &dir.join("runs")).await;
         let (event, mut content) = audio_event();
+        let outcome = run(&voice, &client, &content).await;
         // The offline client cannot download the media: a failure note, but a
         // passing one, so a later `read` may still backfill the transcript.
         let posted = transcribe_audio_body(
             Some(&voice),
-            &client,
             &event,
             "!r:example.org",
             &mut content,
-            None,
+            Some(outcome),
         )
         .await;
         assert!(posted.is_none());
@@ -4429,13 +4429,13 @@ mod live_transcript_tests {
         // Twenty minutes, over the 600s cap with no placeholder to trim with:
         // no retry can change that.
         let (event, mut content) = audio_event_lasting(20 * 60 * 1000);
+        let outcome = run(&voice, &client, &content).await;
         transcribe_audio_body(
             Some(&voice),
-            &client,
             &event,
             "!r:example.org",
             &mut content,
-            None,
+            Some(outcome),
         )
         .await;
         let body = content["body"].as_str().unwrap().to_owned();
@@ -4463,15 +4463,8 @@ mod live_transcript_tests {
             )
             .await;
         let (event, mut content) = audio_event();
-        let posted = transcribe_audio_body(
-            Some(&voice),
-            &client,
-            &event,
-            "!r:example.org",
-            &mut content,
-            None,
-        )
-        .await;
+        let posted =
+            transcribe_audio_body(Some(&voice), &event, "!r:example.org", &mut content, None).await;
         assert!(posted.is_none(), "a reused transcript is not re-posted");
         assert_eq!(content["body"], "🎙 (voice note, 0:42) already done");
         assert!(!runs.exists(), "the model ran again");
