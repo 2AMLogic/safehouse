@@ -8,6 +8,7 @@
 
 mod backoff;
 mod config_secrets;
+mod deferred;
 mod egress;
 mod envelope;
 mod leave;
@@ -632,6 +633,7 @@ async fn run() -> Result<()> {
         alone_watch,
     };
     let mut rooms = start_routing(&client, &contexts, catch_up).await;
+    let transcription = rooms.deferred.stopper();
     let start_rpc = |stop| tokio::spawn(rpc::serve(client.clone(), registry, socket_path, stop));
 
     println!("safehoused: entering sync loop (sync v2); ctrl-c to stop");
@@ -644,6 +646,8 @@ async fn run() -> Result<()> {
     // still cancel it mid-backoff via the select! below.
     let sync = resilient_sync(&client, &contexts, &mut rooms);
     run_until_shutdown(sync, start_rpc, async {
+        // The note stays queued; the next start transcribes it.
+        transcription.stop();
         client
             .encryption()
             .backups()
@@ -779,7 +783,9 @@ async fn start_routing(
         Pass::ColdBoot
     };
     route_response(client, contexts, response, &mut rooms, pass).await;
-    retry_undecryptable(client, contexts).await;
+    retry_undecryptable(client, contexts, &mut rooms).await;
+    // Starts on the first waiting note without waiting for it (#389).
+    rooms.deferred.pump(client, contexts).await;
     // Reconciliation and the boot sweep may have left rooms omitted by /sync.
     rooms.joined.retain(|id| {
         client
@@ -800,6 +806,15 @@ async fn start_routing(
     rooms
 }
 
+/// What a queued event brings to its routing (#389).
+#[derive(Default)]
+struct Turn {
+    /// The finished transcription of this note.
+    ready: Option<Transcription>,
+    /// A redaction or edit of this event is waiting behind it.
+    superseded: bool,
+}
+
 /// Dispatch the same original (non-state, unredacted) event shapes for sync
 /// and recovered history alike. Messages are passed as raw events so an edit
 /// with unusable replacement content can still use its fallback body.
@@ -808,6 +823,7 @@ async fn route_timeline_event(
     room: &Room,
     contexts: &HandlerContexts,
     raw: &Raw<AnySyncTimelineEvent>,
+    turn: Turn,
 ) {
     #[derive(Deserialize)]
     struct Shape {
@@ -842,6 +858,7 @@ async fn route_timeline_event(
                 Ctx(contexts.egress.clone()),
                 Ctx(contexts.transcriber.clone()),
                 Ctx(contexts.unknown_persona_ack),
+                turn,
             )
             .await
             {
@@ -1004,6 +1021,9 @@ where
 /// no bespoke checkpointing is needed.
 ///
 /// Record a completed sync only after its room timelines have been routed.
+///
+/// Finished transcriptions are delivered between sync responses, and while
+/// backing off from a failed one (#389).
 async fn resilient_sync(
     client: &Client,
     contexts: &HandlerContexts,
@@ -1011,20 +1031,48 @@ async fn resilient_sync(
 ) -> Result<()> {
     use futures_util::StreamExt;
     let registry = &contexts.registry;
+    // Never contended: the attempt and the backoff sleep take turns.
+    let rooms = tokio::sync::Mutex::new(rooms);
     retry_sync_attempts(
         async || {
+            let mut rooms = rooms.lock().await;
+            rooms.deferred.pump(client, contexts).await;
             let mut stream = Box::pin(client.sync_stream(SyncSettings::default()).await);
-            while let Some(response) = stream.next().await {
-                route_response(client, contexts, response?, rooms, Pass::Live).await;
-                // A late room key comes in a sync response of its own.
-                retry_undecryptable(client, contexts).await;
-                registry.record_sync_completed();
+            loop {
+                tokio::select! {
+                    response = stream.next() => {
+                        let Some(response) = response else { break };
+                        route_response(client, contexts, response?, &mut rooms, Pass::Live).await;
+                        // A late room key comes in a sync response of its own.
+                        retry_undecryptable(client, contexts, &mut rooms).await;
+                        rooms.deferred.pump(client, contexts).await;
+                        registry.record_sync_completed();
+                    }
+                    () = rooms.deferred.finished() => {
+                        rooms.deferred.pump(client, contexts).await;
+                    }
+                }
             }
             Ok(())
         },
         classify_sync_error,
         |err| format!("{err:#}"),
-        |secs| tokio::time::sleep(Duration::from_secs(secs)),
+        |secs| {
+            let rooms = &rooms;
+            async move {
+                let mut rooms = rooms.lock().await;
+                let sleep = tokio::time::sleep(Duration::from_secs(secs));
+                tokio::pin!(sleep);
+                loop {
+                    tokio::select! {
+                        () = &mut sleep => break,
+                        () = rooms.deferred.finished() => {
+                            rooms.deferred.pump(client, contexts).await;
+                        }
+                    }
+                }
+            }
+        },
         |attempt, backoff| registry.record_retry_attempt(attempt, backoff),
     )
     .await
@@ -1557,6 +1605,7 @@ fn message_event(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn on_message(
     raw: Raw<OriginalSyncRoomMessageEvent>,
     room: Room,
@@ -1565,6 +1614,7 @@ async fn on_message(
     Ctx(egress): Ctx<EgressHandle>,
     Ctx(transcriber): Ctx<TranscribeHandle>,
     Ctx(UnknownPersonaAck(ack_unknown)): Ctx<UnknownPersonaAck>,
+    turn: Turn,
 ) -> Result<()> {
     let mut content: Value = raw
         .get_field("content")?
@@ -1630,8 +1680,11 @@ async fn on_message(
         &event,
         room.room_id().as_str(),
         &mut content,
+        turn.ready,
     )
-    .await;
+    .await
+    // Not the transcript of something already taken back or replaced.
+    .filter(|_| !turn.superseded);
 
     if !own_event {
         println!(
@@ -1775,7 +1828,9 @@ async fn on_message(
     // of a source event inside its delay window suppresses the pending
     // completion — the same "undo" a human has in Element — so an edit is
     // routed to `retract` rather than treated as a fresh completion to queue.
-    if let Some(egress) = egress.as_ref() {
+    // A superseded event is not queued for publication; what supersedes it
+    // was retracted on arrival.
+    if let Some(egress) = egress.as_ref().filter(|_| !turn.superseded) {
         let room_id = room.room_id().as_str().to_owned();
         if let Some(target) = egress::edit_target(&content) {
             if let Err(err) = egress.retract(&room_id, &target).await {
@@ -1904,6 +1959,7 @@ async fn transcribe_audio_body(
     event: &OriginalSyncRoomMessageEvent,
     room_id: &str,
     content: &mut Value,
+    ready: Option<Transcription>,
 ) -> Option<String> {
     let voice = voice?;
     let transcriber = voice.transcriber();
@@ -1916,10 +1972,17 @@ async fn transcribe_audio_body(
         transcribe::apply_body(content, &body);
         return None;
     }
-    let audio_content = content.clone();
-    let outcome = transcriber
-        .transcribe(&note, || fetch_audio(client.clone(), audio_content))
-        .await;
+    // A note that had to wait was transcribed already (`deferred.rs`); this
+    // runs the transcriber only if the queue could not take it.
+    let outcome = match ready {
+        Some(outcome) => outcome,
+        None => {
+            let audio_content = content.clone();
+            transcriber
+                .transcribe(&note, || fetch_audio(client.clone(), audio_content))
+                .await
+        }
+    };
 
     transcribe::apply_to_content(content, &outcome);
     voice.persist(event_id, &outcome).await;
@@ -2143,7 +2206,11 @@ async fn stop_waiting_for_key(room: &Room, contexts: &HandlerContexts, event_id:
 /// decrypt now, oldest first (#377). Runs between sync responses, so nothing
 /// else is being routed. A failed attempt also has the SDK look for the key in
 /// the server-side backup, which a later pass then finds.
-async fn retry_undecryptable(client: &Client, contexts: &HandlerContexts) {
+async fn retry_undecryptable(
+    client: &Client,
+    contexts: &HandlerContexts,
+    rooms: &mut RoomTracking,
+) {
     let registry = &contexts.registry;
     let kept = match registry.mailbox.undecryptable().await {
         Ok(kept) => kept,
@@ -2174,6 +2241,11 @@ async fn retry_undecryptable(client: &Client, contexts: &HandlerContexts) {
             // No longer in the room: not mail for this daemon any more.
             _ => None,
         };
+        // Queued before it is forgotten, so a stop cannot lose it (#389).
+        let queued = match (&room, &decrypted) {
+            (Some(room), Some(event)) => rooms.deferred.defer(room, contexts, event, true).await,
+            _ => false,
+        };
         // Forgotten first: if this fails, delivering would repeat every sync.
         if let Err(err) = registry
             .mailbox
@@ -2186,7 +2258,9 @@ async fn retry_undecryptable(client: &Client, contexts: &HandlerContexts) {
         }
         if let (Some(room), Some(event)) = (room, decrypted) {
             println!("safehoused: room key arrived for {event_id} in {room_id}; delivering it");
-            route_timeline_event(client, &room, contexts, &event).await;
+            if !queued {
+                route_timeline_event(client, &room, contexts, &event, Turn::default()).await;
+            }
         }
     }
     registry.record_undecryptable_waiting(waiting);
@@ -4175,6 +4249,7 @@ mod live_transcript_tests {
             &event,
             "!r:example.org",
             &mut content,
+            None,
         )
         .await;
         assert!(posted.is_none());
@@ -4199,6 +4274,7 @@ mod live_transcript_tests {
             &event,
             "!r:example.org",
             &mut content,
+            None,
         )
         .await;
         let body = content["body"].as_str().unwrap().to_owned();
@@ -4232,6 +4308,7 @@ mod live_transcript_tests {
             &event,
             "!r:example.org",
             &mut content,
+            None,
         )
         .await;
         assert!(posted.is_none(), "a reused transcript is not re-posted");
@@ -4255,7 +4332,11 @@ mod catch_up_tests {
 
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
+    use std::path::PathBuf;
+
     use super::*;
+
+    include!("voice_queue_tests.rs");
 
     const ROOM: &str = "!fleet:example.org";
     const BOT: &str = "@safehoused:example.org";
@@ -4303,6 +4384,12 @@ mod catch_up_tests {
         stalled: bool,
         /// Every room the daemon has sent `/join` for, in arrival order.
         joins: Vec<String>,
+        /// Never answer the next message containing this.
+        stall_send_containing: Option<String>,
+        /// Messages the daemon has sent.
+        sends: usize,
+        /// Report [`ROOM`] as left.
+        leaving: bool,
         /// Whether `/join` is refused, as it is for an invite the server has
         /// revoked.
         refuse_joins: bool,
@@ -4522,7 +4609,8 @@ mod catch_up_tests {
         }
         let mut rooms = json!({"join": {}});
         if !log.before_join && !(log.omit_quiet_room && fresh_is_empty) {
-            rooms["join"][ROOM] = room;
+            let section = if log.leaving { "leave" } else { "join" };
+            rooms[section][ROOM] = room;
         }
         let invites: Vec<(&str, &str)> = fresh
             .iter()
@@ -4660,6 +4748,7 @@ mod catch_up_tests {
                 403,
                 json!({"errcode": "M_FORBIDDEN", "error": "history inaccessible"}),
             ),
+            ("GET", p) if p.contains("/download/") => (200, json!("audio")),
             // A backward page ending before `from`, with redactions applied.
             ("GET", p) if p.ends_with("/messages") => {
                 let param = |name: &str| query.split('&').find_map(|kv| kv.strip_prefix(name));
@@ -4703,7 +4792,17 @@ mod catch_up_tests {
             ("PUT", p) if p.contains("/send/") => {
                 let stall = {
                     let mut log = log.lock().unwrap();
-                    let stall = std::mem::take(&mut log.stall_next_send);
+                    log.sends += 1;
+                    let mut stall = std::mem::take(&mut log.stall_next_send);
+                    let sent = String::from_utf8_lossy(&body);
+                    if log
+                        .stall_send_containing
+                        .as_ref()
+                        .is_some_and(|text| sent.contains(text.as_str()))
+                    {
+                        log.stall_send_containing = None;
+                        stall = true;
+                    }
                     log.stalled |= stall;
                     stall
                 };
@@ -4747,12 +4846,12 @@ mod catch_up_tests {
         /// and recovery steps of `boot` need a real homeserver and are not
         /// part of what is under test.
         async fn start(hs: &Homeserver, dir: &Path) -> Self {
-            Self::start_with(hs, dir, personas(), None, None).await
+            Self::start_with(hs, dir, personas(), None, None, None).await
         }
 
         /// [`Self::start`] for a daemon configured with public-feed egress.
         async fn start_with_egress(hs: &Homeserver, dir: &Path, egress: EgressHandle) -> Self {
-            Self::start_with(hs, dir, personas(), egress, None).await
+            Self::start_with(hs, dir, personas(), egress, None, None).await
         }
 
         /// [`Self::start`] for a daemon whose `invite_allowlist` is `allowlist`.
@@ -4761,7 +4860,7 @@ mod catch_up_tests {
             dir: &Path,
             allowlist: Vec<&str>,
         ) -> Self {
-            Self::start_with(hs, dir, personas(), None, Some(allowlist)).await
+            Self::start_with(hs, dir, personas(), None, Some(allowlist), None).await
         }
 
         async fn start_with(
@@ -4770,6 +4869,7 @@ mod catch_up_tests {
             personas: Vec<String>,
             egress: EgressHandle,
             invite_allowlist: Option<Vec<&str>>,
+            voice: Option<&Gate>,
         ) -> Self {
             let client = Client::builder()
                 .homeserver_url(&hs.url)
@@ -4787,6 +4887,16 @@ mod catch_up_tests {
 
             let mailbox = Mailbox::open(&dir.join("mailbox.sqlite3")).expect("mailbox");
             let registry = Registry::new(personas, mailbox);
+            let transcriber = match voice {
+                Some(gate) => {
+                    let store = TranscriptStore::open(client.clone(), "passphrase")
+                        .await
+                        .expect("transcript store");
+                    let transcriber = Transcriber::open(gate.config()).expect("transcriber");
+                    Some(VoiceNotes::new(transcriber, store).0)
+                }
+                None => None,
+            };
             let contexts = HandlerContexts {
                 registry,
                 invite_allowlist: Arc::new(
@@ -4794,7 +4904,7 @@ mod catch_up_tests {
                 ),
                 unknown_persona_ack: UnknownPersonaAck(true),
                 egress,
-                transcriber: None,
+                transcriber,
                 alone_watch: None,
             };
             let rooms = start_routing(&client, &contexts, catch_up).await;
@@ -6007,7 +6117,7 @@ mod catch_up_tests {
 
         let mut configured = personas();
         configured.push("editor_agent".to_owned());
-        let mut daemon = Daemon::start_with(&hs, &dir, configured.clone(), None, None).await;
+        let mut daemon = Daemon::start_with(&hs, &dir, configured.clone(), None, None, None).await;
         let edit = json!({
             "type": "m.room.message", "event_id": "$edit", "sender": HUMAN,
             "origin_server_ts": 5,
@@ -6171,7 +6281,7 @@ mod catch_up_tests {
         // Replaying the same handoff now directs ordinary replies to the editor.
         let mut configured = personas();
         configured.push("editor_agent".to_owned());
-        let mut daemon = Daemon::start_with(&hs, &dir, configured.clone(), None, None).await;
+        let mut daemon = Daemon::start_with(&hs, &dir, configured.clone(), None, None, None).await;
         for (id, body) in [("$original", "use 2024"), ("$retained", "first appendix")] {
             hs.post(human(id, Some("$root"), body));
             daemon.sync_until_caught_up(&hs).await;
@@ -6196,7 +6306,7 @@ mod catch_up_tests {
         assert_eq!(saved["$retained"].persona, "editor_agent");
         drop(daemon);
 
-        let mut daemon = Daemon::start_with(&hs, &dir, configured.clone(), None, None).await;
+        let mut daemon = Daemon::start_with(&hs, &dir, configured.clone(), None, None, None).await;
         for (id, original, body, to) in [
             ("$edit", "$original", "use 2025", "*"),
             (
@@ -6277,7 +6387,7 @@ mod catch_up_tests {
         }));
         let mut configured = personas();
         configured.push("editor_agent".to_owned());
-        let mut daemon = Daemon::start_with(&hs, &dir, configured.clone(), None, None).await;
+        let mut daemon = Daemon::start_with(&hs, &dir, configured.clone(), None, None, None).await;
         for persona in &configured {
             let notifications = daemon.check(persona).await;
             assert_eq!(notifications.len(), 1);

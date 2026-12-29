@@ -23,7 +23,12 @@
 //! The event being routed at a stop is routed again. `filed` records each
 //! (room, event, persona) delivery in the same transaction as its mailbox
 //! row, so the repeat files nothing even if the row has since been consumed
-//! and collected. A room's records are dropped when its position advances.
+//! and collected. A room's records are dropped when its position advances,
+//! except those of events still queued behind a voice note.
+//!
+//! **Queued events (#389)** wait here, decrypted, behind a voice note that is
+//! being transcribed (`deferred.rs`). The routing position may pass them:
+//! a restart routes them from this queue, not from room history.
 //!
 //! **Thread targets (#302)** are also kept here, and only
 //! because a redaction takes them out of the room: which persona a thread
@@ -426,6 +431,17 @@ pub struct UndecryptableEvent {
     pub event: String,
 }
 
+/// An event queued by [`Mailbox::defer`].
+#[derive(Debug, Clone)]
+pub struct DeferredEvent {
+    pub seq: i64,
+    pub event_id: String,
+    /// The decrypted timeline event's JSON.
+    pub event: String,
+    /// False for history that only seeds thread state.
+    pub deliver: bool,
+}
+
 /// The route saved for an event by the thread-target record or a mailbox
 /// delivery. A delivery predating Matrix metadata has only its recipient.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -486,6 +502,15 @@ impl Mailbox {
                 event    TEXT NOT NULL,
                 kept_at  INTEGER NOT NULL DEFAULT (unixepoch()),
                 PRIMARY KEY (room_id, event_id)
+            );
+            CREATE TABLE IF NOT EXISTS deferred (
+                seq      INTEGER PRIMARY KEY AUTOINCREMENT,
+                room_id  TEXT NOT NULL,
+                event_id TEXT NOT NULL,
+                event    TEXT NOT NULL,
+                deliver  INTEGER NOT NULL,
+                target   TEXT,
+                UNIQUE (room_id, event_id)
             );
             CREATE TABLE IF NOT EXISTS filed (
                 room_id  TEXT NOT NULL,
@@ -666,9 +691,120 @@ impl Mailbox {
                 [room_id],
             )?;
         }
-        // Nothing up to the new position is routed again.
-        tx.execute("DELETE FROM filed WHERE room_id = ?1", [room_id])?;
+        // Nothing up to the new position is routed again, except what is
+        // still queued and may be part way through routing.
+        tx.execute(
+            "DELETE FROM filed WHERE room_id = ?1 AND event_id NOT IN \
+                 (SELECT event_id FROM deferred WHERE room_id = ?1)",
+            [room_id],
+        )?;
         tx.commit()?;
+        Ok(())
+    }
+
+    /// #389: queue a timeline event behind a voice note. `target` is the
+    /// event it redacts or edits. Queueing an event again keeps its place.
+    pub async fn defer(
+        &self,
+        room_id: &str,
+        event_id: &str,
+        event: &str,
+        deliver: bool,
+        target: Option<&str>,
+    ) -> Result<()> {
+        self.conn
+            .lock()
+            .await
+            .execute(
+                "INSERT OR IGNORE INTO deferred (room_id, event_id, event, deliver, target) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![room_id, event_id, event, deliver, target],
+            )
+            .context("queueing event")?;
+        Ok(())
+    }
+
+    /// Rooms with queued events, the longest waiting first.
+    pub async fn deferred_rooms(&self) -> Result<Vec<String>> {
+        let conn = self.conn.lock().await;
+        let mut stmt = conn
+            .prepare("SELECT room_id FROM deferred GROUP BY room_id ORDER BY MIN(seq)")
+            .context("preparing queued rooms query")?;
+        let rows = stmt
+            .query_map([], |row| row.get(0))
+            .context("reading queued rooms")?;
+        rows.collect::<rusqlite::Result<_>>()
+            .context("reading queued room row")
+    }
+
+    pub async fn deferred_head(&self, room_id: &str) -> Result<Option<DeferredEvent>> {
+        self.conn
+            .lock()
+            .await
+            .query_row(
+                "SELECT seq, event_id, event, deliver FROM deferred \
+                 WHERE room_id = ?1 ORDER BY seq LIMIT 1",
+                [room_id],
+                |row| {
+                    Ok(DeferredEvent {
+                        seq: row.get(0)?,
+                        event_id: row.get(1)?,
+                        event: row.get(2)?,
+                        deliver: row.get(3)?,
+                    })
+                },
+            )
+            .optional()
+            .context("reading the next queued event")
+    }
+
+    /// The queued events of a room as JSON, oldest first.
+    pub async fn deferred_events(&self, room_id: &str) -> Result<Vec<String>> {
+        let conn = self.conn.lock().await;
+        let mut stmt = conn
+            .prepare("SELECT event FROM deferred WHERE room_id = ?1 ORDER BY seq")
+            .context("preparing queued events query")?;
+        let rows = stmt
+            .query_map([room_id], |row| row.get(0))
+            .context("reading queued events")?;
+        rows.collect::<rusqlite::Result<_>>()
+            .context("reading queued event row")
+    }
+
+    pub async fn deferred_count(&self, room_id: &str) -> Result<usize> {
+        self.conn
+            .lock()
+            .await
+            .query_row(
+                "SELECT COUNT(*) FROM deferred WHERE room_id = ?1",
+                [room_id],
+                |row| row.get(0),
+            )
+            .context("counting queued events")
+    }
+
+    /// Whether a queued event redacts or edits `event_id`.
+    pub async fn deferred_targets(&self, room_id: &str, event_id: &str) -> Result<bool> {
+        self.conn
+            .lock()
+            .await
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM deferred WHERE room_id = ?1 AND target = ?2)",
+                [room_id, event_id],
+                |row| row.get(0),
+            )
+            .context("looking for a queued redaction or edit")
+    }
+
+    pub async fn remove_deferred(&self, room_id: &str, seq: i64) -> Result<()> {
+        self.conn
+            .lock()
+            .await
+            .execute(
+                "DELETE FROM deferred WHERE room_id = ?1 AND seq = ?2",
+                params![room_id, seq],
+            )
+            .context("removing queued event")?;
         Ok(())
     }
 

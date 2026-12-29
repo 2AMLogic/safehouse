@@ -104,7 +104,8 @@ backed by eight research passes (2026-07-26) archived under [`docs/research/`](d
   component holding the room keys — downloads and decrypts the attachment, pipes it to a **local**
   transcriber (whisper.cpp; never a hosted API, since the audio arrived end-to-end encrypted), and
   synthesizes the envelope from the transcript: `🎙 (voice note, 0:42) <text>`. Bounded by size,
-  duration, a subprocess timeout, and a single-flight slot; any failure falls back to the file name
+  duration, a subprocess timeout, and a single-flight slot. While a note is transcribed, later messages
+  in its room wait behind it and other rooms are delivered as usual. Any failure falls back to the file name
   plus a visible reason, never a silent drop. Disabled unless configured; see `[transcribe]` in
   [`safehoused/example-config.toml`](safehoused/example-config.toml) and
   [`docs/design.md` §4.1.3](docs/design.md).

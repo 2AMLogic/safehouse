@@ -21,25 +21,17 @@
 //!   something an operator must build deliberately (by pointing `command` at
 //!   their own wrapper), never something the daemon does implicitly. The
 //!   recommended transcriber is whisper.cpp on the host.
-//! - **Bounded, four ways — with two caveats.** A size cap (`max_bytes`), a
+//! - **Bounded, four ways — with one caveat.** A size cap (`max_bytes`), a
 //!   duration cap (`max_seconds`), a wall-clock cap (`timeout_seconds`), and
 //!   a single-flight slot so a burst of voice notes can never fan out into N
-//!   concurrent transcriber processes on a 2-vCPU host. The caveats:
-//!   - *Sync-loop stall.* `on_message` awaits transcription inline, and
-//!     matrix-sdk 0.18 awaits every event-handler future to completion inside
-//!     sync-response processing (`event_handler::call_event_handlers`) before
-//!     the next `/sync` is issued. So while a voice note is transcribing the
-//!     daemon processes **no event in any room**, not merely no other voice
-//!     notes. `timeout_seconds` is applied to three *sequential* stages —
-//!     download, single-flight slot wait, subprocess — so the worst case per
-//!     voice note is up to ~3x `timeout_seconds` (6 minutes at the default
-//!     120) of daemon-wide stall. Because handler invocations are already
-//!     serialized by the sync loop, the single-flight slot is in practice only
-//!     contended by the `read` backfill (#231), and that never makes a live
-//!     note wait: a backfill run starts only while no live transcription is
-//!     in flight and is cancelled (its transcriber killed) the moment one
-//!     starts ([`Transcriber::transcribe_backfill`]). So the backfill adds no
-//!     sync-loop stall.
+//!   concurrent transcriber processes on a 2-vCPU host. `timeout_seconds` is
+//!   applied to three *sequential* stages — download, slot wait, subprocess —
+//!   so one note can take up to ~3x that. Only its own room waits for it
+//!   (`deferred.rs`); the other rooms are delivered meanwhile. Live notes are
+//!   transcribed one at a time, and the `read` backfill (#231) never makes one
+//!   wait: a backfill run starts only while no live note is waiting and is
+//!   cancelled (its transcriber killed) the moment one arrives
+//!   ([`Transcriber::transcribe_backfill`]). The caveat:
 //!   - *`max_bytes` is not a pre-download memory ceiling.* The pre-download
 //!     check uses the sender-controlled `info.size` and only fires when that
 //!     is present; a sender can omit or understate it. matrix-sdk 0.18's
@@ -165,11 +157,10 @@ pub struct TranscribeConfig {
     /// download, and on how long a queued voice note waits for the
     /// single-flight slot. A transcriber that exceeds it is killed.
     ///
-    /// These are three *sequential* bounds, and transcription is awaited
-    /// inline in `on_message`, which blocks the matrix-sdk sync loop (no
-    /// event in any room is processed meanwhile). The worst-case stall per
-    /// voice note is therefore up to ~3x this value, not 1x. A live note never
-    /// waits for the slot behind the `read` backfill, which yields to it.
+    /// These are three *sequential* bounds, so the worst-case delay to one
+    /// voice note, and to what follows it in its room, is up to ~3x this
+    /// value. A live note never waits for the slot behind the `read`
+    /// backfill, which yields to it.
     #[serde(default = "default_timeout_seconds")]
     pub timeout_seconds: u64,
     /// Size cap, checked against the event's advertised `info.size` *before*
@@ -427,6 +418,8 @@ pub enum FailureKind {
     /// The transcriber exited non-zero (other than [`EXIT_UNDECODABLE`]) or
     /// died on a signal: an OOM kill, a binary mid-upgrade, a missing model.
     Crashed,
+    /// Too much mail was waiting behind a live note, or its task failed.
+    Abandoned,
 }
 
 impl FailureKind {
@@ -445,7 +438,8 @@ impl FailureKind {
             | FailureKind::Preempted
             | FailureKind::Spawn
             | FailureKind::Killed
-            | FailureKind::Crashed => false,
+            | FailureKind::Crashed
+            | FailureKind::Abandoned => false,
         }
     }
 }
@@ -488,6 +482,12 @@ impl Transcription {
             Transcription::Transcribed { .. } => true,
             Transcription::Fallback { kind, .. } => kind.is_final(),
         }
+    }
+
+    /// A live note delivered without its transcriber having finished (#389).
+    /// Not stored, so a later `read` backfills it.
+    pub fn abandoned(note: &AudioNote, reason: String) -> Self {
+        Self::fallback(note, FailureKind::Abandoned, reason)
     }
 
     fn fallback(note: &AudioNote, kind: FailureKind, reason: String) -> Self {
@@ -570,22 +570,22 @@ pub struct Transcriber {
     slot: Arc<Mutex<()>>,
     /// How many live transcriptions ([`Self::transcribe`]) are in flight
     /// (#231). A backfill run ([`Self::transcribe_backfill`]) starts only at
-    /// zero and is cancelled the moment it rises, so a live note, which
-    /// stalls the sync loop while it waits, never waits behind a backfill.
+    /// zero and is cancelled the moment it rises, so a live note, which holds
+    /// up its room while it waits, never waits behind a backfill.
     live: watch::Sender<usize>,
 }
 
-/// Counts one live transcription for as long as it is held.
-struct LiveGuard<'a>(&'a watch::Sender<usize>);
+/// Counts one live transcription, or notes waiting for one, while held.
+pub struct LiveGuard(watch::Sender<usize>);
 
-impl<'a> LiveGuard<'a> {
-    fn enter(live: &'a watch::Sender<usize>) -> Self {
+impl LiveGuard {
+    fn enter(live: &watch::Sender<usize>) -> Self {
         live.send_modify(|n| *n += 1);
-        Self(live)
+        Self(live.clone())
     }
 }
 
-impl Drop for LiveGuard<'_> {
+impl Drop for LiveGuard {
     fn drop(&mut self) {
         self.0.send_modify(|n| *n -= 1);
     }
@@ -630,6 +630,12 @@ impl Transcriber {
                 ""
             }
         )
+    }
+
+    /// Keep the backfill from starting between one queued live note and the
+    /// next (#389).
+    pub fn hold_backfill(&self) -> LiveGuard {
+        LiveGuard::enter(&self.live)
     }
 
     /// The whole pipeline for one live `m.audio` event: caps, download (via

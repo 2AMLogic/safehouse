@@ -149,7 +149,7 @@ only thing §5 envelope synthesis has to work from — is the file name. Unconfi
 it holds the room keys, so it is the only one that can decrypt the attachment. Doing it here gives
 every agent on the host the result instead of making each re-implement media decryption.
 
-When configured (`safehoused/src/transcribe.rs`, hooked into `on_message` *before*
+When configured (`safehoused/src/transcribe.rs`, applied in `on_message` *before*
 `envelope::from_event_json`):
 
 - **Local subprocess only, deliberately.** The configured `transcribe.command` is an absolute local
@@ -159,22 +159,37 @@ When configured (`safehoused/src/transcribe.rs`, hooked into `on_message` *befor
   hosted transcription API would quietly undo that for every voice note in the room. A hosted
   backend is therefore something an operator must build and point `command` at explicitly. The
   recommended transcriber is whisper.cpp on the host.
-- **Bounded four ways, with two caveats.** A size cap (`max_bytes`) checked against the
+- **Bounded four ways, with one caveat.** A size cap (`max_bytes`) checked against the
   sender-advertised `info.size` before download (only if the sender included it) and against the
   real byte count after; a duration cap (`max_seconds`); a wall-clock cap (`timeout_seconds`); and a
   daemon-wide single-flight slot, so a burst of voice notes can never fan out into N concurrent
-  transcriber processes on a small host. Caveats: (1) `info.size` is sender-controlled and may be
-  omitted or understated, and matrix-sdk 0.18 has no streaming/size-capped download, so the whole
+  transcriber processes on a small host. The caveat: `info.size` is sender-controlled and may be
+  omitted or understated, and matrix-sdk has no streaming/size-capped download, so the whole
   attachment is buffered before the post-download check; the real memory bound is the homeserver's
-  upload limit, not `max_bytes`. (2) Transcription is awaited inline in `on_message`, and
-  matrix-sdk awaits event handlers to completion before the next `/sync`, so while a voice note is
-  transcribing the daemon processes no event in any room. `timeout_seconds` bounds three sequential
-  stages (download, slot wait, subprocess), so the worst case is up to ~3x it; the single-flight
-  slot is contended only by the `read` backfill (#231, below), because the sync loop already
-  serializes handlers, and the backfill yields to a live note rather than making it wait.
-  Decoupling transcription from the sync loop (trading away in-turn ordering into §5 synthesis) and
-  a streaming download remain open follow-ons. The transcript folded into the body is length-clamped too — a mis-configured command
+  upload limit, not `max_bytes`. `timeout_seconds` bounds three sequential stages (download, slot
+  wait, subprocess), so one note can take up to ~3x it. A streaming download remains an open
+  follow-on. The transcript folded into the body is length-clamped too — a mis-configured command
   must not be able to push an unbounded body into every mailbox.
+- **Only the note's own room waits (#389, `safehoused/src/deferred.rs`).** The transcriber runs in
+  its own task; routing stays on the sync task. A note, and everything that follows it in its
+  room, is queued in the mailbox database and routed in order once the note is ready. Other rooms,
+  later sync responses and the RPC socket (including at a warm boot) are not held up.
+  - *Durable.* An event is committed to the queue before the routing position moves past it and is
+    removed only after it has been routed, so a restart routes what is left without paging history
+    for it, however far the position has moved. The position therefore means "filed or queued". A
+    late-key event is queued before it stops waiting for its key. Queued events are stored
+    decrypted, like mailbox envelopes, and include the attachment's media key.
+  - *Bounded.* Once a sync response is routed, at most 500 events wait per room
+    (`MAX_WAITING_PER_ROOM`). Beyond that the note in front is delivered as its file name plus the
+    reason, not stored, so a later `read` backfills it. Nothing is dropped.
+  - *One live note at a time*, the longest waiting first, so notes never time out on each other's
+    single-flight slot. The backfill is held off while any note is waiting.
+  - *Redactions and edits* stay behind the event they target, so the note is delivered and then the
+    redaction or edit. Their egress retraction happens on arrival, a superseded event is not
+    queued for publication, and its transcript is not posted to the room.
+  - *Leaving (and rejoining)* keeps what arrived while the daemon was in the room, in order. The
+    exception: a room forgotten and then a daemon restart before delivery drops its queue, with a
+    log line.
 - **Never silently partial.** The daemon does not attempt to trim an encoded Opus/Ogg stream. Audio
   over `max_seconds` is either trimmed *by the command* (when `command` carries a
   `{max_seconds}`/`{max_millis}` placeholder, substituted into argv) with the body saying
@@ -211,13 +226,13 @@ When configured (`safehoused/src/transcribe.rs`, hooked into `on_message` *befor
     backfill run. A transient live failure is still delivered with its note; a later `read` finds
     nothing stored and backfills the note. A note that keeps failing transiently is retried at most
     3 times per daemon run, so it cannot hold the per-read budget for ever.
-  - *Live notes come first.* A live note stalls the sync loop for every room while it waits, so it
-    must never wait behind a backfill. The backfill worker starts a run only while no live
-    transcription is in flight, and a live note that starts during a run cancels it at once
+  - *Live notes come first.* A live note holds up its room while it waits, so it must never wait
+    behind a backfill. The backfill worker starts a run only while no live note is in flight or
+    waiting, and a live note that starts during a run cancels it at once
     (dropping the run stops its transcriber's whole process group, below, and frees the slot once
     the group is gone, at most `TERM_GRACE` = 2s later). The cancelled note
     is not stored and not counted as an attempt; a later `read` queues it again. So the backfill
-    adds no sync-loop stall and can never cause a live note's slot timeout.
+    delays no live note and can never cause its slot timeout.
   - *A transcriber is stopped as a process group.* The command is spawned as the leader of its own
     process group. When it is cut short (the `timeout_seconds` cap on any run, live or backfill, or
     a cancelled backfill run), the whole group gets SIGTERM, then SIGKILL once the leader exits or

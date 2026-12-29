@@ -318,12 +318,9 @@ recovery_passphrase = "change-me-as-well"
 # the media download, and on how long a queued voice note waits for the
 # single-flight slot. Defaults to 120.
 #
-# NOTE: transcription is awaited inline by the sync loop, so while a voice
-# note is being transcribed the daemon processes NO event in ANY room. These
-# are three sequential waits, so the worst case is up to ~3x this value
-# (6 minutes at the default) of daemon-wide stall per voice note. Raise it
-# with that cost in mind. (The single-flight slot rarely contends in
-# production, as the sync loop already serializes handlers.)
+# NOTE: these are three sequential waits, so one voice note can take up to ~3x
+# this value (6 minutes at the default). Only its own room waits for it: later
+# messages there are delivered after the note, other rooms are not held up.
 # timeout_seconds = 120
 #
 # Size cap, checked against the event's advertised `info.size` BEFORE

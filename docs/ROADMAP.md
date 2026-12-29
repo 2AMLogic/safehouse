@@ -42,10 +42,6 @@ Done and on `main`:
 
 Direction, each with the question to answer first.
 
-- **Move voice-note transcription off the sync loop.** Today `on_message` awaits it inline, so one
-  note can stall every room for up to about three times `timeout_seconds` (documented in
-  `transcribe.rs`). Question: how is per-room message order into the mailbox kept if the transcript
-  arrives after later events?
 - **Access-token auth instead of a password** (Ask 1b on #215). Question: can the headless
   cross-signing bootstrap (D10), which uses `AuthData::Password` at cold start, work from a token? A
   spike against a disposable homeserver comes first.

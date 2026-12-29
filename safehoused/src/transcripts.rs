@@ -29,7 +29,7 @@
 //!   never waits: it returns the file name until the transcript is stored.
 //!   The backfill yields to live notes: a run starts only while no live
 //!   transcription is in flight, and a live note cancels one in progress
-//!   (`Transcriber::transcribe_backfill`), so it never stalls the sync loop.
+//!   (`Transcriber::transcribe_backfill`), so it never delays a live note.
 //! - **Only final outcomes are stored.** A transcript, or a failure that a
 //!   retry cannot change (over a cap, empty or undecodable audio, no text;
 //!   `FailureKind::is_final`). A failure that might pass (download error or

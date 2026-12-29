@@ -12,7 +12,10 @@ use matrix_sdk::{
     Client, Room, RoomState,
 };
 
-use crate::{replay_room_history, replay_thread_events, route_timeline_event, HandlerContexts};
+use crate::{
+    deferred::Deferred, replay_room_history, replay_thread_events, route_timeline_event,
+    HandlerContexts, Turn,
+};
 
 type Event = Raw<AnySyncTimelineEvent>;
 
@@ -24,6 +27,8 @@ pub struct RoomTracking {
     /// Routing positions the mailbox database refused to take. They stand in
     /// for the stale stored ones, so a later fill cannot refile mail.
     unsaved: HashMap<OwnedRoomId, Option<String>>,
+    /// Events waiting on a voice note (#389).
+    pub deferred: Deferred,
 }
 
 /// Keep the membership from *before* the SDK applies the first response.
@@ -72,6 +77,9 @@ pub enum Pass {
 
 /// Process a sync response before requesting the next. At boot the replay
 /// for each room ends before its first deliverable event, including backfill.
+///
+/// An event that has to wait for a voice note is queued rather than routed
+/// (`deferred.rs`); the caller then pumps the queue.
 ///
 /// The routing position advances after each event, and a warm boot pages every
 /// known room back to it, so a stop part way through a response loses nothing
@@ -166,13 +174,18 @@ pub async fn route_response(
         }
         // A room first seen now has no thread state yet.
         if (at_boot || !previously_joined) && room.state() == RoomState::Joined {
-            replay_room_history(
-                &room,
-                &contexts.registry,
-                batch.before.clone(),
-                &batch.events,
-            )
-            .await;
+            // What is still queued is routed later, like this batch.
+            let mut unrouted: Vec<Event> = contexts
+                .registry
+                .mailbox
+                .deferred_events(id.as_str())
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|json| Event::from_json_string(json).ok())
+                .collect();
+            unrouted.extend(batch.events.iter().cloned());
+            replay_room_history(&room, &contexts.registry, batch.before.clone(), &unrouted).await;
         }
         let deliverable = if pass == Pass::ColdBoot {
             vec![false; batch.events.len()]
@@ -193,8 +206,10 @@ pub async fn route_response(
             .recorded_thread_targets(id.as_str(), history_ids.iter().map(String::as_str))
             .await;
         for (event, deliver) in batch.events.iter().zip(deliverable) {
-            if deliver {
-                route_timeline_event(client, &room, contexts, event).await;
+            if rooms.deferred.defer(&room, contexts, event, deliver).await {
+                // Held durably, so the position may pass it.
+            } else if deliver {
+                route_timeline_event(client, &room, contexts, event, Turn::default()).await;
             } else {
                 observe_thread(&room, contexts, event, &recorded).await;
             }
@@ -235,7 +250,7 @@ pub async fn route_response(
 }
 
 /// Seed §5.2 thread routing from an event that is not mail for this daemon.
-async fn observe_thread(
+pub async fn observe_thread(
     room: &Room,
     contexts: &HandlerContexts,
     event: &Event,
