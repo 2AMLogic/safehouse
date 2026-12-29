@@ -85,7 +85,7 @@ backed by eight research passes (2026-07-26) archived under [`docs/research/`](d
   unix-socket RPC, envelope dispatch, per-persona mailbox), [`safehouse-mcp/`](safehouse-mcp/)
   (keyless stdio MCP shim: `safehouse_send` / `safehouse_read` / `safehouse_check` /
   `safehouse_create_room` / `safehouse_add_to_space` / `safehouse_list_rooms` /
-  `safehouse_fetch_media` — also runnable as a
+  `safehouse_fetch_media` / `safehouse_send_image` — also runnable as a
   one-shot operator CLI,
   see "Scripting the socket"). Q-J provenance is archived in
   [`docs/research/2026-07-26-qj-integration-test.md`](docs/research/2026-07-26-qj-integration-test.md).
@@ -114,9 +114,9 @@ backed by eight research passes (2026-07-26) archived under [`docs/research/`](d
   to download and decrypt that one event. The daemon accepts inline bytes rather than agent-chosen
   paths, limits transfers to 10 MiB, refuses executable/archive content, and does not retain a
   plaintext media copy. Programs can move other files with `send_file`/`fetch_file`
-  ([Opaque files](#opaque-files-388)). Through `safehouse-mcp` the same op is one call away (#366): the MCP tool
-  `safehouse_fetch_media` hands an image back as image content and the CLI `fetch-media` saves any
-  attachment to a private file — see
+  ([Opaque files](#opaque-files-388)). Agents can post images with `safehouse_send_image` or
+  `safehouse-mcp send-image`. To open an attachment, `safehouse_fetch_media` returns image content
+  and the CLI `fetch-media` saves a private file. See [Posting an image](#posting-an-image) and
   [Opening an attachment](#opening-an-attachment-366).
 - ✅ **The Oct 2026 "exclude insecure devices" deadline is cleared**, not just tracked: Element X
   shows no reduced-trust indicator for the self-signed daemon device (verified on a real phone).
@@ -458,6 +458,7 @@ export SAFEHOUSE_PERSONA=operator   # see the `personas` convention below
 
 safehouse-mcp read --room fleet-ops --limit 20
 safehouse-mcp send --to '*' --body 'status?' --room fleet-ops
+safehouse-mcp send-image --file ./latency.png --room fleet-ops --caption 'Median latency by hour'
 safehouse-mcp check --limit 10                 # peek — never advances a cursor
 safehouse-mcp check --consume                  # advances the operator persona's own cursor
 safehouse-mcp list-rooms
@@ -487,12 +488,12 @@ partial replies do not extend it.
 | Op | Deadline |
 |---|---|
 | `status` | 5s |
-| `send` | 180s, to leave room for speech synthesis and upload |
+| `send`, `send-image` | 180s for speech synthesis or attachment upload |
 | all others | 60s |
 
 `SAFEHOUSE_TIMEOUT_SECS` replaces all three with one value in seconds; it must be a positive number.
 Raise it if the daemon's `tts.timeout_seconds` is well above the default of 30. A timeout does not
-cancel work the daemon has started, and the shim never retries. If a `send`, `create_room`,
+cancel work the daemon has started, and the shim never retries. If a `send`, `send_image`, `create_room`,
 `add_to_space`, `invite` or `leave` times out after the request went out, it may still have
 happened, so look before trying again. A timed-out `check` from the shim leaves the mail unread
 (#364). Only against a daemon without the `ack` op may a consuming `check` already have marked it as
@@ -646,7 +647,7 @@ Where the table allows `room` to be omitted, the daemon selects its sole joined 
 | `hello` | `persona` | | n/a (it is the handshake) | | [Scripting the socket](#scripting-the-socket), [which ops a daemon answers](#scripting-the-socket) (#220) |
 | `status` | | | no | `status` | [Diagnosing "healthy and idle"](#scripting-the-socket) (#85), `rooms` (#222) |
 | `send` | `to`, `body`, and valid `completion-v1` `meta` when `type` is `completion` (omit `meta` or use `null` for other types) | `room`, `type`, `task_id`, `wake`, `speak`, `thread_root` | yes | `send` | [envelope-v1 §7](docs/protocol/envelope-v1.md), `speak` (#277) |
-| `send_image` | `image_base64`, `content_type` | `room`, `filename`, `caption`, `to`, `width`, `height`, `reply_to` | yes | | [Status](#status) |
+| `send_image` | `image_base64`, `content_type` | `room`, `filename`, `caption`, `to`, `width`, `height`, `reply_to` | yes | `send-image` | [Posting an image](#posting-an-image) |
 | `fetch_media` | `event_id` | `room` | yes | `fetch-media` | [Opening an attachment (#366)](#opening-an-attachment-366) |
 | `send_file` | `file_base64` | `room`, `filename`, `caption`, `to` | yes | | [Opaque files (#388)](#opaque-files-388) |
 | `fetch_file` | `event_id`, `sha256` | `room` | yes | | [Opaque files (#388)](#opaque-files-388) |
@@ -721,6 +722,21 @@ it yet. **Do not send `create_room` again**: that makes a second room with the s
 `add_to_space` with `space` set to the returned `parent_space` and `room` set to the returned
 `room_id`. It writes whichever half is missing, and ids resolve at once, with no sync needed first.
 Through `safehouse-mcp` the same reply is the text of a tool result marked `isError`.
+
+#### Posting an image
+
+Use `safehouse-mcp send-image --file PATH` or call `safehouse_send_image` with a string `file`
+path on the shim's host. Both take an optional `room` (ID, name or alias), `caption`, `to` and
+`reply_to` (CLI flags `--room`, `--caption`, `--to` and `--reply-to`). Omit `room` only when the
+daemon has joined exactly one room. The daemon checks room encryption before upload. Use `reply_to`
+to reply to a Matrix event. A `to` value (persona, Matrix user ID or `*`) affects only the caption
+attribution. Everyone in the room can see the image.
+
+The shim reads a nonempty regular file up to 10 MiB and identifies PNG, JPEG, GIF or WebP by its
+signature. The request carries the basename, image bytes, detected type and selected options.
+The invocation firewall and caption credential scan apply. Check the image itself for
+sensitive content before posting. Success returns `event_id` and `room_id`. If the request times
+out after the handshake, check room history before retrying because the image may have posted.
 
 #### Opening an attachment (#366)
 
@@ -808,9 +824,10 @@ comes back is an image or a file path, not text: an `UNTRUSTED ROOM CONTENT` not
 and text shown from one is inside the fence — see
 [Opening an attachment](#opening-an-attachment-366).
 
-**2. A credential-shaped body is refused before the socket is opened.** `send` scans the outgoing
-body for PEM private-key blocks, AWS access key ids, known vendor token prefixes (GitHub, GitLab,
-Slack, Anthropic/OpenAI, Google, npm, …), JWTs, URLs with embedded credentials, and
+**2. The shim checks outgoing text for credentials before connecting.** It scans the message body
+on `send` and the caption on `send-image` for PEM private-key blocks, AWS access key ids, known
+vendor token prefixes (GitHub, GitLab, Slack, Anthropic/OpenAI, Google, npm, …), JWTs, URLs with
+embedded credentials, and
 `token = <high-entropy value>` assignments. A match is refused with the rule name and a masked
 excerpt — never the value itself, which would otherwise land in a transcript or CI log. The check
 runs at the one choke point every op passes through, so no subcommand or tool can route around it.

@@ -30,7 +30,7 @@ pub const STATUS: Duration = Duration::from_secs(5);
 /// A `send` may wait for speech synthesis and its upload after the text is in
 /// the room, up to ~3x the daemon's `tts.timeout_seconds` (default 30). The
 /// daemon's policy can ask for speech on a `send` with no `speak` field, so
-/// every `send` gets this room.
+/// every `send` gets this room. Image uploads use the same limit.
 pub const SEND: Duration = Duration::from_secs(180);
 /// Every other op, most of which wait on the homeserver.
 pub const OTHER: Duration = Duration::from_secs(60);
@@ -134,6 +134,9 @@ impl Deadline {
             (Phase::Request, "send") => "The result is unknown: the message may have been \
                  sent. Read the room before trying again."
                 .to_owned(),
+            (Phase::Request, "send_image") => "The result is unknown: the image may have posted. \
+                 Check room history before retrying."
+                .to_owned(),
             (Phase::Request, "ack") => "The result is unknown: the delivered mail may \
                  come again."
                 .to_owned(),
@@ -162,7 +165,7 @@ impl Deadline {
 fn default_limit(op: &Value) -> Duration {
     match op.get("op").and_then(Value::as_str) {
         Some("status") => STATUS,
-        Some("send") => SEND,
+        Some("send" | "send_image") => SEND,
         _ => OTHER,
     }
 }
@@ -212,6 +215,7 @@ mod tests {
         // With or without `speak`: the daemon's policy may add speech.
         assert_eq!(default_limit(&json!({"op": "send"})), SEND);
         assert_eq!(default_limit(&json!({"op": "send", "speak": false})), SEND);
+        assert_eq!(default_limit(&json!({"op": "send_image"})), SEND);
         assert_eq!(default_limit(&json!({"op": "read"})), OTHER);
     }
 
@@ -239,6 +243,8 @@ mod tests {
             (json!({"op": "send"}), Phase::Connect, "was not sent"),
             (json!({"op": "send"}), Phase::Hello, "was not sent"),
             (json!({"op": "send"}), Phase::Request, "may have been sent"),
+            (json!({"op": "send_image"}), Phase::Connect, "was not sent"),
+            (json!({"op": "send_image"}), Phase::Hello, "was not sent"),
             (json!({"op": "leave"}), Phase::Request, "may have happened"),
             (
                 json!({"op": "create_room"}),

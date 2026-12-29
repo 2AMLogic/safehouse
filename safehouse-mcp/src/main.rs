@@ -17,7 +17,7 @@
 //!
 //! ## Operator CLI (see also README "Scripting the socket")
 //!
-//! `safehouse-mcp read|send|check|list-rooms|status|invite|leave|fetch-media` runs one op
+//! `safehouse-mcp read|send|check|list-rooms|status|invite|leave|fetch-media|send-image` runs one op
 //! against the daemon and prints the JSON reply — no MCP client, no hand-rolled
 //! envelope-v1 socket client required. The one reply that is not printed as it
 //! came is `fetch-media`'s (#366, see `media.rs`): an attachment's bytes go to
@@ -38,8 +38,8 @@
 //! Three things this binary refuses or annotates on the agent's behalf,
 //! because it — not the daemon — is what sits in the agent's working
 //! directory between a prompt and a room: room content read back through
-//! `read`/`check` is **fenced and labelled untrusted**, a `send` whose body
-//! is credential-shaped is **refused before the socket is opened**, and an
+//! `read`/`check` is **fenced and labelled untrusted**, a credential-shaped message body
+//! or image caption is **refused before the socket is opened**, and an
 //! invocation from a repository named in the operator's invention-firewall
 //! deny file is **refused outright**. None of them touch a daemon-side
 //! invariant: the socket is still AF_UNIX-only and `from` is still stamped by
@@ -50,6 +50,7 @@
 mod deadline;
 mod guard;
 mod media;
+mod send_image;
 
 use std::{
     env,
@@ -253,6 +254,10 @@ fn print_usage(out: &mut impl Write) {
     );
     let _ = writeln!(
         out,
+        "  safehouse-mcp send-image --file PATH [--room <id|name|alias>] [--caption <text>] [--to <target>] [--reply-to <$event>]"
+    );
+    let _ = writeln!(
+        out,
         "  safehouse-mcp check [--limit N] [--consume]   # defaults to peek: never advances the cursor"
     );
     let _ = writeln!(out, "  safehouse-mcp list-rooms");
@@ -287,7 +292,7 @@ fn print_usage(out: &mut impl Write) {
     let _ = writeln!(out);
     let _ = writeln!(
         out,
-        "Each daemon call has one deadline: {}s for status, {}s for send, {}s otherwise.",
+        "Each daemon call has one deadline: {}s for status, {}s for send and send-image, {}s otherwise.",
         deadline::STATUS.as_secs(),
         deadline::SEND.as_secs(),
         deadline::OTHER.as_secs()
@@ -313,7 +318,7 @@ fn print_usage(out: &mut impl Write) {
     );
     let _ = writeln!(
         out,
-        "  send refuses a credential-shaped body before it reaches the daemon"
+        "  send and send-image refuse credential-shaped bodies and captions before connecting"
     );
     let _ = writeln!(
         out,
@@ -343,12 +348,13 @@ impl CliCommand {
 
 /// Builds a CLI subcommand from its arguments. Returns `Ok(None)` when `sub`
 /// isn't a recognized subcommand name, signaling the caller to fall through
-/// to stdio-MCP-server mode instead. Pure and socket-free — the unit tests
+/// to stdio-MCP-server mode instead. Socket-free — the unit tests
 /// below exercise this directly, no daemon required.
 fn build_cli_op(sub: &str, args: &[String]) -> Result<Option<CliCommand>> {
     let command = match sub {
         "read" => CliCommand::op(build_read_op(args)?),
         "send" => CliCommand::op(build_send_op(args)?),
+        "send-image" => CliCommand::op(build_send_image_op(args)?),
         "check" => CliCommand::op(build_check_op(args)?),
         "list-rooms" => CliCommand::op(build_list_rooms_op(args)?),
         "status" => CliCommand::op(build_status_op(args)?),
@@ -433,6 +439,24 @@ fn build_send_op(args: &[String]) -> Result<Value> {
     anyhow::ensure!(op.get("to").is_some(), "send: --to is required");
     anyhow::ensure!(op.get("body").is_some(), "send: --body is required");
     Ok(op)
+}
+
+fn build_send_image_op(args: &[String]) -> Result<Value> {
+    let mut fields = json!({});
+    let mut i = 0;
+    while i < args.len() {
+        let flag = args[i].as_str();
+        let field = match flag {
+            "--file" => "file",
+            "--room" => "room",
+            "--caption" => "caption",
+            "--to" => "to",
+            "--reply-to" => "reply_to",
+            other => bail!("send-image: unknown argument {other:?}"),
+        };
+        fields[field] = Value::String(flag_value(args, &mut i, flag)?);
+    }
+    send_image::build_op(&fields)
 }
 
 /// `check` inverts the MCP tool's default: run bare, this is always a
@@ -736,6 +760,10 @@ fn handle_tool_call(msg: &Value, temp_dir: &Path) -> Result<Response> {
             );
             op
         }
+        "safehouse_send_image" => match send_image::build_op(&args) {
+            Ok(op) => op,
+            Err(err) => return Ok(tool_error(err)),
+        },
         "safehouse_create_room" => {
             let mut op = json!({"op": "create_room"});
             copy_fields(&args, &mut op, &["name", "invite", "space", "parent"]);
@@ -784,11 +812,15 @@ fn handle_tool_call(msg: &Value, temp_dir: &Path) -> Result<Response> {
             value: tool_result(&op_name, &reply)?,
             after_delivery: token.map_or(AfterDelivery::None, AfterDelivery::Acknowledge),
         }),
-        Err(err) => Ok(Response::plain(json!({
-            "content": [{"type": "text", "text": format!("{err:#}")}],
-            "isError": true,
-        }))),
+        Err(err) => Ok(tool_error(err)),
     }
+}
+
+fn tool_error(err: anyhow::Error) -> Response {
+    Response::plain(json!({
+        "content": [{"type": "text", "text": format!("{err:#}")}],
+        "isError": true,
+    }))
 }
 
 /// The MCP tool result for a daemon reply. The text is the whole reply, also
@@ -826,7 +858,7 @@ fn tool_result(op_name: &str, reply: &Value) -> Result<Value> {
 ///
 /// This is also the single choke point every outgoing op passes through, so
 /// the secret-shaped-body refusal (#181) lives here rather than in each
-/// subcommand/tool: a `send` carrying a credential is rejected before the
+/// subcommand/tool: a credential-shaped body or caption is rejected before the
 /// socket is opened, which is the last moment that value is still only in
 /// this process — past it, it is in the daemon, the homeserver, and every
 /// member's key backup, and nothing sent can be un-sent. A malformed `check`
@@ -973,6 +1005,21 @@ fn tool_definitions() -> Value {
                     "speak": {"type": "boolean", "description": "Also post this reply as a voice message (local text-to-speech on the daemon's host). true asks for speech on this send regardless of the daemon's policy; false declines it; omitted follows the daemon's [tts].when policy (default: only when answering a voice note). The text reply is always sent first; if speech was requested but failed the reply carries `audio_error`, otherwise `audio_event_id`. Needs [tts] configured on the daemon — without it, speak=true still sends the text and reports `audio_error`."}
                 },
                 "required": ["to", "body"]
+            }
+        },
+        {
+            "name": "safehouse_send_image",
+            "description": "Post a local PNG, JPEG, GIF or WebP image (up to 10 MiB) to an encrypted room. Review the image itself for sensitive content before posting. The shim checks the file signature and scans the caption for credentials. Returns event_id and room_id.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "file": {"type": "string", "description": "Path to a regular image file on the shim's host"},
+                    "room": {"type": "string", "description": "Room id, name or alias. Omit only when exactly one room is joined."},
+                    "caption": {"type": "string", "description": "Text shown with the image"},
+                    "to": {"type": "string", "description": "Persona, Matrix user id or * for caption attribution only. The whole room can see the image."},
+                    "reply_to": {"type": "string", "description": "Matrix event id to reply to, following its thread if present"}
+                },
+                "required": ["file"]
             }
         },
         {
@@ -2293,6 +2340,27 @@ mod tests {
                 "{expected}: {:?}",
                 scratch.entries()
             );
+        }
+    }
+
+    #[test]
+    fn send_image_help_and_tool_schema() {
+        let mut help = Vec::new();
+        print_usage(&mut help);
+        assert!(String::from_utf8(help)
+            .unwrap()
+            .contains("send-image --file PATH"));
+        let tools = tool_definitions();
+        let tool = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "safehouse_send_image")
+            .unwrap();
+        let schema = &tool["inputSchema"];
+        assert_eq!(schema["required"], json!(["file"]));
+        for field in ["file", "room", "caption", "to", "reply_to"] {
+            assert_eq!(schema["properties"][field]["type"], "string", "{field}");
         }
     }
 
