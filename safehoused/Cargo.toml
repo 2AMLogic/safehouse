@@ -23,6 +23,9 @@ pulldown-cmark = { version = "0.13", default-features = false, features = ["html
 # `send_image` op to decode its inline payload and name its type.
 base64 = "0.22"
 mime = "0.3"
+# Already vendored transitively via matrix-sdk (MIT/Apache-2.0). Hashes the
+# bytes `send_file` and `fetch_file` move (#388).
+sha2 = "0.10"
 # Outbound-only HTTP POST client for the egress sink (#31). Never used to
 # accept inbound connections — see egress.rs's `Sink::Http`.
 reqwest = { workspace = true }
