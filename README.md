@@ -540,7 +540,8 @@ daemon without the `ops` field predates it, and has neither `react` nor `redact`
 
 **Reactions: `react` and `redact` (#220).** Both act as the daemon's own Matrix account, pass the
 same persona gate as `send` (`hello` first), take a mandatory `room` (id, name or alias of a joined
-room), and work in encrypted rooms. Neither is logged.
+room), and work in encrypted rooms. Neither is logged. A reaction is **not** end-to-end encrypted,
+even there: matrix-sdk sends `m.reaction` in the clear, so the homeserver sees the key.
 
 ```jsonc
 // Put a reaction (an m.reaction with an m.annotation relation) on an event.
@@ -579,7 +580,7 @@ same mandatory `room` as `react`. Probe `"reactions" in ops` before relying on i
 
 It reads live from the homeserver's relations API, not the sync cache. Rows are sorted by `ts`
 (`origin_server_ts`, ms) then `event_id`, and carry no message body. Redacted reactions are left
-out. In an encrypted room each reaction is decrypted; one the daemon can't decrypt is counted in
+out. A reaction another client encrypted is decrypted; one the daemon can't decrypt is counted in
 `undecryptable` (whatever its key, since the key is encrypted too) rather than dropped. `truncated`
 is `true` when more matching reactions exist than were returned. The full rules are in
 [envelope-v1 §7c](docs/protocol/envelope-v1.md#7c-reading-reactions--the-reactions-op).
@@ -661,6 +662,11 @@ Where the table allows `room` to be omitted, the daemon selects its sole joined 
 | `read` | | `room`, `limit` | yes | `read` | [The read-vs-check cursor trap](#scripting-the-socket), #252 |
 | `check` | | `peek`, `limit` | yes | `check` | [The read-vs-check cursor trap](#scripting-the-socket), #321 |
 | `ack` | `token` | | yes | | [Acknowledging after delivery](#scripting-the-socket), [envelope-v1 §7e](docs/protocol/envelope-v1.md#7e-acknowledging-after-delivery--ack_token-and-the-ack-op) (#364) |
+
+`send` (including its voice reply), `send_image`, `react`, `send_file` and `fetch_file` refuse an
+unencrypted room, such as a Space, with an error naming it; nothing is uploaded or sent. `fetch_media`
+does not check: it only reads an event and posts nothing to the room. Space management ops work on
+unencrypted Spaces as before.
 
 #### Opaque files (#388)
 
