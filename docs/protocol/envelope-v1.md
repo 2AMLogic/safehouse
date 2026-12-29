@@ -410,7 +410,8 @@ and no `v` bump.
 `undecryptable`: how many events in the batch the daemon could not decrypt. Such an event yields no
 row, so before this count `read` dropped it without a trace, and a caller that counts rows could not
 tell "nothing was said" from "something was said I can't see". Redacted events and encrypted
-reactions (whose `m.annotation` relation is in the clear) are not counted: neither could ever have
+reactions (whose `m.annotation` relation is in the clear; `react` itself sends plaintext `m.reaction`,
+see §7c) are not counted: neither could ever have
 been a row. A non-zero count is a key gap, never a deletion signal (§7b). A caller that must fail
 closed on missing lines treats `undecryptable > 0` as missing lines. A daemon older than this field
 sends no `undecryptable` key at all, which such a caller should treat as unknown, not as `0`.
@@ -523,8 +524,10 @@ with `🤖`) reads the claims back here to see who was first.
 - **What is left out.** A redacted reaction (`unsigned.redacted_because`) is no reaction and is not
   returned or counted. Nor is an event whose decrypted `m.relates_to` is not an `m.annotation` of
   this `event_id`, or whose key `react` would refuse (so the op cannot carry long text).
-- **Encrypted rooms.** A reaction there is an `m.room.encrypted` event whose `m.relates_to` is in
-  the clear, which is how the homeserver files it under the target. The daemon decrypts each one
+- **Encrypted rooms.** A reaction there is not necessarily encrypted: the daemon's own `react`
+  (matrix-sdk 0.19.1) sends a plaintext `m.reaction`. Another client may send one as an
+  `m.room.encrypted` event whose `m.relates_to` is in the clear, which is how the homeserver files
+  it under the target. The daemon decrypts each of those
   and takes `key` from the decrypted content. One it cannot decrypt is counted in `undecryptable`
   instead. Its key is unknown, so it is counted even when the request names a `key`. A client that
   must not miss a claim treats `undecryptable > 0` as "there may be one I can't see".

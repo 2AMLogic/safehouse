@@ -20,11 +20,12 @@ use matrix_sdk::{
         },
         OwnedEventId, UInt,
     },
-    Client, Room,
+    Client,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+use super::ensure_encrypted;
 use crate::envelope;
 
 /// Largest file `send_file` accepts and `fetch_file` returns, decoded;
@@ -87,18 +88,6 @@ fn parse_send_file(req: &Value) -> Result<SendFile> {
         caption: super::parse_caption(req),
         to: super::parse_caption_to(req)?,
     })
-}
-
-async fn ensure_encrypted(op: &str, room: &Room) -> Result<()> {
-    anyhow::ensure!(
-        room.latest_encryption_state()
-            .await
-            .context("reading the room's encryption state")?
-            .is_encrypted(),
-        "{op} refuses unencrypted room {}",
-        room.room_id()
-    );
-    Ok(())
 }
 
 pub(super) async fn send_file(req: &Value, persona: &str, client: &Client) -> Result<Value> {

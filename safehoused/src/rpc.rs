@@ -1043,6 +1043,9 @@ async fn handle_op(
                 speak,
             } = build_send_envelope(persona, req)?;
             let room = resolve_room(client, req.get("room").and_then(Value::as_str))?;
+            // D6, before any root claim, so a refusal holds nothing. Covers
+            // the voice reply too.
+            ensure_encrypted("send", &room).await?;
 
             // §2: task/handoff chains sharing a `task_id` thread under that
             // task's root event. If we already know the root (from an
@@ -1153,6 +1156,8 @@ async fn handle_op(
         "send_image" => {
             let img = parse_send_image(req)?;
             let room = resolve_room(client, req.get("room").and_then(Value::as_str))?;
+            // D6, before the upload, so a refusal leaves nothing behind.
+            ensure_encrypted("send_image", &room).await?;
             let mut config = AttachmentConfig::new().info(AttachmentInfo::Image(BaseImageInfo {
                 width: img.width.map(UInt::from),
                 height: img.height.map(UInt::from),
@@ -1253,11 +1258,14 @@ async fn handle_op(
             // #220: an `m.annotation` reaction, sent as the daemon's own
             // account (D4 — one Matrix account speaks for every persona; the
             // persona gate in `handle_conn` is the access check, as for
-            // `send`). `Room::send` encrypts in an encrypted room exactly as
-            // `send`'s `send_raw` does. The request is validated before the
-            // room is resolved, so a bad key is reported on its own terms.
+            // `send`). Reactions are **not** encrypted: matrix-sdk sends
+            // `m.reaction` in the clear even in an encrypted room, so the
+            // guard below only keeps them out of unencrypted rooms (D6). The
+            // request is validated before the room is resolved, so a bad key
+            // is reported on its own terms.
             let target = parse_react(req)?;
             let room = resolve_room(client, Some(required_room("react", req)?))?;
+            ensure_encrypted("react", &room).await?;
             let content = ReactionEventContent::new(Annotation::new(target.event_id, target.key));
             let response = room.send(content).await.context("sending reaction")?;
             Ok(json!({
@@ -2645,6 +2653,21 @@ fn resolve_room(client: &Client, spec: Option<&str>) -> Result<Room> {
     Ok(joined.into_iter().nth(idx).expect("index within bounds"))
 }
 
+/// D6: refuse to put anything into an unencrypted room (a Space, or a
+/// plaintext room the daemon was invited to), naming the room. Call it before
+/// any upload, send or thread-root claim.
+async fn ensure_encrypted(op: &str, room: &Room) -> Result<()> {
+    anyhow::ensure!(
+        room.latest_encryption_state()
+            .await
+            .context("reading the room's encryption state")?
+            .is_encrypted(),
+        "{op} refuses unencrypted room {}",
+        room.room_id()
+    );
+    Ok(())
+}
+
 /// The server name to advertise in `m.space.child`/`m.space.parent` `via`
 /// lists — this daemon's own homeserver, the one guaranteed to be in the room.
 fn own_server_name(client: &Client) -> Result<OwnedServerName> {
@@ -2762,6 +2785,7 @@ mod tests {
     /// Room the thread-state tests observe in; `OTHER_ROOM` is a second one.
     const TEST_ROOM: &str = "!room:x";
     const OTHER_ROOM: &str = "!other:x";
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
     use serde_json::json;
@@ -5938,13 +5962,18 @@ mod tests {
         space: Option<Arc<std::sync::Mutex<FakeSpaceState>>>,
         /// #388: set by `with_files`; `None` for every other test.
         files: Arc<std::sync::Mutex<Option<FakeFiles>>>,
+        /// #396: rooms are encrypted unless a test clears this before
+        /// `logged_in_client`. (`with_space` rooms follow their own state.)
+        encrypted: Arc<AtomicBool>,
+        /// #396: the daemon's client, which holds the megolm keys needed to
+        /// read back what it sent.
+        client: Arc<std::sync::Mutex<Option<Client>>>,
     }
 
     /// #388: what a homeserver keeps for `send_file`/`fetch_file`: the
     /// uploaded media and the events sent, so both can be read back.
     #[derive(Default)]
     struct FakeFiles {
-        encrypted: bool,
         media: Vec<Vec<u8>>,
         /// `(event id, type, content)`, oldest first.
         events: Vec<(String, String, Value)>,
@@ -5977,16 +6006,6 @@ mod tests {
                 return ok(json!({}));
             }
             let rest = path.strip_prefix(&format!("/_matrix/client/v3/rooms/{FAKE_ROOM}/"))?;
-            if rest.starts_with("state/m.room.encryption") && self.encrypted {
-                return ok(json!({"algorithm": "m.megolm.v1.aes-sha2"}));
-            }
-            if rest == "members" {
-                return ok(json!({"chunk": [{
-                    "type": "m.room.member", "state_key": FAKE_BOT, "sender": FAKE_BOT,
-                    "room_id": FAKE_ROOM, "event_id": "$join", "origin_server_ts": 2,
-                    "content": {"membership": "join"},
-                }]}));
-            }
             if let Some(send) = rest.strip_prefix("send/") {
                 let kind = send.split('/').next()?.to_owned();
                 let id = format!("$sent-{}", self.events.len());
@@ -6017,6 +6036,9 @@ mod tests {
         /// The raw query string, without the `?`.
         query: String,
         body: Value,
+        /// #396: it arrived as `m.room.encrypted`; `path` and `body` hold
+        /// the decrypted event type and content.
+        encrypted: bool,
     }
 
     /// #299: a text send the homeserver has received and not yet answered.
@@ -6183,6 +6205,7 @@ mod tests {
         query: &str,
         body: &Value,
         latest_event: Option<&Value>,
+        encrypted: bool,
     ) -> (u16, Value) {
         let not_found = json!({"errcode": "M_NOT_FOUND", "error": "not found"});
         let room_prefix = rooms
@@ -6203,10 +6226,16 @@ mod tests {
                 200,
                 json!({"one_time_key_counts": {"signed_curve25519": 50}}),
             ),
-            ("POST", "/_matrix/client/v3/keys/query") => (200, json!({"device_keys": {}})),
-            // #277: a TTS voice reply is uploaded before it is sent. The
-            // room is not encrypted, so the plain media endpoints are used,
-            // and matrix-sdk asks the server's upload limit first.
+            // The bot is named (with no devices), or matrix-sdk waits seconds
+            // for its keys before every encrypted send.
+            ("POST", "/_matrix/client/v3/keys/query") => {
+                (200, json!({"device_keys": {(FAKE_BOT): {}}}))
+            }
+            // What sharing a megolm key with a one-member room touches.
+            ("POST", "/_matrix/client/v3/keys/claim") => (200, json!({"one_time_keys": {}})),
+            ("PUT", p) if p.starts_with("/_matrix/client/v3/sendToDevice/") => (200, json!({})),
+            // #277: a TTS voice reply is uploaded before it is sent, and
+            // matrix-sdk asks the server's upload limit first.
             ("GET", "/_matrix/client/v1/media/config") => {
                 (200, json!({"m.upload.size": 50 * 1024 * 1024}))
             }
@@ -6221,9 +6250,7 @@ mod tests {
                     } else {
                         format!("-{n}")
                     };
-                    join.insert(
-                        (*room).to_owned(),
-                        json!({
+                    let mut entry = json!({
                             "state": {"events": [
                                 {
                                     "type": "m.room.create", "state_key": "",
@@ -6239,8 +6266,19 @@ mod tests {
                                 },
                             ]},
                             "timeline": {"events": [], "limited": false},
-                        }),
-                    );
+                    });
+                    if encrypted {
+                        entry["state"]["events"]
+                            .as_array_mut()
+                            .expect("events array")
+                            .push(json!({
+                                "type": "m.room.encryption", "state_key": "",
+                                "sender": FAKE_BOT, "event_id": format!("$encryption{suffix}"),
+                                "origin_server_ts": 2,
+                                "content": {"algorithm": "m.megolm.v1.aes-sha2"},
+                            }));
+                    }
+                    join.insert((*room).to_owned(), entry);
                 }
                 let mut sync = json!({"next_batch": "s1", "rooms": {"join": join}});
                 if let Some(event) = latest_event {
@@ -6251,7 +6289,19 @@ mod tests {
             }
             (m, p) if !room_prefix.is_empty() && p.starts_with(&room_prefix) => {
                 let rest = &p[room_prefix.len()..];
-                if m == "PUT" && rest.starts_with("send/m.reaction/") {
+                if m == "GET" && rest.starts_with("state/m.room.encryption") && encrypted {
+                    (200, json!({"algorithm": "m.megolm.v1.aes-sha2"}))
+                } else if m == "GET" && rest == "members" {
+                    let room = &room_prefix["/_matrix/client/v3/rooms/".len()..];
+                    (
+                        200,
+                        json!({"chunk": [{
+                            "type": "m.room.member", "state_key": FAKE_BOT, "sender": FAKE_BOT,
+                            "room_id": room.trim_end_matches('/'), "event_id": "$join",
+                            "origin_server_ts": 2, "content": {"membership": "join"},
+                        }]}),
+                    )
+                } else if m == "PUT" && rest.starts_with("send/m.reaction/") {
                     (200, json!({"event_id": FAKE_REACTION_ID}))
                 } else if m == "PUT" && rest.starts_with("send/m.room.message/") {
                     // #277: a voice reply (an `m.audio` with the TTS marker)
@@ -6402,6 +6452,11 @@ mod tests {
                 }
                 (_, p) if p.starts_with(ROOMS) => {
                     let (room, rest) = p[ROOMS.len()..].split_once('/')?;
+                    match (method, rest) {
+                        ("GET", "members") => return Some((200, json!({"chunk": []}))),
+                        ("POST", "invite" | "leave" | "forget") => return Some((200, json!({}))),
+                        _ => {}
+                    }
                     let state = rest.strip_prefix("state/")?;
                     let (kind, key) = state.split_once('/').unwrap_or((state, ""));
                     match method {
@@ -6468,6 +6523,8 @@ mod tests {
                 latest_event: Default::default(),
                 space,
                 files: Default::default(),
+                encrypted: Arc::new(AtomicBool::new(true)),
+                client: Default::default(),
             };
             let server = hs.clone();
             tokio::spawn(async move {
@@ -6486,15 +6543,37 @@ mod tests {
             hs
         }
 
-        /// #388: a homeserver that stores media and sent events, with
-        /// `FAKE_ROOM` encrypted or not.
-        async fn with_files(encrypted: bool) -> Self {
+        /// #396: a homeserver whose rooms are not encrypted.
+        async fn unencrypted() -> Self {
             let hs = Self::start().await;
-            *hs.files.lock().unwrap() = Some(FakeFiles {
-                encrypted,
-                ..Default::default()
-            });
+            hs.encrypted.store(false, Ordering::SeqCst);
             hs
+        }
+
+        /// #388: a homeserver that stores media and sent events.
+        async fn with_files() -> Self {
+            let hs = Self::start().await;
+            *hs.files.lock().unwrap() = Some(FakeFiles::default());
+            hs
+        }
+
+        /// #396: the type and content of an `m.room.encrypted` send, read
+        /// with the daemon's own keys, so tests can assert on what was said.
+        async fn decrypt_send(&self, path: &str, content: &Value) -> Option<(String, Value)> {
+            let (room, _) = path
+                .strip_prefix("/_matrix/client/v3/rooms/")?
+                .split_once("/send/m.room.encrypted/")?;
+            let client = self.client.lock().unwrap().clone()?;
+            let room = client.get_room(<&RoomId>::try_from(room).ok()?)?;
+            let event = serde_json::from_value(json!({
+                "type": "m.room.encrypted", "sender": FAKE_BOT, "event_id": "$wire",
+                "origin_server_ts": 10, "content": content,
+            }))
+            .expect("encrypted event");
+            let decrypted = room.decrypt_event(&event, None).await.expect("decrypt");
+            let plain: Value =
+                serde_json::from_str(decrypted.raw().json().get()).expect("event json");
+            Some((plain["type"].as_str()?.to_owned(), plain["content"].clone()))
         }
 
         /// The content of one state event a `with_space` homeserver accepted.
@@ -6542,12 +6621,21 @@ mod tests {
                 .unwrap()
                 .as_mut()
                 .and_then(|files| files.route(&method, &path, &body));
+            let mut path = path;
+            let mut body_json = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            let mut encrypted = false;
+            if let Some((kind, content)) = self.decrypt_send(&path, &body_json).await {
+                path = path.replace("/send/m.room.encrypted/", &format!("/send/{kind}/"));
+                body_json = content;
+                encrypted = true;
+            }
             if let Some((status, reply)) = filed {
                 self.requests.lock().unwrap().push(FakeRequest {
                     method,
                     path,
                     query,
-                    body: serde_json::from_slice(&body).unwrap_or(Value::Null),
+                    body: body_json,
+                    encrypted,
                 });
                 let head = format!(
                     "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n\
@@ -6558,7 +6646,7 @@ mod tests {
                 stream.get_mut().write_all(&reply).await?;
                 return stream.get_mut().shutdown().await;
             }
-            let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            let body = body_json;
             let stateful = match &self.space {
                 Some(space) => space.lock().unwrap().route(&method, &path, &body),
                 None => None,
@@ -6571,6 +6659,7 @@ mod tests {
                     &query,
                     &body,
                     self.latest_event.lock().unwrap().as_ref(),
+                    self.encrypted.load(Ordering::SeqCst),
                 )
             });
             let request = FakeRequest {
@@ -6578,6 +6667,7 @@ mod tests {
                 path,
                 query,
                 body,
+                encrypted,
             };
             self.requests.lock().unwrap().push(request.clone());
             if let Some(barrier) = barrier {
@@ -6633,6 +6723,7 @@ mod tests {
                 .sync_once(matrix_sdk::config::SyncSettings::default())
                 .await
                 .expect("sync once");
+            *self.client.lock().unwrap() = Some(client.clone());
             if self.space.is_some() {
                 let syncing = client.clone();
                 tokio::spawn(async move {
@@ -7459,7 +7550,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_file_round_trips_encrypted() {
-        let hs = FakeHomeserver::with_files(true).await;
+        let hs = FakeHomeserver::with_files().await;
         let (mut write, mut read) = spawn_live_conn(&hs).await;
         for data in [random_bytes(4096), Vec::new()] {
             let sent = ask(
@@ -7499,7 +7590,7 @@ mod tests {
 
     #[tokio::test]
     async fn fetch_file_refuses_a_wrong_hash_and_a_wrong_event() {
-        let hs = FakeHomeserver::with_files(true).await;
+        let hs = FakeHomeserver::with_files().await;
         let (mut write, mut read) = spawn_live_conn(&hs).await;
         let file = ask(
             &mut write,
@@ -7565,7 +7656,7 @@ mod tests {
 
     #[tokio::test]
     async fn file_ops_refuse_an_unencrypted_or_unknown_room() {
-        let hs = FakeHomeserver::with_files(false).await;
+        let hs = FakeHomeserver::unencrypted().await;
         let (mut write, mut read) = spawn_live_conn(&hs).await;
         let sha = "0".repeat(64);
         for (room, expected) in [
@@ -7584,9 +7675,90 @@ mod tests {
         assert!(hs.requests_matching("PUT", "/send/").is_empty());
     }
 
+    // --- #396: nothing is sent into an unencrypted room (D6) ----------------
+
+    /// Every op that puts content into a room is refused for `room`, naming
+    /// it, with nothing uploaded or sent and no thread-root claim left held.
+    async fn assert_sends_refused(hs: &FakeHomeserver, room: &str) {
+        let registry = tts_registry("cat", tts::SpeakWhen::Always, 10);
+        let (mut write, mut read) = spawn_live_conn_with(hs, registry.clone()).await;
+        let send_req = |speak: bool| {
+            json!({"op": "send", "room": room, "to": "*", "type": "handoff",
+                   "task_id": NEW_TASK, "body": "hi", "speak": speak})
+        };
+        for (op, req) in [
+            ("send", send_req(false)),
+            ("send", send_req(true)),
+            (
+                "send",
+                json!({"op": "send", "room": room, "to": "*", "body": "hi"}),
+            ),
+            (
+                "send_image",
+                json!({"op": "send_image", "room": room, "content_type": "image/png",
+                       "image_base64": b64(b"\x89PNG\r\n\x1a\nx")}),
+            ),
+            (
+                "react",
+                json!({"op": "react", "room": room, "event_id": FAKE_OTHER_EVENT, "key": "x"}),
+            ),
+        ] {
+            let reply = ask(&mut write, &mut read, req).await;
+            assert_eq!(
+                refusal(&reply),
+                format!("{op} refuses unencrypted room {room}")
+            );
+        }
+        assert!(hs.requests_matching("POST", "/media/v3/upload").is_empty());
+        assert!(hs.requests_matching("PUT", "/send/").is_empty());
+        assert!(registry.root_claims.claim(room, NEW_TASK).is_ok());
+    }
+
+    #[tokio::test]
+    async fn send_ops_refuse_an_unencrypted_room() {
+        assert_sends_refused(&FakeHomeserver::unencrypted().await, FAKE_ROOM).await;
+    }
+
+    #[tokio::test]
+    async fn send_ops_refuse_a_space_which_stays_manageable() {
+        let hs = FakeHomeserver::with_space(FakeSpaceState::new()).await;
+        assert_sends_refused(&hs, FAKE_SPACE).await;
+
+        // Space management still works on the same unencrypted Space.
+        let (mut write, mut read) = spawn_live_conn(&hs).await;
+        for req in [
+            json!({"op": "list_rooms"}),
+            json!({"op": "status"}),
+            json!({"op": "members", "room": FAKE_SPACE}),
+            json!({"op": "invite", "room": FAKE_SPACE, "user": "@alice:example.org"}),
+            json!({"op": "create_room", "name": "child", "parent": FAKE_SPACE}),
+            json!({"op": "add_to_space", "space": FAKE_SPACE, "room": FAKE_CHILD}),
+            json!({"op": "leave", "room": FAKE_SPACE}),
+        ] {
+            let reply = ask(&mut write, &mut read, req).await;
+            assert_eq!(reply["ok"], true, "{reply}");
+        }
+    }
+
+    #[tokio::test]
+    async fn send_ops_succeed_in_an_encrypted_room() {
+        let hs = FakeHomeserver::start().await;
+        let (mut write, mut read) = spawn_live_conn(&hs).await;
+        for req in [
+            json!({"op": "send", "room": FAKE_ROOM, "to": "*", "body": "hi"}),
+            json!({"op": "react", "room": FAKE_ROOM, "event_id": FAKE_OTHER_EVENT, "key": "x"}),
+        ] {
+            let reply = ask(&mut write, &mut read, req).await;
+            assert_eq!(reply["ok"], true, "{reply}");
+        }
+        assert!(hs.requests_matching("PUT", "/send/m.room.message/")[0].encrypted);
+        // Reactions are never encrypted by matrix-sdk, even here.
+        assert!(!hs.requests_matching("PUT", "/send/m.reaction/")[0].encrypted);
+    }
+
     #[tokio::test]
     async fn an_oversized_file_is_refused_and_not_uploaded() {
-        let hs = FakeHomeserver::with_files(true).await;
+        let hs = FakeHomeserver::with_files().await;
         let (mut write, mut read) = spawn_live_conn(&hs).await;
         let data = vec![0u8; file::MAX_FILE_BYTES + 1];
         let reply = ask(
@@ -7604,7 +7776,7 @@ mod tests {
     /// even when it is an archive that is valid UTF-8.
     #[tokio::test]
     async fn a_received_file_is_metadata_only_to_the_existing_ops() {
-        let hs = FakeHomeserver::with_files(true).await;
+        let hs = FakeHomeserver::with_files().await;
         let (mut write, mut read) = spawn_live_conn(&hs).await;
         for data in [
             b"\x7fELF\x02\x01\x01\x00".to_vec(),
@@ -7745,6 +7917,8 @@ mod tests {
         assert_eq!(send_order(&hs), ["text", "upload", "audio"]);
 
         let sent = hs.requests_matching("PUT", "/send/m.room.message/");
+        // #396: both events went out encrypted; what follows is their content.
+        assert!(sent.iter().all(|r| r.encrypted), "{sent:?}");
         // The text event is the ordinary envelope, with the full body
         // exactly as the agent wrote it (Markdown included).
         assert_eq!(
@@ -7757,7 +7931,8 @@ mod tests {
         assert_eq!(audio["msgtype"], "m.audio");
         assert_eq!(audio["org.matrix.msc3245.voice"], json!({}));
         assert_eq!(audio["body"], "voice-reply.ogg");
-        assert_eq!(audio["url"], FAKE_MXC);
+        assert_eq!(audio["file"]["url"], FAKE_MXC);
+        assert!(audio.get("url").is_none(), "{audio}");
         assert_eq!(
             audio["m.relates_to"],
             json!({"m.in_reply_to": {"event_id": FAKE_TEXT_ID}})
