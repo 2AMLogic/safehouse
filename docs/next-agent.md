@@ -224,6 +224,10 @@ unknown-persona ack, transcript notice and transcription can repeat. Not covered
 saved position (joined since the last completed response, stopped before its first event was
 routed), and a room the interrupted response reported as left.
 
+**Events behind a voice note (#389)** are committed to the mailbox database's `deferred` table
+before the position passes them, so for them "routed" means "filed or queued". `filed` rows of a
+queued event survive position writes.
+
 **Membership bounds mail.** The daemon's own `m.room.member` transitions in a timeline decide what
 was sent to it: nothing before a join or between a leave and a rejoin is filed, though it still
 seeds §5.2 thread state. A room joined since the last sync pages back to the join instead of to a
@@ -279,9 +283,10 @@ subprocess only** — the audio arrived E2E encrypted and a hosted API would und
 `max_bytes`, `max_seconds`, `timeout_seconds`, and a daemon-wide single-flight slot — with two
 caveats: `max_bytes`'s pre-download check relies on sender-controlled `info.size` (omit/understate
 it and the real memory bound is the homeserver's upload limit, as matrix-sdk (last verified on 0.18; not re-checked on 0.19) can't stream or
-cap downloads), and transcription is awaited inline in `on_message`, so it stalls the sync loop
-(no event in any room is processed) for up to ~3x `timeout_seconds` (download, slot wait,
-subprocess are sequential); the slot is contended only by the #231 backfill, which yields to live notes. Every failure falls back to the file name plus a visible reason. Optional
+cap downloads). Since #389 transcription runs in its own task (`deferred.rs`): only the note's room
+waits, in a durable `deferred` queue in the mailbox database, for up to ~3x `timeout_seconds`
+(download, slot wait, subprocess are sequential); live notes run one at a time and the #231
+backfill yields to them. Every failure falls back to the file name plus a visible reason. Optional
 `post_transcript` echoes the transcript into the room as a threaded `m.notice` addressed at the
 sender (so it reaches no agent mailbox). Design rationale: `design.md` §4.1.3; config:
 `safehoused/example-config.toml`. **Not yet measured on real hardware** — the `base.en` vs
@@ -290,7 +295,7 @@ change: over a cap, undecodable audio) is also stored, encrypted, per event id
 (`safehoused/src/transcripts.rs`), so `read` returns the transcript for an `m.audio` row; transient
 failures are not stored and are retried by a later `read`. Old notes are backfilled in the
 background, at most `backfill_per_read` (default 2) per `read`, at lower priority than live notes: a
-live note cancels a running backfill, so the backfill never stalls the sync loop.
+live note cancels a running backfill, so the backfill never delays a live note.
 
 ### 9. ~~Text replies become voice (#277)~~ ✅ DONE
 `safehoused/src/tts.rs` — an **opt-in** `[tts]` config block, the reverse of #200: an agent's text
