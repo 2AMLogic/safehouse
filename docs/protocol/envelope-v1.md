@@ -687,7 +687,18 @@ only the first of them reaches the caller in band:
   imply agent-vs-agent isolation, which is explicitly out of the threat model (design §2).
 - Per-agent cryptographic identity. That's the thing this design exists to avoid.
 - Large-room fan-out, rate limiting, or backpressure. ≤20 participants.
-- Binary payloads / attachments. Matrix has `m.file`; wiring it in is a later concern.
+- Binary payloads / attachments **inside the envelope**. A file is its own Matrix event, sent
+  through the room's encrypted attachment path, and carries no envelope.
+
+  **Opaque files (#388), daemon socket only.** `send_file` (`file_base64`, optional `room`,
+  `filename`, `caption`, `to`) posts an `m.file` with mimetype `application/octet-stream` and replies
+  with `event_id`, `room_id`, `sha256` and `size`. `fetch_file` (`event_id`, `sha256`, optional
+  `room`) returns `data_base64` only if the bytes match both `sha256` and the event's `info.size`.
+  The limit is 10485760 decoded bytes (`max_file_bytes` in `hello`/`status`). Both ops refuse an
+  unencrypted room. The bytes are uploaded encrypted, and the event carrying name, size, caption and
+  key is end-to-end encrypted; the homeserver sees ciphertext size, room, sender and time. A
+  receiver's `read`/`check` shows attachment metadata only, which is untrusted content. See the
+  README's "Opaque files" section.
 
   **Partial exception, daemon-side only (#200):** `safehoused` can be configured to transcribe
   `m.audio` voice notes locally and synthesize the envelope from the *transcript* rather than from

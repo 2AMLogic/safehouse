@@ -112,7 +112,8 @@ backed by eight research passes (2026-07-26) archived under [`docs/research/`](d
   data with `send_image`, and can inspect a room attachment's metadata before asking `fetch_media`
   to download and decrypt that one event. The daemon accepts inline bytes rather than agent-chosen
   paths, limits transfers to 10 MiB, refuses executable/archive content, and does not retain a
-  plaintext media copy. Through `safehouse-mcp` the same op is one call away (#366): the MCP tool
+  plaintext media copy. Programs can move other files with `send_file`/`fetch_file`
+  ([Opaque files](#opaque-files-388)). Through `safehouse-mcp` the same op is one call away (#366): the MCP tool
   `safehouse_fetch_media` hands an image back as image content and the CLI `fetch-media` saves any
   attachment to a private file — see
   [Opening an attachment](#opening-an-attachment-366).
@@ -645,6 +646,8 @@ Where the table allows `room` to be omitted, the daemon selects its sole joined 
 | `send` | `to`, `body`, and valid `completion-v1` `meta` when `type` is `completion` (omit `meta` or use `null` for other types) | `room`, `type`, `task_id`, `wake`, `speak`, `thread_root` | yes | `send` | [envelope-v1 §7](docs/protocol/envelope-v1.md), `speak` (#277) |
 | `send_image` | `image_base64`, `content_type` | `room`, `filename`, `caption`, `to`, `width`, `height`, `reply_to` | yes | | [Status](#status) |
 | `fetch_media` | `event_id` | `room` | yes | `fetch-media` | [Opening an attachment (#366)](#opening-an-attachment-366) |
+| `send_file` | `file_base64` | `room`, `filename`, `caption`, `to` | yes | | [Opaque files (#388)](#opaque-files-388) |
+| `fetch_file` | `event_id`, `sha256` | `room` | yes | | [Opaque files (#388)](#opaque-files-388) |
 | `react` | `room` (required), `event_id`, `key` | | yes | | [Reactions (#220)](https://github.com/2AMLogic/safehouse/issues/220) |
 | `redact` | `room` (required), `event_id` | `reason` | yes | | [Reactions (#220)](https://github.com/2AMLogic/safehouse/issues/220) |
 | `reactions` | `room` (required), `event_id` | `key`, `limit` | yes | | [envelope-v1 §7c](docs/protocol/envelope-v1.md#7c-reading-reactions--the-reactions-op) (#252) |
@@ -657,6 +660,40 @@ Where the table allows `room` to be omitted, the daemon selects its sole joined 
 | `read` | | `room`, `limit` | yes | `read` | [The read-vs-check cursor trap](#scripting-the-socket), #252 |
 | `check` | | `peek`, `limit` | yes | `check` | [The read-vs-check cursor trap](#scripting-the-socket), #321 |
 | `ack` | `token` | | yes | | [Acknowledging after delivery](#scripting-the-socket), [envelope-v1 §7e](docs/protocol/envelope-v1.md#7e-acknowledging-after-delivery--ack_token-and-the-ack-op) (#364) |
+
+#### Opaque files (#388)
+
+For programs that move archives, database snapshots and other binaries. Neither op is an MCP tool,
+so no agent is handed an opaque file by accident.
+
+```json
+{"op": "send_file", "room": "ops", "filename": "snapshot.tar.zst", "file_base64": "…"}
+{"ok": true, "event_id": "$…", "room_id": "!…", "sha256": "<64 hex>", "size": 123456}
+
+{"op": "fetch_file", "room": "ops", "event_id": "$…", "sha256": "<64 hex>"}
+{"ok": true, "event_id": "$…", "name": "snapshot.tar.zst", "mimetype": "application/octet-stream",
+ "size": 123456, "sha256": "<64 hex>", "data_base64": "…"}
+```
+
+- **Addressing.** A file is fetched by its event id (in its room). `sha256` checks the bytes; it is
+  not a lookup key. A wrong hash, or a length that differs from the event's `info.size`, is an
+  error and returns no data.
+- **Limit.** 10 MiB (10485760 bytes) decoded, reported as `max_file_bytes` by `hello` and `status`.
+  A daemon without these ops omits both the field and the op names. A larger file is refused before
+  upload; on fetch, a larger stated size is refused before download and the real length is checked
+  again after. The value is bounded by memory: the bytes are base64 on one JSON line and matrix-sdk
+  buffers a whole transfer, so one transfer holds several copies (about 50 MiB at the limit). The
+  homeserver's own upload limit may be lower and then applies.
+- **Empty files** are allowed and round-trip.
+- **Encryption.** Both ops refuse an unencrypted room. The file bytes are uploaded encrypted, and the
+  event (file name, size, caption, file key) is end-to-end encrypted. The homeserver still sees the
+  ciphertext's size, and the room, sender and time. `fetch_file` serves only an `m.file` that arrived
+  in an encrypted event with an encrypted source and states its size.
+- **Receiving.** `read` and `check` describe a file as metadata only (`attachment`: `msgtype`,
+  `name`, `mimetype`, `size`). All of it, including the bytes `fetch_file` returns, is the sender's
+  and untrusted: do not use `name` as a path, and do not execute or unpack the bytes unchecked.
+  `safehouse-mcp` fences `read`/`check` replies as untrusted; raw socket replies carry no marker.
+  `fetch_media` still refuses archives and executables.
 
 #### A created room whose Space link failed (#303)
 

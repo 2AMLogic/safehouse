@@ -763,11 +763,21 @@ fn sanitize_link_events(events: Vec<pulldown_cmark::Event<'_>>) -> Vec<pulldown_
 /// puts over a text body, letting a human or agent in the room tell which
 /// persona posted it. Returns (plain, html).
 pub fn image_caption(from: &str, to: Option<&str>, caption: Option<&str>) -> (String, String) {
+    attachment_caption(from, to, "image", caption)
+}
+
+/// [`image_caption`] for any attachment `kind` (`send_file`'s is `file`).
+pub fn attachment_caption(
+    from: &str,
+    to: Option<&str>,
+    kind: &str,
+    caption: Option<&str>,
+) -> (String, String) {
     let env = Envelope {
         v: 1,
         from: from.to_owned(),
         to: to.unwrap_or("*").to_owned(),
-        kind: "image".to_owned(),
+        kind: kind.to_owned(),
         task_id: None,
         body: caption.unwrap_or("").to_owned(),
         wake: None,

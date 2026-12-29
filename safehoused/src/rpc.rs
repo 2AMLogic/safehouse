@@ -7,6 +7,7 @@
 //! daemon also pushes inbound room events to the connection as
 //! `{"event":"message", ...}` lines (no `id`).
 
+mod file;
 mod socket;
 
 pub(crate) use socket::BoundListener;
@@ -73,6 +74,8 @@ const OPS: &[&str] = &[
     "send",
     "send_image",
     "fetch_media",
+    "send_file",
+    "fetch_file",
     "react",
     "redact",
     "reactions",
@@ -629,6 +632,8 @@ impl Registry {
             "version": DAEMON_VERSION,
             // #220: the ops this build answers, as in the `hello` reply.
             "ops": OPS,
+            // #388: the `send_file`/`fetch_file` size limit, in bytes.
+            "max_file_bytes": file::MAX_FILE_BYTES,
         })
     }
 
@@ -971,6 +976,8 @@ async fn handle_conn(stream: UnixStream, client: Client, registry: Arc<Registry>
                                 // #220: the ops this build answers — see
                                 // `OPS`'s doc comment.
                                 "ops": OPS,
+                                // #388: see `file::MAX_FILE_BYTES`.
+                                "max_file_bytes": file::MAX_FILE_BYTES,
                             })
                         }
                         Some(p) => json!({
@@ -1240,6 +1247,8 @@ async fn handle_op(
                 "data_base64": base64::engine::general_purpose::STANDARD.encode(&data),
             }))
         }
+        "send_file" => file::send_file(req, persona, client).await,
+        "fetch_file" => file::fetch_file(req, client).await,
         "react" => {
             // #220: an `m.annotation` reaction, sent as the daemon's own
             // account (D4 — one Matrix account speaks for every persona; the
@@ -2105,6 +2114,41 @@ struct SendImage {
     reply_to: Option<matrix_sdk::ruma::OwnedEventId>,
 }
 
+/// The `filename` of an upload, if it names one: a name, never a path.
+fn parse_filename(req: &Value) -> Result<Option<String>> {
+    match req.get("filename").and_then(Value::as_str) {
+        Some(f) if !f.is_empty() && f.len() <= 255 && !f.contains(['/', '\\']) => {
+            Ok(Some(f.to_string()))
+        }
+        Some(f) => anyhow::bail!("filename {f:?}: 1-255 characters, no path separators"),
+        None => Ok(None),
+    }
+}
+
+fn parse_caption(req: &Value) -> Option<String> {
+    req.get("caption")
+        .and_then(Value::as_str)
+        .filter(|c| !c.is_empty())
+        .map(str::to_string)
+}
+
+/// The `to` of an upload, which only shapes the header over its caption. A
+/// non-string is refused, not ignored; and an @user can't carry a control
+/// character, which would forge a second header line in the plain body.
+fn parse_caption_to(req: &Value) -> Result<Option<String>> {
+    match req.get("to") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(t))
+            if t == "*"
+                || envelope::valid_persona(t)
+                || (t.starts_with('@') && t.len() <= 255 && !t.chars().any(char::is_control)) =>
+        {
+            Ok(Some(t.clone()))
+        }
+        Some(t) => anyhow::bail!("to {t}: a persona, `*` or an @user:server"),
+    }
+}
+
 /// `{"op":"send_image","image_base64":..., "content_type":"image/png",
 /// "filename"?, "caption"?, "to"?, "width"?, "height"?, "reply_to"?: "$event", "room"?}`.
 /// `to` (a persona, `*` or an `@user:server`) only shapes the attribution
@@ -2141,29 +2185,9 @@ fn parse_send_image(req: &Value) -> Result<SendImage> {
         "content_type {content_type:?} not one of {IMAGE_TYPES:?}"
     );
     let mime: mime::Mime = content_type.parse().context("content_type")?;
-    let filename = match req.get("filename").and_then(Value::as_str) {
-        Some(f) if !f.is_empty() && f.len() <= 255 && !f.contains(['/', '\\']) => f.to_string(),
-        Some(f) => anyhow::bail!("filename {f:?}: 1-255 characters, no path separators"),
-        None => format!("image.{}", mime.subtype()),
-    };
-    let caption = req
-        .get("caption")
-        .and_then(Value::as_str)
-        .filter(|c| !c.is_empty())
-        .map(str::to_string);
-    // A non-string `to` is refused, not ignored; and an @user can't carry a
-    // control character, which would forge a second header line in `plain`.
-    let to = match req.get("to") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(t))
-            if t == "*"
-                || envelope::valid_persona(t)
-                || (t.starts_with('@') && t.len() <= 255 && !t.chars().any(char::is_control)) =>
-        {
-            Some(t.clone())
-        }
-        Some(t) => anyhow::bail!("to {t}: a persona, `*` or an @user:server"),
-    };
+    let filename = parse_filename(req)?.unwrap_or_else(|| format!("image.{}", mime.subtype()));
+    let caption = parse_caption(req);
+    let to = parse_caption_to(req)?;
     let dim = |k: &str| -> Result<Option<u32>> {
         match req.get(k) {
             None | Some(Value::Null) => Ok(None),
@@ -5912,6 +5936,77 @@ mod tests {
         /// #303: the room state a `with_space` homeserver keeps; `None` for
         /// every other test, which gets the canned `fake_route` answers only.
         space: Option<Arc<std::sync::Mutex<FakeSpaceState>>>,
+        /// #388: set by `with_files`; `None` for every other test.
+        files: Arc<std::sync::Mutex<Option<FakeFiles>>>,
+    }
+
+    /// #388: what a homeserver keeps for `send_file`/`fetch_file`: the
+    /// uploaded media and the events sent, so both can be read back.
+    #[derive(Default)]
+    struct FakeFiles {
+        encrypted: bool,
+        media: Vec<Vec<u8>>,
+        /// `(event id, type, content)`, oldest first.
+        events: Vec<(String, String, Value)>,
+    }
+
+    impl FakeFiles {
+        fn event(id: &str, kind: &str, content: &Value) -> Value {
+            json!({
+                "type": kind, "room_id": FAKE_ROOM, "sender": FAKE_BOT,
+                "event_id": id, "origin_server_ts": 10, "content": content,
+            })
+        }
+
+        /// The answer, as raw bytes, for the endpoints this state backs.
+        fn route(&mut self, method: &str, path: &str, raw: &[u8]) -> Option<(u16, Vec<u8>)> {
+            let ok = |v: Value| Some((200, v.to_string().into_bytes()));
+            if method == "POST" && path == "/_matrix/media/v3/upload" {
+                self.media.push(raw.to_vec());
+                let n = self.media.len() - 1;
+                return ok(json!({"content_uri": format!("mxc://example.org/{n}")}));
+            }
+            let download = "/_matrix/client/v1/media/download/example.org/";
+            if let Some(n) = path.strip_prefix(download) {
+                return Some((200, self.media.get(n.parse::<usize>().ok()?)?.clone()));
+            }
+            if path == "/_matrix/client/v3/keys/claim" {
+                return ok(json!({"one_time_keys": {}}));
+            }
+            if path.starts_with("/_matrix/client/v3/sendToDevice/") {
+                return ok(json!({}));
+            }
+            let rest = path.strip_prefix(&format!("/_matrix/client/v3/rooms/{FAKE_ROOM}/"))?;
+            if rest.starts_with("state/m.room.encryption") && self.encrypted {
+                return ok(json!({"algorithm": "m.megolm.v1.aes-sha2"}));
+            }
+            if rest == "members" {
+                return ok(json!({"chunk": [{
+                    "type": "m.room.member", "state_key": FAKE_BOT, "sender": FAKE_BOT,
+                    "room_id": FAKE_ROOM, "event_id": "$join", "origin_server_ts": 2,
+                    "content": {"membership": "join"},
+                }]}));
+            }
+            if let Some(send) = rest.strip_prefix("send/") {
+                let kind = send.split('/').next()?.to_owned();
+                let id = format!("$sent-{}", self.events.len());
+                let content = serde_json::from_slice(raw).ok()?;
+                self.events.push((id.clone(), kind, content));
+                return ok(json!({"event_id": id}));
+            }
+            if rest == "messages" {
+                let chunk: Vec<Value> = self
+                    .events
+                    .iter()
+                    .rev()
+                    .map(|(id, kind, content)| Self::event(id, kind, content))
+                    .collect();
+                return ok(json!({"start": "t1", "chunk": chunk}));
+            }
+            let id = rest.strip_prefix("event/")?;
+            let (id, kind, content) = self.events.iter().find(|e| e.0 == id)?;
+            ok(Self::event(id, kind, content))
+        }
     }
 
     #[derive(Clone, Debug)]
@@ -6372,6 +6467,7 @@ mod tests {
                 requests: Default::default(),
                 latest_event: Default::default(),
                 space,
+                files: Default::default(),
             };
             let server = hs.clone();
             tokio::spawn(async move {
@@ -6386,6 +6482,17 @@ mod tests {
                         let _ = server.serve_one(stream, rooms, barrier, held).await;
                     });
                 }
+            });
+            hs
+        }
+
+        /// #388: a homeserver that stores media and sent events, with
+        /// `FAKE_ROOM` encrypted or not.
+        async fn with_files(encrypted: bool) -> Self {
+            let hs = Self::start().await;
+            *hs.files.lock().unwrap() = Some(FakeFiles {
+                encrypted,
+                ..Default::default()
             });
             hs
         }
@@ -6429,6 +6536,28 @@ mod tests {
             }
             let mut body = vec![0; content_length];
             stream.read_exact(&mut body).await?;
+            let filed = self
+                .files
+                .lock()
+                .unwrap()
+                .as_mut()
+                .and_then(|files| files.route(&method, &path, &body));
+            if let Some((status, reply)) = filed {
+                self.requests.lock().unwrap().push(FakeRequest {
+                    method,
+                    path,
+                    query,
+                    body: serde_json::from_slice(&body).unwrap_or(Value::Null),
+                });
+                let head = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    reply.len()
+                );
+                stream.get_mut().write_all(head.as_bytes()).await?;
+                stream.get_mut().write_all(&reply).await?;
+                return stream.get_mut().shutdown().await;
+            }
             let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
             let stateful = match &self.space {
                 Some(space) => space.lock().unwrap().route(&method, &path, &body),
@@ -7290,6 +7419,241 @@ mod tests {
         seen.sort_unstable();
         seen.dedup();
         assert_eq!(seen.len(), rows.len(), "duplicate op rows: {rows:?}");
+    }
+
+    // --- #388: `send_file` and `fetch_file` --------------------------------
+
+    fn b64(data: &[u8]) -> String {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.encode(data)
+    }
+
+    /// Bytes no two runs share and no text decoder accepts.
+    fn random_bytes(len: usize) -> Vec<u8> {
+        use std::hash::{BuildHasher, Hasher};
+        let seed = std::collections::hash_map::RandomState::new();
+        let mut out = vec![0xff, 0x00];
+        out.extend((0..len as u64).flat_map(|i| {
+            let mut hasher = seed.build_hasher();
+            hasher.write_u64(i);
+            hasher.finish().to_le_bytes()
+        }));
+        out.truncate(len);
+        out
+    }
+
+    async fn ask(
+        write: &mut tokio::net::unix::OwnedWriteHalf,
+        read: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
+        req: Value,
+    ) -> Value {
+        send(write, req).await;
+        recv(read).await
+    }
+
+    fn refusal(reply: &Value) -> &str {
+        assert_eq!(reply["ok"], false, "{reply}");
+        assert!(reply.get("data_base64").is_none(), "{reply}");
+        reply["error"].as_str().unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_file_round_trips_encrypted() {
+        let hs = FakeHomeserver::with_files(true).await;
+        let (mut write, mut read) = spawn_live_conn(&hs).await;
+        for data in [random_bytes(4096), Vec::new()] {
+            let sent = ask(
+                &mut write,
+                &mut read,
+                json!({"op": "send_file", "file_base64": b64(&data), "filename": "s.tar"}),
+            )
+            .await;
+            assert_eq!(sent["ok"], true, "{sent}");
+            assert_eq!(sent["size"], data.len());
+            let sha = sent["sha256"].as_str().unwrap().to_owned();
+            assert_eq!(sha.len(), 64);
+            // What the homeserver holds is ciphertext of the event and bytes.
+            {
+                let files = hs.files.lock().unwrap();
+                let files = files.as_ref().unwrap();
+                assert_eq!(files.events.last().unwrap().1, "m.room.encrypted");
+                if !data.is_empty() {
+                    assert_ne!(files.media.last().unwrap(), &data);
+                }
+            }
+            let got = ask(
+                &mut write,
+                &mut read,
+                json!({"op": "fetch_file", "room": FAKE_ROOM,
+                       "event_id": sent["event_id"], "sha256": sha}),
+            )
+            .await;
+            assert_eq!(got["ok"], true, "{got}");
+            assert_eq!(got["data_base64"], b64(&data));
+            assert_eq!(got["size"], data.len());
+            assert_eq!(got["sha256"], sha);
+            assert_eq!(got["name"], "s.tar");
+            assert_eq!(got["mimetype"], "application/octet-stream");
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_file_refuses_a_wrong_hash_and_a_wrong_event() {
+        let hs = FakeHomeserver::with_files(true).await;
+        let (mut write, mut read) = spawn_live_conn(&hs).await;
+        let file = ask(
+            &mut write,
+            &mut read,
+            json!({"op": "send_file", "file_base64": b64(b"payload")}),
+        )
+        .await;
+        let text = ask(
+            &mut write,
+            &mut read,
+            json!({"op": "send", "to": "*", "body": "hi"}),
+        )
+        .await;
+        let image = ask(
+            &mut write,
+            &mut read,
+            json!({"op": "send_image", "content_type": "image/png",
+                   "image_base64": b64(b"\x89PNG\r\n\x1a\nx")}),
+        )
+        .await;
+        let zero = "0".repeat(64);
+        for (event_id, sha, expected) in [
+            (&file["event_id"], zero.as_str(), "sha256 mismatch"),
+            (&file["event_id"], "abc", "64 hex"),
+            (&text["event_id"], zero.as_str(), "`m.file` events only"),
+            (&image["event_id"], zero.as_str(), "`m.file` events only"),
+        ] {
+            let reply = ask(
+                &mut write,
+                &mut read,
+                json!({"op": "fetch_file", "event_id": event_id, "sha256": sha}),
+            )
+            .await;
+            assert!(refusal(&reply).contains(expected), "{reply}");
+        }
+        // A reaction, and a plaintext event slipped into the encrypted room.
+        hs.files.lock().unwrap().as_mut().unwrap().events.extend([
+            (
+                "$react".to_owned(),
+                "m.reaction".to_owned(),
+                json!({"m.relates_to": {"rel_type": "m.annotation", "event_id": "$e", "key": "x"}}),
+            ),
+            (
+                "$plain".to_owned(),
+                "m.room.message".to_owned(),
+                json!({"msgtype": "m.file", "body": "a", "url": "mxc://example.org/0",
+                       "info": {"size": 7}}),
+            ),
+        ]);
+        for (event_id, expected) in [
+            ("$react", "not a readable message"),
+            ("$plain", "not sent encrypted"),
+        ] {
+            let reply = ask(
+                &mut write,
+                &mut read,
+                json!({"op": "fetch_file", "event_id": event_id, "sha256": zero}),
+            )
+            .await;
+            assert!(refusal(&reply).contains(expected), "{reply}");
+        }
+    }
+
+    #[tokio::test]
+    async fn file_ops_refuse_an_unencrypted_or_unknown_room() {
+        let hs = FakeHomeserver::with_files(false).await;
+        let (mut write, mut read) = spawn_live_conn(&hs).await;
+        let sha = "0".repeat(64);
+        for (room, expected) in [
+            (FAKE_ROOM, "refuses unencrypted room"),
+            ("!nope:x", "no joined room matching"),
+        ] {
+            for req in [
+                json!({"op": "send_file", "room": room, "file_base64": b64(b"x")}),
+                json!({"op": "fetch_file", "room": room, "event_id": "$e", "sha256": sha}),
+            ] {
+                let reply = ask(&mut write, &mut read, req).await;
+                assert!(refusal(&reply).contains(expected), "{reply}");
+            }
+        }
+        assert!(hs.requests_matching("POST", "/media/v3/upload").is_empty());
+        assert!(hs.requests_matching("PUT", "/send/").is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_oversized_file_is_refused_and_not_uploaded() {
+        let hs = FakeHomeserver::with_files(true).await;
+        let (mut write, mut read) = spawn_live_conn(&hs).await;
+        let data = vec![0u8; file::MAX_FILE_BYTES + 1];
+        let reply = ask(
+            &mut write,
+            &mut read,
+            json!({"op": "send_file", "file_base64": b64(&data)}),
+        )
+        .await;
+        assert!(refusal(&reply).contains("larger than"), "{reply}");
+        assert!(hs.requests_matching("POST", "/media/v3/upload").is_empty());
+    }
+
+    /// A client that knows neither op: the file it did not send shows up in
+    /// `read` and `check` as metadata, and `fetch_media` will not open it,
+    /// even when it is an archive that is valid UTF-8.
+    #[tokio::test]
+    async fn a_received_file_is_metadata_only_to_the_existing_ops() {
+        let hs = FakeHomeserver::with_files(true).await;
+        let (mut write, mut read) = spawn_live_conn(&hs).await;
+        for data in [
+            b"\x7fELF\x02\x01\x01\x00".to_vec(),
+            b"ustar all-ascii archive".to_vec(),
+        ] {
+            let sent = ask(
+                &mut write,
+                &mut read,
+                json!({"op": "send_file", "file_base64": b64(&data), "filename": "a.tar"}),
+            )
+            .await;
+            let reply = ask(
+                &mut write,
+                &mut read,
+                json!({"op": "fetch_media", "event_id": sent["event_id"]}),
+            )
+            .await;
+            assert!(refusal(&reply).contains("isn't served"), "{reply}");
+
+            let history = ask(&mut write, &mut read, json!({"op": "read"})).await;
+            let row = history["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["event_id"] == sent["event_id"])
+                .unwrap_or_else(|| panic!("{history}"));
+            let attachment = json!({"msgtype": "m.file", "name": "a.tar",
+                "mimetype": "application/octet-stream", "size": data.len()});
+            assert_eq!(row["attachment"], attachment);
+            assert!(!history.to_string().contains(&b64(&data)));
+            // `check` entries take their `matrix.attachment` from this.
+            let content = json!({"msgtype": "m.file", "body": "h", "filename": "a.tar",
+                "info": {"mimetype": "application/octet-stream", "size": data.len()},
+                "file": {"url": "mxc://example.org/0"}});
+            let meta = envelope::matrix_meta_from_content(&content);
+            assert_eq!(meta.attachment, Some(attachment));
+        }
+    }
+
+    #[tokio::test]
+    async fn hello_and_status_state_the_file_limit() {
+        let (mut write, mut read, _registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
+        for req in [
+            json!({"op": "status"}),
+            json!({"op": "hello", "persona": "writer_agent"}),
+        ] {
+            let reply = ask(&mut write, &mut read, req).await;
+            assert_eq!(reply["max_file_bytes"], file::MAX_FILE_BYTES, "{reply}");
+        }
     }
 
     // --- #277: speech on `send` ----------------------------------------------
