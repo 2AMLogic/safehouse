@@ -4,7 +4,7 @@ Prioritized roadmap generated from current GitHub label state, maintained by
 the Guide triage agent. Regenerated whenever label state changes.
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-29T12:19:34Z (snapshot; compare against live labels)_
+_Generated: 2026-12-29T20:40:36Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -21,6 +21,8 @@ _None._
 
 `loom:important`; taken before unlabelled work.
 
+- **#396**: Refuse unencrypted rooms in send, send_image and react RPC ops
+- **#394**: Signal a cancelled transcriber before closing its output pipes, so its cleanup trap can run
 - **#235**: provision-host: default admin-room command templates are ignored by Tuwunel v1.8.2 (missing !admin prefix) *(held)*
 
 ## Ready
@@ -39,13 +41,14 @@ _None._
 
 Issues currently being built (`loom:building`).
 
-_None._
+- **#394**: Signal a cancelled transcriber before closing its output pipes, so its cleanup trap can run
+- **#396**: Refuse unencrypted rooms in send, send_image and react RPC ops
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
-_None._
+- **#397**: fix: signal a stopped transcriber before closing its output pipes *(held for merge-risk review)*
 
 ## Approved (Awaiting Merge)
 
@@ -74,11 +77,11 @@ _None._
 |------|-------|
 | Operator merge-risk holds | 0 |
 | Very important | 0 |
-| Important | 1 |
+| Important | 3 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 0 |
+| In Progress (`loom:building`) | 2 |
 | Held, no other bucket | 1 |
-| PRs awaiting review | 0 |
+| PRs awaiting review | 1 |
 | Approved PRs awaiting merge | 0 |
 | Curated | 2 |
 | Architect / Hermit proposals | 0 |
