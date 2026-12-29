@@ -586,6 +586,11 @@ install_systemd() {
 		# belt-and-braces; the generous timeout covers wait_for_steady_state's
 		# network I/O before systemd escalates to SIGKILL.
 		KillSignal=SIGINT
+		# Signal only the daemon. The default (control-group) would also hit a
+		# running speech command, which may not clean up on SIGINT; the daemon
+		# sends it SIGTERM itself and waits. SIGKILL still reaches the whole
+		# group after the timeout.
+		KillMode=mixed
 		TimeoutStopSec=120
 
 		[Install]

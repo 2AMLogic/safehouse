@@ -130,6 +130,18 @@ impl Deferred {
         Some(job.handle)
     }
 
+    /// Abort the job and join it, so it cannot start a command later. The
+    /// subprocess reaper still runs independently. Cancel-safe: the job stays
+    /// here until joined, so a shutdown that drops this can still join it.
+    async fn cancel_job(&mut self) {
+        let Some(job) = self.job.as_mut() else {
+            return;
+        };
+        job.handle.abort();
+        let _ = (&mut job.handle).await;
+        self.job = None;
+    }
+
     /// Queue `raw` if it has to wait: it is a note to transcribe, or its room
     /// already has events waiting. `false` means the caller routes it now.
     /// `deliver` is false for history that only seeds thread state.
@@ -285,12 +297,7 @@ impl Deferred {
                                     .as_ref()
                                     .is_some_and(|j| is_this(&j.room_id, &j.event_id))
                                 {
-                                    // Join the cancelled task so it cannot start a
-                                    // command after shutdown checks the slot. The
-                                    // subprocess reaper still runs independently.
-                                    if let Some(job) = self.stop() {
-                                        let _ = job.await;
-                                    }
+                                    self.cancel_job().await;
                                 }
                                 ready = Some(Transcription::abandoned(
                                     &note,
@@ -370,5 +377,28 @@ impl Deferred {
             (false, true) => self.live = None,
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use futures_util::FutureExt;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn a_dropped_cancel_leaves_the_job_for_shutdown() {
+        let mut deferred = Deferred::default();
+        deferred.job = Some(Job {
+            room_id: RoomId::parse("!room:example.org").expect("room id"),
+            event_id: "$note".to_owned(),
+            note: AudioNote::default(),
+            handle: tokio::spawn(std::future::pending()),
+        });
+        // On this single-threaded runtime the aborted task has not run yet,
+        // so the join is still pending when the future is dropped.
+        assert!(deferred.cancel_job().now_or_never().is_none());
+        let job = deferred.stop().expect("shutdown lost the job");
+        assert!(job.await.expect_err("not aborted").is_cancelled());
     }
 }
