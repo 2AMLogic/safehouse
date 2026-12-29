@@ -5,6 +5,13 @@ triage agent. Newest first.
 
 ## Entries
 
+### 2026-12-29
+
+- **PR #392**: Added `send_file` and `fetch_file` for encrypted file transfers by content hash.
+- **PR #391**: Kept message delivery running during voice note transcription.
+- **Issue #389** (closed): Transcribe voice notes without stopping delivery in every other room
+- **Issue #388** (closed): Send and fetch arbitrary files by content hash over the socket, encrypted, with a stated size limit
+
 ## Archives
 
 - [2026-10](work_log/WORK_LOG_2026-10.md)
