@@ -2894,7 +2894,8 @@ mod tests {
             Ok(())
         };
         let err = timeout(Duration::from_secs(5), async {
-            let exit = crate::wait_for_shutdown(sync, start_rpc).await;
+            let mut stop = crate::StopSignals::install().unwrap();
+            let exit = crate::wait_for_shutdown(&mut stop, sync, start_rpc).await;
             crate::finish_shutdown(exit, flush, Default::default()).await
         })
         .await
@@ -2927,7 +2928,8 @@ mod tests {
             Ok(())
         };
         let err = timeout(Duration::from_secs(5), async {
-            let exit = crate::wait_for_shutdown(sync, start_rpc).await;
+            let mut stop = crate::StopSignals::install().unwrap();
+            let exit = crate::wait_for_shutdown(&mut stop, sync, start_rpc).await;
             crate::finish_shutdown(exit, flush, Default::default()).await
         })
         .await
@@ -2950,7 +2952,8 @@ mod tests {
             Ok(())
         };
         let err = timeout(Duration::from_secs(5), async {
-            let exit = crate::wait_for_shutdown(std::future::pending(), start_rpc).await;
+            let mut stop = crate::StopSignals::install().unwrap();
+            let exit = crate::wait_for_shutdown(&mut stop, std::future::pending(), start_rpc).await;
             crate::finish_shutdown(exit, flush, Default::default()).await
         })
         .await

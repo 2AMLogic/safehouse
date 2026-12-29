@@ -41,7 +41,7 @@ impl Gate {
                 "/bin/sh".into(),
                 "-c".into(),
                 format!(
-                    "trap 'rmdir {dir}/running; exit 1' TERM; cat >/dev/null; \
+                    "trap 'sleep 0.2; rmdir {dir}/running; exit 1' TERM; cat >/dev/null; \
                      mkdir {dir}/running 2>/dev/null || touch {dir}/overlap; \
                      while [ ! -f {dir}/release ]; do sleep 0.02; done; \
                      rmdir {dir}/running; echo words"
@@ -411,4 +411,76 @@ async fn a_redaction_behind_a_note_retracts_egress_at_once() {
         .expect("publish")
         .is_empty());
     finish(daemon, &gate, &dir);
+}
+
+/// A stop while catch-up is transcribing inline, because the queue could not
+/// take the note. It runs in a child process, which signals itself: without
+/// handlers in place the signal kills it, and no other test sees the signal.
+#[tokio::test]
+async fn a_stop_during_catch_up_waits_for_the_wrapper() {
+    const CHILD: &str = "SAFEHOUSED_TEST_STOP_SIGNAL";
+    if let Ok(signal) = std::env::var(CHILD) {
+        return stop_during_catch_up(signal.parse().expect("signal number")).await;
+    }
+    for signal in [libc::SIGINT, libc::SIGTERM] {
+        let output = tokio::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args(["--exact", "--nocapture"])
+            .arg("catch_up_tests::a_stop_during_catch_up_waits_for_the_wrapper")
+            .env(CHILD, signal.to_string())
+            .output()
+            .await
+            .expect("child test");
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "signal {signal}: {output:?}"
+        );
+    }
+}
+
+async fn stop_during_catch_up(signal: libc::c_int) {
+    let hs = Homeserver::start().await;
+    let dir = test_support::tempdir("safehoused-stop-catch-up-test");
+    let gate = Gate::new(&dir);
+    let mut daemon = Daemon::start_voice(&hs, &dir, &gate, None).await;
+    daemon.sync_until_caught_up(&hs).await;
+    drop(daemon);
+    rusqlite::Connection::open(dir.join("mailbox.sqlite3"))
+        .expect("mailbox")
+        .execute_batch(
+            "CREATE TRIGGER no_queue BEFORE INSERT ON deferred \
+             BEGIN SELECT RAISE(ABORT, 'queue unavailable'); END",
+        )
+        .expect("trigger");
+    hs.post(note("$note"));
+
+    let (client, contexts, catch_up) =
+        Daemon::boot(&hs, &dir, personas(), None, None, Some(&gate)).await;
+    let transcriber = contexts.transcriber.as_ref().expect("voice").transcriber();
+    let speech = SpeechShutdown {
+        transcriber: Some(transcriber.clone()),
+        ..SpeechShutdown::default()
+    };
+    let routing = start_unless_stopped(start_routing(&client, &contexts, catch_up));
+    let stop = async {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !dir.join("running").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the transcriber never started");
+        // SAFETY: kill(2) on this process has no memory-safety preconditions.
+        assert_eq!(unsafe { libc::kill(libc::getpid(), signal) }, 0);
+        std::future::pending::<()>().await
+    };
+    let started = tokio::select! {
+        started = routing => started.expect("signal handlers"),
+        () = stop => unreachable!(),
+    };
+    assert!(started.is_none(), "catch-up ran on through the stop");
+    finish_shutdown(Ok(()), std::future::ready(Ok(())), speech)
+        .await
+        .expect("shutdown");
+    assert!(!dir.join("running").exists(), "shutdown interrupted cleanup");
+    let _ = std::fs::remove_dir_all(&dir);
 }

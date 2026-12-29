@@ -57,6 +57,7 @@ use matrix_sdk::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, value::RawValue, Value};
+use tokio::signal::unix::{signal, Signal, SignalKind};
 
 use crate::{
     egress::{Egress, EgressConfig},
@@ -637,20 +638,30 @@ async fn run() -> Result<()> {
         transcriber,
         alone_watch,
     };
-    let mut rooms = start_routing(&client, &contexts, catch_up).await;
     let start_rpc = |stop| tokio::spawn(rpc::serve(client.clone(), registry, socket_path, stop));
 
-    println!("safehoused: entering sync loop (sync v2); ctrl-c to stop");
-    // #52: a transient network hiccup during /sync (timeout, DNS failure,
-    // connection refused, 5xx, 429) must not kill the daemon — a single
-    // `operation timed out` used to propagate straight to `main()`'s fatal path
-    // and left the daemon down for days. `resilient_sync` retries those with
-    // bounded exponential backoff, reserving a fatal return for genuinely
-    // unrecoverable errors (auth/config/unsupported endpoint). ctrl-c / SIGTERM
-    // still cancel it mid-backoff via the select! below.
-    let sync = resilient_sync(&client, &contexts, &mut rooms);
-    let exit = wait_for_shutdown(sync, start_rpc).await;
-    speech.live = rooms.deferred.stop();
+    let routing = start_routing(&client, &contexts, catch_up);
+    let exit = match start_unless_stopped(routing).await {
+        Ok(Some((mut stop, mut rooms))) => {
+            println!("safehoused: entering sync loop (sync v2); ctrl-c to stop");
+            // #52: a transient network hiccup during /sync (timeout, DNS
+            // failure, connection refused, 5xx, 429) must not kill the daemon —
+            // a single `operation timed out` used to propagate straight to
+            // `main()`'s fatal path and left the daemon down for days.
+            // `resilient_sync` retries those with bounded exponential backoff,
+            // reserving a fatal return for genuinely unrecoverable errors
+            // (auth/config/unsupported endpoint). ctrl-c / SIGTERM still cancel
+            // it mid-backoff via the select! in `wait_for_shutdown`.
+            let sync = resilient_sync(&client, &contexts, &mut rooms);
+            let exit = wait_for_shutdown(&mut stop, sync, start_rpc).await;
+            speech.live = rooms.deferred.stop();
+            exit
+        }
+        // Stopped during catch-up: dropping it cancelled any command it was
+        // running, and the slot wait below covers that command's cleanup.
+        Ok(None) => Ok(()),
+        Err(err) => Err(err),
+    };
     let flush = async {
         client
             .encryption()
@@ -666,19 +677,54 @@ async fn run() -> Result<()> {
 // keys a chance to upload without indefinitely delaying a supervised restart.
 const ERROR_FLUSH_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// The signals that ask the daemon to stop.
+///
+/// SIGTERM is the routine supervised-stop signal (systemd `stop`, launchctl
+/// `bootout`, bare `kill`), so it MUST reach the same clean-shutdown path as
+/// ctrl-c (SIGINT) — otherwise the default termination action skips the speech
+/// cleanup, the socket cleanup and the load-bearing backup flush, leaving any
+/// just-minted room key unrecoverable after a store loss (found live in Q-J).
+/// The daemon is unix-only by invariant D8, so no cfg(unix) guard is needed.
+struct StopSignals {
+    sigint: Signal,
+    sigterm: Signal,
+}
+
+impl StopSignals {
+    fn install() -> Result<Self> {
+        Ok(Self {
+            sigint: signal(SignalKind::interrupt()).context("install SIGINT handler")?,
+            sigterm: signal(SignalKind::terminate()).context("install SIGTERM handler")?,
+        })
+    }
+
+    async fn requested(&mut self) {
+        tokio::select! {
+            _ = self.sigint.recv() => println!("safehoused: shutdown requested"),
+            _ = self.sigterm.recv() => println!("safehoused: shutdown requested (SIGTERM)"),
+        }
+    }
+}
+
+/// Run `startup` with the stop signals already handled: catch-up can run a
+/// speech command (a note the queue could not take), which only the daemon
+/// stops cleanly. `None` when a signal arrived first; `startup` is then dropped.
+async fn start_unless_stopped<T>(
+    startup: impl Future<Output = T>,
+) -> Result<Option<(StopSignals, T)>> {
+    let mut stop = StopSignals::install()?;
+    tokio::select! {
+        biased;
+        () = stop.requested() => Ok(None),
+        started = startup => Ok(Some((stop, started))),
+    }
+}
+
 async fn wait_for_shutdown(
+    stop: &mut StopSignals,
     sync: impl Future<Output = Result<()>>,
     start_rpc: impl FnOnce(tokio::sync::watch::Receiver<()>) -> tokio::task::JoinHandle<Result<()>>,
 ) -> Result<()> {
-    // SIGTERM is the routine supervised-stop signal (systemd `stop`, launchctl
-    // `bootout`, bare `kill`), so it MUST reach the same clean-shutdown path as
-    // ctrl-c below — otherwise the default termination action skips both the
-    // socket cleanup and the load-bearing backup flush, leaving any just-minted
-    // room key unrecoverable after a store loss (found live in Q-J). The daemon
-    // is unix-only by invariant D8, so no cfg(unix) guard is needed. Register
-    // before the select! because installation can fail.
-    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        .context("install SIGTERM handler")?;
     let (stop_connections, connections) = tokio::sync::watch::channel(());
     let mut rpc = start_rpc(connections);
     let exit = tokio::select! {
@@ -686,14 +732,7 @@ async fn wait_for_shutdown(
         result = &mut rpc => result
             .context("rpc task panicked")
             .and_then(|result| result.context("rpc server exited")),
-        _ = tokio::signal::ctrl_c() => {
-            println!("safehoused: shutdown requested");
-            Ok(())
-        }
-        _ = sigterm.recv() => {
-            println!("safehoused: shutdown requested (SIGTERM)");
-            Ok(())
-        }
+        () = stop.requested() => Ok(()),
     };
     // Dropping a JoinHandle detaches the listener. Stop it first so even
     // an immediate sync failure cannot race a late bind during the flush.
@@ -834,6 +873,8 @@ async fn start_routing(
     route_response(client, contexts, response, &mut rooms, pass).await;
     retry_undecryptable(client, contexts, &mut rooms).await;
     // Starts on the first waiting note without waiting for it (#389).
+    // Nothing may await after this: a stop that drops `start_routing` would
+    // lose the job's handle, and shutdown could not join it.
     rooms.deferred.pump(client, contexts).await;
     // Reconciliation and the boot sweep may have left rooms omitted by /sync.
     rooms.joined.retain(|id| {
@@ -3999,7 +4040,8 @@ mod shutdown_tests {
         });
         let task = rpc.abort_handle();
         let mut started = false;
-        let exit = wait_for_shutdown(sync, |_| rpc).await;
+        let mut stop = StopSignals::install().unwrap();
+        let exit = wait_for_shutdown(&mut stop, sync, |_| rpc).await;
         let result = finish_shutdown(
             exit,
             async {
@@ -4066,7 +4108,9 @@ mod shutdown_tests {
                 job.abort();
                 Some(job)
             };
-            let exit = wait_for_shutdown(ready(Ok(())), |_| tokio::spawn(pending())).await;
+            let mut stop = StopSignals::install().unwrap();
+            let exit =
+                wait_for_shutdown(&mut stop, ready(Ok(())), |_| tokio::spawn(pending())).await;
             let speech = SpeechShutdown {
                 live,
                 transcriber: Some(transcriber),
@@ -4988,6 +5032,25 @@ mod catch_up_tests {
             invite_allowlist: Option<Vec<&str>>,
             voice: Option<&Gate>,
         ) -> Self {
+            let (client, contexts, catch_up) =
+                Self::boot(hs, dir, personas, egress, invite_allowlist, voice).await;
+            let rooms = start_routing(&client, &contexts, catch_up).await;
+            Daemon {
+                client,
+                contexts,
+                rooms,
+            }
+        }
+
+        /// [`Self::start_with`] up to, not including, [`start_routing`].
+        async fn boot(
+            hs: &Homeserver,
+            dir: &Path,
+            personas: Vec<String>,
+            egress: EgressHandle,
+            invite_allowlist: Option<Vec<&str>>,
+            voice: Option<&Gate>,
+        ) -> (Client, HandlerContexts, InitialSync) {
             let client = Client::builder()
                 .homeserver_url(&hs.url)
                 .sqlite_store(dir.join("store"), None)
@@ -5024,12 +5087,7 @@ mod catch_up_tests {
                 transcriber,
                 alone_watch: None,
             };
-            let rooms = start_routing(&client, &contexts, catch_up).await;
-            Daemon {
-                client,
-                contexts,
-                rooms,
-            }
+            (client, contexts, catch_up)
         }
 
         /// `run`'s live sync loop, until the daemon has been given everything
