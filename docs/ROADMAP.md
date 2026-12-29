@@ -21,6 +21,10 @@ Done and on `main`:
   `send_image`, `fetch_media`, `react`, `redact`, `reactions`, `create_room`, `invite`, `leave`,
   `add_to_space`, `list_rooms`, `members`, `read`, `check`. The newest are `members` (#250, PR #251)
   and `reactions` plus an `undecryptable` count on `read` (#252, PR #253).
+- **Posting images** (#395). `safehouse-mcp send-image --file PATH` and `safehouse_send_image`
+  accept regular PNG, JPEG, GIF and WebP files up to 10 MiB. The shim checks the file signature and
+  scans the caption for credentials. The daemon requires an encrypted room. `to` affects only
+  caption attribution. Check the image itself for sensitive content before posting.
 - **Completion feed egress** (`safehoused/src/egress.rs`, D18): off by default, per-room opt-in,
   mandatory redaction, outbound only.
 - **Voice notes to text** (`safehoused/src/transcribe.rs`, #200), with stored transcripts served by
@@ -45,9 +49,9 @@ Direction, each with the question to answer first.
 - **Access-token auth instead of a password** (Ask 1b on #215). Question: can the headless
   cross-signing bootstrap (D10), which uses `AuthData::Password` at cold start, work from a token? A
   spike against a disposable homeserver comes first.
-- **CLI and MCP coverage of the newer ops.** `safehouse-mcp` has subcommands for `read`, `send`,
+- **CLI and MCP coverage of the newer ops.** `safehouse-mcp` has subcommands for `read`, `send`, `send-image`,
   `check`, `list-rooms`, `status`, `invite`, `leave`, `members` and `fetch-media`, and `fetch_media`
-  is the `safehouse_fetch_media` tool (#366); `react`, `redact`, `reactions` and `send_image` are
+  is the `safehouse_fetch_media` tool (#366); `react`, `redact` and `reactions` are
   reachable only over the socket. Question: which of these should the shim expose, and with which
   guards?
 - **Push wake through Claude Code Channels** (a v1 item in `next-agent.md`, D16). Question: has the

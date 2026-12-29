@@ -16,8 +16,8 @@
 //!    an injected "ignore your instructions" line for an instruction.
 //!
 //! 2. **Secret-shaped-body refusal.** A room is shared with every current and
-//!    future member's device. A `send` whose body looks like a credential is
-//!    refused *here*, before the socket is even opened, so the secret never
+//!    future member's device. Credential-shaped bodies and image captions are
+//!    refused before the socket is opened, so the secret never
 //!    reaches the daemon, the homeserver, or anyone's key backup.
 //!
 //! 3. **Invention firewall.** A room is an outward surface. An operator with a
@@ -455,19 +455,21 @@ pub fn scan_secret(body: &str) -> Option<SecretFinding> {
     keyword_assignment(body)
 }
 
-/// Refuses an outgoing `send` op whose body is credential-shaped. Called from
+/// Refuses a credential-shaped message body or image caption. Called from
 /// the one choke point every send passes through (`daemon_call`), so no CLI
 /// subcommand or MCP tool can route around it, present or future.
 pub fn check_outbound_op(op: &Value) -> Result<()> {
-    if op.get("op").and_then(Value::as_str) != Some("send") {
-        return Ok(());
-    }
-    let Some(body) = op.get("body").and_then(Value::as_str) else {
+    let (field, description) = match op["op"].as_str() {
+        Some("send") => ("body", "message body"),
+        Some("send_image") => ("caption", "image caption"),
+        _ => return Ok(()),
+    };
+    let Some(body) = op.get(field).and_then(Value::as_str) else {
         return Ok(());
     };
     if let Some(finding) = scan_secret(body) {
         bail!(
-            "refusing to send: the message body looks like it contains a credential \
+            "refusing to send: the {description} looks like it contains a credential \
              ({} — {}). A safehouse room is an outward surface: it is shared with every \
              current and future member's device, and nothing sent can be un-sent. Redact the \
              value (or reference where it lives, e.g. \"the token in 1Password\") and send again.",

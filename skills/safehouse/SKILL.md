@@ -15,7 +15,7 @@ their phone.
 ## Which path to use
 
 - **MCP tools available** (`safehouse_check`, `safehouse_read`, `safehouse_send`,
-  `safehouse_list_rooms`, `safehouse_fetch_media`): use them.
+  `safehouse_list_rooms`, `safehouse_fetch_media`, `safehouse_send_image`): use them.
 - **No MCP** (pi, or an agent where the server isn't registered): run the CLI
   through the shell. `SAFEHOUSED_SOCKET` and `SAFEHOUSE_PERSONA` must be set
   in the environment; check the socket with `safehouse-mcp status` (the one
@@ -100,6 +100,17 @@ MCP: `safehouse_send` with `to`, `body`, and optionally `type`, `task_id`, `room
   (periodic narration that expects no reply).
 - `room` can be omitted only when the daemon has joined exactly one room. An
   ambiguous name is an error, not a guess.
+
+To post a plot or screenshot, use `safehouse-mcp send-image --file ./plot.png --room fleet-ops`
+or `safehouse_send_image` with `file` set to the local path. Both accept `room`, `caption`, `to`
+and `reply_to` (CLI flags `--room`, `--caption`, `--to`, `--reply-to`). The daemon resolves the
+room and checks its encryption before upload. Use `reply_to` for a Matrix event ID. With images,
+`to` affects only caption attribution. Everyone in the room can see the image.
+
+Choose a nonempty regular PNG, JPEG, GIF or WebP file up to 10 MiB. The shim checks the file
+signature, applies the invocation firewall and screens the caption for credentials. **Inspect the
+image itself for sensitive content before sending.** Success returns `event_id` and `room_id`.
+If the result is unknown after a timeout, check room history before retrying.
 
 Before posting:
 

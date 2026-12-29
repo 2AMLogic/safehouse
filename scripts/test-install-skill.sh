@@ -26,7 +26,7 @@ pass "frontmatter portable (name=$name, description ${#desc} chars)"
 # --- every CLI subcommand the skill tells an agent to run exists ------------
 # `build_cli_op` dispatches each subcommand to its `build_*` parser, wrapping
 # the op for the ones with nothing else to carry (`"read" => CliCommand::op(build_read_op(..))`).
-for sub in check read send list-rooms status fetch-media; do
+for sub in check read send send-image list-rooms status fetch-media; do
     grep -q "safehouse-mcp $sub" "$SRC" || continue
     grep -qE "\"$sub\" => (CliCommand::op\()?build_" "$HERE/../safehouse-mcp/src/main.rs" || fail "skill documents unknown subcommand: $sub"
 done

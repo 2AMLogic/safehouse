@@ -5,11 +5,12 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     os::unix::net::{UnixListener, UnixStream},
     path::PathBuf,
-    process::{Child, Command, Output, Stdio},
     thread,
     time::{Duration, Instant},
 };
 
+mod common;
+use common::{finish, shim};
 use serde_json::{json, Value};
 
 /// A temp socket path, removed on drop.
@@ -97,38 +98,10 @@ fn answers_late(mut reader: BufReader<UnixStream>, mut writer: UnixStream) {
     let _ = writeln!(writer, "{}", json!({"id": 1, "ok": true, "rooms": []}));
 }
 
-fn shim(socket: &Socket, timeout: &str, args: &[&str]) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_safehouse-mcp"));
-    command
-        .args(args)
-        .current_dir(std::env::temp_dir())
-        .env("SAFEHOUSED_SOCKET", socket.path())
-        .env("SAFEHOUSE_PERSONA", "tester")
-        .env("SAFEHOUSE_FIREWALL", "/dev/null")
-        .env("SAFEHOUSE_TIMEOUT_SECS", timeout)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    command
-}
-
-/// Waits for `child`, failing rather than hanging if it never exits.
-fn finish(mut child: Child) -> Output {
-    let start = Instant::now();
-    while child.try_wait().unwrap().is_none() {
-        if start.elapsed() > Duration::from_secs(20) {
-            child.kill().unwrap();
-            panic!("the shim did not exit");
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
-    child.wait_with_output().unwrap()
-}
-
 /// Runs a CLI command that must fail on its deadline, returning stderr.
 fn times_out(socket: &Socket, args: &[&str]) -> String {
     let start = Instant::now();
-    let output = finish(shim(socket, "0.5", args).spawn().unwrap());
+    let output = finish(shim(&socket.0, "0.5", args).spawn().unwrap());
     assert!(!output.status.success());
     assert!(start.elapsed() >= Duration::from_millis(500));
     let stderr = String::from_utf8(output.stderr).unwrap();
@@ -149,7 +122,7 @@ fn status_against_a_silent_daemon() {
 fn status_uses_its_short_default() {
     let socket = Socket::new("default");
     socket.serve(silent);
-    let mut command = shim(&socket, "", &["status"]);
+    let mut command = shim(&socket.0, "", &["status"]);
     command.env_remove("SAFEHOUSE_TIMEOUT_SECS");
     let output = finish(command.spawn().unwrap());
     let stderr = String::from_utf8(output.stderr).unwrap();
@@ -210,7 +183,7 @@ fn a_full_listen_backlog_does_not_block_connect_for_ever() {
 fn a_reply_just_before_the_deadline_is_returned() {
     let socket = Socket::new("late");
     socket.serve(answers_late);
-    let output = finish(shim(&socket, "3", &["list-rooms"]).spawn().unwrap());
+    let output = finish(shim(&socket.0, "3", &["list-rooms"]).spawn().unwrap());
     assert!(output.status.success(), "{output:?}");
     let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(reply["ok"], true);
@@ -220,7 +193,7 @@ fn a_reply_just_before_the_deadline_is_returned() {
 fn an_invalid_override_is_refused() {
     let socket = Socket::new("invalid");
     for bad in ["", "0", "-3", "soon"] {
-        let output = finish(shim(&socket, bad, &["status"]).spawn().unwrap());
+        let output = finish(shim(&socket.0, bad, &["status"]).spawn().unwrap());
         assert!(!output.status.success());
         let stderr = String::from_utf8(output.stderr).unwrap();
         assert!(
@@ -234,11 +207,14 @@ fn an_invalid_override_is_refused() {
 fn mcp_reports_timed_out_calls_and_keeps_serving() {
     let socket = Socket::new("mcp");
     socket.serve(hello_then_silent);
-    let mut child = shim(&socket, "0.5", &[]).spawn().unwrap();
+    let mut child = shim(&socket.0, "0.5", &[]).spawn().unwrap();
     let mut stdin = child.stdin.take().unwrap();
+    let mut image = tempfile::NamedTempFile::new().unwrap();
+    image.write_all(b"GIF89a").unwrap();
     for (id, name, arguments) in [
         (1, "safehouse_send", json!({"to": "*", "body": "hi"})),
         (2, "safehouse_check", json!({})),
+        (3, "safehouse_send_image", json!({"file": image.path()})),
     ] {
         let call = json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
             "params": {"name": name, "arguments": arguments}});
@@ -247,7 +223,7 @@ fn mcp_reports_timed_out_calls_and_keeps_serving() {
     writeln!(
         stdin,
         "{}",
-        json!({"jsonrpc": "2.0", "id": 3, "method": "ping"})
+        json!({"jsonrpc": "2.0", "id": 4, "method": "ping"})
     )
     .unwrap();
     drop(stdin);
@@ -258,36 +234,58 @@ fn mcp_reports_timed_out_calls_and_keeps_serving() {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    assert_eq!(replies.len(), 3, "{replies:?}");
+    assert_eq!(replies.len(), 4, "{replies:?}");
     for (reply, expected) in [
         (&replies[0], "may have been sent"),
         (&replies[1], "may already be marked as read"),
+        (&replies[2], "Check room history before retrying"),
     ] {
         assert_eq!(reply["result"]["isError"], true, "{reply}");
         let text = reply["result"]["content"][0]["text"].as_str().unwrap();
         assert!(text.contains(expected), "{text}");
     }
-    assert_eq!(replies[2], json!({"jsonrpc": "2.0", "id": 3, "result": {}}));
+    assert_eq!(replies[3], json!({"jsonrpc": "2.0", "id": 4, "result": {}}));
 }
 
-/// A timed-out `send` is reported once, not tried again.
-#[test]
-fn a_timed_out_send_is_not_retried() {
-    let socket = Socket::new("noretry");
+fn assert_send_not_retried(op: &'static str, args: &[&str], warning: &str) {
+    let socket = Socket::new(op);
     let listener = UnixListener::bind(&socket.0).unwrap();
     let daemon = thread::spawn(move || {
         let (mut writer, _) = listener.accept().unwrap();
         let mut reader = BufReader::new(writer.try_clone().unwrap());
         accept_hello(&mut reader, &mut writer);
-        assert_eq!(request(&mut reader)["op"], "send");
+        assert_eq!(request(&mut reader)["op"], op);
         let mut rest = Vec::new();
         reader.read_to_end(&mut rest).unwrap();
-        listener.set_nonblocking(true).unwrap();
-        (rest, listener.accept().is_ok())
+        (rest, listener)
     });
-    let stderr = times_out(&socket, &["send", "--to", "*", "--body", "hi"]);
-    assert!(stderr.contains("may have been sent"), "{stderr}");
-    let (rest, reconnected) = daemon.join().unwrap();
+    let stderr = times_out(&socket, args);
+    assert!(stderr.contains(warning), "{stderr}");
+    let (rest, listener) = daemon.join().unwrap();
     assert!(rest.is_empty());
-    assert!(!reconnected);
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn a_timed_out_send_is_not_retried() {
+    assert_send_not_retried(
+        "send",
+        &["send", "--to", "*", "--body", "hi"],
+        "may have been sent",
+    );
+}
+
+#[test]
+fn a_timed_out_image_is_not_retried() {
+    let mut image = tempfile::NamedTempFile::new().unwrap();
+    image.write_all(b"GIF89a").unwrap();
+    assert_send_not_retried(
+        "send_image",
+        &["send-image", "--file", image.path().to_str().unwrap()],
+        "the image may have posted. Check room history before retrying",
+    );
 }
