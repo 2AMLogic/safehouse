@@ -41,9 +41,7 @@ impl Gate {
                 "/bin/sh".into(),
                 "-c".into(),
                 format!(
-                    // stderr is closed before SIGTERM arrives, and the shell
-                    // reporting its killed child there would die of SIGPIPE.
-                    "exec 2>/dev/null; trap 'rmdir {dir}/running; exit 1' TERM; cat >/dev/null; \
+                    "trap 'rmdir {dir}/running; exit 1' TERM; cat >/dev/null; \
                      mkdir {dir}/running 2>/dev/null || touch {dir}/overlap; \
                      while [ ! -f {dir}/release ]; do sleep 0.02; done; \
                      rmdir {dir}/running; echo words"

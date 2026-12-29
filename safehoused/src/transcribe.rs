@@ -95,7 +95,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::{
     io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _},
-    process::{Child, Command},
+    process::{Child, ChildStderr, ChildStdout, Command},
     sync::{watch, Mutex, OwnedMutexGuard},
     time::timeout,
 };
@@ -803,7 +803,8 @@ pub(crate) enum RunError {
 }
 
 /// Run one local speech command. The slot wait and the process each get the
-/// full timeout. Dropping this future stops the writer and the process group.
+/// full timeout. Dropping this future stops the writer and the process group;
+/// the output pipes stay open while the group winds down ([`Running`]).
 pub(crate) async fn run_subprocess(
     program: &str,
     args: &[String],
@@ -830,10 +831,10 @@ pub(crate) async fn run_subprocess(
         .id()
         .and_then(|id| libc::pid_t::try_from(id).ok())
         .ok_or_else(|| RunError::Failed(format!("{program} has no pid")))?;
-    let (stdin, stdout, stderr) = (child.stdin.take(), child.stdout.take(), child.stderr.take());
+    let stdin = child.stdin.take();
     let mut running = Running::new(child, pgid, slot);
-    let (Some(mut stdin), Some(stdout), Some(stderr)) = (stdin, stdout, stderr) else {
-        return Err(RunError::Failed(format!("{program} has no stdio pipes")));
+    let Some(mut stdin) = stdin else {
+        return Err(RunError::Failed(format!("{program} has no stdin pipe")));
     };
 
     // Feed stdin concurrently with the readers. A command can close stdin early:
@@ -843,10 +844,21 @@ pub(crate) async fn run_subprocess(
         let _ = stdin.write_all(&input).await;
         let _ = stdin.shutdown().await;
     }));
+    // The readers only borrow the pipes from `running`: dropping them on a
+    // timeout or cancellation must not close the pipes before SIGTERM.
+    let Running {
+        child: Some(child),
+        stdout,
+        stderr: Some(stderr),
+        ..
+    } = &mut running
+    else {
+        return Err(RunError::Failed(format!("{program} has no stdio pipes")));
+    };
     let collect = async {
         let (status, stdout, stderr) = tokio::join!(
-            running.child_mut().wait(),
-            read_capped(stdout, stdout_limit.unwrap_or(u64::MAX)),
+            child.wait(),
+            read_stdout(stdout, stdout_limit),
             read_diagnostic(stderr)
         );
         Ok::<_, std::io::Error>(Output {
@@ -885,10 +897,32 @@ async fn read_capped(pipe: impl AsyncRead + Unpin, cap: u64) -> std::io::Result<
 // Keep a prefix for the error reply and drain the rest so the child can exit.
 pub(crate) const DIAGNOSTIC_BYTES: u64 = 1024;
 
+/// Read stdout up to `limit`, then close it: a writer that reaches the limit
+/// stops with SIGPIPE instead of running to the timeout. A read cancelled
+/// before then leaves the pipe open.
+async fn read_stdout(
+    pipe: &mut Option<ChildStdout>,
+    limit: Option<u64>,
+) -> std::io::Result<Vec<u8>> {
+    let Some(open) = pipe.as_mut() else {
+        return Ok(Vec::new());
+    };
+    let buf = read_capped(open, limit.unwrap_or(u64::MAX)).await?;
+    *pipe = None;
+    Ok(buf)
+}
+
 async fn read_diagnostic(mut pipe: impl AsyncRead + Unpin) -> std::io::Result<Vec<u8>> {
     let prefix = read_capped(&mut pipe, DIAGNOSTIC_BYTES).await?;
     tokio::io::copy(&mut pipe, &mut tokio::io::sink()).await?;
     Ok(prefix)
+}
+
+/// Drain a pipe, keeping nothing.
+async fn discard(pipe: Option<impl AsyncRead + Unpin>) {
+    if let Some(mut pipe) = pipe {
+        let _ = tokio::io::copy(&mut pipe, &mut tokio::io::sink()).await;
+    }
 }
 
 /// Send `signal` to every process in group `pgid`. A group that is already
@@ -912,7 +946,9 @@ pub(crate) fn signal_group(pgid: libc::pid_t, signal: libc::c_int) {
 /// — a timeout, an early return, a preempted backfill run — it stops the
 /// whole group: SIGTERM at once (a wrapper's chance to delete its temp
 /// files), then, once the leader exits or [`TERM_GRACE`] passes, SIGKILL for
-/// anything left, then reaps the leader. The slot is released only after
+/// anything left, then reaps the leader. Its stdout and stderr stay open and
+/// are drained until then, so a cleanup handler that writes to them is not
+/// killed by SIGPIPE before it has finished. The slot is released only after
 /// that, so single-flight still holds while the old group winds down.
 ///
 /// The leader stays unreaped (a zombie at worst) until the SIGKILL unless it
@@ -923,25 +959,22 @@ pub(crate) fn signal_group(pgid: libc::pid_t, signal: libc::c_int) {
 /// `piper | ffmpeg` wrapper pipeline has the same orphaned-children hazard.
 struct Running {
     child: Option<Child>,
+    stdout: Option<ChildStdout>,
+    stderr: Option<ChildStderr>,
     pgid: libc::pid_t,
     slot: Option<OwnedMutexGuard<()>>,
 }
 
 impl Running {
     /// A just-spawned leader (`child`, leading group `pgid`) holding `slot`.
-    fn new(child: Child, pgid: libc::pid_t, slot: OwnedMutexGuard<()>) -> Self {
+    fn new(mut child: Child, pgid: libc::pid_t, slot: OwnedMutexGuard<()>) -> Self {
         Self {
+            stdout: child.stdout.take(),
+            stderr: child.stderr.take(),
             child: Some(child),
             pgid,
             slot: Some(slot),
         }
-    }
-
-    /// The still-running child, to wait on.
-    fn child_mut(&mut self) -> &mut Child {
-        self.child
-            .as_mut()
-            .expect("set in Running::new until exited()")
     }
 
     /// The transcriber exited by itself and was reaped: nothing to stop.
@@ -957,11 +990,22 @@ impl Drop for Running {
         };
         let pgid = self.pgid;
         let slot = self.slot.take();
+        let (stdout, stderr) = (self.stdout.take(), self.stderr.take());
         signal_group(pgid, libc::SIGTERM);
         match tokio::runtime::Handle::try_current() {
             Ok(runtime) => {
                 runtime.spawn(async move {
-                    let _ = timeout(TERM_GRACE, child.wait()).await;
+                    let drain = async {
+                        tokio::join!(discard(stdout), discard(stderr));
+                        // EOF is not the leader exiting: keep waiting for that.
+                        std::future::pending::<()>().await;
+                    };
+                    tokio::select! {
+                        // The deadline first, so a flood cannot starve it.
+                        biased;
+                        _ = timeout(TERM_GRACE, child.wait()) => {}
+                        () = drain => {}
+                    }
                     signal_group(pgid, libc::SIGKILL);
                     let _ = child.wait().await;
                     drop(slot);
@@ -1435,7 +1479,9 @@ mod tests {
     /// deletes on SIGTERM, and waits on a child — here one that ignores
     /// SIGTERM, so only the SIGKILL escalation can stop it. It records its
     /// group id (`$$`: it leads its own group) and the child's pid, then
-    /// creates `started`. Fed anything else it prints `live text`.
+    /// creates `started`. Fed anything else it prints `live text`. The trap
+    /// writes to stdout and stderr before it cleans up, so a pipe closed too
+    /// early kills the shell with SIGPIPE and the temp file stays.
     struct FakeWrapper {
         dir: std::path::PathBuf,
     }
@@ -1454,7 +1500,8 @@ mod tests {
         fn script(&self) -> String {
             format!(
                 "if [ \"$(cat)\" = slow ]; then \
-                   trap 'rm -f {d}/audio.tmp; exit 143' TERM; \
+                   trap 'echo stopping; echo stopping >&2; \
+                         rm -f {d}/audio.tmp; exit 143' TERM; \
                    echo $$ >{d}/pgid; touch {d}/audio.tmp; \
                    (trap '' TERM; exec sleep 30) & echo $! >{d}/child; \
                    touch {d}/started; wait; \
@@ -1530,6 +1577,42 @@ mod tests {
             .await;
         assert_eq!(kind_of(&out), Some(FailureKind::Killed), "{out:?}");
         fake.assert_stopped().await;
+    }
+
+    #[tokio::test]
+    async fn a_stopped_transcriber_that_ignores_sigterm_and_keeps_writing_is_killed() {
+        // `yes` inherits the ignored SIGTERM and floods stderr, so only the
+        // SIGKILL after the grace can stop it. A closed pipe would kill it
+        // with SIGPIPE instead, well before that.
+        let fake = FakeWrapper::new("flood");
+        let script = format!(
+            "trap '' TERM; echo $$ >{}; exec yes >&2",
+            fake.path("pgid").display()
+        );
+        let mut config = cfg(&["/bin/sh", "-c", &script]);
+        config.timeout_seconds = 1;
+        let t = Transcriber::open(config).unwrap();
+        let out = t
+            .transcribe(&voice_note(Some(1_000), None), || fetch_ok(b"slow"))
+            .await;
+        assert_eq!(kind_of(&out), Some(FailureKind::Killed), "{out:?}");
+        let pgid = fake.pid("pgid");
+        // SAFETY: signal 0 only checks that the target exists.
+        let alive = || unsafe { libc::killpg(pgid, 0) == 0 };
+        tokio::time::sleep(TERM_GRACE / 2).await;
+        assert!(alive(), "the pipes closed before the grace ran out");
+
+        // The slot comes free only once the group is gone.
+        let slot = timeout(Duration::from_secs(5), t.slot.lock()).await;
+        let survived = alive();
+        if survived {
+            signal_group(pgid, libc::SIGKILL);
+        }
+        assert!(slot.is_ok(), "the slot was never released");
+        assert!(
+            !survived,
+            "the slot was released with the group still alive"
+        );
     }
 
     // --- live notes before backfill (#231) ----------------------------------
