@@ -4,7 +4,7 @@ Prioritized roadmap generated from current GitHub label state, maintained by
 the Guide triage agent. Regenerated whenever label state changes.
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-29T21:25:00Z (snapshot; compare against live labels)_
+_Generated: 2026-12-30T01:40:41Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -23,7 +23,6 @@ _None._
 
 - **#235**: provision-host: default admin-room command templates are ignored by Tuwunel v1.8.2 (missing !admin prefix) *(held)*
 - **#394**: Signal a cancelled transcriber before closing its output pipes, so its cleanup trap can run
-- **#396**: Refuse unencrypted rooms in send, send_image and react RPC ops
 
 ## Ready
 
@@ -42,7 +41,6 @@ _None._
 Issues currently being built (`loom:building`).
 
 - **#394**: Signal a cancelled transcriber before closing its output pipes, so its cleanup trap can run
-- **#396**: Refuse unencrypted rooms in send, send_image and react RPC ops
 
 ## PRs Awaiting Review
 
@@ -63,7 +61,6 @@ Issues carrying `loom:curated`.
 - **#195**: Run safehoused against a federated homeserver (matrix.org or an org's server) *(curated)* *(held)*
 - **#235**: provision-host: default admin-room command templates are ignored by Tuwunel v1.8.2 (missing !admin prefix) *(curated)* *(held)*
 - **#394**: Signal a cancelled transcriber before closing its output pipes, so its cleanup trap can run *(curated)*
-- **#396**: Refuse unencrypted rooms in send, send_image and react RPC ops *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -79,13 +76,13 @@ _None._
 |------|-------|
 | Operator merge-risk holds | 0 |
 | Very important | 0 |
-| Important | 3 |
+| Important | 2 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 2 |
+| In Progress (`loom:building`) | 1 |
 | Held, no other bucket | 2 |
 | PRs awaiting review | 1 |
 | Approved PRs awaiting merge | 0 |
-| Curated | 4 |
+| Curated | 3 |
 | Architect / Hermit proposals | 0 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->
