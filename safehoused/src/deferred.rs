@@ -145,17 +145,18 @@ impl Deferred {
     }
 
     /// Queue `raw` if it has to wait: it is a note to transcribe, or its room
-    /// already has events waiting. `false` means the caller routes it now.
+    /// already has events waiting. `None` means it was queued. Otherwise
+    /// the caller routes it now, carrying the returned turn through delivery.
     /// `deliver` is false for history that only seeds thread state.
-    pub async fn defer(
+    pub async fn defer<'a>(
         &mut self,
         room: &Room,
-        contexts: &HandlerContexts,
+        contexts: &'a HandlerContexts,
         raw: &Event,
         deliver: bool,
-    ) -> bool {
+    ) -> Option<Turn<'a>> {
         let Ok(shape) = serde_json::from_str::<Shape>(raw.json().get()) else {
-            return false;
+            return Some(Turn::default());
         };
         let kind = shape.event_type.as_str();
         if shape.state_key.is_some()
@@ -164,10 +165,10 @@ impl Deferred {
                 "m.room.message" | "m.room.redaction" | "m.room.encrypted"
             )
         {
-            return false;
+            return Some(Turn::default());
         }
         let Some(event_id) = shape.event_id.as_deref() else {
-            return false;
+            return Some(Turn::default());
         };
         let room_id = room.room_id().as_str();
         let mailbox = &contexts.registry.mailbox;
@@ -176,7 +177,7 @@ impl Deferred {
             0
         });
         if backlog == 0 && !(deliver && untranscribed_note(contexts, raw).await.is_some()) {
-            return false;
+            return Some(Turn::default());
         }
         let target = match kind {
             "m.room.redaction" => redaction_target(raw.json().get()),
@@ -195,6 +196,14 @@ impl Deferred {
                 }
             }
         }
+        // A failed insert leaves the message in our hands. Hold the guard
+        // before attempting it, so there is no cancellable wait between a
+        // refusal and taking responsibility for the mailbox write.
+        let filing = if deliver && kind == "m.room.message" {
+            Some(contexts.filing.lock().await)
+        } else {
+            None
+        };
         if let Err(err) = mailbox
             .defer(
                 room_id,
@@ -205,11 +214,13 @@ impl Deferred {
             )
             .await
         {
-            // Routed now instead: out of order, and a note untranscribed,
-            // but not lost.
             eprintln!("safehoused: could not queue {event_id} in {room_id}: {err:#}");
-            return false;
+            return Some(Turn {
+                filing,
+                ..Turn::default()
+            });
         }
+        drop(filing);
         match (kind, target.as_deref()) {
             ("m.room.message", _) if deliver => {
                 stop_waiting_for_key(room, contexts, event_id).await
@@ -220,7 +231,7 @@ impl Deferred {
             _ => {}
         }
         self.rooms.insert(room.room_id().to_owned(), room.clone());
-        true
+        None
     }
 
     /// Wait for the transcription in progress; pending forever without one.
@@ -328,7 +339,11 @@ impl Deferred {
                                 .deferred_targets(id, &head.event_id)
                                 .await
                                 .unwrap_or(false);
-                            let turn = Turn { ready, superseded };
+                            let turn = Turn {
+                                ready,
+                                superseded,
+                                ..Turn::default()
+                            };
                             route_timeline_event(client, &room, contexts, &raw, turn).await;
                         } else {
                             let recorded = contexts

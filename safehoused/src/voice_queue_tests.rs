@@ -413,13 +413,7 @@ async fn a_redaction_behind_a_note_retracts_egress_at_once() {
     finish(daemon, &gate, &dir);
 }
 
-/// A note the queue cannot take is filed during catch-up without running the
-/// transcriber, so a stop has nothing to interrupt: it survives a restart.
-#[tokio::test]
-async fn a_note_the_queue_refuses_is_filed_once_without_transcribing() {
-    let (hs, dir, gate, mut daemon) = voice_daemon("safehoused-voice-refused").await;
-    daemon.sync_until_caught_up(&hs).await;
-    drop(daemon);
+fn refuse_queue_writes(dir: &Path) -> rusqlite::Connection {
     let mailbox = rusqlite::Connection::open(dir.join("mailbox.sqlite3")).expect("mailbox");
     mailbox
         .execute_batch(
@@ -427,6 +421,17 @@ async fn a_note_the_queue_refuses_is_filed_once_without_transcribing() {
              BEGIN SELECT RAISE(ABORT, 'queue unavailable'); END",
         )
         .expect("trigger");
+    mailbox
+}
+
+/// A note the queue cannot take is filed during catch-up without running the
+/// transcriber, and is not filed again on restart.
+#[tokio::test]
+async fn a_note_the_queue_refuses_is_filed_once_without_transcribing() {
+    let (hs, dir, gate, mut daemon) = voice_daemon("safehoused-voice-refused").await;
+    daemon.sync_until_caught_up(&hs).await;
+    drop(daemon);
+    let mailbox = refuse_queue_writes(&dir);
     hs.post(note("$note"));
 
     // The gate stays shut: an inline run would hold catch-up until it timed out.
@@ -448,6 +453,81 @@ async fn a_note_the_queue_refuses_is_filed_once_without_transcribing() {
     finish(daemon, &gate, &dir);
 }
 
+pub(super) async fn interrupt_delivery(signal: libc::c_int) {
+    // Wait for Tokio to receive the real signal, then give the biased
+    // stop branch a turn before the fallback can write to the mailbox.
+    let mut received = tokio::signal::unix::signal(SignalKind::from_raw(signal)).unwrap();
+    // SAFETY: kill(2) on this process has no memory-safety preconditions.
+    assert_eq!(unsafe { libc::kill(libc::getpid(), signal) }, 0);
+    received.recv().await.expect("signal");
+    tokio::task::yield_now().await;
+}
+
+/// Neither case can recover the note from the room's routing position. The
+/// SDK has already saved the sync token, and a late key arrives after the
+/// position has passed the encrypted event.
+async fn stop_after_refusal(signal: libc::c_int, late_key: bool) {
+    let hs = Homeserver::start().await;
+    let dir = test_support::tempdir("safehoused-voice-refused-stop");
+    let gate = Gate::new(&dir);
+    let mut daemon = Daemon::start_voice(&hs, &dir, &gate, None).await;
+    if late_key {
+        let key = dir.join("key");
+        hs.post(encrypted(&note("$note"), &key));
+        daemon.sync_until_caught_up(&hs).await;
+        assert_eq!(daemon.waiting(), 1);
+        daemon.receive_key(&key).await;
+    } else {
+        hs.post(note("$note"));
+    }
+    assert_eq!(
+        daemon
+            .contexts
+            .registry
+            .mailbox
+            .routing_position(ROOM)
+            .await
+            .unwrap()
+            .as_deref(),
+        late_key.then_some("$note")
+    );
+    drop(daemon);
+
+    let mailbox = refuse_queue_writes(&dir);
+    let (client, mut contexts, catch_up) =
+        Daemon::boot(&hs, &dir, personas(), None, None, Some(&gate)).await;
+    assert!(catch_up.resumed);
+    contexts.interrupt_delivery = Some(signal);
+    let started = start_unless_stopped(
+        start_routing(&client, &contexts, catch_up),
+        &contexts.filing,
+    )
+    .await
+    .expect("signal handlers");
+    assert!(started.is_none(), "catch-up ran on through the stop");
+    drop(contexts);
+    drop(client);
+    mailbox
+        .execute_batch("DROP TRIGGER no_queue")
+        .expect("drop trigger");
+    drop(mailbox);
+
+    hs.post(human("$next", None, "next"));
+    let mut daemon = Daemon::start_voice(&hs, &dir, &gate, None).await;
+    daemon.sync_until_caught_up(&hs).await;
+    for persona in personas() {
+        let mail = daemon.check(&persona).await;
+        assert_eq!(
+            event_ids(&mail),
+            ["$note", "$next"],
+            "late_key={late_key}: {mail:?}"
+        );
+        assert!(mail[0].2.contains("could not be queued"), "{mail:?}");
+        assert_eq!(mail[1].2, "next");
+    }
+    finish(daemon, &gate, &dir);
+}
+
 /// A stop that arrives during catch-up is handled. It runs in a child process,
 /// which signals itself: without handlers in place the signal kills it, and no
 /// other test sees the signal.
@@ -456,28 +536,39 @@ async fn a_stop_during_catch_up_is_handled() {
     const CHILD: &str = "SAFEHOUSED_TEST_STOP_SIGNAL";
     if let Ok(signal) = std::env::var(CHILD) {
         let signal: libc::c_int = signal.parse().expect("signal number");
+        match std::env::var("SAFEHOUSED_TEST_STOP_CASE").as_deref() {
+            Ok("first") => return stop_after_refusal(signal, false).await,
+            Ok("late") => return stop_after_refusal(signal, true).await,
+            Ok("pending") => {}
+            _ => panic!("unknown stop case"),
+        }
         let catch_up = async {
             // SAFETY: kill(2) on this process has no memory-safety preconditions.
             assert_eq!(unsafe { libc::kill(libc::getpid(), signal) }, 0);
-            std::future::pending::<()>().await
+            std::future::pending::<RoomTracking>().await
         };
-        let started = start_unless_stopped(catch_up)
+        let started = start_unless_stopped(catch_up, &Default::default())
             .await
             .expect("signal handlers");
         assert!(started.is_none(), "catch-up ran on through the stop");
         return;
     }
     for signal in [libc::SIGINT, libc::SIGTERM] {
-        let output = tokio::process::Command::new(std::env::current_exe().expect("test binary"))
-            .args(["--exact", "--nocapture"])
-            .arg("catch_up_tests::a_stop_during_catch_up_is_handled")
-            .env(CHILD, signal.to_string())
-            .output()
-            .await
-            .expect("child test");
-        assert!(
-            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
-            "signal {signal}: {output:?}"
-        );
+        for case in ["pending", "first", "late"] {
+            let output =
+                tokio::process::Command::new(std::env::current_exe().expect("test binary"))
+                    .args(["--exact", "--nocapture"])
+                    .arg("catch_up_tests::a_stop_during_catch_up_is_handled")
+                    .env(CHILD, signal.to_string())
+                    .env("SAFEHOUSED_TEST_STOP_CASE", case)
+                    .output()
+                    .await
+                    .expect("child test");
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "signal {signal}, {case}: {output:?}"
+            );
+        }
     }
 }

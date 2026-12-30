@@ -637,11 +637,14 @@ async fn run() -> Result<()> {
         egress,
         transcriber,
         alone_watch,
+        filing: Default::default(),
+        #[cfg(test)]
+        interrupt_delivery: None,
     };
     let start_rpc = |stop| tokio::spawn(rpc::serve(client.clone(), registry, socket_path, stop));
 
     let routing = start_routing(&client, &contexts, catch_up);
-    let exit = match start_unless_stopped(routing).await {
+    let exit = match start_unless_stopped(routing, &contexts.filing).await {
         Ok(Some((mut stop, mut rooms))) => {
             println!("safehoused: entering sync loop (sync v2); ctrl-c to stop");
             // #52: a transient network hiccup during /sync (timeout, DNS
@@ -705,17 +708,32 @@ impl StopSignals {
     }
 }
 
-/// Run `startup` with the stop signals already handled, so a stop during
-/// catch-up still gets the clean shutdown (the backup flush). `None` when a signal arrived first; `startup` is then dropped.
-async fn start_unless_stopped<T>(
-    startup: impl Future<Output = T>,
-) -> Result<Option<(StopSignals, T)>> {
+/// A stop cancels catch-up, except while filing a note the queue refused.
+/// Keep polling that same routing future until it releases the guard at
+/// the mailbox write. No other task can finish the delivery for it.
+async fn start_unless_stopped(
+    startup: impl Future<Output = RoomTracking>,
+    filing: &tokio::sync::Mutex<()>,
+) -> Result<Option<(StopSignals, RoomTracking)>> {
     let mut stop = StopSignals::install()?;
+    tokio::pin!(startup);
     tokio::select! {
         biased;
-        () = stop.requested() => Ok(None),
-        started = startup => Ok(Some((stop, started))),
+        () = stop.requested() => {},
+        started = &mut startup => return Ok(Some((stop, started))),
     }
+    tokio::select! {
+        biased;
+        _ = filing.lock() => {},
+        mut rooms = startup => {
+            // Catch-up finished in the same poll as the write. It may
+            // already have started a queued note, so join it before shutdown.
+            if let Some(job) = rooms.deferred.stop() {
+                let _ = job.await;
+            }
+        }
+    }
+    Ok(None)
 }
 
 async fn wait_for_shutdown(
@@ -809,6 +827,10 @@ async fn flush_backup(exit: Result<()>, flush: impl Future<Output = Result<()>>)
 
 /// Shared by SDK membership handlers and ordered timeline delivery.
 struct HandlerContexts {
+    /// Held from the queue insert until the message is queued or filed.
+    filing: tokio::sync::Mutex<()>,
+    #[cfg(test)]
+    interrupt_delivery: Option<libc::c_int>,
     registry: Arc<Registry>,
     invite_allowlist: Arc<Option<Vec<String>>>,
     unknown_persona_ack: UnknownPersonaAck,
@@ -894,9 +916,11 @@ async fn start_routing(
     rooms
 }
 
-/// What a queued event brings to its routing (#389).
+/// What an event brings to its routing (#389).
 #[derive(Default)]
-struct Turn {
+struct Turn<'a> {
+    /// No queued copy to recover on restart. A stop must let this write finish.
+    filing: Option<tokio::sync::MutexGuard<'a, ()>>,
     /// The finished transcription of this note.
     ready: Option<Transcription>,
     /// A redaction or edit of this event is waiting behind it.
@@ -911,7 +935,7 @@ async fn route_timeline_event(
     room: &Room,
     contexts: &HandlerContexts,
     raw: &Raw<AnySyncTimelineEvent>,
-    turn: Turn,
+    turn: Turn<'_>,
 ) {
     #[derive(Deserialize)]
     struct Shape {
@@ -937,6 +961,10 @@ async fn route_timeline_event(
             // A restart can route an event again, and by then it may decrypt.
             if let Ok(Some(id)) = raw.get_field::<String>("event_id") {
                 stop_waiting_for_key(room, contexts, &id).await;
+            }
+            #[cfg(test)]
+            if let Some(signal) = contexts.interrupt_delivery {
+                catch_up_tests::interrupt_delivery(signal).await;
             }
             if let Err(err) = on_message(
                 Raw::from_json(json.to_owned()),
@@ -1702,7 +1730,7 @@ async fn on_message(
     Ctx(egress): Ctx<EgressHandle>,
     Ctx(transcriber): Ctx<TranscribeHandle>,
     Ctx(UnknownPersonaAck(ack_unknown)): Ctx<UnknownPersonaAck>,
-    turn: Turn,
+    turn: Turn<'_>,
 ) -> Result<()> {
     let mut content: Value = raw
         .get_field("content")?
@@ -1909,6 +1937,8 @@ async fn on_message(
             room.room_id()
         );
     }
+
+    drop(turn.filing);
 
     // #30: public-feed egress. Only runs when configured; the allowlist +
     // is_allowlisted gate lives inside `consider`. A native edit (`m.replace`)
@@ -2322,10 +2352,11 @@ async fn retry_undecryptable(
             // No longer in the room: not mail for this daemon any more.
             _ => None,
         };
-        // Queued before it is forgotten, so a stop cannot lose it (#389).
-        let queued = match (&room, &decrypted) {
+        // Queue before forgetting, or hold the filing guard across both
+        // forgetting the retry row and delivering the message (#389).
+        let turn = match (&room, &decrypted) {
             (Some(room), Some(event)) => rooms.deferred.defer(room, contexts, event, true).await,
-            _ => false,
+            _ => None,
         };
         // Forgotten first: if this fails, delivering would repeat every sync.
         if let Err(err) = registry
@@ -2339,8 +2370,8 @@ async fn retry_undecryptable(
         }
         if let (Some(room), Some(event)) = (room, decrypted) {
             println!("safehoused: room key arrived for {event_id} in {room_id}; delivering it");
-            if !queued {
-                route_timeline_event(client, &room, contexts, &event, Turn::default()).await;
+            if let Some(turn) = turn {
+                route_timeline_event(client, &room, contexts, &event, turn).await;
             }
         }
     }
@@ -5079,6 +5110,8 @@ mod catch_up_tests {
                 egress,
                 transcriber,
                 alone_watch: None,
+                filing: Default::default(),
+                interrupt_delivery: None,
             };
             (client, contexts, catch_up)
         }

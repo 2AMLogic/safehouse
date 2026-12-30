@@ -6960,6 +6960,8 @@ mod tests {
                 egress: None,
                 transcriber: None,
                 alone_watch: None,
+                filing: Default::default(),
+                interrupt_delivery: None,
             };
             let mut rooms = crate::timeline::RoomTracking::default();
             rooms.joined.extend(
