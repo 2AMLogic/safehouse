@@ -7,6 +7,10 @@ triage agent. Newest first.
 
 ### 2026-12-29
 
+- **PR #400**: feat: post room images from the CLI and MCP
+- **Issue #395** (closed): Let agents post an image through safehouse-mcp: a send-image subcommand and MCP tool
+- **PR #399**: fix(safehoused): refuse unencrypted rooms in send, send_image and react (#396)
+- **Issue #396** (closed): Refuse unencrypted rooms in send, send_image and react RPC ops
 - **PR #392**: Added `send_file` and `fetch_file` for encrypted file transfers by content hash.
 - **PR #391**: Kept message delivery running during voice note transcription.
 - **Issue #389** (closed): Transcribe voice notes without stopping delivery in every other room
