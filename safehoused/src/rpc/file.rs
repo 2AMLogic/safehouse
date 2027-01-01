@@ -87,9 +87,12 @@ fn parse_send_file(req: &Value) -> Result<SendFile> {
     })
 }
 
-pub(super) async fn send_file(req: &Value, persona: &str, client: &Client) -> Result<Value> {
-    let file = parse_send_file(req)?;
+pub(super) async fn send_file(req: Value, persona: &str, client: &Client) -> Result<Value> {
+    let file = parse_send_file(&req)?;
     let room = super::resolve_room(client, req.get("room").and_then(Value::as_str))?;
+    // #443: `file` and `room` are owned, and the request still holds the
+    // file as Base64.
+    drop(req);
     // Before the upload, so a refusal leaves nothing on the homeserver.
     ensure_encrypted("send_file", &room).await?;
     let sha256 = sha256_hex(&file.data);
