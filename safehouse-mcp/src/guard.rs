@@ -747,7 +747,7 @@ pub fn match_firewall<'a>(
     rules: &'a [Rule],
     cwd: &Path,
     remotes: &[String],
-    home: Option<&str>,
+    home: Option<&Path>,
 ) -> Option<&'a Rule> {
     let cwds = path_candidates(cwd);
     rules.iter().find(|rule| match rule {
@@ -760,11 +760,11 @@ pub fn match_firewall<'a>(
     })
 }
 
-fn expand_tilde(path: &str, home: Option<&str>) -> PathBuf {
+fn expand_tilde(path: &str, home: Option<&Path>) -> PathBuf {
     match (Path::new(path).strip_prefix("~"), home) {
         // Preserve the absolute expansion of `~/dir` to `/dir` for an empty HOME.
-        (Ok(rest), Some("")) => Path::new("/").join(rest),
-        (Ok(rest), Some(home)) => Path::new(home).join(rest),
+        (Ok(rest), Some(home)) if home.as_os_str().is_empty() => Path::new("/").join(rest),
+        (Ok(rest), Some(home)) => home.join(rest),
         _ => PathBuf::from(path),
     }
 }
@@ -843,22 +843,23 @@ fn resolve_relative(base: &Path, target: &str) -> PathBuf {
 /// `$XDG_CONFIG_HOME/safehouse/firewall`, else `~/.config/safehouse/firewall`.
 /// The bool is "the operator named this path explicitly", which makes a missing
 /// file an error instead of "no firewall configured".
+///
+/// The inputs are paths, not strings (#642): they are only ever used to find
+/// a file, and a directory name need not be UTF-8.
 pub fn firewall_path(
-    explicit: Option<&str>,
-    xdg_config_home: Option<&str>,
-    home: Option<&str>,
+    explicit: Option<&Path>,
+    xdg_config_home: Option<&Path>,
+    home: Option<&Path>,
 ) -> Option<(PathBuf, bool)> {
-    if let Some(path) = explicit.filter(|p| !p.is_empty()) {
-        return Some((PathBuf::from(path), true));
+    let set = |path: &&Path| !path.as_os_str().is_empty();
+    if let Some(path) = explicit.filter(set) {
+        return Some((path.to_owned(), true));
     }
-    if let Some(xdg) = xdg_config_home.filter(|p| !p.is_empty()) {
-        return Some((PathBuf::from(xdg).join("safehouse/firewall"), false));
-    }
-    let home = home.filter(|p| !p.is_empty())?;
-    Some((
-        PathBuf::from(home).join(".config/safehouse/firewall"),
-        false,
-    ))
+    let config = match xdg_config_home.filter(set) {
+        Some(xdg) => xdg.to_owned(),
+        None => home.filter(set)?.join(".config"),
+    };
+    Some((config.join("safehouse/firewall"), false))
 }
 
 /// Enforces the invention firewall for this invocation. Call once, before any
@@ -869,9 +870,11 @@ pub fn firewall_path(
 /// repository config cannot be read are all refusals, because "the firewall
 /// couldn't tell" must never read as "the firewall said yes".
 pub fn enforce_firewall() -> Result<()> {
-    let explicit = env::var("SAFEHOUSE_FIREWALL").ok();
-    let xdg = env::var("XDG_CONFIG_HOME").ok();
-    let home = env::var("HOME").ok();
+    // `var_os`, not `var`: `var` reports a value that isn't UTF-8 as an error,
+    // and reading that as "unset" skipped the deny file it named (#642).
+    let explicit = env::var_os("SAFEHOUSE_FIREWALL").map(PathBuf::from);
+    let xdg = env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
+    let home = env::var_os("HOME").map(PathBuf::from);
     let Some((path, is_explicit)) =
         firewall_path(explicit.as_deref(), xdg.as_deref(), home.as_deref())
     else {
@@ -939,6 +942,8 @@ mod tests {
     use std::{
         alloc::{GlobalAlloc, Layout, System},
         cell::Cell,
+        ffi::OsStr,
+        os::unix::ffi::OsStrExt,
     };
 
     use super::*;
@@ -1755,7 +1760,7 @@ mod tests {
         ] {
             let rules = [Rule::Path(prefix.into())];
             assert_eq!(
-                match_firewall(&rules, cwd, &[], Some("/home/robb")).is_some(),
+                match_firewall(&rules, cwd, &[], Some(Path::new("/home/robb"))).is_some(),
                 denied,
                 "path {prefix}"
             );
@@ -1764,8 +1769,9 @@ mod tests {
 
     #[test]
     fn empty_home_keeps_tilde_rules_rooted() {
-        assert_eq!(expand_tilde("~", Some("")), Path::new("/"));
-        assert_eq!(expand_tilde("~/dir", Some("")), Path::new("/dir"));
+        let home = Some(Path::new(""));
+        assert_eq!(expand_tilde("~", home), Path::new("/"));
+        assert_eq!(expand_tilde("~/dir", home), Path::new("/dir"));
     }
 
     #[test]
@@ -1775,16 +1781,36 @@ mod tests {
             &rules,
             Path::new("/home/robb/2am/notebook/x"),
             &[],
-            Some("/home/robb")
+            Some(Path::new("/home/robb"))
         )
         .is_some());
         assert!(match_firewall(
             &rules,
             Path::new("/home/robb/2am/notebook/x"),
             &[],
-            Some("/home/other")
+            Some(Path::new("/home/other"))
         )
         .is_none());
+    }
+
+    #[test]
+    fn tilde_rule_expands_against_a_home_that_is_not_utf8() {
+        // #642: a home directory named in Latin-1. While HOME was read as a
+        // string this one counted as unset, so `~` stayed literal and the rule
+        // matched nothing. Nothing is created here, so the test does not
+        // depend on the file system accepting the name.
+        let home = Path::new(OsStr::from_bytes(b"/home/caf\xe9"));
+        assert!(home.to_str().is_none());
+        let rules = vec![Rule::Path("~/secret".into())];
+        assert_eq!(
+            match_firewall(&rules, &home.join("secret/src"), &[], Some(home)),
+            Some(&rules[0])
+        );
+        assert!(match_firewall(&rules, &home.join("secret-public"), &[], Some(home)).is_none());
+        // Same bytes, read as UTF-8 with a replacement character: a different
+        // directory, which is why the value must not pass through a string.
+        let lossy = PathBuf::from(home.to_string_lossy().into_owned());
+        assert!(match_firewall(&rules, &lossy.join("secret/src"), &[], Some(home)).is_none());
     }
 
     #[test]
@@ -1871,32 +1897,47 @@ mod tests {
 
     #[test]
     fn firewall_path_precedence() {
+        let explicit = Some(Path::new("/etc/safehouse/deny"));
+        let xdg = Some(Path::new("/x/config"));
+        let home = Some(Path::new("/home/robb"));
+        let empty = Some(Path::new(""));
+        let under_home = Some((
+            PathBuf::from("/home/robb/.config/safehouse/firewall"),
+            false,
+        ));
         assert_eq!(
-            firewall_path(
-                Some("/etc/safehouse/deny"),
-                Some("/x/config"),
-                Some("/home/robb")
-            ),
+            firewall_path(explicit, xdg, home),
             Some((PathBuf::from("/etc/safehouse/deny"), true))
         );
         assert_eq!(
-            firewall_path(None, Some("/x/config"), Some("/home/robb")),
+            firewall_path(None, xdg, home),
             Some((PathBuf::from("/x/config/safehouse/firewall"), false))
         );
-        assert_eq!(
-            firewall_path(None, None, Some("/home/robb")),
-            Some((
-                PathBuf::from("/home/robb/.config/safehouse/firewall"),
-                false
-            ))
-        );
+        assert_eq!(firewall_path(None, None, home), under_home);
         assert_eq!(firewall_path(None, None, None), None);
+        assert_eq!(firewall_path(empty, None, home), under_home);
+        // An empty value is skipped at every level, not just the first.
+        assert_eq!(firewall_path(empty, empty, home), under_home);
+        assert_eq!(firewall_path(empty, empty, empty), None);
+    }
+
+    #[test]
+    fn firewall_path_keeps_a_value_that_is_not_utf8() {
+        // #642: each of the three is a path and is used byte for byte. None
+        // of them may fall through to the next location, or to "no deny file".
+        let latin1 = Path::new(OsStr::from_bytes(b"/srv/caf\xe9"));
+        let home = Some(Path::new("/home/robb"));
         assert_eq!(
-            firewall_path(Some(""), None, Some("/home/robb")),
-            Some((
-                PathBuf::from("/home/robb/.config/safehouse/firewall"),
-                false
-            ))
+            firewall_path(Some(latin1), None, home),
+            Some((latin1.to_owned(), true))
+        );
+        assert_eq!(
+            firewall_path(None, Some(latin1), home),
+            Some((latin1.join("safehouse/firewall"), false))
+        );
+        assert_eq!(
+            firewall_path(None, None, Some(latin1)),
+            Some((latin1.join(".config/safehouse/firewall"), false))
         );
     }
 
