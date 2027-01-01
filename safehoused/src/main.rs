@@ -4279,6 +4279,8 @@ mod catch_up_tests {
         syncs: Vec<Option<String>>,
         /// The `timeout` of every `/sync` request, in the same order.
         sync_timeouts: Vec<Duration>,
+        /// Position of the held long poll, consumed by `wait_until_caught_up`.
+        held_at: Option<usize>,
         /// Serve redacted events in their original encrypted wire form in history.
         encrypted_redactions: bool,
         /// How long `/messages` takes to answer.
@@ -4365,9 +4367,8 @@ mod catch_up_tests {
     /// client talking to its homeserver — the agent socket stays AF_UNIX,
     /// D8) that keeps receiving messages and invites whether or not a daemon
     /// is running, and answers `/sync` the way a real one does: everything
-    /// after `since`, one empty reply when there is nothing new, then a long
-    /// poll held for the request's `timeout`. A `/join` is recorded and
-    /// answered.
+    /// after `since`, holding an empty incremental sync for the request's
+    /// `timeout`. A `/join` is recorded and answered.
     struct Homeserver {
         url: String,
         log: Arc<std::sync::Mutex<RoomLog>>,
@@ -4464,15 +4465,12 @@ mod catch_up_tests {
             .expect("the daemon never sent");
         }
 
-        /// Wait for the daemon to come back for more after an *empty* reply
-        /// at the room's current end: its second request from that position
-        /// is only sent once every earlier response, the empty one included,
-        /// has been through the event handlers.
+        /// `resilient_sync` finishes routing each response before polling
+        /// again. A held poll at the room's end means it has routed everything.
         async fn wait_until_caught_up(&self) {
             let caught_up = || {
-                let log = self.log.lock().unwrap();
-                let end = Some(format!("s{}", log.items.len()));
-                log.syncs.iter().filter(|since| **since == end).count() >= 2
+                let mut log = self.log.lock().unwrap();
+                log.held_at.take() == Some(log.items.len())
             };
             tokio::time::timeout(Duration::from_secs(30), async {
                 while !caught_up() {
@@ -4485,10 +4483,8 @@ mod catch_up_tests {
     }
 
     /// `/sync`: everything after `since`, and how long the caller holds it.
-    /// A request that found nothing new and is not the first from that
-    /// position is a long poll: it gets the same empty reply once the
-    /// `timeout` it asked for is up, which is what a restart's first sync
-    /// waits on when nothing arrived meanwhile.
+    /// A cold start gets room state immediately. A quiet restart asks for
+    /// zero timeout, so only a live poll can be held.
     ///
     /// An invite is in exactly the response whose window contains it, as
     /// tuwunel offers it: never again in a later one.
@@ -4510,7 +4506,6 @@ mod catch_up_tests {
         };
         log.other.extend(beside.clone());
         let fresh = &log.items[seen..];
-        let first_request_here = log.syncs.iter().filter(|s| **s == since).count() == 1;
         let fresh_is_empty = fresh.is_empty();
         let events: Vec<_> = fresh.iter().filter_map(Item::event).collect();
         let omitted = events.len().saturating_sub(10);
@@ -4555,16 +4550,18 @@ mod catch_up_tests {
         if let Some(event) = beside {
             rooms["join"][OTHER_ROOM] = json!({"timeline": {"events": [event], "limited": false}});
         }
+        let hold = if since.is_some() && fresh_is_empty {
+            timeout
+        } else {
+            Duration::ZERO
+        };
+        log.held_at = (!hold.is_zero()).then_some(seen);
         (
             json!({
                 "next_batch": format!("s{}", log.items.len()),
                 "rooms": rooms,
             }),
-            if fresh_is_empty && !first_request_here {
-                timeout
-            } else {
-                Duration::ZERO
-            },
+            hold,
         )
     }
 
@@ -5842,7 +5839,7 @@ mod catch_up_tests {
 
     /// The issue's scenario: a saved sync position, a previously consumed
     /// message, and a direct handoff that exists only in the first response
-    /// after the restart — the response after it carries no events.
+    /// after the restart. The live loop then waits for new events.
     #[tokio::test]
     async fn a_handoff_sent_while_the_daemon_was_down_is_delivered_exactly_once() {
         let hs = Homeserver::start().await;
@@ -5877,9 +5874,7 @@ mod catch_up_tests {
                 // The restart's first sync resumes from the saved position
                 // and is the only response that ever carries `$handoff` ...
                 Some("s2".to_owned()),
-                // ... the live loop's first response is empty, and its next
-                // request is the held long poll.
-                Some("s3".to_owned()),
+                // ... the live loop long-polls from there.
                 Some("s3".to_owned()),
             ],
             "{:?}",
@@ -5940,8 +5935,8 @@ mod catch_up_tests {
         daemon.sync_until_caught_up(&hs).await;
         assert_eq!(
             hs.sync_timeouts()[synced_before_restart + 1..],
-            // `$two`, the empty reply after it, and the held long poll.
-            [long_poll; 3],
+            // `$two` and the held long poll.
+            [long_poll; 2],
             "the live loop after a restart still long-polls"
         );
         assert_eq!(
@@ -5949,6 +5944,22 @@ mod catch_up_tests {
             ["$one", "$two"],
             "and the quiet restart refiled nothing"
         );
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn an_empty_live_response_counts_as_a_completed_sync() {
+        let hs = Homeserver::start().await;
+        hs.log.lock().unwrap().before_join = true;
+        let dir = test_support::tempdir("safehoused-empty-live-sync");
+        let mut daemon = Daemon::start(&hs, &dir).await;
+
+        // The token advances, but the room is absent until the daemon joins.
+        hs.post(handoff("$hidden", "writer_agent", "before joining"));
+        daemon.sync_until_caught_up(&hs).await;
+        assert!(daemon.contexts.registry.status()["last_sync_completed_secs_ago"].is_number());
+        assert!(daemon.check("writer_agent").await.is_empty());
         drop(daemon);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -7232,9 +7243,7 @@ mod catch_up_tests {
                 // The restart's first sync resumes from the saved position
                 // and is the only response that ever carries the invite ...
                 Some("s0".to_owned()),
-                // ... the live loop's first response is empty, and its next
-                // request is the held long poll.
-                Some("s1".to_owned()),
+                // ... the live loop long-polls from there.
                 Some("s1".to_owned()),
             ],
             "{:?}",
