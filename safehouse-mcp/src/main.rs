@@ -211,8 +211,8 @@ fn serve_stdio(input: impl BufRead, output: &mut impl Write, temp_dir: &Path) ->
         };
         // Move the payload into place. Interpolating it in json! copies even large images.
         reply[key] = response.value;
-        writeln!(output, "{reply}")?;
-        output.flush()?;
+        // Delivered means written and flushed, and nothing less (#364).
+        send_line(output, &reply)?;
         response.after_delivery.finish();
     }
     Ok(())
@@ -858,9 +858,14 @@ fn daemon_call(mut op: Value) -> Result<(Value, Option<String>)> {
     Ok((reply, token.and_then(|t| t.as_str().map(str::to_owned))))
 }
 
-/// Writes `value` as one line without building that line first (#457): an
-/// image request already holds up to 14 MB of Base64. The JSON is formatted
-/// through a small buffer, which a string that large bypasses.
+/// Writes `value` as one line and flushes it, without building that line
+/// first (#457): an image request already holds up to 14 MB of Base64. The
+/// JSON is formatted through a small buffer, which a string that large
+/// bypasses.
+///
+/// A reply to the MCP client goes out this way too (#596). Formatted straight
+/// into stdout, a room history leaves in writes of a kilobyte at most, which
+/// is all that stream's own line buffer holds.
 fn send_line(writer: &mut impl Write, value: &Value) -> Result<()> {
     let mut out = BufWriter::new(writer);
     let sent = writeln!(out, "{value}").and_then(|()| out.flush());
@@ -1684,15 +1689,19 @@ mod tests {
 
     // ---- request lines are streamed to the socket (#457) -------------------
 
-    /// A socket stand-in that takes at most 4096 bytes per `write`, as
-    /// `deadline::Timed` does. Once `room` bytes are in, the next `write`
-    /// fails with `fault`. Every call after that one is counted.
+    /// A stream stand-in that takes at most 4096 bytes per `write`, as
+    /// `deadline::Timed` does. Once `room` bytes are in, the next `write` or
+    /// `flush` fails with `fault`. Every call after that one is counted.
     struct Faulty {
         taken: Vec<u8>,
         room: usize,
         fault: std::io::ErrorKind,
         failed: bool,
         later_calls: usize,
+        /// The `write` calls that took bytes.
+        writes: usize,
+        /// How much was in at each `flush` that succeeded.
+        flushed_at: Vec<usize>,
     }
 
     impl Faulty {
@@ -1703,6 +1712,8 @@ mod tests {
                 fault,
                 failed: false,
                 later_calls: 0,
+                writes: 0,
+                flushed_at: Vec::new(),
             }
         }
     }
@@ -1719,11 +1730,19 @@ mod tests {
                 return Err(self.fault.into());
             }
             self.taken.extend_from_slice(&buf[..n]);
+            self.writes += 1;
             Ok(n)
         }
 
         fn flush(&mut self) -> std::io::Result<()> {
-            self.later_calls += usize::from(self.failed);
+            if self.failed {
+                self.later_calls += 1;
+            } else if self.taken.len() == self.room {
+                self.failed = true;
+                return Err(self.fault.into());
+            } else {
+                self.flushed_at.push(self.taken.len());
+            }
             Ok(())
         }
     }
@@ -1779,6 +1798,183 @@ mod tests {
                 }
             }
         }
+    }
+
+    // ---- replies are streamed to the client the same way (#596) ------------
+
+    /// A stand-in for `safehoused` that gives each op the reply listed for it.
+    fn daemon_answering(socket: &Path, replies: Value) {
+        let listener = UnixListener::bind(socket).expect("bind fixture socket");
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut writer = stream.expect("accept fixture connection");
+                let reader = BufReader::new(writer.try_clone().unwrap());
+                for line in reader.lines().map_while(std::io::Result::ok) {
+                    let request: Value = serde_json::from_str(&line).unwrap();
+                    let reply = &replies[request["op"].as_str().unwrap()];
+                    if writeln!(writer, "{reply}").is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+    }
+
+    /// A `read` reply of `rows` messages whose bodies are mostly escapes.
+    fn room_history(rows: usize) -> Value {
+        let body = "\"quoted\" back\\slash\ttab\r\nnul\u{0} é \u{1f600} \u{2028} ".repeat(8);
+        let messages: Vec<Value> = (0..rows)
+            .map(|row| json!({"event_id": format!("$e{row}:x"), "from": "peer", "body": body}))
+            .collect();
+        json!({"ok": true, "room": "ops", "messages": messages})
+    }
+
+    /// The line `serve_stdio` owes a request with this `id`.
+    fn reply_line(id: Value, key: &str, payload: Value) -> String {
+        let mut reply = json!({"jsonrpc": "2.0", "id": id});
+        reply[key] = payload;
+        format!("{reply}\n")
+    }
+
+    /// A session is the same bytes as when each reply was formatted straight
+    /// into the stream: one line for each request, in order, and each flushed
+    /// where it ends. Between them the replies are a few bytes, many short
+    /// pieces that overflow the write buffer, and a single string many times
+    /// its size, so anything one reply left behind would show in the next.
+    #[test]
+    fn a_session_reaches_the_client_byte_for_byte() {
+        let env = SocketEnv::new("stdio-session", Some("reader_agent"));
+        let png: Vec<u8> = b"\x89PNG\r\n\x1a\n"
+            .iter()
+            .copied()
+            .chain((0..200_000u32).map(|i| (i % 251) as u8))
+            .collect();
+        let history = room_history(100);
+        // #303: the room exists, and the reply says so although it failed.
+        let half_made = json!({
+            "ok": false, "error": "linking the room to its space failed",
+            "room_id": "!new:x", "parent_space": "!space:x",
+        });
+        let image = media_reply("image/png", "shot.png", &png);
+        daemon_answering(
+            &env.socket,
+            json!({
+                "hello": {"ok": true, "ops": []},
+                "read": history,
+                "create_room": half_made,
+                "fetch_media": image,
+            }),
+        );
+        let call = |id: u64, tool: &str, arguments: Value| {
+            json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+                   "params": {"name": tool, "arguments": arguments}})
+            .to_string()
+        };
+        let frames = [
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"}).to_string(),
+            json!({"jsonrpc": "2.0", "id": "list", "method": "tools/list"}).to_string(),
+            call(2, "safehouse_read", json!({"room": "ops", "limit": 100})),
+            check_frame(json!({"peek": "false"})),
+            call(4, "safehouse_create_room", json!({"name": "ops"})),
+            fetch_media_frame(5, json!({"event_id": "$shot:example.org"})),
+            json!({"jsonrpc": "2.0", "id": 6, "method": "unknown"}).to_string(),
+            json!({"jsonrpc": "2.0", "id": null, "method": "ping"}).to_string(),
+        ];
+        let mut client = Faulty::new(usize::MAX, std::io::ErrorKind::BrokenPipe);
+        serve_stdio(frames.join("\n").as_bytes(), &mut client, &env::temp_dir()).unwrap();
+
+        let refusal = tool_text("check `peek` must be a boolean".into(), true);
+        let shown = media::tool_result(image, &env::temp_dir()).unwrap().value;
+        let lines = [
+            reply_line(
+                json!("list"),
+                "result",
+                json!({"tools": tool_definitions()}),
+            ),
+            reply_line(json!(2), "result", tool_result("read", history).unwrap()),
+            reply_line(json!(1), "result", refusal),
+            reply_line(
+                json!(4),
+                "result",
+                tool_result("create_room", half_made).unwrap(),
+            ),
+            reply_line(json!(5), "result", shown),
+            reply_line(
+                json!(6),
+                "error",
+                json!({"code": -32601, "message": "method not found: unknown"}),
+            ),
+            reply_line(Value::Null, "result", json!({})),
+        ];
+        assert!(client.taken == lines.concat().into_bytes());
+        let ends: Vec<usize> = lines
+            .iter()
+            .scan(0, |end, line| {
+                *end += line.len();
+                Some(*end)
+            })
+            .collect();
+        assert_eq!(client.flushed_at, ends);
+    }
+
+    /// A reply the client did not take whole is the last thing written: what
+    /// it took is a prefix of the session, the error is the stream's own, and
+    /// neither the rest of that reply nor the next one is offered. Only a
+    /// whole reply is flushed, and a flush that fails ends the session too.
+    #[test]
+    fn a_failed_write_or_flush_ends_the_session_with_the_clients_error() {
+        use std::io::ErrorKind::{BrokenPipe, TimedOut, WouldBlock};
+        let frames = [
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).to_string(),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "ping"}).to_string(),
+        ]
+        .join("\n");
+        let mut whole = Faulty::new(usize::MAX, BrokenPipe);
+        serve_stdio(frames.as_bytes(), &mut whole, &env::temp_dir()).unwrap();
+        let all = whole.taken;
+        // The first reply does not fit the write buffer, so it leaves in parts.
+        let first = whole.flushed_at[0];
+        assert_eq!(whole.flushed_at, [first, all.len()]);
+        assert!(first > 8193, "{first}");
+
+        // With exactly a reply's bytes in, it is that reply's flush that fails.
+        let rooms = [0, 1, 4096, 8192, 8193, first - 1, first, first + 1];
+        for room in rooms.into_iter().chain([all.len() - 1, all.len()]) {
+            for fault in [WouldBlock, TimedOut, BrokenPipe] {
+                let mut client = Faulty::new(room, fault);
+                let err =
+                    serve_stdio(frames.as_bytes(), &mut client, &env::temp_dir()).unwrap_err();
+                let case = format!("after {room} bytes, {fault:?}");
+                assert!(client.taken == all[..room], "{case}");
+                assert_eq!(client.later_calls, 0, "{case}");
+                let kind = err.downcast_ref::<std::io::Error>().map(|e| e.kind());
+                assert_eq!(kind, Some(fault), "{case}");
+                let flushed: &[usize] = if room > first { &[first] } else { &[] };
+                assert_eq!(client.flushed_at, flushed, "{case}");
+            }
+        }
+    }
+
+    /// What the buffer is for: a reply reaches the client in blocks, where
+    /// writing the JSON straight to the stream makes a call for each fragment
+    /// of it. How large a block is belongs to the standard library, so the
+    /// bound sits far from both.
+    #[test]
+    fn a_reply_reaches_the_client_in_blocks() {
+        let frame = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).to_string();
+        let mut client = Faulty::new(usize::MAX, std::io::ErrorKind::BrokenPipe);
+        serve_stdio(frame.as_bytes(), &mut client, &env::temp_dir()).unwrap();
+
+        let reply: Value = serde_json::from_slice(&client.taken).unwrap();
+        let mut unbuffered = Faulty::new(usize::MAX, std::io::ErrorKind::BrokenPipe);
+        writeln!(unbuffered, "{reply}").unwrap();
+        assert!(unbuffered.taken == client.taken);
+        assert!(
+            client.writes * 20 < unbuffered.writes,
+            "{} writes, {} unbuffered",
+            client.writes,
+            unbuffered.writes
+        );
     }
 
     // ---- acknowledge after delivery (#364) --------------------------------
