@@ -521,6 +521,7 @@ mod tests {
     use tokio::{sync::OwnedMutexGuard, time::timeout};
 
     use super::*;
+    use crate::test_support::Scratch;
     use crate::transcribe::DIAGNOSTIC_BYTES;
 
     fn cfg(command: &[&str]) -> TtsConfig {
@@ -898,15 +899,11 @@ mod tests {
         // unless the group is signalled; a wrapper that *hangs* while
         // holding a child must have that child stopped too. The script
         // records the group leader's pid, spawns a sleep in the group, and
-        // then hangs itself so the timeout fires.
-        let dir = std::env::temp_dir().join(format!("safehoused-tts-group-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let script = format!(
-            "echo $$ >{d}/pgid; (exec sleep 60) & echo $! >{d}/child; touch {d}/started; wait",
-            d = dir.display()
-        );
-        let mut config = cfg(&["/bin/sh", "-c", &script]);
+        // then hangs itself so the timeout fires. The scratch dir is its `$1`.
+        let dir = Scratch::new("safehoused-tts-group");
+        let script = "echo $$ >\"$1/pgid\"; (exec sleep 60) & echo $! >\"$1/child\"; \
+                      touch \"$1/started\"; wait";
+        let mut config = cfg(&["/bin/sh", "-c", script, "sh", dir.path().to_str().unwrap()]);
         config.timeout_seconds = 1;
         let s = Synthesizer::open(config).unwrap();
         let err = s.synthesize("hi").await.unwrap_err();
@@ -933,7 +930,6 @@ mod tests {
             crate::transcribe::signal_group(pgid, libc::SIGKILL);
             panic!("synthesizer process group {pgid} (child {child}) survived");
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -941,22 +937,16 @@ mod tests {
         // The single-flight criterion: two replies arriving together must not
         // put two engines on the host at once. The fake synthesizer brackets
         // its run in a shared log, so interleaving would show up as
-        // "start,start,end,end".
-        let log = std::env::temp_dir().join(format!(
-            "safehoused-tts-single-flight-{}.log",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_file(&log);
-        let script = format!(
-            "cat >/dev/null; echo start >>{0}; sleep 0.3; echo end >>{0}; echo ok",
-            log.display()
-        );
-        let s = Synthesizer::open(cfg(&["/bin/sh", "-c", &script])).unwrap();
+        // "start,start,end,end". The log is the script's `$1`.
+        let scratch = Scratch::new("safehoused-tts-single-flight");
+        let log = scratch.join("log");
+        let script = "cat >/dev/null; echo start >>\"$1\"; sleep 0.3; echo end >>\"$1\"; echo ok";
+        let s = Synthesizer::open(cfg(&["/bin/sh", "-c", script, "sh", log.to_str().unwrap()]))
+            .unwrap();
         let (a, b) = tokio::join!(s.synthesize("one"), s.synthesize("two"));
         assert_eq!(a.unwrap(), b"ok\n");
         assert_eq!(b.unwrap(), b"ok\n");
         let observed = std::fs::read_to_string(&log).unwrap();
-        let _ = std::fs::remove_file(&log);
         assert_eq!(
             observed.split_whitespace().collect::<Vec<_>>(),
             vec!["start", "end", "start", "end"],

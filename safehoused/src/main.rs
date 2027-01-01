@@ -2204,6 +2204,7 @@ async fn retry_undecryptable(
 #[cfg(test)]
 mod config_tests {
     use super::*;
+    use crate::test_support::Scratch;
 
     /// A minimal otherwise-valid config, with `extra` appended for the egress
     /// block (or empty for the no-egress regression case).
@@ -2580,31 +2581,12 @@ mod config_tests {
         assert!(egress::validate_egress_config(&egress).is_ok());
     }
 
-    /// A self-cleaning temp dir holding 0600 secret files.
-    struct SecretDir(PathBuf);
-
-    impl SecretDir {
-        fn new(tag: &str) -> Self {
-            let dir = env::temp_dir().join(format!("safehoused-215-{tag}-{}", std::process::id()));
-            fs::create_dir_all(&dir).unwrap();
-            SecretDir(dir)
-        }
-        fn write(&self, name: &str, contents: &str, mode: u32) -> PathBuf {
-            use std::os::unix::fs::PermissionsExt;
-            let path = self.0.join(name);
-            fs::write(&path, contents).unwrap();
-            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
-            path
-        }
+    /// A self-cleaning scratch dir for a test's secret files (#215).
+    fn secret_dir(tag: &str) -> Scratch {
+        Scratch::new(&format!("safehoused-215-{tag}"))
     }
 
-    impl Drop for SecretDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn file_config(dir: &SecretDir, extra: &str) -> String {
+    fn file_config(dir: &Scratch, extra: &str) -> String {
         format!(
             "homeserver = \"https://hs.example\"\n\
              username = \"safehoused\"\n\
@@ -2613,21 +2595,21 @@ mod config_tests {
              store_passphrase_file = \"store\"\n\
              recovery_passphrase_file = \"{}\"\n\
              {extra}",
-            dir.0.join("password").display(),
-            dir.0.join("recovery").display(),
+            dir.join("password").display(),
+            dir.join("recovery").display(),
         )
     }
 
     #[test]
     fn file_references_resolve_once_with_a_trailing_newline_stripped() {
-        let dir = SecretDir::new("valid");
+        let dir = secret_dir("valid");
         dir.write("password", "pw-from-file\n", 0o600);
         dir.write("store", "sp-from-file\r\n", 0o600);
         dir.write("recovery", "rp-from-file", 0o400);
         let config = parse_config(&file_config(&dir, "")).unwrap();
         // `store_passphrase_file = "store"` is relative: it resolves against
         // the config file's directory.
-        let secrets = BootSecrets::resolve(&config, &dir.0).unwrap();
+        let secrets = BootSecrets::resolve(&config, dir.path()).unwrap();
         assert_eq!(secrets.password, "pw-from-file");
         assert_eq!(secrets.store_passphrase, "sp-from-file");
         assert_eq!(secrets.recovery_passphrase, "rp-from-file");
@@ -2635,12 +2617,12 @@ mod config_tests {
 
     #[test]
     fn both_literal_and_file_set_is_a_boot_error_naming_the_field() {
-        let dir = SecretDir::new("both");
+        let dir = secret_dir("both");
         dir.write("password", "pw-from-file\n", 0o600);
         dir.write("store", "sp\n", 0o600);
         dir.write("recovery", "rp\n", 0o600);
         let config = parse_config(&file_config(&dir, "password = \"literal-pw-value\"\n")).unwrap();
-        let err = BootSecrets::resolve(&config, &dir.0)
+        let err = BootSecrets::resolve(&config, dir.path())
             .err()
             .expect("both set must fail")
             .to_string();
@@ -2675,24 +2657,24 @@ mod config_tests {
 
     #[test]
     fn a_missing_or_over_permissive_secret_file_fails_by_name() {
-        let dir = SecretDir::new("bad");
+        let dir = secret_dir("bad");
         // `password` file missing entirely.
         dir.write("store", "sp\n", 0o600);
         dir.write("recovery", "rp\n", 0o600);
         let config = parse_config(&file_config(&dir, "")).unwrap();
-        let err = BootSecrets::resolve(&config, &dir.0)
+        let err = BootSecrets::resolve(&config, dir.path())
             .err()
             .expect("missing file must fail")
             .to_string();
         assert!(err.contains("password_file"), "{err}");
         assert!(
-            err.contains(&dir.0.join("password").display().to_string()),
+            err.contains(&dir.join("password").display().to_string()),
             "{err}"
         );
 
         // Present but world-readable: refused, contents never echoed.
         dir.write("password", "world-readable-pw\n", 0o644);
-        let err = BootSecrets::resolve(&config, &dir.0)
+        let err = BootSecrets::resolve(&config, dir.path())
             .err()
             .expect("0644 must fail")
             .to_string();
@@ -2702,7 +2684,7 @@ mod config_tests {
 
     #[test]
     fn egress_sink_url_file_resolves_and_conflicts_with_sink_url() {
-        let dir = SecretDir::new("sink");
+        let dir = secret_dir("sink");
         let file = dir.write("sink", "https://h/ingest?key=from-file\n", 0o600);
         let block = format!(
             "[egress]\nrooms = [\"!feed:example\"]\ndeny_patterns = [\"x\"]\nsink_url_file = \"{}\"\n",
@@ -2712,7 +2694,7 @@ mod config_tests {
         let egress = config.egress.unwrap();
         // An unresolved `sink_url_file` still counts as a target.
         assert!(egress::validate_egress_config(&egress).is_ok());
-        let resolved = egress::resolve_sink_url(egress, &dir.0).unwrap();
+        let resolved = egress::resolve_sink_url(egress, dir.path()).unwrap();
         assert_eq!(
             resolved.sink_url.as_deref(),
             Some("https://h/ingest?key=from-file")
@@ -2724,7 +2706,7 @@ mod config_tests {
         let egress = config.egress.unwrap();
         let err = egress::validate_egress_config(&egress).unwrap_err();
         assert!(err.contains("sink_url_file"), "{err}");
-        let err = egress::resolve_sink_url(egress, &dir.0).err().unwrap();
+        let err = egress::resolve_sink_url(egress, dir.path()).err().unwrap();
         assert!(err.contains("egress.sink_url_file"), "{err}");
         assert!(
             !err.contains("literal-secret") && !err.contains("from-file"),

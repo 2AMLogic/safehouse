@@ -1396,6 +1396,7 @@ impl Mailbox {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::Scratch;
 
     fn env(from: &str, to: &str, body: &str) -> Envelope {
         crate::test_support::envelope(from, to, "chat", body)
@@ -3558,10 +3559,8 @@ mod tests {
 
     #[tokio::test]
     async fn pre_existing_mailbox_db_without_redacts_column_is_upgraded() {
-        let dir = std::env::temp_dir().join(format!("sh-mbx-redacts-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = Scratch::new("sh-mbx-redacts");
         let path = dir.join("mailbox.db");
-        let _ = std::fs::remove_file(&path);
         let e = env("@robb:x", "writer_agent", "old row");
         {
             let conn = Connection::open(&path).unwrap();
@@ -3596,7 +3595,6 @@ mod tests {
         // The new redaction row targets it explicitly.
         assert_eq!(got[1].event_id, "$redaction1");
         assert_eq!(got[1].redaction.as_ref().unwrap().redacts, "$old");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -3620,10 +3618,8 @@ mod tests {
 
     #[tokio::test]
     async fn pre_existing_mailbox_db_without_matrix_column_is_upgraded() {
-        let dir = std::env::temp_dir().join(format!("sh-mbx-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = Scratch::new("sh-mbx");
         let path = dir.join("mailbox.db");
-        let _ = std::fs::remove_file(&path);
         let e = env("@robb:x", "writer_agent", "old row");
         {
             let conn = Connection::open(&path).unwrap();
@@ -3663,7 +3659,6 @@ mod tests {
         assert_eq!(got.len(), 2);
         assert!(got[0].matrix.is_none());
         assert_eq!(got[1].matrix.as_ref().unwrap().mentions, vec!["@bot:x"]);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// #364: a store written before `evicted.acked` existed keeps its pending

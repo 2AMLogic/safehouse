@@ -31,8 +31,8 @@
 //! it never binds a listening socket** (D8 — see `docs/design.md` §4.1.2).
 //!
 //! The network POST never runs while holding the delay-buffer's sqlite
-//! [`Mutex`]: [`Egress::publish_due`] selects due rows under the lock, releases
-//! it, then publishes each row (the only part that may block on the network),
+//! [`Mutex`]: [`Egress::publish_due`] selects one due row under the lock,
+//! releases it, publishes the row (the only part that may block on the network),
 //! and re-acquires the lock just to record the outcome. This keeps a slow or
 //! unreachable sink from stalling `consider`/`retract`, which run on the live
 //! sync-event path.
@@ -62,7 +62,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
@@ -536,23 +536,24 @@ impl Egress {
     /// row actually published, in publish order. Idempotent across calls — a
     /// published row is never re-emitted.
     ///
-    /// Shape: **select due rows under the lock, release it, publish (the only
-    /// part that may hit the network), then re-acquire the lock per row just
-    /// to record the outcome.** The lock is never held across a sink publish,
-    /// so a slow/unreachable HTTP sink cannot stall `consider`/`retract`, which
-    /// run on the live sync-event path and share this same connection.
+    /// Select one due row at a time so a retraction during a send can still
+    /// suppress a later row in the same poll. Release the lock before each
+    /// send and take it again to record the outcome, so a slow HTTP sink
+    /// cannot stall `consider` or `retract` on the live sync-event path.
     pub async fn publish_due(&self, now: i64) -> Result<Vec<PublishedRecord>> {
-        let rows = {
-            let conn = self.conn.lock().await;
-            let mut stmt = conn
-                .prepare(
-                    "SELECT id, room_id, event_id, payload_json, attempts FROM pending_publish \
-                     WHERE publish_after <= ?1 AND retracted = 0 AND published = 0 \
-                     AND failed = 0 ORDER BY id ASC",
-                )
-                .context("preparing pending_publish query")?;
-            let rows = stmt
-                .query_map(params![now], |row| {
+        let mut published = Vec::new();
+        let mut last_id = 0;
+        loop {
+            let next = {
+                let conn = self.conn.lock().await;
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT id, room_id, event_id, payload_json, attempts FROM pending_publish \
+                         WHERE id > ?1 AND publish_after <= ?2 AND retracted = 0 \
+                         AND published = 0 AND failed = 0 ORDER BY id ASC LIMIT 1",
+                    )
+                    .context("preparing pending_publish query")?;
+                stmt.query_row(params![last_id, now], |row| {
                     Ok((
                         row.get::<_, i64>(0)?,
                         row.get::<_, String>(1)?,
@@ -561,16 +562,14 @@ impl Egress {
                         row.get::<_, i64>(4)?,
                     ))
                 })
-                .context("querying pending_publish rows")?
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .context("reading pending_publish rows")?;
-            rows
-            // `conn`/`stmt` (and the lock guard) drop here, at the end of the
-            // block — deliberately, before any row is published.
-        };
+                .optional()
+                .context("reading next pending_publish row")?
+            };
+            let Some((id, room_id, event_id, payload_json, attempts)) = next else {
+                break;
+            };
+            last_id = id;
 
-        let mut published = Vec::with_capacity(rows.len());
-        for (id, room_id, event_id, payload_json, attempts) in rows {
             let payload: Value =
                 serde_json::from_str(&payload_json).context("decoding buffered egress payload")?;
             match self.publish_to_sink(&room_id, &event_id, payload).await {
@@ -803,25 +802,33 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let received: Arc<TokioMutex<Vec<Value>>> = Arc::new(TokioMutex::new(Vec::new()));
         let received_task = received.clone();
-        tokio::spawn(async move {
-            let mut idx = 0usize;
-            while let Ok((mut stream, _)) = listener.accept().await {
-                let status = statuses
-                    .get(idx)
-                    .or_else(|| statuses.last())
-                    .copied()
-                    .unwrap_or(200);
-                idx += 1;
-                handle_mock_conn(&mut stream, status, &received_task).await;
-            }
-        });
+        tokio::spawn(serve_mock_sink(listener, statuses, async move |body| {
+            received_task.lock().await.push(body);
+        }));
         (format!("http://{addr}"), received)
+    }
+
+    async fn serve_mock_sink(
+        listener: TcpListener,
+        statuses: Vec<u16>,
+        mut on_request: impl AsyncFnMut(Value),
+    ) {
+        let mut idx = 0usize;
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let status = statuses
+                .get(idx)
+                .or_else(|| statuses.last())
+                .copied()
+                .unwrap_or(200);
+            idx += 1;
+            handle_mock_conn(&mut stream, status, &mut on_request).await;
+        }
     }
 
     async fn handle_mock_conn(
         stream: &mut tokio::net::TcpStream,
         status: u16,
-        received: &Arc<TokioMutex<Vec<Value>>>,
+        on_request: impl AsyncFnOnce(Value),
     ) {
         let (read_half, mut write_half) = stream.split();
         let mut reader = BufReader::new(read_half);
@@ -847,7 +854,7 @@ mod tests {
             return;
         }
         if let Ok(json) = serde_json::from_slice::<Value>(&body) {
-            received.lock().await.push(json);
+            on_request(json).await;
         }
         let reason = match status {
             200 => "OK",
@@ -1803,6 +1810,49 @@ mod tests {
         let bodies = received.lock().await;
         assert_eq!(bodies.len(), 6, "the 400 row must not be attempted again");
         assert_eq!(bodies[5], expected[1]);
+    }
+
+    #[tokio::test]
+    async fn retraction_during_a_send_skips_a_later_row_in_the_same_poll() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let egress = Egress::open_in_memory(http_config(&["!r:x"], &["nothing"], 0, url)).unwrap();
+        for event_id in ["$0", "$1", "$2"] {
+            egress
+                .enqueue("!r:x", event_id, 1_000, &json!({}))
+                .await
+                .unwrap();
+        }
+
+        // Retract $1 after receiving $0 but before replying to it, so the
+        // publisher is still awaiting the first POST when the row changes.
+        let mut received = Vec::new();
+        let sink = serve_mock_sink(listener, vec![200], async |body| {
+            if body["event_id"] == "$0" {
+                egress.retract("!r:x", "$1").await.unwrap();
+            }
+            received.push(body["event_id"].as_str().unwrap().to_owned());
+        });
+        let due = tokio::select! {
+            result = egress.publish_due(1_000) => result.unwrap(),
+            () = sink => panic!("mock sink stopped before the poll finished"),
+        };
+        assert_eq!(received, ["$0", "$2"]);
+        assert_eq!(
+            due.iter().map(|r| r.event_id.as_str()).collect::<Vec<_>>(),
+            ["$0", "$2"]
+        );
+        let state: (bool, bool) = egress
+            .conn
+            .lock()
+            .await
+            .query_row(
+                "SELECT retracted, published FROM pending_publish WHERE event_id = '$1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(state, (true, false));
     }
 
     #[tokio::test]
