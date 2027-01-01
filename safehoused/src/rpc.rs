@@ -3992,6 +3992,29 @@ mod tests {
         assert!(err.to_string().contains("invalid completion-v1 meta"));
     }
 
+    /// #479: a send validates `meta` without taking a copy of it first. The
+    /// envelope still carries every field the agent supplied, and a `meta`
+    /// serde refuses still fails the send with the reason spelled out.
+    #[test]
+    fn build_send_envelope_validates_meta_and_sends_it_whole() {
+        let mut meta = crate::test_support::completion_meta();
+        meta["visibility"] = json!("public");
+        meta["x_trace"] = json!({"parent": {"id": 7}, "tags": ["a", "b"]});
+        let req = json!({"to": "*", "body": "shipped it", "type": "completion", "meta": meta});
+        let env = build_send_envelope("writer_agent", &req).unwrap().env;
+        assert_eq!(env.kind, "completion");
+        assert_eq!(env.meta.as_ref(), Some(&meta));
+
+        meta["result"] = json!("maybe");
+        let req = json!({"to": "*", "body": "shipped it", "type": "completion", "meta": meta});
+        let err = build_send_envelope("writer_agent", &req).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "invalid completion-v1 meta: not a valid completion-v1 object: \
+             unknown variant `maybe`, expected `success` or `failure`"
+        );
+    }
+
     #[test]
     fn build_send_envelope_rejects_meta_on_non_completion_type() {
         let req = json!({

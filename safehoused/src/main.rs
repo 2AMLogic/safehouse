@@ -6826,6 +6826,155 @@ mod catch_up_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// #479: the decoder reads the event it is handed rather than a clone of
+    /// it, and so does `completion-v1` validation; what they produce is
+    /// unchanged. A public completion whose `meta` nests fields the
+    /// validator does not read is filed whole — live, read back from room
+    /// history, and after a restart — while the feed gets its own redacted
+    /// copy. Of the three sent with it, none is fed: one with invalid `meta`
+    /// is filed as `chat`, a private one is filed as it is, and so is a
+    /// public one in a room that has not opted in.
+    #[tokio::test]
+    async fn a_completion_is_filed_whole_and_fed_redacted() {
+        use std::collections::BTreeMap;
+
+        let hs = Homeserver::start().await;
+        let dir = test_support::tempdir("safehoused-completion-feed");
+        let sink = dir.join("sink.jsonl");
+        let open_egress = || {
+            let config = EgressConfig {
+                rooms: vec![ROOM.to_owned()],
+                deny_patterns: vec!["secret".to_owned()],
+                delay_seconds: 0,
+                sink_path: Some(sink.clone()),
+                sink_url: None,
+                sink_url_file: None,
+            };
+            Egress::open(config, &dir.join("egress.sqlite3")).expect("egress")
+        };
+        // A peer's public completion. Its `meta` nests a field the validator
+        // does not read, and the envelope has an extension of its own (§9).
+        let completion = |event_id: &str| {
+            let mut event = handoff(event_id, "*", "Merged the secret plan.");
+            let mut meta = test_support::completion_meta();
+            meta["visibility"] = json!("public");
+            meta["x_trace"] = json!({
+                "note": "the secret plan",
+                "parent": {"id": 7, "tags": ["secret", "b"]},
+                "ok": true,
+                "none": null,
+                "ratio": 1.5,
+                "big": u64::MAX,
+            });
+            let env = &mut event["content"][envelope::ENVELOPE_KEY];
+            env["type"] = json!("completion");
+            env["meta"] = meta;
+            env["x_ext"] = json!({"deep": [1, {"k": "secret"}]});
+            event
+        };
+        let sent = |event: &Value| event["content"][envelope::ENVELOPE_KEY].clone();
+        let done = completion("$done");
+        let mut invalid = completion("$invalid");
+        invalid["content"][envelope::ENVELOPE_KEY]["meta"]["result"] = json!("maybe");
+        let mut private = completion("$private");
+        private["content"][envelope::ENVELOPE_KEY]["meta"]["visibility"] = json!("private");
+        let elsewhere = completion("$elsewhere");
+
+        // What the mailbox owes each persona: every envelope as it was sent,
+        // except that the invalid completion is a `chat` without `meta` (§4a).
+        let mut degraded = sent(&invalid);
+        degraded["type"] = json!("chat");
+        degraded.as_object_mut().unwrap().remove("meta");
+        let filed = BTreeMap::from([
+            ("$done".to_owned(), (ROOM.to_owned(), sent(&done))),
+            ("$invalid".to_owned(), (ROOM.to_owned(), degraded.clone())),
+            ("$private".to_owned(), (ROOM.to_owned(), sent(&private))),
+            (
+                "$elsewhere".to_owned(),
+                (OTHER_ROOM.to_owned(), sent(&elsewhere)),
+            ),
+        ]);
+        // A peek: what `check` would hand `persona`, left unread.
+        let mailbox = |daemon: &Daemon, persona: &'static str| {
+            let registry = daemon.contexts.registry.clone();
+            async move {
+                registry
+                    .check(persona, false, None)
+                    .await
+                    .expect("check")
+                    .entries
+                    .into_iter()
+                    .map(|entry| {
+                        let envelope = serde_json::to_value(&entry.envelope).expect("envelope");
+                        (entry.event_id, (entry.room_id, envelope))
+                    })
+                    .collect::<BTreeMap<_, _>>()
+            }
+        };
+        // The delay buffer: `(event_id, published)` of every row, any state.
+        let queued = || -> Vec<(String, bool)> {
+            let db = rusqlite::Connection::open(dir.join("egress.sqlite3")).expect("egress db");
+            let mut rows = db
+                .prepare("SELECT event_id, published FROM pending_publish ORDER BY id")
+                .expect("pending_publish");
+            let rows = rows
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .expect("rows");
+            rows.map(|row| row.expect("row")).collect()
+        };
+        let fed = || -> Vec<Value> {
+            std::fs::read_to_string(&sink)
+                .unwrap_or_default()
+                .lines()
+                .map(|line| serde_json::from_str(line).expect("sink line"))
+                .collect()
+        };
+
+        let mut daemon = Daemon::start_with_egress(&hs, &dir, Some(open_egress())).await;
+        hs.log.lock().unwrap().beside = Some(elsewhere.clone());
+        for event in [&done, &invalid, &private] {
+            hs.post(event.clone());
+        }
+        daemon.sync_until_caught_up(&hs).await;
+
+        for persona in ["writer_agent", "reviewer_agent"] {
+            assert_eq!(mailbox(&daemon, persona).await, filed, "{persona}");
+        }
+        // Room history decodes to the same envelopes.
+        assert_eq!(read_one(&daemon, &done).await["envelope"], sent(&done));
+        assert_eq!(read_one(&daemon, &invalid).await["envelope"], degraded);
+
+        // Only `$done` was ever queued for the feed, and it goes out once,
+        // with every match of the deny pattern gone from the feed's copy.
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while queued() != [("$done".to_owned(), true)] {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the feed queue never settled: {:?}", queued()));
+        let mut redacted = sent(&done)["meta"].clone();
+        redacted["x_trace"]["note"] = json!("the [REDACTED] plan");
+        redacted["x_trace"]["parent"]["tags"][0] = json!("[REDACTED]");
+        let lines = [json!({"room_id": ROOM, "event_id": "$done", "payload": redacted})];
+        assert_eq!(fed(), lines);
+        // ... which left the copy in the mailbox as it was.
+        assert_eq!(mailbox(&daemon, "writer_agent").await, filed);
+        drop(daemon);
+
+        // A restart replays the room's threads through the same decoder. The
+        // mail is still whole and unread, and nothing is fed a second time.
+        let daemon = Daemon::start_with_egress(&hs, &dir, Some(open_egress())).await;
+        for persona in ["writer_agent", "reviewer_agent"] {
+            assert_eq!(mailbox(&daemon, persona).await, filed, "{persona}");
+        }
+        assert_eq!(read_one(&daemon, &done).await["envelope"], sent(&done));
+        assert_eq!(queued(), [("$done".to_owned(), true)]);
+        assert_eq!(fed(), lines);
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// #326, cold start. `scripts/provision-host.sh` sends the fleet-room
     /// invite before the daemon's first boot, so it is in the first sync's
     /// response — which `boot` runs before `on_invite` exists — and in no

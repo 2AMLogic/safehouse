@@ -146,7 +146,10 @@ pub enum CompletionResult {
 /// `Err` — and a `completion` envelope with no `meta` at all — as
 /// non-feed-eligible and never publish it.
 pub fn validate_completion_meta(meta: &Value) -> Result<CompletionMeta, String> {
-    let parsed: CompletionMeta = serde_json::from_value(meta.clone())
+    // Read `meta` where it is (#479). The typed payload owns its fields
+    // either way, and whatever else `meta` carries (`visibility`, extension
+    // fields) is skipped instead of being copied first.
+    let parsed = CompletionMeta::deserialize(meta)
         .map_err(|e| format!("not a valid completion-v1 object: {e}"))?;
     if parsed.schema != COMPLETION_SCHEMA {
         return Err(format!(
@@ -1099,7 +1102,9 @@ pub(crate) fn from_event_json_with_addressing(
         // Supported version (or a malformed envelope with no integer `v`):
         // best-effort parse. A well-formed v1 envelope returns here; anything
         // else falls through to human synthesis, preserving prior behavior.
-        if let Ok(mut env) = serde_json::from_value::<Envelope>(raw.clone()) {
+        // Read from `raw` where it is (#479): the envelope owns everything
+        // it keeps, so a clone of the tree would only be made to be consumed.
+        if let Ok(mut env) = Envelope::deserialize(raw) {
             // §9: a `type` this build doesn't know is a version skew, not a
             // protocol violation — degrade it to `chat` (#95) so the message
             // still reaches the mailbox. `meta` goes with it: `meta` is only
@@ -2967,6 +2972,115 @@ mod tests {
                 }
                 other => panic!("expected Envelope, got {other:?}"),
             }
+        }
+    }
+
+    /// #479: `completion-v1` validation reads `meta` where it is and takes
+    /// only its own seven fields. Whatever else the sender put there —
+    /// `visibility`, nested fields of every JSON shape — neither fails it
+    /// nor is lost: the envelope keeps the `meta` it was sent, whole.
+    #[test]
+    fn completion_keeps_meta_fields_validation_does_not_read() {
+        let mut meta = valid_completion_meta();
+        meta["visibility"] = json!("public");
+        meta["x_trace"] = json!({
+            "parent": {"id": 7, "label": "nested"},
+            "tags": ["a", "b"],
+            "ok": true,
+            "none": null,
+            "ratio": 1.5,
+            "big": u64::MAX,
+        });
+        let typed = validate_completion_meta(&meta).expect("extra fields are not an error");
+        assert_eq!(
+            serde_json::to_value(&typed).unwrap(),
+            valid_completion_meta(),
+            "the typed payload is the seven completion-v1 fields and nothing else"
+        );
+
+        let content = completion_content(meta.clone());
+        let raw = content[ENVELOPE_KEY].clone();
+        match from_event_json(&content, "@safehoused-hosta:server", &personas(), None) {
+            Inbound::Envelope(env, unknown) => {
+                assert!(unknown.is_none());
+                assert_eq!(env.kind, "completion");
+                assert_eq!(env.meta.as_ref(), Some(&meta));
+                assert_eq!(serde_json::to_value(&env).unwrap(), raw);
+                assert_eq!(to_event_content(&env, None)[ENVELOPE_KEY], raw);
+            }
+            other => panic!("expected Envelope, got {other:?}"),
+        }
+    }
+
+    /// The reason `validate_completion_meta` gives is the tail of the error
+    /// an agent reads when its `send` is refused (`invalid completion-v1
+    /// meta: …`). Each one is pinned word for word — the shapes serde
+    /// refuses as well as the checks made after it.
+    #[test]
+    fn validate_completion_meta_states_the_reason() {
+        let with = |key: &str, value: Value| {
+            let mut meta = valid_completion_meta();
+            meta[key] = value;
+            meta
+        };
+        let mut incomplete = valid_completion_meta();
+        incomplete.as_object_mut().unwrap().remove("completed_at");
+        let serde_refuses = "not a valid completion-v1 object: ";
+        let cases = [
+            (
+                json!("just a string"),
+                format!(
+                    "{serde_refuses}invalid type: string \"just a string\", \
+                     expected struct CompletionMeta"
+                ),
+            ),
+            (
+                json!(null),
+                format!("{serde_refuses}invalid type: null, expected struct CompletionMeta"),
+            ),
+            (
+                incomplete,
+                format!("{serde_refuses}missing field `completed_at`"),
+            ),
+            (
+                with("result", json!("maybe")),
+                format!("{serde_refuses}unknown variant `maybe`, expected `success` or `failure`"),
+            ),
+            (
+                with("agent", json!(7)),
+                format!("{serde_refuses}invalid type: integer `7`, expected a string"),
+            ),
+            (
+                with("schema", json!("v2")),
+                "meta.schema must be \"completion-v1\", got \"v2\"".to_owned(),
+            ),
+            (
+                with("agent", json!("")),
+                "meta.agent must be non-empty".to_owned(),
+            ),
+            (
+                with("repo", json!("")),
+                "meta.repo must be non-empty".to_owned(),
+            ),
+            (
+                with("ref", json!("")),
+                "meta.ref must be non-empty".to_owned(),
+            ),
+            (
+                with("started_at", json!("yesterday")),
+                "meta.started_at is not an RFC3339 timestamp: \"yesterday\"".to_owned(),
+            ),
+            (
+                with("completed_at", json!("soon")),
+                "meta.completed_at is not an RFC3339 timestamp: \"soon\"".to_owned(),
+            ),
+        ];
+        for (meta, reason) in cases {
+            assert_eq!(
+                validate_completion_meta(&meta).expect_err("must be refused"),
+                reason,
+                "meta {meta}"
+            );
         }
     }
 
