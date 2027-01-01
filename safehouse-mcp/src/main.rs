@@ -186,6 +186,12 @@ fn serve_stdio(input: impl BufRead, output: &mut impl Write, temp_dir: &Path) ->
         let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
         // Only a missing id denotes a notification. Echo an explicit null.
         let Some(id) = msg.get("id") else { continue };
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        let image_call = method == "tools/call"
+            && matches!(
+                msg["params"]["name"].as_str(),
+                Some("safehouse_send_image" | "safehouse_fetch_media")
+            );
         // Built here because `tools/call` takes the frame.
         let mut reply = json!({"jsonrpc": "2.0", "id": id});
         let result = match method {
@@ -214,6 +220,16 @@ fn serve_stdio(input: impl BufRead, output: &mut impl Write, temp_dir: &Path) ->
         writeln!(output, "{reply}")?;
         output.flush()?;
         response.after_delivery.finish();
+
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        if image_call {
+            // glibc can keep tens of MiB on the heap after repeated images.
+            // Drop the reply first as it may still own the inline Base64.
+            drop(reply);
+            // SAFETY: malloc_trim takes only a padding size. Zero asks glibc
+            // to release as many free pages as possible before we go idle.
+            unsafe { libc::malloc_trim(0) };
+        }
     }
     Ok(())
 }
