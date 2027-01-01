@@ -146,10 +146,16 @@ pub fn write_session(session_path: &Path, contents: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::Scratch;
     use std::{
         os::unix::{fs::PermissionsExt, net::UnixListener},
         sync::{Mutex, MutexGuard},
     };
+
+    /// A scratch directory removed when the test ends.
+    fn new_scratch() -> Scratch {
+        Scratch::new("safehoused-state-test")
+    }
 
     /// Pins the process umask to 022 — the common default, under which the
     /// old code made a 755 directory and a 644 token file — so these tests
@@ -186,21 +192,6 @@ mod tests {
         }
     }
 
-    /// A scratch directory removed when the test ends.
-    struct Scratch(PathBuf);
-
-    impl Scratch {
-        fn new() -> Self {
-            Self(crate::test_support::tempdir("safehoused-state-test"))
-        }
-    }
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
     /// The permission bits in octal, so a failed assertion reads as a mode.
     fn mode(path: &Path) -> String {
         format!(
@@ -222,7 +213,7 @@ mod tests {
     /// A state directory at 775 holding a session blob at 664: what a daemon
     /// started by hand under umask 002 leaves behind.
     fn loose_state(scratch: &Scratch) -> PathBuf {
-        let state = scratch.0.join("state");
+        let state = scratch.join("state");
         fs::create_dir(&state).unwrap();
         chmod(&state, 0o775);
         let session = session_path(&state);
@@ -234,8 +225,8 @@ mod tests {
     #[test]
     fn a_missing_state_dir_is_created_owner_only_and_the_session_written_at_0600() {
         let _umask = Umask022::pin();
-        let scratch = Scratch::new();
-        let parent = scratch.0.join("lib");
+        let scratch = new_scratch();
+        let parent = scratch.join("lib");
         let state = parent.join("safehoused");
 
         let _lock = crate::state_lock::StateDirLock::acquire(&state).unwrap();
@@ -268,7 +259,7 @@ mod tests {
     #[test]
     fn a_loose_state_dir_and_session_are_tightened_with_one_line_each() {
         let _umask = Umask022::pin();
-        let scratch = Scratch::new();
+        let scratch = new_scratch();
         let state = loose_state(&scratch);
         let session = session_path(&state);
 
@@ -306,8 +297,8 @@ mod tests {
     #[test]
     fn a_leftover_loose_temp_file_does_not_lend_its_mode_to_the_session() {
         let _umask = Umask022::pin();
-        let scratch = Scratch::new();
-        let state = scratch.0.join("state");
+        let scratch = new_scratch();
+        let state = scratch.join("state");
         let _lock = crate::state_lock::StateDirLock::acquire(&state).unwrap();
         let session = session_path(&state);
         // An interrupted cold start from before this module existed.
@@ -329,12 +320,9 @@ mod tests {
     fn a_shared_socket_outside_state_dir_keeps_its_mode() {
         let _umask = Umask022::pin();
         // A long TMPDIR can exceed the Unix socket address limit before bind().
-        let scratch = Scratch(crate::test_support::tempdir_in(
-            Path::new("/tmp"),
-            "sh-sock",
-        ));
+        let scratch = Scratch::new_in(Path::new("/tmp"), "sh-sock");
         // The operator's `socket_path`, deliberately reachable by other users.
-        let shared = scratch.0.join("run");
+        let shared = scratch.join("run");
         fs::create_dir(&shared).unwrap();
         chmod(&shared, 0o755);
         let socket = shared.join("sock");
@@ -358,10 +346,10 @@ mod tests {
 
     #[test]
     fn a_session_symlink_is_reported_and_the_target_keeps_its_permissions() {
-        let scratch = Scratch::new();
-        let state = scratch.0.join("state");
+        let scratch = new_scratch();
+        let state = scratch.join("state");
         create_owner_only(&state).unwrap();
-        let target = scratch.0.join("shared-file");
+        let target = scratch.join("shared-file");
         fs::write(&target, "shared").unwrap();
         chmod(&target, 0o664);
         let session = session_path(&state);
@@ -375,12 +363,14 @@ mod tests {
 
     #[test]
     fn a_directory_in_place_of_the_session_keeps_its_permissions() {
-        let scratch = Scratch::new();
-        let session = session_path(&scratch.0);
+        let scratch = new_scratch();
+        let session = session_path(scratch.path());
         fs::create_dir(&session).unwrap();
         chmod(&session, 0o755);
 
-        let error = prepare_session(&scratch.0, |_| {}).unwrap_err().to_string();
+        let error = prepare_session(scratch.path(), |_| {})
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("must be a regular file"), "{error}");
         assert_eq!(mode(&session), "755");
     }
