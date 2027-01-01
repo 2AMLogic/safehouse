@@ -700,22 +700,17 @@ fn run_cli_to(
         .to_owned();
     let (reply, token) = daemon_call(op).with_context(|| format!("safehouse-mcp {sub}"))?;
 
-    let fenced = guard::returns_room_content(&op_name);
+    let ok = reply.get("ok").and_then(Value::as_bool).unwrap_or(false);
     let response = if op_name == "fetch_media" {
         media::cli_reply(&reply, output.as_deref(), temp_dir)?
     } else {
-        let value = if fenced {
-            guard::mark_untrusted(&reply)
-        } else {
-            guard::annotate_reply(&op_name, &reply)
-        };
         Response {
-            value,
+            value: guard::annotate_reply(&op_name, reply),
             after_delivery: token.map_or(AfterDelivery::None, AfterDelivery::Acknowledge),
         }
     };
     let text = serde_json::to_string_pretty(&response.value)?;
-    let fence = fenced.then(|| guard::fence_for(&text));
+    let fence = guard::returns_room_content(&op_name).then(|| guard::fence_for(&text));
     if let Some(fence) = &fence {
         eprint!("{}", fence.open);
     } else if op_name == "fetch_media" {
@@ -729,7 +724,7 @@ fn run_cli_to(
         eprint!("{}", fence.close);
     }
     response.after_delivery.finish();
-    Ok(reply.get("ok").and_then(Value::as_bool).unwrap_or(false))
+    Ok(ok)
 }
 
 fn handle_tool_call(msg: &Value, temp_dir: &Path) -> Result<Response> {
@@ -809,7 +804,7 @@ fn handle_tool_call(msg: &Value, temp_dir: &Path) -> Result<Response> {
     match daemon_call(op) {
         Ok((reply, _)) if op_name == "fetch_media" => media::tool_result(&reply, temp_dir),
         Ok((reply, token)) => Ok(Response {
-            value: tool_result(&op_name, &reply)?,
+            value: tool_result(&op_name, reply)?,
             after_delivery: token.map_or(AfterDelivery::None, AfterDelivery::Acknowledge),
         }),
         Err(err) => Ok(tool_error(err)),
@@ -828,21 +823,18 @@ fn tool_error(err: anyhow::Error) -> Response {
 /// (#303: `create_room`'s `room_id` and `parent_space` after a failed link).
 ///
 /// `fetch_media` uses [`media::tool_result`] instead (#366).
-fn tool_result(op_name: &str, reply: &Value) -> Result<Value> {
+fn tool_result(op_name: &str, reply: Value) -> Result<Value> {
+    let ok = reply.get("ok").and_then(Value::as_bool).unwrap_or(false);
+    let text = serde_json::to_string_pretty(&guard::annotate_reply(op_name, reply))?;
+    // MCP carries the read/check fence in the tool text (#181).
+    let text = if guard::returns_room_content(op_name) {
+        guard::fenced(&text)
+    } else {
+        text
+    };
     Ok(json!({
-        // #181: `safehouse_read`/`safehouse_check` hand a model other
-        // people's text, so it arrives inside an explicit untrusted-content
-        // fence. Everything else is the daemon describing its own state and
-        // is returned unfenced — fencing every reply would only teach a
-        // reader to skip the fence. The one remote-authored field in an
-        // otherwise daemon-local reply (list_rooms' room name, #185) is
-        // marked and flattened instead of fenced.
-        "content": [{"type": "text", "text": if guard::returns_room_content(op_name) {
-            guard::fenced(&serde_json::to_string_pretty(&guard::mark_untrusted(reply))?)
-        } else {
-            serde_json::to_string_pretty(&guard::annotate_reply(op_name, reply))?
-        }}],
-        "isError": !reply.get("ok").and_then(Value::as_bool).unwrap_or(false),
+        "content": [{"type": "text", "text": text}],
+        "isError": !ok,
     }))
 }
 
@@ -1275,7 +1267,7 @@ mod tests {
             "link_error": "writing m.space.parent in the child room: refused",
             "error": "room !child:example.org was created, but linking it failed",
         });
-        let result = tool_result("create_room", &reply).unwrap();
+        let result = tool_result("create_room", reply.clone()).unwrap();
         assert_eq!(result["isError"], json!(true));
         let text = result["content"][0]["text"].as_str().unwrap();
         assert_eq!(serde_json::from_str::<Value>(text).unwrap(), reply);
