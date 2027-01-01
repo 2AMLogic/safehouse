@@ -270,7 +270,7 @@ pub async fn observe_thread(
         &contexts.registry.personas,
         room.client().user_id().map(|id| id.as_str()),
         room.room_id().as_str(),
-        &[parsed],
+        [parsed],
         recorded,
     );
 }

@@ -1139,17 +1139,18 @@ async fn replay_room_history(
                 let recorded = registry
                     .recorded_thread_targets(room.room_id().as_str(), replay_ids)
                     .await;
+                let replayed = events.len();
                 replay_thread_events(
                     &mut *registry.threads.lock().await,
                     &registry.personas,
                     room.client().user_id().map(|id| id.as_str()),
                     room.room_id().as_str(),
-                    &events,
+                    events,
                     &recorded,
                 );
                 println!(
                     "safehoused: replayed {} event(s) of {} history to rebuild thread state",
-                    events.len(),
+                    replayed,
                     room.room_id()
                 );
             }
@@ -1236,20 +1237,32 @@ async fn collect_recent_events(
 /// Intact events rebuild ordinary thread routing using today's personas.
 /// For later edits, record only recipients recoverable from the original
 /// event itself or its saved delivery.
+///
+/// Each event is consumed (#537). Applying an edit rewrites the content, and
+/// callers hold the thread-state lock here, so the content is taken out of
+/// the event instead of being copied.
 fn replay_thread_events(
     threads: &mut rpc::ThreadState,
     personas: &[String],
     own: Option<&str>,
     room_id: &str,
-    events: &[Value],
+    events: impl IntoIterator<Item = Value>,
     recorded: &std::collections::HashMap<String, mailbox::ThreadTarget>,
 ) {
-    for parsed in events {
+    for mut parsed in events {
+        // Read before the content is taken below: taking it leaves null,
+        // which `is_redacted` reads as a redaction.
+        let redacted = is_redacted(&parsed);
+        let mut content = parsed
+            .get_mut("content")
+            .map(Value::take)
+            .unwrap_or_default();
+        // The event is only read from here on.
+        let parsed: &Value = &parsed;
         let Some(event_id) = parsed.get("event_id").and_then(Value::as_str) else {
             continue;
         };
         let delivery = recorded.get(event_id);
-        let redacted = is_redacted(parsed);
         let encrypted = match parsed["type"].as_str() {
             Some("m.room.message") => false,
             Some("m.room.encrypted") if redacted => true,
@@ -1263,7 +1276,6 @@ fn replay_thread_events(
             }
             _ => continue,
         };
-        let mut content = parsed["content"].clone();
         if tts::is_tts_event(&content) {
             continue;
         }
@@ -2955,7 +2967,7 @@ mod replay_tests {
         personas: &[String],
         own: Option<&str>,
         room_id: &str,
-        events: &[Value],
+        events: impl IntoIterator<Item = Value>,
     ) {
         super::replay_thread_events(threads, personas, own, room_id, events, &HashMap::new());
     }
@@ -2992,7 +3004,7 @@ mod replay_tests {
     /// place in the order. Explicit addresses in intact events still win.
     #[test]
     fn replay_restores_the_target_a_redacted_event_set() {
-        let target_after = |events: &[Value], record: &[(&str, &str, &str)]| {
+        let replayed = |events: Vec<Value>, record: &[(&str, &str, &str)]| {
             let mut threads = rpc::ThreadState::default();
             super::replay_thread_events(
                 &mut threads,
@@ -3002,15 +3014,22 @@ mod replay_tests {
                 events,
                 &recorded(record),
             );
-            threads.target_for_thread("$root")
+            threads
+        };
+        let target_after = |events: Vec<Value>, record: &[(&str, &str, &str)]| {
+            replayed(events, record).target_for_thread("$root")
         };
         let root = || agent_event("$root", None, "research_agent", None);
         let hand_over = || agent_event("$reply", Some("$root"), "writer_agent", None);
 
         // A redacted root: without the record its thread addresses nobody.
-        assert_eq!(target_after(&[redacted(root())], &[]), None);
+        assert_eq!(target_after(vec![redacted(root())], &[]), None);
         assert_eq!(
-            target_after(&[redacted(root())], &[("$root", "$root", "research_agent")]).as_deref(),
+            target_after(
+                vec![redacted(root())],
+                &[("$root", "$root", "research_agent")]
+            )
+            .as_deref(),
             Some("research_agent")
         );
         // A redacted reply has lost its thread relation too: the record says
@@ -3019,7 +3038,8 @@ mod replay_tests {
             let mut reply = redacted(hand_over());
             reply["type"] = json!(event_type);
             assert_eq!(
-                target_after(&[root(), reply], &[("$reply", "$root", "writer_agent")]).as_deref(),
+                target_after(vec![root(), reply], &[("$reply", "$root", "writer_agent")])
+                    .as_deref(),
                 Some("writer_agent")
             );
         }
@@ -3027,19 +3047,19 @@ mod replay_tests {
         // or a conflicting record for the event itself.
         assert_eq!(
             target_after(
-                &[redacted(root()), hand_over()],
+                vec![redacted(root()), hand_over()],
                 &[("$root", "$root", "research_agent")]
             )
             .as_deref(),
             Some("writer_agent")
         );
         assert_eq!(
-            target_after(&[root()], &[("$root", "$root", "writer_agent")]).as_deref(),
+            target_after(vec![root()], &[("$root", "$root", "writer_agent")]).as_deref(),
             Some("research_agent")
         );
         assert_eq!(
             target_after(
-                &[human_thread_reply(
+                vec![human_thread_reply(
                     "$reply",
                     "$root",
                     "@research-agent review this"
@@ -3049,9 +3069,33 @@ mod replay_tests {
             .as_deref(),
             Some("research_agent")
         );
+        // #537: where an intact address and the delivery saved for that same
+        // event disagree, each still answers its own question. The thread's
+        // next reply follows the address. An edit of the event that names
+        // nobody follows the delivery.
+        for addressed in [
+            hand_over(),
+            human_thread_reply("$reply", "$root", "@writer-agent start the draft"),
+        ] {
+            let threads = replayed(
+                vec![root(), addressed],
+                &[("$reply", "$root", "research_agent")],
+            );
+            assert_eq!(
+                threads.route_for(ROOM, "$root", None).as_deref(),
+                Some("writer_agent")
+            );
+            assert_eq!(
+                threads.route_for(ROOM, "$root", Some("$reply")).as_deref(),
+                Some("research_agent")
+            );
+        }
         // A persona no longer in the config is not a target.
         assert_eq!(
-            target_after(&[redacted(root())], &[("$root", "$root", "retired_agent")]),
+            target_after(
+                vec![redacted(root())],
+                &[("$root", "$root", "retired_agent")]
+            ),
             None
         );
     }
@@ -3104,7 +3148,7 @@ mod replay_tests {
         // thread: the task's root, the latest event, and who's addressed.
         let mut threads = rpc::ThreadState::default();
         let events = vec![agent_event("$root", None, "research_agent", Some("t"))];
-        replay_thread_events(&mut threads, &personas(), None, ROOM, &events);
+        replay_thread_events(&mut threads, &personas(), None, ROOM, events);
 
         assert_eq!(threads.root_for_task(ROOM, "t").as_deref(), Some("$root"));
         assert_eq!(
@@ -3128,7 +3172,7 @@ mod replay_tests {
                 ]
             })
             .collect();
-        replay_thread_events(&mut threads, &personas(), None, ROOM, &standalone);
+        replay_thread_events(&mut threads, &personas(), None, ROOM, standalone);
         assert_eq!(threads.threads_with_replies(), 0);
         assert_eq!(threads.latest_in_thread("$human0"), "$human0");
         assert_eq!(threads.latest_in_thread("$agent249"), "$agent249");
@@ -3138,7 +3182,7 @@ mod replay_tests {
             agent_event("$reply2", Some("$agent0"), "writer_agent", None),
             human_thread_reply("$reply3", "$agent0", "three"),
         ];
-        replay_thread_events(&mut threads, &personas(), None, ROOM, &replies);
+        replay_thread_events(&mut threads, &personas(), None, ROOM, replies);
         assert_eq!(threads.threads_with_replies(), 1);
         assert_eq!(threads.latest_in_thread("$agent0"), "$reply3");
     }
@@ -3158,7 +3202,7 @@ mod replay_tests {
             agent_event("$reply1", Some("$root"), "writer_agent", Some("t")),
             human_thread_reply("$reply2", "$root", "and one more thing"),
         ];
-        replay_thread_events(&mut threads, &personas(), None, ROOM, &events);
+        replay_thread_events(&mut threads, &personas(), None, ROOM, events);
 
         // Was empty before replay (the bug) — now resolves the last agent
         // addressed, so the un-tokened reply above routed to it, not "*".
@@ -3206,7 +3250,7 @@ mod replay_tests {
             &personas(),
             None,
             ROOM,
-            &[agent_event("$rootA", None, "research_agent", Some("t"))],
+            [agent_event("$rootA", None, "research_agent", Some("t"))],
         );
         assert!(
             threads.root_for_task(OTHER_ROOM, "t").is_none(),
@@ -3217,7 +3261,7 @@ mod replay_tests {
             &personas(),
             None,
             OTHER_ROOM,
-            &[agent_event("$rootB", None, "research_agent", Some("t"))],
+            [agent_event("$rootB", None, "research_agent", Some("t"))],
         );
         assert_eq!(threads.root_for_task(ROOM, "t").as_deref(), Some("$rootA"));
         assert_eq!(
@@ -3235,7 +3279,7 @@ mod replay_tests {
         let mut root = agent_event("$root", None, "research_agent", Some("t"));
         root["content"]["msgtype"] = json!("m.notice");
         let reply = agent_event("$reply", Some("$root"), "writer_agent", Some("t"));
-        replay_thread_events(&mut threads, &personas(), None, ROOM, &[root, reply]);
+        replay_thread_events(&mut threads, &personas(), None, ROOM, [root, reply]);
         assert_eq!(threads.root_for_task(ROOM, "t").as_deref(), Some("$root"));
         assert_eq!(
             threads.target_for_thread("$root").as_deref(),
@@ -3323,7 +3367,7 @@ mod replay_tests {
             &personas(),
             None,
             ROOM,
-            &[unsupported, reaction],
+            [unsupported, reaction],
         );
 
         // Neither event contributed to the index.
@@ -3341,7 +3385,7 @@ mod replay_tests {
             "sender": "@robb:x",
             "content": { "body": "no event id here" },
         });
-        replay_thread_events(&mut threads, &personas(), None, ROOM, &[malformed]);
+        replay_thread_events(&mut threads, &personas(), None, ROOM, [malformed]);
         assert!(threads.target_for_thread("$anything").is_none());
     }
 
@@ -3370,7 +3414,7 @@ mod replay_tests {
             &personas(),
             Some("@safehoused:x"),
             ROOM,
-            &[
+            [
                 human_event("$v1", "@alice:x", true, None),
                 human_event("$t1", "@bob:x", false, None),
                 human_event("$v2", "@alice:x", true, Some("$t1")),
@@ -3391,7 +3435,7 @@ mod replay_tests {
             &personas(),
             None,
             ROOM,
-            &[human_event("$v3", "@bob:x", true, None)],
+            [human_event("$v3", "@bob:x", true, None)],
         );
         assert!(threads.inbound_was_voice(ROOM, None, "@bob:x"));
         assert!(!threads.inbound_was_voice(OTHER_ROOM, None, "@bob:x"));
@@ -3410,7 +3454,7 @@ mod replay_tests {
             &personas(),
             Some("@safehoused:x"),
             ROOM,
-            &[
+            [
                 human_event("$v", "@alice:x", true, None),
                 own_reply,
                 agent_event("$text", Some("$v"), "research_agent", None),
@@ -3455,7 +3499,7 @@ mod replay_tests {
             &personas(),
             None,
             ROOM,
-            &[
+            [
                 root,
                 sealed("$sealed"),
                 human_thread_reply("$reply", "$root", "next reply"),
@@ -3515,7 +3559,7 @@ mod replay_tests {
                 &personas(),
                 None,
                 ROOM,
-                &events,
+                events.clone(),
                 &recorded(&[(saved, "$root", "research_agent")]),
             );
 
