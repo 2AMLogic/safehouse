@@ -1684,52 +1684,30 @@ async fn handle_op(
             // `more_available`/`remaining` like any other truncation.
             let check = parse_check(&req)?;
             let result = registry.check(persona, !check.peek, check.limit).await?;
-            let more_available = result.more_available;
-            let remaining = result.remaining;
-            let evicted_unread = result.evicted_unread;
-            let messages: Vec<Value> = result
-                .entries
-                .into_iter()
-                .map(|e| {
-                    let mut entry = json!({
-                        "room_id": e.room_id,
-                        "event_id": e.event_id,
-                        "sender": e.sender,
-                        "envelope": e.envelope,
-                    });
-                    // #194: daemon-observed Matrix metadata, absent entirely
-                    // when the event carried none.
-                    if let Some(matrix) = e.matrix.filter(|m| !m.is_empty()) {
-                        entry["matrix"] = json!(matrix);
-                    }
-                    // #229: explicit deletion metadata for redaction
-                    // notifications — control data the client acts on
-                    // (remove its archived copy of `(room_id,
-                    // redaction.redacts)`), absent entirely on ordinary
-                    // mail. Documented in envelope-v1 §7b.
-                    if let Some(redaction) = e.redaction {
-                        entry["redaction"] = json!(redaction);
-                    }
-                    entry
-                })
-                .collect();
             let mut reply = json!({
                 "ok": true,
                 "advanced": !check.peek,
-                "messages": messages,
+                // #435: the entries serialize into the reply as they are,
+                // once. `MailboxEntry`'s `Serialize` is the entry shape:
+                // `room_id`, `event_id`, `sender`, `envelope`, then `matrix`
+                // (#194, envelope-v1 §7a) only when the event carried
+                // metadata, and `redaction` (#229, §7b) only on a redaction
+                // notification — control data the client acts on (remove
+                // its archived copy of `(room_id, redaction.redacts)`).
+                "messages": result.entries,
                 // #188: tells a context-bounded caller whether a cap (default
                 // or explicit `limit`) left unread mail behind, so it can
                 // choose to call `check` again rather than assume the
                 // mailbox is empty.
-                "more_available": more_available,
-                "remaining": remaining,
+                "more_available": result.more_available,
+                "remaining": result.remaining,
                 // #321: unread mail the retention cap dropped before this
                 // check — the one truncation `remaining` cannot describe,
                 // since those rows are gone. Nonzero tells the caller its
                 // mailbox is incomplete and the room history is the record.
                 // A peek leaves the count standing; the advancing check
                 // that reports it clears it. Documented in envelope-v1 §7d.
-                "evicted_unread": evicted_unread,
+                "evicted_unread": result.evicted_unread,
             });
             // #364: what `ack` takes; absent when there are no messages.
             if let Some(token) = result.ack_token {
@@ -5079,6 +5057,75 @@ mod tests {
             json!({"mentions": ["@bot:x"], "thread_root": "$root", "joined_members": 2})
         );
         assert!(msgs[1].as_object().unwrap().get("matrix").is_none());
+    }
+
+    /// #435: a `check` entry is `MailboxEntry` serialized as it is, so that
+    /// struct's fields are what every agent receives. An entry with nothing
+    /// more to report has exactly `room_id`, `event_id`, `sender` and
+    /// `envelope`. That includes a row whose stored `matrix` decodes to a
+    /// value with no field set (`{}`, or only keys this build does not
+    /// know) and one whose blob does not decode. A field added to the
+    /// struct later fails here instead of reaching agents unannounced.
+    #[tokio::test]
+    async fn check_entry_with_nothing_more_to_report_has_exactly_four_keys() {
+        let (mut write, mut read, registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
+        let rows = [
+            ("$null", None),
+            ("$empty", Some("{}")),
+            ("$unknown", Some(r#"{"x_future": {"a": 1}}"#)),
+            ("$corrupt", Some("not json")),
+        ];
+        for (event_id, matrix) in rows {
+            registry
+                .mailbox_deliver(
+                    false,
+                    "!room:x",
+                    event_id,
+                    "@robb:x",
+                    &env_to("@robb:x", "writer_agent"),
+                )
+                .await
+                .unwrap();
+            if let Some(matrix) = matrix {
+                registry
+                    .mailbox
+                    .set_stored_matrix("writer_agent", event_id, matrix)
+                    .await
+                    .unwrap();
+            }
+        }
+        // What the reply is built from: the two blobs that decode come back
+        // as metadata with no field set, not as `None`.
+        let stored = registry.check("writer_agent", false, None).await.unwrap();
+        let empty = Some(crate::envelope::MatrixMeta::default());
+        assert_eq!(
+            stored.iter().map(|e| &e.matrix).collect::<Vec<_>>(),
+            [&None, &empty, &empty, &None]
+        );
+
+        send(
+            &mut write,
+            json!({"op": "hello", "persona": "writer_agent"}),
+        )
+        .await;
+        recv(&mut read).await;
+        send(&mut write, json!({"op": "check"})).await;
+        let reply = recv(&mut read).await;
+        let expected: Vec<Value> = rows
+            .iter()
+            .map(|(event_id, _)| {
+                json!({
+                    "room_id": "!room:x",
+                    "event_id": event_id,
+                    "sender": "@robb:x",
+                    "envelope": {
+                        "v": 1, "from": "@robb:x", "to": "writer_agent", "type": "chat",
+                        "body": "hi",
+                    },
+                })
+            })
+            .collect();
+        assert_eq!(reply["messages"], json!(expected));
     }
 
     /// #323: over the socket, a `check` entry keeps `in_reply_to` and a
