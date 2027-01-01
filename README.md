@@ -859,9 +859,13 @@ path ~/2am/notebook                  # this directory and everything under it
 remote 2AMLogic/notebook             # any git remote of the invoking repo containing this
 ```
 
-Matched, the whole invocation is refused (MCP server mode included) with an error naming the rule
-and what it matched — not one op at a time, since the point is that this *host location* must not
-reach a room. It fails **closed**: an explicitly-configured file that is missing, a file that
+Matched, the whole invocation is refused (MCP server mode included) with an error naming the
+working directory, the rule, and whether it was the directory or one of its git remotes that
+matched — not one op at a time, since the point is that this *host location* must not reach a room.
+The remote's URL is never printed (#592): it can carry a token (`https://user:token@host/…`), and a
+refusal is as likely to land in a transcript or CI log as the credential check's. To see which
+remote matched, run `git remote -v` in that directory yourself, bearing in mind that it prints any
+embedded token too. It fails **closed**: an explicitly-configured file that is missing, a file that
 doesn't parse, or remote rules whose repository config can't be read are all refusals, because "the
 firewall couldn't tell" must never read as "the firewall said yes". With no deny file, behavior is
 unchanged. `--help`/`--version` still work from inside a denied repository; they reach no room.
