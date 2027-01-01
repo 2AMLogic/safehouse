@@ -1618,20 +1618,22 @@ async fn handle_op(
                 .min(100);
             let mut options = MessagesOptions::backward();
             options.limit = (limit as u32).into();
-            let batch = room.messages(options).await?;
+            // #582: only the page's events are wanted, and they are owned
+            // here, so each one can be let go as it is read.
+            let chunk = room.messages(options).await?.chunk;
             let own = client.user_id().map(|u| u.to_string()).unwrap_or_default();
-            // `chunk` is newest first; rows are returned oldest first.
-            let events: Vec<Value> = batch
-                .chunk
-                .iter()
+            // `chunk` is newest first; rows are returned oldest first. #582:
+            // the SDK's event is dropped as soon as it is parsed, so the page
+            // is never held in both forms at once.
+            let page = chunk
+                .into_iter()
                 .rev()
-                .filter_map(|event| serde_json::from_str::<Value>(event.raw().json().get()).ok())
-                .collect();
+                .filter_map(|event| serde_json::from_str::<Value>(event.raw().json().get()).ok());
             // #252: events that stayed encrypted produce no row; say how
             // many, so a caller that counts rows can tell "nothing was
-            // said" from "something was said I can't see". Counted on the
-            // whole page, before `read_messages` keeps only the messages.
-            let undecryptable = read_undecryptable(&events);
+            // said" from "something was said I can't see". Counted as the
+            // page is read, since only its messages are kept.
+            let (events, undecryptable) = read_page(page);
             let messages = read_messages(room.room_id().as_str(), events, &own, registry).await?;
             let mut reply = json!({
                 "ok": true,
@@ -1700,8 +1702,9 @@ async fn handle_op(
     }
 }
 
-/// The `read` op's rows, from timeline events in chronological order. Split
-/// out of `handle_op` so it is testable without a joined room.
+/// The `read` op's rows, from a page's `m.room.message` events in
+/// chronological order, as `read_page` returns them. Split out of `handle_op`
+/// so it is testable without a joined room.
 ///
 /// #231: an `m.audio` row's envelope gets the body the live path delivered
 /// (the stored transcript, or the file name plus the failure note) instead of
@@ -1712,17 +1715,20 @@ async fn handle_op(
 /// went (#308), and where a reply without an `@persona` went when the daemon
 /// delivered it (#322), are on record per room.
 ///
-/// #465: the page is the caller's own parsed copy, handed over. Each row is
-/// built from its event's `content` in place rather than from a copy of it,
-/// so an event that is not an `m.room.message` is dropped here: anything the
-/// caller wants from the whole page (`read_undecryptable`) it reads first.
+/// #465: the events are the caller's own parsed copy, handed over. Each row
+/// is built from its event's `content` in place rather than from a copy of
+/// it. #582: every event given becomes a row. Nothing is filtered here, so a
+/// page goes through `read_page` first.
 pub(super) async fn read_messages(
     room_id: &str,
     mut events: Vec<Value>,
     own: &str,
     registry: &Registry,
 ) -> Result<Vec<Value>> {
-    events.retain(|event| event.get("type").and_then(Value::as_str) == Some("m.room.message"));
+    debug_assert!(
+        events.iter().all(|event| event["type"] == "m.room.message"),
+        "`read_messages` renders what `read_page` kept"
+    );
     // #414: the lookup borrows the page as it is, so a page with no audio on
     // it (most pages) is not copied body by body to find that out. It runs
     // before any content is taken below: a queued job copies what it needs.
@@ -1825,29 +1831,47 @@ pub(super) async fn read_messages(
     Ok(messages)
 }
 
-/// How many of `read`'s timeline events stayed encrypted (#252). The
-/// SDK tries to decrypt every `m.room.encrypted` event in the batch; one it
-/// could not is still `m.room.encrypted`, matches no `m.room.message` filter,
-/// and would otherwise vanish from the reply without a trace. Two kinds are
-/// not counted, because neither could ever have been a row: a redacted event
+/// What `read` wants from a page of timeline events (#582): the
+/// `m.room.message` events, untouched and in the order given, and how many
+/// events stayed encrypted (#252). Each event is looked at once and, unless
+/// it is a message, dropped before the next is read, so a lazy `events` never
+/// has the whole page alive.
+///
+/// The SDK tries to decrypt every `m.room.encrypted` event in the batch; one
+/// it could not is still `m.room.encrypted`, is no `m.room.message`, and
+/// would otherwise vanish from the reply without a trace. Two kinds are not
+/// counted, because neither could ever have been a row: a redacted event
 /// (`unsigned.redacted_because`; deleted, not hidden) and a reaction, whose
 /// `m.annotation` relation an encrypted room keeps in the clear.
-fn read_undecryptable(events: &[Value]) -> u64 {
-    let counted = events.iter().filter(|event| {
-        let encrypted = event.get("type").and_then(Value::as_str) == Some("m.room.encrypted");
-        let redacted = event
-            .get("unsigned")
-            .and_then(|u| u.get("redacted_because"))
-            .is_some();
-        let annotation = event
-            .get("content")
-            .and_then(|c| c.get("m.relates_to"))
-            .and_then(|r| r.get("rel_type"))
-            .and_then(Value::as_str)
-            == Some("m.annotation");
-        encrypted && !redacted && !annotation
-    });
-    counted.count() as u64
+///
+/// Redaction is the marker's presence, whatever its value, and nothing else.
+/// `is_redacted` in `main.rs` also takes empty content for one, which here
+/// would leave a hidden message uncounted.
+fn read_page(events: impl IntoIterator<Item = Value>) -> (Vec<Value>, u64) {
+    let mut messages = Vec::new();
+    let mut undecryptable = 0;
+    for event in events {
+        match event.get("type").and_then(Value::as_str) {
+            Some("m.room.message") => messages.push(event),
+            Some("m.room.encrypted") => {
+                let unredacted = event
+                    .get("unsigned")
+                    .and_then(|u| u.get("redacted_because"))
+                    .is_none();
+                let annotation = event
+                    .get("content")
+                    .and_then(|c| c.get("m.relates_to"))
+                    .and_then(|r| r.get("rel_type"))
+                    .and_then(Value::as_str)
+                    == Some("m.annotation");
+                if unredacted && !annotation {
+                    undecryptable += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    (messages, undecryptable)
 }
 
 /// Resolve the thread a `send` to `room_id` belongs to: `(root,
@@ -4686,8 +4710,10 @@ mod tests {
     }
 
     /// The single `read` row for one raw event, or `None` if it is skipped.
+    /// Through `read_page`, as `read` itself goes, which does the skipping.
     async fn read_row(registry: &Registry, ev: &Value, own: &str) -> Option<Value> {
-        read_messages(TEST_ROOM, vec![ev.clone()], own, registry)
+        let (events, _) = read_page([ev.clone()]);
+        read_messages(TEST_ROOM, events, own, registry)
             .await
             .unwrap()
             .into_iter()
@@ -5809,32 +5835,68 @@ mod tests {
         assert_eq!(pending().await, 0);
     }
 
+    /// #582: one pass gives `read` both answers. The rows are the page's
+    /// messages, whole and in the order they came; the count is of the
+    /// sealed events that could have been one.
     #[test]
-    fn read_undecryptable_counts_only_hidden_messages() {
+    fn read_page_keeps_every_message_and_counts_only_hidden_ones() {
         let sealed = |id: &str| {
             json!({"type": "m.room.encrypted", "event_id": id, "sender": "@a:example.org",
                    "content": {"algorithm": "m.megolm.v1.aes-sha2", "ciphertext": "x"}})
         };
+        let annotation = json!({"rel_type": "m.annotation", "event_id": "$root"});
         let mut sealed_reply = sealed("$reply");
         sealed_reply["content"]["m.relates_to"] =
             json!({"rel_type": "m.thread", "event_id": "$root"});
         let mut sealed_reaction = sealed("$reaction");
-        sealed_reaction["content"]["m.relates_to"] =
-            json!({"rel_type": "m.annotation", "event_id": "$root"});
+        sealed_reaction["content"]["m.relates_to"] = annotation.clone();
         let mut redacted = sealed("$gone");
         redacted["content"] = json!({});
         redacted["unsigned"] = json!({"redacted_because": {"type": "m.room.redaction"}});
-        let events = [
-            message_event("$plain", json!({"msgtype": "m.text", "body": "hi"})),
+        // The marker's presence is the redaction, a null one included: the
+        // content is all still there and the event is not counted.
+        let mut null_marker = sealed("$null-marker");
+        null_marker["unsigned"] = json!({"age": 5, "redacted_because": null});
+        // Empty content alone is not one. Still sealed, so still counted.
+        let mut emptied = sealed("$emptied");
+        emptied["content"] = json!({});
+        emptied["unsigned"] = json!({"age": 5});
+
+        // A message is a row whatever else is true of it.
+        let plain = message_event("$plain", json!({"msgtype": "m.text", "body": "hi"}));
+        let mut marked = message_event("$marked", json!({"msgtype": "m.text", "body": "kept"}));
+        marked["unsigned"] = json!({"redacted_because": null});
+        let bare = message_event("$bare", json!({}));
+        let related = message_event(
+            "$related",
+            json!({"msgtype": "m.text", "body": "+1", "m.relates_to": annotation}),
+        );
+
+        let events = vec![
+            plain.clone(),
             sealed("$hidden"),
             sealed_reply,
+            marked.clone(),
             sealed_reaction,
             redacted,
+            null_marker,
+            bare.clone(),
+            emptied,
             json!({"type": "m.room.member", "event_id": "$join", "state_key": "@a:example.org",
                    "content": {"membership": "join"}}),
+            json!({"type": "m.reaction", "event_id": "$plus", "content": {}}),
+            json!({"type": 7, "event_id": "$odd", "content": {}}),
+            json!({"event_id": "$untyped", "content": {}}),
+            related.clone(),
         ];
-        assert_eq!(read_undecryptable(&events), 2);
-        assert_eq!(read_undecryptable(&events[..1]), 0);
+        let (messages, undecryptable) = read_page(events.clone());
+        assert_eq!(messages, [plain.clone(), marked, bare, related]);
+        // `$hidden`, `$reply` and `$emptied`.
+        assert_eq!(undecryptable, 3);
+
+        let (messages, undecryptable) = read_page(events[..1].to_vec());
+        assert_eq!((messages, undecryptable), (vec![plain], 0));
+        assert_eq!(read_page(Vec::new()), (Vec::new(), 0));
     }
 
     // ---- check argument validation (#313) ----
