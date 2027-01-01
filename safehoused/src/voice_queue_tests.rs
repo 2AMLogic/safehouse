@@ -538,3 +538,27 @@ async fn a_redaction_behind_a_note_retracts_egress_at_once() {
     assert_eq!(mail[1].3.as_deref(), Some("$nested"));
     finish(daemon, &gate, &dir);
 }
+
+#[tokio::test]
+async fn a_redaction_behind_a_note_retracts_a_room_taken_off_the_list() {
+    let hs = Homeserver::start().await;
+    let dir = test_support::tempdir("safehoused-voice-egress-unlisted");
+    let gate = Gate::new(&dir);
+    // #535: queued while the room was listed, then the restart that applies
+    // a list without it. The rows are still there and would still publish.
+    drop(pending_completions(&dir, "egress.sqlite3").await);
+    let egress = delay_buffer(&dir, "egress.sqlite3", OTHER_ROOM);
+    hs.post(human("$old", None, "before startup"));
+    let mut daemon = Daemon::start_voice(&hs, &dir, &gate, Some(egress)).await;
+
+    hs.post(note("$note"));
+    hs.post(redaction("$redaction", "$nested"));
+    daemon.sync_until_caught_up(&hs).await;
+    // The redaction is still waiting behind the note; its retraction is not.
+    assert!(daemon.bodies().await.is_empty());
+    let egress = daemon.contexts.egress.as_ref().unwrap();
+    let published = egress.publish_due(i64::MAX).await.unwrap();
+    assert_eq!(published.len(), 1);
+    assert_eq!(published[0].event_id, "$top");
+    finish(daemon, &gate, &dir);
+}
