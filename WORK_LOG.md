@@ -5,6 +5,15 @@ triage agent. Newest first.
 
 ## Entries
 
+### 2027-01-01
+
+- **PR #410**: test: share one Cargo stub between the installer suites
+- **PR #409**: perf: reuse owned daemon replies in safehouse-mcp guards
+- **PR #407**: Use unique event IDs in the mailbox pagination test
+- **Issue #405** (closed): Share one Cargo stub between the installer tests to handle quoted paths
+- **Issue #406** (closed): Avoid cloning whole daemon replies in the safehouse-mcp output guards
+- **Issue #404** (closed): Reuse deliver_bodies to stop event ID collisions in the mailbox pagination test
+
 ### 2026-12-29
 
 - **PR #400**: feat: post room images from the CLI and MCP
