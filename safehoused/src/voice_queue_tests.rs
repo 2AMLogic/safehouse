@@ -154,6 +154,14 @@ fn finish(daemon: Daemon, gate: &Gate, dir: &Path) {
 }
 
 #[tokio::test]
+async fn dropping_a_voice_daemon_releases_its_registry() {
+    let (_hs, dir, gate, daemon) = voice_daemon("safehoused-voice-drop").await;
+    let registry = Arc::downgrade(&daemon.contexts.registry);
+    finish(daemon, &gate, &dir);
+    assert!(registry.upgrade().is_none(), "the voice registry leaked");
+}
+
+#[tokio::test]
 async fn transcription_without_tts_gives_check_and_read_the_same_body() {
     let (hs, dir, gate, mut daemon) = voice_daemon("safehoused-voice-read").await;
     let event = note("$note");

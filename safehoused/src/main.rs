@@ -29,7 +29,7 @@ use std::{
     future::Future,
     path::PathBuf,
     process::ExitCode,
-    sync::Arc,
+    sync::{Arc, Weak},
     time::{Duration, Instant},
 };
 
@@ -725,7 +725,10 @@ async fn start_routing(
 ) -> RoomTracking {
     client.add_event_handler(on_invite);
     client.add_event_handler(on_member_change);
-    client.add_event_handler_context(contexts.registry.clone());
+    // The registry's transcript store owns a clone of this client. A strong
+    // reference back from the SDK handlers would keep the mailbox and
+    // Matrix databases open after shutdown.
+    client.add_event_handler_context(Arc::downgrade(&contexts.registry));
     client.add_event_handler_context(contexts.invite_allowlist.clone());
     client.add_event_handler_context(contexts.alone_watch.clone());
 
@@ -1446,6 +1449,13 @@ async fn accept_invite(room: &Room, inviter: &UserId, invite_allowlist: &Option<
     }
 }
 
+/// Membership events count towards liveness (#85) while the daemon is running.
+fn record_membership_event(registry: &Weak<Registry>) {
+    if let Some(registry) = registry.upgrade() {
+        registry.record_event_received();
+    }
+}
+
 /// A live invite: the stripped `m.room.member` event saying the daemon's own
 /// user was invited, in a room the store holds as invited. The decision from
 /// there is [`accept_invite`]'s.
@@ -1454,10 +1464,9 @@ async fn on_invite(
     room: Room,
     client: Client,
     Ctx(invite_allowlist): Ctx<Arc<Option<Vec<String>>>>,
-    Ctx(registry): Ctx<Arc<Registry>>,
+    Ctx(registry): Ctx<Weak<Registry>>,
 ) {
-    // #85: counts as liveness too — see `on_message`'s doc comment.
-    registry.record_event_received();
+    record_membership_event(&registry);
     let Some(own_user) = client.user_id() else {
         return;
     };
@@ -1486,10 +1495,9 @@ async fn on_member_change(
     room: Room,
     client: Client,
     Ctx(alone_watch): Ctx<AloneWatchHandle>,
-    Ctx(registry): Ctx<Arc<Registry>>,
+    Ctx(registry): Ctx<Weak<Registry>>,
 ) {
-    // #85: counts as liveness too — see `on_message`'s doc comment.
-    registry.record_event_received();
+    record_membership_event(&registry);
     let Some(watch) = alone_watch.as_ref() else {
         return;
     };
@@ -5404,6 +5412,9 @@ mod catch_up_tests {
         hs.post(membership("$joined", "join", None));
         hs.log.lock().unwrap().before_join = false;
         daemon.sync_until_caught_up(&hs).await;
+        // The join counts as activity before the first new message.
+        let status = daemon.contexts.registry.status();
+        assert!(status["last_event_received_secs_ago"].is_number());
         hs.post(handoff("$new", "writer_agent", "after joining"));
         daemon.sync_until_caught_up(&hs).await;
         assert_eq!(
@@ -7340,9 +7351,13 @@ mod catch_up_tests {
             [] as [String; 0],
             "declined at boot: no join is sent"
         );
-        // The same sender, live: the handler declines too.
+        // The live invite counts as activity even though the handler declines it.
+        let before = daemon.contexts.registry.status();
+        assert!(before["last_event_received_secs_ago"].is_null());
         hs.invite(OTHER_ROOM, STRANGER);
         daemon.sync_until_caught_up(&hs).await;
+        let after = daemon.contexts.registry.status();
+        assert!(after["last_event_received_secs_ago"].is_number());
         assert_eq!(
             hs.joins(),
             [] as [String; 0],
