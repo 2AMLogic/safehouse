@@ -2387,12 +2387,12 @@ mod tests {
         };
         mailbox
             .deliver_with_matrix(
-                "writer_agent",
+                &["writer_agent"],
                 "!room:x",
                 "$reply",
                 "@human:x",
                 &env("@human:x", "writer_agent", "follow up"),
-                Some(&matrix),
+                std::future::ready(matrix.clone()),
             )
             .await
             .unwrap();
