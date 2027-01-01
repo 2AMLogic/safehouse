@@ -2317,6 +2317,7 @@ dependencies = [
  "anyhow",
  "matrix-sdk",
  "serde_json",
+ "tempfile",
  "tokio",
  "toml 0.8.23",
 ]
