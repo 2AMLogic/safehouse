@@ -1973,16 +1973,7 @@ mod tests {
         .await;
         mailbox.check("writer_agent", true, None).await.unwrap();
         // The next delivery's gc pass sweeps the three now-consumed rows.
-        mailbox
-            .deliver(
-                "writer_agent",
-                "!room:x",
-                "$event3",
-                "@robb:x",
-                &env("@robb:x", "writer_agent", "msg 3"),
-            )
-            .await
-            .unwrap();
+        deliver_bodies(&mailbox, "writer_agent", &["msg 3".to_owned()]).await;
         let after_gc = mailbox.check("writer_agent", true, None).await.unwrap();
         assert_eq!(after_gc.len(), 1);
         assert_eq!(
