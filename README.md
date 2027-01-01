@@ -399,7 +399,11 @@ is what `provision-host.sh` itself is automating.
 
 **Decommissioning a host** (ephemeral/spot hosts should not leave dead accounts and stale room
 members behind): `scripts/deprovision-host.sh --host studio` sends `users deactivate` for that
-host's bot account the same way. Tuwunel mirrors Synapse's admin-API deactivate semantics, which
+host's bot account the same way. When the script detects a refusal, it exits non-zero and
+warns that the account may still be active. A missing or ambiguous reply still produces a
+warning and `STATUS=deactivated`. In that case, verify the account with `!admin users list`.
+
+Tuwunel mirrors Synapse's admin-API deactivate semantics, which
 force-leave every room the account was a member of as part of deactivation — so this also retires
 the account's fleet-room membership without a separate kick/leave step; verify against your
 server's actual behavior if you rely on that for more than tidiness.

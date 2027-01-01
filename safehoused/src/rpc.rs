@@ -1066,9 +1066,10 @@ async fn handle_conn(stream: UnixStream, client: Client, registry: Arc<Registry>
 }
 
 /// One op from a connection past `hello`. It owns the request (#443) so an
-/// upload can drop it, and the Base64 payload in it, before waiting on Matrix.
+/// upload can drop it, and the Base64 payload in it, before waiting on Matrix,
+/// and so a `send` can move its strings into the envelope (#572).
 async fn handle_op(
-    req: Value,
+    mut req: Value,
     persona: &str,
     client: &Client,
     registry: &Registry,
@@ -1079,7 +1080,9 @@ async fn handle_op(
                 env,
                 degraded_from,
                 speak,
-            } = build_send_envelope(persona, &req)?;
+            } = build_send_envelope(persona, &mut req)?;
+            // #572: `to`, `body`, `task_id` and `meta` now live in `env`.
+            // Only `room` and `thread_root` are read from `req` from here on.
             let room = requested_room(client, &req, "room")?;
             // D6, before any root claim, so a refusal holds nothing. Covers
             // the voice reply too.
@@ -1950,15 +1953,24 @@ async fn send_voice_reply(
 /// authenticated connection (§6 — the socket connection is the identity), not
 /// from `req`; the request is never even inspected for a `from` field, so a
 /// client cannot spoof it no matter what it sends.
-fn build_send_envelope(persona: &str, req: &Value) -> Result<OutboundSend> {
-    let to = req
-        .get("to")
-        .and_then(Value::as_str)
-        .context("send requires `to`")?;
-    let body = req
-        .get("body")
-        .and_then(Value::as_str)
-        .context("send requires `body`")?;
+///
+/// #572: `to`, `body`, `task_id` and `meta` are moved out of `req`, not
+/// copied, so the envelope reuses the buffers the request was parsed into.
+/// Each is left `null` behind it, whether or not the build succeeds. Nothing
+/// else in `req` changes: the caller still reads `room` and `thread_root`.
+fn build_send_envelope(persona: &str, req: &mut Value) -> Result<OutboundSend> {
+    // Taken before `type` is borrowed, which holds `req` to the end. A value
+    // that is not a string counts as absent, as it did when these were read
+    // in place.
+    let mut take_string = |key: &str| match req.get_mut(key)?.take() {
+        Value::String(s) => Some(s),
+        _ => None,
+    };
+    let to = take_string("to").context("send requires `to`")?;
+    let body = take_string("body").context("send requires `body`")?;
+    let task_id = take_string("task_id");
+    // Validated further down, in the order it always was.
+    let meta = req.get_mut("meta").map(Value::take);
     let requested = req.get("type").and_then(Value::as_str).unwrap_or("chat");
     // §9 (#95): a type this build doesn't know is **degraded to `chat`, not
     // rejected** — on this path too, not just on ingest. New types are additive
@@ -1972,10 +1984,6 @@ fn build_send_envelope(persona: &str, req: &Value) -> Result<OutboundSend> {
     // the `send` reply (see `OutboundSend::degraded_from`).
     let kind = envelope::degrade_unknown_type(requested, "send");
     let degraded_from = (kind != requested).then(|| requested.to_owned());
-    let task_id = req
-        .get("task_id")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
     if let Some(t) = &task_id {
         anyhow::ensure!(
             t.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'),
@@ -2001,15 +2009,15 @@ fn build_send_envelope(persona: &str, req: &Value) -> Result<OutboundSend> {
     // it vanished. `meta` is only meaningful for `completion`; supplying it on
     // any other type is a request error, and a `completion` without valid
     // `completion-v1` meta is refused here.
-    let meta = match req.get("meta") {
+    let meta = match meta {
         Some(m) if !m.is_null() => {
             anyhow::ensure!(
                 kind == "completion",
                 "`meta` is only valid for type \"completion\", not {requested:?}"
             );
-            envelope::validate_completion_meta(m)
+            envelope::validate_completion_meta(&m)
                 .map_err(|e| anyhow::anyhow!("invalid completion-v1 meta: {e}"))?;
-            Some(m.clone())
+            Some(m)
         }
         _ => {
             anyhow::ensure!(
@@ -2023,10 +2031,10 @@ fn build_send_envelope(persona: &str, req: &Value) -> Result<OutboundSend> {
         env: Envelope {
             v: 1,
             from: persona.to_owned(), // stamped here; never taken from the request
-            to: to.to_owned(),
+            to,
             kind: kind.to_owned(),
             task_id,
-            body: body.to_owned(),
+            body,
             wake,
             meta,
             in_reply_to: None,
@@ -3868,8 +3876,8 @@ mod tests {
 
     #[test]
     fn build_send_envelope_stamps_from_the_authenticated_persona() {
-        let req = json!({"to": "research_agent", "body": "hi"});
-        let env = build_send_envelope("writer_agent", &req).unwrap().env;
+        let mut req = json!({"to": "research_agent", "body": "hi"});
+        let env = build_send_envelope("writer_agent", &mut req).unwrap().env;
         assert_eq!(env.from, "writer_agent");
         assert_eq!(env.to, "research_agent");
         assert_eq!(env.kind, "chat");
@@ -3880,15 +3888,15 @@ mod tests {
     fn build_send_envelope_ignores_a_spoofed_from_field() {
         // The request is never even read for `from` — an agent claiming to
         // be someone else has no effect at all.
-        let req = json!({"to": "research_agent", "body": "hi", "from": "admin"});
-        let env = build_send_envelope("writer_agent", &req).unwrap().env;
+        let mut req = json!({"to": "research_agent", "body": "hi", "from": "admin"});
+        let env = build_send_envelope("writer_agent", &mut req).unwrap().env;
         assert_eq!(env.from, "writer_agent");
     }
 
     #[test]
     fn build_send_envelope_requires_to_and_body() {
-        assert!(build_send_envelope("writer_agent", &json!({"body": "hi"})).is_err());
-        assert!(build_send_envelope("writer_agent", &json!({"to": "research_agent"})).is_err());
+        assert!(build_send_envelope("writer_agent", &mut json!({"body": "hi"})).is_err());
+        assert!(build_send_envelope("writer_agent", &mut json!({"to": "research_agent"})).is_err());
     }
 
     /// #95 (was `..._rejects_unknown_type`): an unrecognized `type` on an
@@ -3896,8 +3904,8 @@ mod tests {
     /// degrades to `chat` and the send proceeds, matching the ingest path.
     #[test]
     fn build_send_envelope_degrades_unknown_type_to_chat() {
-        let req = json!({"to": "research_agent", "body": "hi", "type": "smoke_signal"});
-        let env = build_send_envelope("writer_agent", &req).unwrap().env;
+        let mut req = json!({"to": "research_agent", "body": "hi", "type": "smoke_signal"});
+        let env = build_send_envelope("writer_agent", &mut req).unwrap().env;
         assert_eq!(env.kind, "chat");
         assert_eq!(env.body, "hi");
         assert_eq!(env.to, "research_agent");
@@ -3910,8 +3918,8 @@ mod tests {
     /// side of the socket never sees.
     #[test]
     fn build_send_envelope_reports_the_degraded_from_type() {
-        let req = json!({"to": "research_agent", "body": "hi", "type": "smoke_signal"});
-        let built = build_send_envelope("writer_agent", &req).unwrap();
+        let mut req = json!({"to": "research_agent", "body": "hi", "type": "smoke_signal"});
+        let built = build_send_envelope("writer_agent", &mut req).unwrap();
         assert_eq!(built.env.kind, "chat");
         assert_eq!(built.degraded_from.as_deref(), Some("smoke_signal"));
     }
@@ -3920,12 +3928,12 @@ mod tests {
     /// the ordinary path, explicit type or defaulted.
     #[test]
     fn build_send_envelope_reports_no_degrade_for_a_known_type() {
-        for req in [
+        for mut req in [
             json!({"to": "research_agent", "body": "hi", "type": "digest"}),
             json!({"to": "research_agent", "body": "hi", "type": "chat"}),
             json!({"to": "research_agent", "body": "hi"}),
         ] {
-            let built = build_send_envelope("writer_agent", &req).unwrap();
+            let built = build_send_envelope("writer_agent", &mut req).unwrap();
             assert_eq!(built.degraded_from, None, "req {req} must not degrade");
         }
     }
@@ -3957,8 +3965,8 @@ mod tests {
     /// being either rejected or degraded.
     #[test]
     fn build_send_envelope_accepts_digest() {
-        let req = json!({"to": "*", "body": "3 PRs merged, 1 blocked.", "type": "digest"});
-        let env = build_send_envelope("writer_agent", &req).unwrap().env;
+        let mut req = json!({"to": "*", "body": "3 PRs merged, 1 blocked.", "type": "digest"});
+        let env = build_send_envelope("writer_agent", &mut req).unwrap().env;
         assert_eq!(env.kind, "digest");
         assert_eq!(env.from, "writer_agent");
     }
@@ -3968,13 +3976,13 @@ mod tests {
     /// type the caller actually asked for rather than the degraded one.
     #[test]
     fn build_send_envelope_rejects_meta_on_an_unknown_type() {
-        let req = json!({
+        let mut req = json!({
             "to": "*",
             "body": "hi",
             "type": "smoke_signal",
             "meta": {"schema": "smoke-v1"},
         });
-        let err = build_send_envelope("writer_agent", &req).unwrap_err();
+        let err = build_send_envelope("writer_agent", &mut req).unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("only valid for type"), "was {msg:?}");
         assert!(msg.contains("smoke_signal"), "was {msg:?}");
@@ -3984,7 +3992,7 @@ mod tests {
     fn build_send_envelope_defaults_type_to_chat() {
         let env = build_send_envelope(
             "writer_agent",
-            &json!({"to": "research_agent", "body": "hi"}),
+            &mut json!({"to": "research_agent", "body": "hi"}),
         )
         .unwrap()
         .env;
@@ -3993,16 +4001,16 @@ mod tests {
 
     #[test]
     fn build_send_envelope_rejects_malformed_task_id() {
-        let req = json!({"to": "research_agent", "body": "hi", "task_id": "not-valid!"});
-        assert!(build_send_envelope("writer_agent", &req).is_err());
+        let mut req = json!({"to": "research_agent", "body": "hi", "task_id": "not-valid!"});
+        assert!(build_send_envelope("writer_agent", &mut req).is_err());
     }
 
     #[test]
     fn build_send_envelope_carries_the_wake_hint_through() {
         // Advisory only (D16) — the daemon never acts on it, it's just
         // preserved for optional external wakers to read later via `check`.
-        let req = json!({"to": "research_agent", "body": "hi", "wake": true});
-        let env = build_send_envelope("writer_agent", &req).unwrap().env;
+        let mut req = json!({"to": "research_agent", "body": "hi", "wake": true});
+        let env = build_send_envelope("writer_agent", &mut req).unwrap().env;
         assert_eq!(env.wake, Some(true));
     }
 
@@ -4010,7 +4018,7 @@ mod tests {
     fn build_send_envelope_defaults_wake_to_none_when_absent() {
         let env = build_send_envelope(
             "writer_agent",
-            &json!({"to": "research_agent", "body": "hi"}),
+            &mut json!({"to": "research_agent", "body": "hi"}),
         )
         .unwrap()
         .env;
@@ -4019,8 +4027,8 @@ mod tests {
 
     #[test]
     fn build_send_envelope_accepts_well_formed_task_id() {
-        let req = json!({"to": "research_agent", "body": "hi", "task_id": "source_check_1"});
-        let env = build_send_envelope("writer_agent", &req).unwrap().env;
+        let mut req = json!({"to": "research_agent", "body": "hi", "task_id": "source_check_1"});
+        let env = build_send_envelope("writer_agent", &mut req).unwrap().env;
         assert_eq!(env.task_id.as_deref(), Some("source_check_1"));
     }
 
@@ -4028,13 +4036,13 @@ mod tests {
 
     #[test]
     fn build_send_envelope_carries_valid_completion_meta_intact() {
-        let req = json!({
+        let mut req = json!({
             "to": "*",
             "body": "shipped it",
             "type": "completion",
             "meta": crate::test_support::completion_meta(),
         });
-        let env = build_send_envelope("writer_agent", &req).unwrap().env;
+        let env = build_send_envelope("writer_agent", &mut req).unwrap().env;
         assert_eq!(env.kind, "completion");
         assert_eq!(env.meta.as_ref().unwrap()["schema"], "completion-v1");
         assert_eq!(env.meta.as_ref().unwrap()["repo"], "rjwalters/safehouse");
@@ -4042,8 +4050,8 @@ mod tests {
 
     #[test]
     fn build_send_envelope_rejects_completion_without_meta() {
-        let req = json!({"to": "*", "body": "shipped it", "type": "completion"});
-        let err = build_send_envelope("writer_agent", &req).unwrap_err();
+        let mut req = json!({"to": "*", "body": "shipped it", "type": "completion"});
+        let err = build_send_envelope("writer_agent", &mut req).unwrap_err();
         assert!(err.to_string().contains("requires a `meta`"));
     }
 
@@ -4051,27 +4059,39 @@ mod tests {
     fn build_send_envelope_rejects_completion_with_invalid_meta() {
         let mut meta = crate::test_support::completion_meta();
         meta["schema"] = json!("wrong-schema");
-        let req = json!({"to": "*", "body": "shipped it", "type": "completion", "meta": meta});
-        let err = build_send_envelope("writer_agent", &req).unwrap_err();
+        let mut req = json!({"to": "*", "body": "shipped it", "type": "completion", "meta": meta});
+        let err = build_send_envelope("writer_agent", &mut req).unwrap_err();
         assert!(err.to_string().contains("invalid completion-v1 meta"));
     }
 
     /// #479: a send validates `meta` without taking a copy of it first. The
     /// envelope still carries every field the agent supplied, and a `meta`
     /// serde refuses still fails the send with the reason spelled out.
+    ///
+    /// #572: nor is `meta` or `body` copied afterwards. The envelope holds the
+    /// buffers the request was parsed into, which is checked by address: a
+    /// copy made while the request is alive can never share one.
     #[test]
     fn build_send_envelope_validates_meta_and_sends_it_whole() {
         let mut meta = crate::test_support::completion_meta();
         meta["visibility"] = json!("public");
         meta["x_trace"] = json!({"parent": {"id": 7}, "tags": ["a", "b"]});
-        let req = json!({"to": "*", "body": "shipped it", "type": "completion", "meta": meta});
-        let env = build_send_envelope("writer_agent", &req).unwrap().env;
+        let mut req = json!({"to": "*", "body": "shipped it", "type": "completion", "meta": meta});
+        let body_buffer = req["body"].as_str().unwrap().as_ptr();
+        let tag_buffer = req["meta"]["x_trace"]["tags"][1].as_str().unwrap().as_ptr();
+        let env = build_send_envelope("writer_agent", &mut req).unwrap().env;
         assert_eq!(env.kind, "completion");
         assert_eq!(env.meta.as_ref(), Some(&meta));
+        assert_eq!(env.body, "shipped it");
+        assert_eq!(env.body.as_ptr(), body_buffer, "`body` was copied");
+        let tag = env.meta.as_ref().unwrap()["x_trace"]["tags"][1]
+            .as_str()
+            .unwrap();
+        assert_eq!(tag.as_ptr(), tag_buffer, "`meta` was cloned");
 
         meta["result"] = json!("maybe");
-        let req = json!({"to": "*", "body": "shipped it", "type": "completion", "meta": meta});
-        let err = build_send_envelope("writer_agent", &req).unwrap_err();
+        let mut req = json!({"to": "*", "body": "shipped it", "type": "completion", "meta": meta});
+        let err = build_send_envelope("writer_agent", &mut req).unwrap_err();
         assert_eq!(
             err.to_string(),
             "invalid completion-v1 meta: not a valid completion-v1 object: \
@@ -4079,15 +4099,49 @@ mod tests {
         );
     }
 
+    /// #572: the build moves `to`, `body`, `task_id` and `meta` out of the
+    /// request. `handle_op` goes on to route by the request's `room` and
+    /// `thread_root`, so those have to come through as they were sent.
+    #[test]
+    fn build_send_envelope_leaves_the_routing_fields_in_the_request() {
+        let mut req = json!({
+            "op": "send",
+            "room": "fleet-lounge",
+            "thread_root": "$humanroot",
+            "to": "research_agent",
+            "body": "hi",
+            "task_id": "source_check_1",
+        });
+        let to_buffer = req["to"].as_str().unwrap().as_ptr();
+        let task_buffer = req["task_id"].as_str().unwrap().as_ptr();
+        let env = build_send_envelope("writer_agent", &mut req).unwrap().env;
+        assert_eq!(env.to, "research_agent");
+        assert_eq!(env.to.as_ptr(), to_buffer, "`to` was copied");
+        assert_eq!(env.task_id.as_deref(), Some("source_check_1"));
+        assert_eq!(
+            env.task_id.as_ref().unwrap().as_ptr(),
+            task_buffer,
+            "`task_id` was copied"
+        );
+
+        assert_eq!(req["op"], "send");
+        assert_eq!(req["room"], "fleet-lounge");
+        assert_eq!(send_thread_root(&req).as_deref(), Some("$humanroot"));
+        let threads = ThreadState::default();
+        let (root, relates) = resolve_send_thread(&threads, TEST_ROOM, &req, &env);
+        assert_eq!(root.as_deref(), Some("$humanroot"));
+        assert_eq!(relates.unwrap()["event_id"], "$humanroot");
+    }
+
     #[test]
     fn build_send_envelope_rejects_meta_on_non_completion_type() {
-        let req = json!({
+        let mut req = json!({
             "to": "research_agent",
             "body": "hi",
             "type": "chat",
             "meta": crate::test_support::completion_meta(),
         });
-        let err = build_send_envelope("writer_agent", &req).unwrap_err();
+        let err = build_send_envelope("writer_agent", &mut req).unwrap_err();
         assert!(err.to_string().contains("only valid for type"));
     }
 
@@ -4096,7 +4150,7 @@ mod tests {
         // Regression: the common chat/task path never sets meta and never errors.
         let env = build_send_envelope(
             "writer_agent",
-            &json!({"to": "research_agent", "body": "hi"}),
+            &mut json!({"to": "research_agent", "body": "hi"}),
         )
         .unwrap()
         .env;
@@ -4395,8 +4449,8 @@ mod tests {
     #[test]
     fn send_task_id_threads_only_under_a_root_in_the_same_room() {
         let mut threads = ThreadState::default();
-        let req = json!({"to": "research_agent", "body": "hi", "task_id": "t"});
-        let env = build_send_envelope("writer_agent", &req).unwrap().env;
+        let mut req = json!({"to": "research_agent", "body": "hi", "task_id": "t"});
+        let env = build_send_envelope("writer_agent", &mut req).unwrap().env;
         threads.observe(TEST_ROOM, "$rootA", "$rootA", &env);
 
         let (root, relates) = resolve_send_thread(&threads, TEST_ROOM, &req, &env);
@@ -4665,8 +4719,8 @@ mod tests {
     #[test]
     fn send_thread_root_threads_independent_of_task_id() {
         let threads = ThreadState::default();
-        let req = json!({"to": "*", "body": "hi", "thread_root": "$humanroot"});
-        let env = build_send_envelope("writer_agent", &req).unwrap().env;
+        let mut req = json!({"to": "*", "body": "hi", "thread_root": "$humanroot"});
+        let env = build_send_envelope("writer_agent", &mut req).unwrap().env;
         assert!(env.task_id.is_none());
         let (root, relates) = resolve_send_thread(&threads, TEST_ROOM, &req, &env);
         assert_eq!(root.as_deref(), Some("$humanroot"));
@@ -8860,6 +8914,45 @@ mod tests {
         assert!(!hs.requests_matching("PUT", "/send/m.reaction/")[0].encrypted);
     }
 
+    /// #572: `send` moves `to`, `body`, `task_id` and `meta` out of the parsed
+    /// request instead of copying them. This reads back what the homeserver
+    /// was sent: the envelope is whole, down to the `meta` fields validation
+    /// never looks at, and `from` is the connection's persona whatever the
+    /// request claims.
+    #[tokio::test]
+    async fn a_completion_sent_over_the_socket_reaches_the_room_whole() {
+        let hs = FakeHomeserver::start().await;
+        let (mut write, mut read) = spawn_live_conn(&hs).await;
+        let mut meta = crate::test_support::completion_meta();
+        meta["visibility"] = json!("public");
+        meta["x_trace"] = json!({"parent": {"id": 7}, "tags": ["a", "b"]});
+        let reply = ask(
+            &mut write,
+            &mut read,
+            json!({"op": "send", "room": FAKE_ROOM, "from": "admin", "to": "research_agent",
+                   "type": "completion", "task_id": "refactor_17", "body": "shipped it",
+                   "meta": meta}),
+        )
+        .await;
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(reply["type"], "completion", "{reply}");
+        assert_eq!(reply["room_id"], FAKE_ROOM, "{reply}");
+
+        let sent = hs.requests_matching("PUT", "/send/m.room.message/");
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(sent[0].encrypted, "{sent:?}");
+        assert_eq!(
+            sent[0].body[envelope::ENVELOPE_KEY],
+            json!({"v": 1, "from": "writer_agent", "to": "research_agent",
+                   "type": "completion", "task_id": "refactor_17", "body": "shipped it",
+                   "meta": meta})
+        );
+        let plain = sent[0].body["body"].as_str().expect("a plain-text body");
+        assert!(plain.contains("shipped it"), "{plain}");
+        // The first send for a task is its thread root and relates to nothing.
+        assert!(sent[0].body.get("m.relates_to").is_none(), "{sent:?}");
+    }
+
     #[tokio::test]
     async fn an_oversized_file_is_refused_and_not_uploaded() {
         let hs = FakeHomeserver::with_files().await;
@@ -9383,16 +9476,16 @@ mod tests {
         // `null` is "unsaid", not an error.
         let built = build_send_envelope(
             "writer_agent",
-            &json!({"to": "x", "body": "hi", "speak": null}),
+            &mut json!({"to": "x", "body": "hi", "speak": null}),
         );
         assert_eq!(built.unwrap().speak, None);
         let built = build_send_envelope(
             "writer_agent",
-            &json!({"to": "x", "body": "hi", "speak": true}),
+            &mut json!({"to": "x", "body": "hi", "speak": true}),
         );
         assert_eq!(built.unwrap().speak, Some(true));
         assert_eq!(
-            build_send_envelope("writer_agent", &json!({"to": "x", "body": "hi"}))
+            build_send_envelope("writer_agent", &mut json!({"to": "x", "body": "hi"}))
                 .unwrap()
                 .speak,
             None
