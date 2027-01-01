@@ -1506,12 +1506,12 @@ async fn handle_op(
             // hazard — it keeps being thread-replayed at boot and stays
             // addressable over RPC.
             // `room` is mandatory here, unlike every other room-taking op:
-            // `resolve_room(None)` falls through to "the sole joined room"
-            // (`pick_room_index`), which is a convenience worth having for
-            // `send`/`read` and a hazard for a destructive op — on a host that
-            // happens to be in exactly one room, a `leave` that forgot its
-            // `room` field would silently leave that room. Required
-            // explicitly, so the shorthand can never apply.
+            // `resolve_room(None)` falls through to "the sole joined room",
+            // which is a convenience worth having for `send`/`read` and a
+            // hazard for a destructive op — on a host that happens to be in
+            // exactly one room, a `leave` that forgot its `room` field would
+            // silently leave that room. Required explicitly, so the shorthand
+            // can never apply.
             let spec = req
                 .get("room")
                 .and_then(Value::as_str)
@@ -2542,68 +2542,6 @@ struct OutboundSend {
     speak: Option<bool>,
 }
 
-/// A joined room's addressable identifiers, projected out of a `Room` so the
-/// resolution logic (`pick_room_index`) is pure and unit-testable without a
-/// live homeserver — a `matrix_sdk::Room` can't be constructed offline.
-struct RoomAddr {
-    id: String,
-    name: Option<String>,
-    canonical_alias: Option<String>,
-    alt_aliases: Vec<String>,
-}
-
-impl RoomAddr {
-    fn of(room: &Room) -> Self {
-        RoomAddr {
-            id: room.room_id().to_string(),
-            name: room.name(),
-            canonical_alias: room.canonical_alias().map(|a| a.as_str().to_owned()),
-            alt_aliases: room
-                .alt_aliases()
-                .iter()
-                .map(|a| a.as_str().to_owned())
-                .collect(),
-        }
-    }
-
-    /// Whether `s` names this room — by id, display name, canonical alias, or
-    /// any alt alias (the issue's accepted address forms).
-    fn matches(&self, s: &str) -> bool {
-        self.id == s
-            || self.name.as_deref() == Some(s)
-            || self.canonical_alias.as_deref() == Some(s)
-            || self.alt_aliases.iter().any(|a| a == s)
-    }
-}
-
-/// Decide which room a spec resolves to. Returns the index into `rooms`.
-///
-/// Ambiguity is an **error**, never a silent first-match: once the fleet has
-/// several similarly-named rooms, guessing would misroute. A `None` spec is
-/// only valid when exactly one room is joined.
-fn pick_room_index(rooms: &[RoomAddr], spec: Option<&str>) -> Result<usize> {
-    match spec {
-        Some(s) => {
-            let matches: Vec<usize> = rooms
-                .iter()
-                .enumerate()
-                .filter(|(_, r)| r.matches(s))
-                .map(|(i, _)| i)
-                .collect();
-            match matches.as_slice() {
-                [only] => Ok(*only),
-                [] => anyhow::bail!("no joined room matching {s:?}"),
-                many => anyhow::bail!(
-                    "ambiguous room spec {s:?}: {} joined rooms match",
-                    many.len()
-                ),
-            }
-        }
-        None if rooms.len() == 1 => Ok(0),
-        None => anyhow::bail!("`room` required: {} rooms joined", rooms.len()),
-    }
-}
-
 /// How long `create_room` waits for the concurrent sync loop to deliver the
 /// new room's state before acknowledging anyway (#58). Normally one sync
 /// round-trip (well under a second); the ceiling only matters when the
@@ -2665,17 +2603,40 @@ where
         .collect()
 }
 
-/// Room by id, name, or alias, or the sole joined room when unambiguous.
-/// Ambiguous specs (more than one match) error rather than guessing.
+/// Whether `spec` names `room` — by id, display name, canonical alias, or
+/// any alt alias (the accepted address forms).
+fn room_matches(room: &Room, spec: &str) -> bool {
+    room.room_id().as_str() == spec
+        || room.name().as_deref() == Some(spec)
+        || room.canonical_alias().is_some_and(|a| a.as_str() == spec)
+        || room.alt_aliases().iter().any(|a| a.as_str() == spec)
+}
+
+/// Room by id, name, or alias, or the sole joined room when `spec` is omitted.
+///
+/// Ambiguity is an **error**, never a silent first-match: once the fleet has
+/// several similarly-named rooms, guessing would misroute. So every joined
+/// room is checked against the spec and counted once, however many of its
+/// fields match — and a spec that looks like a room id gets no shortcut,
+/// because another room may carry that id as its name. An omitted spec is
+/// only valid when exactly one room is joined, and reads no room fields.
 fn resolve_room(client: &Client, spec: Option<&str>) -> Result<Room> {
-    let joined: Vec<Room> = client
-        .joined_rooms()
-        .into_iter()
-        .filter(|r| r.state() == RoomState::Joined)
-        .collect();
-    let addrs: Vec<RoomAddr> = joined.iter().map(RoomAddr::of).collect();
-    let idx = pick_room_index(&addrs, spec)?;
-    Ok(joined.into_iter().nth(idx).expect("index within bounds"))
+    let mut rooms = client.joined_rooms();
+    rooms.retain(|room| room.state() == RoomState::Joined);
+    if let Some(s) = spec {
+        rooms.retain(|room| room_matches(room, s));
+    }
+    match (<[Room; 1]>::try_from(rooms), spec) {
+        (Ok([room]), _) => Ok(room),
+        (Err(rooms), Some(s)) if rooms.is_empty() => {
+            anyhow::bail!("no joined room matching {s:?}")
+        }
+        (Err(rooms), Some(s)) => anyhow::bail!(
+            "ambiguous room spec {s:?}: {} joined rooms match",
+            rooms.len()
+        ),
+        (Err(rooms), None) => anyhow::bail!("`room` required: {} rooms joined", rooms.len()),
+    }
 }
 
 /// D6: refuse to put anything into an unencrypted room (a Space, or a
@@ -3471,7 +3432,7 @@ mod tests {
         send(&mut write, json!({"op": "leave"})).await;
         let reply = recv(&mut read).await;
         assert_eq!(reply["ok"], false);
-        // The leave-specific message, not `pick_room_index`'s "`room`
+        // The leave-specific message, not `resolve_room`'s "`room`
         // required: N rooms joined" — the distinction is the point. This test
         // runs with no joined rooms, where the shorthand would have errored
         // anyway, so asserting the generic text would pass even if the
@@ -3901,87 +3862,154 @@ mod tests {
 
     // ---- room resolution: id/name/alias matching + ambiguity (AC #3) ------
     //
-    // `resolve_room` needs a live `Client`'s joined rooms, but its decision
-    // logic is factored into the pure `pick_room_index`/`RoomAddr::matches`,
-    // which are exercised here with no homeserver — the same match predicate
-    // and ambiguity rule `resolve_room` runs against real `Room`s.
+    // `resolve_room` filters the client's own joined `Room`s, and a
+    // `matrix_sdk::Room` can't be constructed offline — so each test syncs a
+    // client against a loopback `FakeHomeserver` holding the rooms it needs.
+    // That also covers how the SDK reads each address form out of room state
+    // (`m.room.name`, `m.room.canonical_alias`), not just the match rule.
 
-    fn addr(id: &str, name: Option<&str>, canonical: Option<&str>, alt: &[&str]) -> RoomAddr {
-        RoomAddr {
-            id: id.to_owned(),
-            name: name.map(str::to_owned),
-            canonical_alias: canonical.map(str::to_owned),
-            alt_aliases: alt.iter().map(|a| (*a).to_owned()).collect(),
+    /// A joined room to seed: `(id, name, canonical alias, alt aliases)`.
+    type SeedRoom<'a> = (&'a str, Option<&'a str>, Option<&'a str>, &'a [&'a str]);
+
+    /// A client that has joined exactly `rooms`.
+    async fn client_joined_to(rooms: &[SeedRoom<'_>]) -> Client {
+        let mut state = FakeSpaceState::default();
+        for &(id, name, canonical, alt) in rooms {
+            state.put(id, "m.room.member", FAKE_BOT, json!({"membership": "join"}));
+            if let Some(name) = name {
+                state.put(id, "m.room.name", "", json!({"name": name}));
+            }
+            if canonical.is_some() || !alt.is_empty() {
+                let mut aliases = json!({"alt_aliases": alt});
+                if let Some(canonical) = canonical {
+                    aliases["alias"] = json!(canonical);
+                }
+                state.put(id, "m.room.canonical_alias", "", aliases);
+            }
         }
+        FakeHomeserver::with_space(state)
+            .await
+            .logged_in_client()
+            .await
     }
 
-    #[test]
-    fn pick_room_ambiguous_name_errors_instead_of_first_match() {
+    /// The id `spec` resolves to, or the error text it fails with.
+    fn resolved(client: &Client, spec: Option<&str>) -> Result<String, String> {
+        resolve_room(client, spec)
+            .map(|room| room.room_id().to_string())
+            .map_err(|e| e.to_string())
+    }
+
+    #[tokio::test]
+    async fn resolve_room_ambiguous_name_errors_instead_of_first_match() {
         // The latent bug this fixes: two joined rooms sharing a display name
         // must error, not silently route to whichever one happens to be first.
-        let rooms = [
-            addr("!a:x", Some("fleet"), None, &[]),
-            addr("!b:x", Some("fleet"), None, &[]),
-        ];
-        let err = pick_room_index(&rooms, Some("fleet")).unwrap_err();
-        assert!(
-            err.to_string().contains("ambiguous"),
-            "expected an ambiguity error, got: {err}"
-        );
-    }
-
-    #[test]
-    fn pick_room_resolves_by_canonical_alias() {
-        let rooms = [
-            addr("!a:x", Some("General"), Some("#fleet-vibesql:x"), &[]),
-            addr("!b:x", Some("Other"), Some("#other:x"), &[]),
-        ];
+        let client = client_joined_to(&[
+            ("!a:x", Some("fleet"), None, &[]),
+            ("!b:x", Some("fleet"), None, &[]),
+        ])
+        .await;
         assert_eq!(
-            pick_room_index(&rooms, Some("#fleet-vibesql:x")).unwrap(),
-            0
+            resolved(&client, Some("fleet")),
+            Err("ambiguous room spec \"fleet\": 2 joined rooms match".to_owned())
         );
     }
 
-    #[test]
-    fn pick_room_resolves_by_alt_alias() {
-        let rooms = [
-            addr("!a:x", Some("General"), Some("#canon:x"), &["#alt-fleet:x"]),
-            addr("!b:x", Some("Other"), None, &[]),
-        ];
-        assert_eq!(pick_room_index(&rooms, Some("#alt-fleet:x")).unwrap(), 0);
+    #[tokio::test]
+    async fn resolve_room_by_canonical_alias() {
+        let client = client_joined_to(&[
+            ("!a:x", Some("General"), Some("#fleet-vibesql:x"), &[]),
+            ("!b:x", Some("Other"), Some("#other:x"), &[]),
+        ])
+        .await;
+        assert_eq!(
+            resolved(&client, Some("#fleet-vibesql:x")),
+            Ok("!a:x".to_owned())
+        );
     }
 
-    #[test]
-    fn pick_room_resolves_by_id_and_name_unchanged() {
+    #[tokio::test]
+    async fn resolve_room_by_alt_alias() {
+        let client = client_joined_to(&[
+            ("!a:x", Some("General"), Some("#canon:x"), &["#alt-fleet:x"]),
+            ("!b:x", Some("Other"), None, &[]),
+        ])
+        .await;
+        assert_eq!(
+            resolved(&client, Some("#alt-fleet:x")),
+            Ok("!a:x".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_room_by_id_and_name_unchanged() {
         // Regression: the existing id/name paths still resolve as before.
-        let rooms = [
-            addr("!a:x", Some("writer"), None, &[]),
-            addr("!b:x", Some("research"), None, &[]),
-        ];
-        assert_eq!(pick_room_index(&rooms, Some("!b:x")).unwrap(), 1);
-        assert_eq!(pick_room_index(&rooms, Some("research")).unwrap(), 1);
+        let client = client_joined_to(&[
+            ("!a:x", Some("writer"), None, &[]),
+            ("!b:x", Some("research"), None, &[]),
+        ])
+        .await;
+        assert_eq!(resolved(&client, Some("!b:x")), Ok("!b:x".to_owned()));
+        assert_eq!(resolved(&client, Some("research")), Ok("!b:x".to_owned()));
     }
 
-    #[test]
-    fn pick_room_unknown_spec_errors() {
-        let rooms = [addr("!a:x", Some("writer"), None, &[])];
-        let err = pick_room_index(&rooms, Some("nope")).unwrap_err();
-        assert!(err.to_string().contains("no joined room matching"));
+    #[tokio::test]
+    async fn resolve_room_unknown_spec_errors() {
+        let client = client_joined_to(&[("!a:x", Some("writer"), None, &[])]).await;
+        assert_eq!(
+            resolved(&client, Some("nope")),
+            Err("no joined room matching \"nope\"".to_owned())
+        );
     }
 
-    #[test]
-    fn pick_room_none_spec_defaults_only_when_single_room() {
-        let one = [addr("!a:x", Some("writer"), None, &[])];
-        assert_eq!(pick_room_index(&one, None).unwrap(), 0);
+    #[tokio::test]
+    async fn resolve_room_none_spec_defaults_only_when_single_room() {
+        let one = client_joined_to(&[("!a:x", Some("writer"), None, &[])]).await;
+        assert_eq!(resolved(&one, None), Ok("!a:x".to_owned()));
 
-        let two = [
-            addr("!a:x", Some("writer"), None, &[]),
-            addr("!b:x", Some("research"), None, &[]),
-        ];
-        assert!(pick_room_index(&two, None).is_err());
+        let two = client_joined_to(&[
+            ("!a:x", Some("writer"), None, &[]),
+            ("!b:x", Some("research"), None, &[]),
+        ])
+        .await;
+        assert_eq!(
+            resolved(&two, None),
+            Err("`room` required: 2 rooms joined".to_owned())
+        );
 
-        let none: [RoomAddr; 0] = [];
-        assert!(pick_room_index(&none, None).is_err());
+        let none = client_joined_to(&[]).await;
+        assert_eq!(
+            resolved(&none, None),
+            Err("`room` required: 0 rooms joined".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_room_counts_a_room_matching_by_name_and_alias_once() {
+        // One room reachable through three of its own fields is still one
+        // room: unambiguous, even with a second room joined.
+        let client = client_joined_to(&[
+            ("!a:x", Some("#fleet:x"), Some("#fleet:x"), &["#fleet:x"]),
+            ("!b:x", Some("Other"), None, &[]),
+        ])
+        .await;
+        assert_eq!(resolved(&client, Some("#fleet:x")), Ok("!a:x".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn resolve_room_id_matching_another_rooms_name_is_ambiguous() {
+        // A room id gets no shortcut past the other rooms: a second room
+        // named after it makes the spec ambiguous, so a `send` or `leave`
+        // addressed that way fails instead of picking one.
+        let client = client_joined_to(&[
+            ("!a:x", Some("writer"), None, &[]),
+            ("!b:x", Some("!a:x"), None, &[]),
+        ])
+        .await;
+        assert_eq!(
+            resolved(&client, Some("!a:x")),
+            Err("ambiguous room spec \"!a:x\": 2 joined rooms match".to_owned())
+        );
     }
 
     // ---- unsupported-version surfacing dedup (§7.2, §9) --------------------
