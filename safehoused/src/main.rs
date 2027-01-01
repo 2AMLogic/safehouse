@@ -5981,7 +5981,7 @@ mod catch_up_tests {
                 [mail("$edit", "*", "revised draft")]
             );
         }
-        let rows = rpc::read_messages(ROOM, &[edit], BOT, &daemon.contexts.registry)
+        let rows = rpc::read_messages(ROOM, vec![edit], BOT, &daemon.contexts.registry)
             .await
             .unwrap();
         assert_eq!(rows[0]["envelope"]["to"], "*");
@@ -6080,7 +6080,7 @@ mod catch_up_tests {
             Some("$original")
         );
         assert!(daemon.check("reviewer_agent").await.is_empty());
-        let rows = rpc::read_messages(ROOM, &[edit], BOT, registry)
+        let rows = rpc::read_messages(ROOM, vec![edit], BOT, registry)
             .await
             .unwrap();
         assert_eq!(rows.len(), 1);
@@ -6206,14 +6206,10 @@ mod catch_up_tests {
                 Some(original)
             );
 
-            let rows = rpc::read_messages(
-                ROOM,
-                std::slice::from_ref(event),
-                BOT,
-                &daemon.contexts.registry,
-            )
-            .await
-            .unwrap();
+            let rows =
+                rpc::read_messages(ROOM, vec![event.clone()], BOT, &daemon.contexts.registry)
+                    .await
+                    .unwrap();
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0]["event_id"], entry.event_id);
             assert_eq!(rows[0]["envelope"], json!(entry.envelope));
@@ -6278,7 +6274,7 @@ mod catch_up_tests {
         });
         hs.post(edit.clone());
         daemon.sync_until_caught_up(&hs).await;
-        let rows = rpc::read_messages(ROOM, &[edit], BOT, &daemon.contexts.registry)
+        let rows = rpc::read_messages(ROOM, vec![edit], BOT, &daemon.contexts.registry)
             .await
             .unwrap();
         assert_eq!(rows.len(), 1);
@@ -6372,7 +6368,7 @@ mod catch_up_tests {
         daemon.sync_until_caught_up(&hs).await;
 
         let registry = &daemon.contexts.registry;
-        let rows = rpc::read_messages(ROOM, &[edit], BOT, registry)
+        let rows = rpc::read_messages(ROOM, vec![edit], BOT, registry)
             .await
             .unwrap();
         assert_eq!(rows.len(), 1);
@@ -6475,7 +6471,7 @@ mod catch_up_tests {
             daemon.sync_until_caught_up(&hs).await;
 
             let registry = &daemon.contexts.registry;
-            let rows = rpc::read_messages(ROOM, &[edit], BOT, registry)
+            let rows = rpc::read_messages(ROOM, vec![edit], BOT, registry)
                 .await
                 .unwrap();
             assert_eq!(rows.len(), 1);
@@ -6571,14 +6567,9 @@ mod catch_up_tests {
 
     /// The single `read` row for `event`, as the `read` op builds it.
     async fn read_one(daemon: &Daemon, event: &Value) -> Value {
-        let rows = rpc::read_messages(
-            ROOM,
-            std::slice::from_ref(event),
-            BOT,
-            &daemon.contexts.registry,
-        )
-        .await
-        .unwrap();
+        let rows = rpc::read_messages(ROOM, vec![event.clone()], BOT, &daemon.contexts.registry)
+            .await
+            .unwrap();
         assert_eq!(rows.len(), 1);
         rows[0].clone()
     }
