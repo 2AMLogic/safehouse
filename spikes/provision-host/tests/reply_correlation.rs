@@ -2,6 +2,10 @@
 //! Only the first reply tagged with this run's command may decide whether
 //! to keep a create handoff or report a successful deactivation.
 //!
+//! The fixture also records the text of the command the provisioner sends,
+//! so what the server would execute can be checked directly (issue #680:
+//! create and deactivate must address the same account).
+//!
 //! The fixture is reached at a loopback address but logs the admin in as
 //! `@admin:example.test`, so it also pins which server name a kept handoff's
 //! `USER_ID` carries (issue #510): the login's, never the URL's.
@@ -12,13 +16,17 @@ use std::{
     net::{TcpListener, TcpStream},
     path::PathBuf,
     process::{Command, Output},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
 };
 
 const ROOM: &str = "!admin:example.test";
 const OURS: &str = "$ours";
 const CREATED: &str =
     "Created user with user_id: @safehoused-t:example.test and password: `fixture`";
+const DEACTIVATED: &str = "User @safehoused-t:example.test has been deactivated";
 const DUPLICATE: &str =
     "Command failed with error:\n```\nUser @safehoused-t:example.test already exists\n```";
 /// The account `CREATED` names: the fleet-room invitee.
@@ -26,6 +34,16 @@ const USER_ID: &str = "USER_ID=@safehoused-t:example.test";
 
 /// A server reply: the event it answers, and its body.
 type Reply = (&'static str, &'static str);
+
+/// What the fixture has seen: whether the command arrived and was answered,
+/// how many syncs have been served, and the text of each command sent.
+#[derive(Default)]
+struct Seen {
+    arrived: bool,
+    answered: bool,
+    syncs: usize,
+    commands: Vec<String>,
+}
 
 fn sync_body(since: usize, replies: &[Reply]) -> String {
     let events: Vec<_> = replies
@@ -52,7 +70,7 @@ fn sync_body(since: usize, replies: &[Reply]) -> String {
     .to_string()
 }
 
-fn serve(stream: TcpStream, sent: Arc<Mutex<(bool, bool, usize)>>, replies: Vec<Reply>) {
+fn serve(stream: TcpStream, seen: Arc<Mutex<Seen>>, replies: Vec<Reply>) {
     let mut reader = BufReader::new(stream.try_clone().unwrap());
     let mut stream = stream;
     loop {
@@ -88,16 +106,18 @@ fn serve(stream: TcpStream, sent: Arc<Mutex<(bool, bool, usize)>>, replies: Vec<
                     .to_owned(),
             )
         } else if path.contains("/send/m.room.message/") {
-            sent.lock().unwrap().0 = true;
+            let mut seen = seen.lock().unwrap();
+            seen.arrived = true;
+            seen.commands.push(sent_text(&body));
             ("200 OK", format!(r#"{{"event_id":"{OURS}"}}"#))
         } else if path.contains("/sync") {
-            let mut state = sent.lock().unwrap();
+            let mut state = seen.lock().unwrap();
             // The replies go out once, on the first sync after the command.
-            let due = state.0 && !state.1;
-            state.1 |= due;
-            state.2 += 1;
+            let due = state.arrived && !state.answered;
+            state.answered |= due;
+            state.syncs += 1;
             let replies = if due { &replies[..] } else { &[] };
-            ("200 OK", sync_body(state.2, replies))
+            ("200 OK", sync_body(state.syncs, replies))
         } else {
             (
                 "404 Not Found",
@@ -115,16 +135,29 @@ fn serve(stream: TcpStream, sent: Arc<Mutex<(bool, bool, usize)>>, replies: Vec<
     }
 }
 
-/// Configures the provisioner with a homeserver that sends `replies` in order.
-fn provision(mode: &str, replies: &[Reply]) -> Command {
+/// The message text in the body of a `/send` request.
+fn sent_text(body: &[u8]) -> String {
+    serde_json::from_slice::<serde_json::Value>(body)
+        .expect("the provisioner sends JSON")
+        .get("body")
+        .and_then(|body| body.as_str())
+        .expect("an m.room.message carries a body")
+        .to_owned()
+}
+
+/// Configures the provisioner with a homeserver that sends `replies` in
+/// order. The second item is where that homeserver records what the
+/// provisioner sends.
+fn provision(mode: &str, replies: &[Reply]) -> (Command, Arc<Mutex<Seen>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let replies = replies.to_vec();
+    let seen = Arc::default();
+    let recorded = Arc::clone(&seen);
     std::thread::spawn(move || {
-        let sent = Arc::default();
         for stream in listener.incoming().flatten() {
-            let (sent, replies) = (Arc::clone(&sent), replies.clone());
-            std::thread::spawn(move || serve(stream, sent, replies));
+            let (seen, replies) = (Arc::clone(&recorded), replies.clone());
+            std::thread::spawn(move || serve(stream, seen, replies));
         }
     });
     let mut command = Command::new(env!("CARGO_BIN_EXE_provision-host"));
@@ -137,13 +170,21 @@ fn provision(mode: &str, replies: &[Reply]) -> Command {
         .env("PROVISION_ADMIN_ROOM", ROOM)
         .env("PROVISION_HOST", "t")
         .env("PROVISION_ACK_TIMEOUT_SECS", "20");
-    command
+    (command, seen)
+}
+
+/// The one command the provisioner sent into the admin room.
+fn sent(seen: &Arc<Mutex<Seen>>) -> String {
+    let commands = &seen.lock().unwrap().commands;
+    assert_eq!(commands.len(), 1, "expected one command, saw {commands:?}");
+    commands[0].clone()
 }
 
 fn create(name: &str, password: &str, replies: &[Reply]) -> (Output, PathBuf) {
     let file = std::env::temp_dir().join(format!("ph-reply-{}-{name}", std::process::id()));
     let _ = fs::remove_file(&file);
-    let output = provision("create", replies)
+    let (mut command, _) = provision("create", replies);
+    let output = command
         .env("PROVISION_NEW_PASSWORD", password)
         .env("PROVISION_PASSWORD_FILE", &file)
         .output()
@@ -253,10 +294,8 @@ fn refused_deactivation_never_reports_success() {
              Options:\n  -h, --help\n          Print help (see a summary with '-h')\n",
         ),
     ] {
-        let output = provision("deactivate", &[(OURS, refusal)])
-            .env("PROVISION_NEW_USERNAME", bot)
-            .output()
-            .unwrap();
+        let (mut command, _) = provision("deactivate", &[(OURS, refusal)]);
+        let output = command.env("PROVISION_NEW_USERNAME", bot).output().unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(!output.status.success(), "{output:?}");
@@ -269,15 +308,157 @@ fn refused_deactivation_never_reports_success() {
 
 #[test]
 fn acknowledged_deactivation_reports_success() {
-    let ack = "User @safehoused-t:example.test has been deactivated";
-    let output = provision("deactivate", &[("$other", DUPLICATE), (OURS, ack)])
-        .output()
-        .unwrap();
+    let (mut command, _) = provision("deactivate", &[("$other", DUPLICATE), (OURS, DEACTIVATED)]);
+    let output = command.output().unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(output.status.success(), "{output:?}");
     assert!(stdout.contains("treating as success"), "{stdout}");
     assert!(
         stdout.lines().any(|line| line == "STATUS=deactivated"),
+        "{stdout}"
+    );
+}
+
+/// Distinguishes the handoff files of runs that overlap in the temp dir.
+static RUNS: AtomicUsize = AtomicUsize::new(0);
+
+/// Runs the provisioner in `mode` for the account `name` — derived from the
+/// host when `None` — with `template` as its command template, and returns
+/// its output and the command it sent. A create run mints `password` into a
+/// handoff file that is removed before returning.
+fn sent_command(
+    mode: &str,
+    name: Option<&str>,
+    template: Option<&str>,
+    password: &str,
+    replies: &[Reply],
+) -> (Output, String) {
+    let (mut command, seen) = provision(mode, replies);
+    let file = (mode == "create").then(|| {
+        std::env::temp_dir().join(format!(
+            "ph-command-{}-{}.pw",
+            std::process::id(),
+            RUNS.fetch_add(1, Ordering::Relaxed)
+        ))
+    });
+    if let Some(file) = &file {
+        command
+            .env("PROVISION_NEW_PASSWORD", password)
+            .env("PROVISION_PASSWORD_FILE", file);
+    }
+    if let Some(name) = name {
+        command.env("PROVISION_NEW_USERNAME", name);
+    }
+    if let Some(template) = template {
+        command.env("PROVISION_CREATE_CMD_TEMPLATE", template);
+    }
+    let output = command.output().unwrap();
+    if let Some(file) = &file {
+        let _ = fs::remove_file(file);
+    }
+    (output, sent(&seen))
+}
+
+/// #680: a `{password}` in the account name is text, not a slot. Before the
+/// fix create put the password into the name and deactivate — which sends
+/// none — dropped it, so the two modes addressed different accounts.
+#[test]
+fn both_modes_address_the_same_account_whatever_the_name() {
+    for name in [
+        None,
+        Some("fleet-bot"),
+        Some("worker-{password}"),
+        Some("{user}-bot"),
+    ] {
+        let account = name.unwrap_or("safehoused-t");
+        let (output, command) =
+            sent_command("create", name, None, "fixture-pw", &[(OURS, CREATED)]);
+        assert!(output.status.success(), "{account}: {output:?}");
+        assert_eq!(
+            command,
+            format!("!admin users create_user {account} fixture-pw"),
+            "{account}"
+        );
+        let (output, command) = sent_command("deactivate", name, None, "", &[(OURS, DEACTIVATED)]);
+        assert!(output.status.success(), "{account}: {output:?}");
+        assert_eq!(
+            command,
+            format!("!admin users deactivate {account}"),
+            "{account}"
+        );
+    }
+}
+
+/// Every slot of a custom template is filled — repeated ones too — while the
+/// braces the values themselves contain are sent as text (#680).
+#[test]
+fn every_template_slot_is_filled_and_braces_in_the_values_stay_text() {
+    let (output, command) = sent_command(
+        "create",
+        Some("worker-{password}"),
+        Some("!admin users create_user {password} {user} {password} {user}"),
+        "{user}..{password}",
+        &[(OURS, CREATED)],
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        command,
+        "!admin users create_user {user}..{password} worker-{password} {user}..{password} \
+         worker-{password}"
+    );
+    let (output, command) = sent_command(
+        "deactivate",
+        Some("worker-{password}"),
+        Some("!admin users deactivate {user} {user}"),
+        "",
+        &[(OURS, DEACTIVATED)],
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        command,
+        "!admin users deactivate worker-{password} worker-{password}"
+    );
+}
+
+/// The log line shows where the password goes without carrying it (#274,
+/// #680); deactivate, which sends none, logs the command verbatim.
+#[test]
+fn the_log_shows_the_slots_and_never_the_password() {
+    let (output, _) = sent_command(
+        "create",
+        Some("worker-{password}"),
+        None,
+        "fixture-pw",
+        &[(OURS, CREATED)],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stdout.contains(
+            r#"sending to !admin:example.test: "!admin users create_user worker-{password} {password}""#
+        ),
+        "{stdout}"
+    );
+    assert!(
+        !stdout.contains("fixture-pw"),
+        "the password reached stdout: {stdout}"
+    );
+    assert!(
+        !stderr.contains("fixture-pw"),
+        "the password reached stderr: {stderr}"
+    );
+    let (output, _) = sent_command(
+        "deactivate",
+        Some("worker-{password}"),
+        None,
+        "",
+        &[(OURS, DEACTIVATED)],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains(
+            r#"sending to !admin:example.test: "!admin users deactivate worker-{password}""#
+        ),
         "{stdout}"
     );
 }
