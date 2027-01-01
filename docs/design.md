@@ -225,7 +225,10 @@ When configured (`safehoused/src/transcribe.rs`, applied in `on_message` *before
     at `timeout_seconds`, or exits any other way (OOM kill, binary mid-upgrade), and a preempted
     backfill run. A transient live failure is still delivered with its note; a later `read` finds
     nothing stored and backfills the note. A note that keeps failing transiently is retried at most
-    3 times per daemon run, so it cannot hold the per-read budget for ever.
+    3 times per daemon run, so it cannot hold the per-read budget for ever. Whether a note is queued
+    or running and how often it has failed are one record under one lock, so reads that overlap the
+    end of a run cannot queue it a fourth time: it is passed over, and the slot goes to the next
+    older note (#589).
   - *Live notes come first.* A live note holds up its room while it waits, so it must never wait
     behind a backfill. The backfill worker starts a run only while no live note is in flight or
     waiting, and a live note that starts during a run cancels it at once
