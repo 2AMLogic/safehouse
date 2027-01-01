@@ -45,9 +45,11 @@
 #                       test. Omitting the flag entirely still fails outside
 #                       --dry-run, so a live run always requires a deliberate choice.
 #   --dry-run          Render every command that would run, without opening the
-#                       daemon socket. Missing --room-name/--invite fall back to
+#                       daemon socket. Omitted --room-name/--invite fall back to
 #                       clearly-marked sample values so this is safe to run with
-#                       no arguments at all (this is what CI exercises).
+#                       no arguments at all (this is what CI exercises). A given
+#                       --invite is previewed as given, so --invite "" previews
+#                       zero invitees, exactly as the live run would send it.
 #   --yes               Skip the interactive live-run confirmation prompt (for
 #                       scripted/non-interactive use). Only affects a real,
 #                       non-dry-run invocation.
@@ -127,20 +129,21 @@ while [ $# -gt 0 ]; do
 	esac
 done
 
-if [ "$DRY_RUN" -eq 1 ]; then
-	if [ -z "$ROOM_NAME" ]; then
-		ROOM_NAME="loom-fleet-v4"
-		warn "--room-name not given — using sample value '$ROOM_NAME' for this dry run"
-	fi
-	if [ -z "$INVITE_LIST" ]; then
-		INVITE_LIST="@safehouse-bot:example.com @safehoused-worker1:example.com"
-		warn "--invite not given — using sample identities for this dry run"
-	fi
-else
-	[ -n "$ROOM_NAME" ] || die "--room-name is required (or pass --dry-run)"
-	# An explicitly empty --invite "" is allowed (a scratch room with zero
-	# invitees is a legitimate live-run test) — only an omitted flag fails.
-	[ "$INVITE_GIVEN" -eq 1 ] || die "--invite is required (or pass --dry-run)"
+# Each option is checked once, the same way in both modes, so a dry run
+# previews exactly the request a live run with the same arguments would send.
+# A missing option fails a live run and falls back to a sample in a dry run.
+if [ -z "$ROOM_NAME" ]; then
+	[ "$DRY_RUN" -eq 1 ] || die "--room-name is required (or pass --dry-run)"
+	ROOM_NAME="loom-fleet-v4"
+	warn "--room-name not given — using sample value '$ROOM_NAME' for this dry run"
+fi
+# Only an omitted --invite is missing. An explicitly empty --invite "" is the
+# operator's choice of zero invitees (a scratch room is a legitimate live-run
+# test) and is kept as given, in the preview too.
+if [ "$INVITE_GIVEN" -eq 0 ]; then
+	[ "$DRY_RUN" -eq 1 ] || die "--invite is required (or pass --dry-run)"
+	INVITE_LIST="@safehouse-bot:example.com @safehoused-worker1:example.com"
+	warn "--invite not given — using sample identities for this dry run"
 fi
 
 command -v jq >/dev/null 2>&1 ||
