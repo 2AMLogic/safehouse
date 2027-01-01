@@ -1080,7 +1080,7 @@ async fn handle_op(
                 degraded_from,
                 speak,
             } = build_send_envelope(persona, &req)?;
-            let room = resolve_room(client, req.get("room").and_then(Value::as_str))?;
+            let room = requested_room(client, &req, "room")?;
             // D6, before any root claim, so a refusal holds nothing. Covers
             // the voice reply too.
             ensure_encrypted("send", &room).await?;
@@ -1193,7 +1193,7 @@ async fn handle_op(
         }
         "send_image" => {
             let img = parse_send_image(&req)?;
-            let room = resolve_room(client, req.get("room").and_then(Value::as_str))?;
+            let room = requested_room(client, &req, "room")?;
             // #443: `img` and `room` are owned, and the request still holds
             // the image as Base64.
             drop(req);
@@ -1230,7 +1230,7 @@ async fn handle_op(
         }
         "fetch_media" => {
             let event_id = parse_event_id("fetch_media", &req)?;
-            let room = resolve_room(client, req.get("room").and_then(Value::as_str))?;
+            let room = requested_room(client, &req, "room")?;
             let event = room
                 .event(&event_id, None)
                 .await
@@ -1407,19 +1407,18 @@ async fn handle_op(
             let is_space = req.get("space").and_then(Value::as_bool).unwrap_or(false);
             // Optionally create the room already linked under an existing space,
             // resolved through the same id/name/alias path as everything else.
-            let parent = match req.get("parent").and_then(Value::as_str) {
-                Some(p) => {
-                    let parent = resolve_room(client, Some(p))?;
-                    // Symmetry with `add_to_space`: refuse to write an
-                    // `m.space.child` into a plain message room.
-                    anyhow::ensure!(
-                        parent.is_space(),
-                        "parent room {:?} is not a Space (m.space)",
-                        parent.room_id().as_str()
-                    );
-                    Some(parent)
-                }
-                None => None,
+            let parent = if req["parent"].is_null() {
+                None
+            } else {
+                let parent = requested_room(client, &req, "parent")?;
+                // As in `add_to_space`, never write an `m.space.child`
+                // into a plain message room.
+                anyhow::ensure!(
+                    parent.is_space(),
+                    "parent room {:?} is not a Space (m.space)",
+                    parent.room_id().as_str()
+                );
+                Some(parent)
             };
             let mut request = CreateRoomRequest::new();
             request.name = Some(name.to_owned());
@@ -1490,8 +1489,7 @@ async fn handle_op(
             let user_id: OwnedUserId = user
                 .try_into()
                 .with_context(|| format!("invalid user id {user:?}"))?;
-            let room = resolve_room(client, req.get("room").and_then(Value::as_str))
-                .context("resolving `room`")?;
+            let room = requested_room(client, &req, "room").context("resolving `room`")?;
             room.invite_user_by_id(&user_id)
                 .await
                 .with_context(|| format!("inviting {user} to {}", room.room_id()))?;
@@ -1513,17 +1511,7 @@ async fn handle_op(
             // watcher uses: a left-but-remembered room is the #57 stale-entry
             // hazard — it keeps being thread-replayed at boot and stays
             // addressable over RPC.
-            // `room` is mandatory here, unlike every other room-taking op:
-            // `resolve_room(None)` falls through to "the sole joined room",
-            // which is a convenience worth having for `send`/`read` and a
-            // hazard for a destructive op — on a host that happens to be in
-            // exactly one room, a `leave` that forgot its `room` field would
-            // silently leave that room. Required explicitly, so the shorthand
-            // can never apply.
-            let spec = req
-                .get("room")
-                .and_then(Value::as_str)
-                .context("`room` required for `leave`")?;
+            let spec = required_room("leave", &req)?;
             let room = resolve_room(client, Some(spec)).context("resolving `room`")?;
             let room_id = room.room_id().to_string();
             let reason = req.get("reason").and_then(Value::as_str);
@@ -1540,15 +1528,13 @@ async fn handle_op(
             }))
         }
         "add_to_space" => {
-            let space = resolve_room(client, req.get("space").and_then(Value::as_str))
-                .context("resolving `space`")?;
+            let space = requested_room(client, &req, "space").context("resolving `space`")?;
             anyhow::ensure!(
                 space.is_space(),
                 "room {:?} is not a Space (m.space)",
                 space.room_id().as_str()
             );
-            let room = resolve_room(client, req.get("room").and_then(Value::as_str))
-                .context("resolving `room`")?;
+            let room = requested_room(client, &req, "room").context("resolving `room`")?;
             // Idempotent: only skip the write when *both* halves are already
             // present. A half-link (one side written, the other lost to a
             // mid-write crash) reports `false` and is repaired by re-running the
@@ -1594,8 +1580,7 @@ async fn handle_op(
             // shorthand `resolve_room` offers is fine here (contrast `leave`).
             // Served from the state the sync already holds: no extra CS-API
             // round trip.
-            let room = resolve_room(client, req.get("room").and_then(Value::as_str))
-                .context("resolving `room`")?;
+            let room = requested_room(client, &req, "room").context("resolving `room`")?;
             let present = room
                 .members(RoomMemberships::JOIN | RoomMemberships::INVITE)
                 .await
@@ -1610,7 +1595,7 @@ async fn handle_op(
             Ok(reply)
         }
         "read" => {
-            let room = resolve_room(client, req.get("room").and_then(Value::as_str))?;
+            let room = requested_room(client, &req, "room")?;
             let limit = req
                 .get("limit")
                 .and_then(Value::as_u64)
@@ -2452,10 +2437,9 @@ fn parse_event_id(op: &str, req: &Value) -> Result<OwnedEventId> {
         .map_err(|_| anyhow::anyhow!("event_id {event_id:?} is not an event id"))
 }
 
-/// The `room` of a `react`/`redact`/`reactions` request. Mandatory, unlike `send`'s: an
-/// event id only means something inside its room, so `resolve_room`'s "the
-/// sole joined room" shorthand could only ever guess — and for `redact`, as
-/// for `leave`, a guess is a hazard.
+/// `leave` and the reaction ops require an explicit room. An event id only
+/// means something inside its room, and guessing is destructive for `leave`
+/// and `redact`.
 fn required_room<'a>(op: &str, req: &'a Value) -> Result<&'a str> {
     req.get("room")
         .and_then(Value::as_str)
@@ -2604,6 +2588,16 @@ fn room_matches(room: &Room, spec: &str) -> bool {
         || room.name().as_deref() == Some(spec)
         || room.canonical_alias().is_some_and(|a| a.as_str() == spec)
         || room.alt_aliases().iter().any(|a| a.as_str() == spec)
+}
+
+/// Only omission and null may select the sole joined room. Treating a
+/// malformed selector as absent could send to the wrong audience (#629).
+fn requested_room(client: &Client, req: &Value, field: &str) -> Result<Room> {
+    match req.get(field) {
+        None | Some(Value::Null) => resolve_room(client, None),
+        Some(Value::String(spec)) => resolve_room(client, Some(spec)),
+        Some(_) => anyhow::bail!("`{field}` must be a string"),
+    }
 }
 
 /// Room by id, name, or alias, or the sole joined room when `spec` is omitted.
@@ -7354,6 +7348,86 @@ mod tests {
         (write, read)
     }
 
+    /// #629: a malformed destination must fail before any room lookup on
+    /// the homeserver, attachment upload, or Space change.
+    fn assert_no_room_requests(hs: &FakeHomeserver) {
+        for req in hs.requests.lock().unwrap().iter() {
+            assert!(
+                !req.path.contains("/rooms/")
+                    && !req.path.contains("/media/")
+                    && !req.path.ends_with("/createRoom"),
+                "unexpected request: {req:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_room_never_selects_the_only_joined_room() {
+        let hs = FakeHomeserver::start().await;
+        let (mut write, mut read) = spawn_live_conn(&hs).await;
+        for mut req in [
+            json!({"op": "send", "to": "*", "body": "hi"}),
+            json!({"op": "send_image", "content_type": "image/gif", "image_base64": b64(b"GIF89a")}),
+            json!({"op": "send_file", "file_base64": b64(b"x")}),
+            json!({"op": "invite", "user": "@alice:example.org"}),
+            json!({"op": "read"}),
+            json!({"op": "members"}),
+            json!({"op": "fetch_media", "event_id": FAKE_OTHER_EVENT}),
+            json!({"op": "fetch_file", "event_id": FAKE_OTHER_EVENT, "sha256": "0".repeat(64)}),
+        ] {
+            for room in [
+                json!({"room_id": FAKE_OTHER_ROOM}),
+                json!([FAKE_OTHER_ROOM]),
+                json!(1),
+                json!(false),
+            ] {
+                req["room"] = room;
+                let reply = ask(&mut write, &mut read, req.clone()).await;
+                assert!(
+                    refusal(&reply).contains("`room` must be a string"),
+                    "{req}: {reply}"
+                );
+            }
+            req["room"] = json!(FAKE_OTHER_ROOM);
+            let reply = ask(&mut write, &mut read, req).await;
+            assert!(
+                refusal(&reply).contains("no joined room matching"),
+                "{reply}"
+            );
+        }
+        assert_no_room_requests(&hs);
+    }
+
+    #[tokio::test]
+    async fn malformed_space_destinations_never_link_or_create_rooms() {
+        let hs = FakeHomeserver::with_space(FakeSpaceState::new()).await;
+        let (mut write, mut read) = spawn_live_conn(&hs).await;
+        for (field, mut req) in [
+            ("room", json!({"op": "add_to_space", "space": FAKE_SPACE})),
+            ("space", json!({"op": "add_to_space", "room": FAKE_SPACE})),
+            ("parent", json!({"op": "create_room", "name": "ops"})),
+        ] {
+            req[field] = json!({"room_id": FAKE_OTHER_ROOM});
+            let reply = ask(&mut write, &mut read, req).await;
+            assert!(
+                refusal(&reply).contains(&format!("`{field}` must be a string")),
+                "{reply}"
+            );
+        }
+        assert_no_room_requests(&hs);
+
+        // Even with a single Space joined, null means no parent.
+        let reply = ask(
+            &mut write,
+            &mut read,
+            json!({"op": "create_room", "name": "ops", "parent": null}),
+        )
+        .await;
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(reply["parent_space"], Value::Null);
+        assert_eq!(link_halves(&hs), (Value::Null, Value::Null));
+    }
+
     #[tokio::test]
     async fn react_sends_an_annotation_and_returns_its_event_id() {
         let hs = FakeHomeserver::start().await;
@@ -8770,13 +8844,18 @@ mod tests {
         let hs = FakeHomeserver::start().await;
         let (mut write, mut read) = spawn_live_conn(&hs).await;
         for req in [
+            json!({"op": "send", "to": "*", "body": "hi"}),
+            json!({"op": "send", "room": null, "to": "*", "body": "hi"}),
             json!({"op": "send", "room": FAKE_ROOM, "to": "*", "body": "hi"}),
             json!({"op": "react", "room": FAKE_ROOM, "event_id": FAKE_OTHER_EVENT, "key": "x"}),
         ] {
             let reply = ask(&mut write, &mut read, req).await;
             assert_eq!(reply["ok"], true, "{reply}");
+            assert_eq!(reply["room_id"], FAKE_ROOM, "{reply}");
         }
-        assert!(hs.requests_matching("PUT", "/send/m.room.message/")[0].encrypted);
+        let messages = hs.requests_matching("PUT", "/send/m.room.message/");
+        assert_eq!(messages.len(), 3);
+        assert!(messages.iter().all(|message| message.encrypted));
         // Reactions are never encrypted by matrix-sdk, even here.
         assert!(!hs.requests_matching("PUT", "/send/m.reaction/")[0].encrypted);
     }
