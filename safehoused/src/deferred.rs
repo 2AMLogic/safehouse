@@ -39,6 +39,7 @@ use crate::{
     egress, envelope, fetch_audio, redaction_target, route_timeline_event, stop_waiting_for_key,
     timeline::observe_thread,
     transcribe::{self, AudioNote, LiveGuard, Transcription},
+    transcripts::VoiceNotes,
     tts, HandlerContexts, Turn,
 };
 
@@ -51,7 +52,7 @@ type Event = Raw<AnySyncTimelineEvent>;
 struct Shape {
     #[serde(rename = "type")]
     event_type: String,
-    event_id: Option<String>,
+    event_id: String,
     state_key: Option<serde::de::IgnoredAny>,
     #[serde(default)]
     content: Value,
@@ -59,25 +60,29 @@ struct Shape {
     unsigned: serde_json::Map<String, Value>,
 }
 
-/// The note `raw` is, when routing it now would mean running the transcriber.
+impl Shape {
+    /// Corrections can change the filename but leave the outer msgtype intact.
+    /// Only the queue head needs the corrected content and an AudioNote.
+    async fn needs_transcription(&self, voice: &VoiceNotes) -> bool {
+        self.event_type == "m.room.message"
+            && self.state_key.is_none()
+            && !self.unsigned.contains_key("redacted_because")
+            && self.content["msgtype"] == "m.audio"
+            && !tts::is_tts_event(&self.content)
+            && voice.stored(&self.event_id).await.is_none()
+    }
+}
+
+/// Check again at the queue head: a transcript may have been stored while waiting.
 async fn untranscribed_note(contexts: &HandlerContexts, raw: &Event) -> Option<(AudioNote, Value)> {
     let voice = contexts.transcriber.as_ref()?;
     let shape: Shape = serde_json::from_str(raw.json().get()).ok()?;
-    if shape.event_type != "m.room.message"
-        || shape.state_key.is_some()
-        || shape.unsigned.contains_key("redacted_because")
-    {
+    if !shape.needs_transcription(voice).await {
         return None;
     }
     let mut content = shape.content;
-    if tts::is_tts_event(&content) {
-        return None;
-    }
     envelope::apply_correction(&mut content);
     let note = transcribe::audio_note_from_content(&content)?;
-    if voice.stored(&shape.event_id?).await.is_some() {
-        return None;
-    }
     Some((note, content))
 }
 
@@ -169,17 +174,20 @@ impl Deferred {
         {
             return false;
         }
-        let Some(event_id) = shape.event_id.as_deref() else {
-            return false;
-        };
+        let event_id = shape.event_id.as_str();
         let room_id = room.room_id().as_str();
         let mailbox = &contexts.registry.mailbox;
         let backlog = mailbox.deferred_count(room_id).await.unwrap_or_else(|err| {
             eprintln!("safehoused: reading the waiting events of {room_id} failed: {err:#}");
             0
         });
-        if backlog == 0 && !(deliver && untranscribed_note(contexts, raw).await.is_some()) {
-            return false;
+        if backlog == 0 {
+            let Some(voice) = &contexts.transcriber else {
+                return false;
+            };
+            if !deliver || !shape.needs_transcription(voice).await {
+                return false;
+            }
         }
         let target = match kind {
             "m.room.redaction" => redaction_target(raw.json().get()),
