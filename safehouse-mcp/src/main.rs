@@ -184,9 +184,8 @@ fn serve_stdio(input: impl BufRead, output: &mut impl Write, temp_dir: &Path) ->
             Err(_) => continue,
         };
         let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
-        let id = msg.get("id").cloned();
-        // Notifications (no id) get no response.
-        let Some(id) = id else { continue };
+        // Only a missing id denotes a notification. Echo an explicit null.
+        let Some(id) = msg.get("id") else { continue };
         let result = match method {
             "initialize" => Ok(Response::plain(json!({
                 "protocolVersion": msg
@@ -201,20 +200,19 @@ fn serve_stdio(input: impl BufRead, output: &mut impl Write, temp_dir: &Path) ->
             "tools/call" => handle_tool_call(&msg, temp_dir),
             other => Err(anyhow::anyhow!("method not found: {other}")),
         };
-        let reply = match result {
-            Ok(response) => Response {
-                value: json!({"jsonrpc": "2.0", "id": id, "result": response.value}),
-                after_delivery: response.after_delivery,
-            },
-            Err(err) => Response::plain(json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "error": {"code": -32601, "message": format!("{err:#}")},
-            })),
+        let (key, response) = match result {
+            Ok(response) => ("result", response),
+            Err(err) => (
+                "error",
+                Response::plain(json!({"code": -32601, "message": format!("{err:#}")})),
+            ),
         };
-        writeln!(output, "{}", reply.value)?;
+        let mut reply = json!({"jsonrpc": "2.0", "id": id});
+        // Move the payload into place. Interpolating it in json! copies even large images.
+        reply[key] = response.value;
+        writeln!(output, "{reply}")?;
         output.flush()?;
-        reply.after_delivery.finish();
+        response.after_delivery.finish();
     }
     Ok(())
 }
@@ -1777,6 +1775,37 @@ mod tests {
             output,
             &env::temp_dir(),
         )
+    }
+
+    #[test]
+    fn stdio_skips_notifications_and_distinguishes_protocol_and_tool_errors() {
+        let frames = [
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"}).to_string(),
+            json!({"jsonrpc": "2.0", "id": "bad", "method": "unknown"}).to_string(),
+            check_frame(json!({"peek": "false"})),
+            json!({"jsonrpc": "2.0", "id": null, "method": "ping"}).to_string(),
+        ];
+        let mut out = Vec::new();
+        serve_stdio(frames.join("\n").as_bytes(), &mut out, &env::temp_dir()).unwrap();
+
+        let replies: Vec<Value> = out
+            .as_slice()
+            .lines()
+            .map(|line| serde_json::from_str(&line.unwrap()).unwrap())
+            .collect();
+        assert_eq!(
+            replies,
+            [
+                json!({"jsonrpc": "2.0", "id": "bad", "error": {
+                    "code": -32601, "message": "method not found: unknown"
+                }}),
+                json!({"jsonrpc": "2.0", "id": 1, "result": {
+                    "isError": true,
+                    "content": [{"type": "text", "text": "check `peek` must be a boolean"}]
+                }}),
+                json!({"jsonrpc": "2.0", "id": null, "result": {}}),
+            ]
+        );
     }
 
     /// The client goes away after the daemon has read the rows: nothing is
