@@ -1749,43 +1749,55 @@ async fn on_message(
         }
     }
 
-    let push = message_event(
-        room.room_id().as_str(),
-        room.name(),
-        event.sender.as_str(),
-        event.event_id.as_str(),
-        &env,
-    );
     // §7 refined: own events still dispatch to local agents, skipping only the
     // authoring persona — that's how same-host agent-to-agent traffic flows
-    // while staying loop-free.
-    registry.dispatch(&push.to_string(), own_event, &env.from);
+    // while staying loop-free. The push is built only if a socket gets it
+    // (#440): none is connected while a restart delivers its downtime mail.
+    registry.dispatch(
+        || {
+            message_event(
+                room.room_id().as_str(),
+                room.name(),
+                event.sender.as_str(),
+                event.event_id.as_str(),
+                &env,
+            )
+        },
+        own_event,
+        &env.from,
+    );
 
     // D16/D17: the durable mailbox write. Unlike the live push above, this
     // always runs — receipt must not depend on any agent being connected.
-    // Resolution (direct address / broadcast / not-ours-to-keep) happens
-    // inside `mailbox_deliver`, per envelope-v1 §7.
+    // Resolution (direct address / broadcast / not-ours-to-keep) is
+    // `mailbox_recipients`, per envelope-v1 §7.
     // #194: Matrix addressing metadata (mentions, pills, reply-to, thread
     // root) from the raw content, plus room-state facts the content lacks.
     // `joined_members` is the SDK's cached room summary (kept current by
     // sync), not a live query; the display name comes from the local member
     // store only (`get_member_no_sync`, no network on the delivery path).
-    let mut matrix = envelope::matrix_meta_from_content(&content);
-    matrix.joined_members = Some(room.joined_members_count());
-    matrix.sender_display_name = room
-        .get_member_no_sync(&event.sender)
-        .await
-        .ok()
-        .flatten()
-        .and_then(|m| m.display_name().map(str::to_owned));
+    // #438: it exists only for the mailbox, which builds it once, and only
+    // for an event it files — not for one no local persona receives.
+    let matrix = async {
+        let mut matrix = envelope::matrix_meta_from_content(&content);
+        matrix.joined_members = Some(room.joined_members_count());
+        matrix.sender_display_name = room
+            .get_member_no_sync(&event.sender)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|m| m.display_name().map(str::to_owned));
+        matrix
+    };
     if let Err(err) = registry
-        .mailbox_deliver_with_matrix(
-            own_event,
+        .mailbox
+        .deliver_with_matrix(
+            &registry.mailbox_recipients(own_event, &env),
             room.room_id().as_str(),
             event.event_id.as_str(),
             event.sender.as_str(),
             &env,
-            Some(&matrix),
+            matrix,
         )
         .await
     {
@@ -3144,7 +3156,36 @@ mod replay_tests {
             threads.target_for_thread("$root").as_deref(),
             Some("research_agent")
         );
-        assert_eq!(threads.latest_in_thread("$root").as_deref(), Some("$root"));
+        assert_eq!(threads.latest_in_thread("$root"), "$root");
+    }
+
+    /// #436: a standalone message in a room's history is a thread root
+    /// nobody replied to, and replaying it records no reply. A thread with
+    /// replies is one entry, and its fallback is the last of them.
+    #[test]
+    fn replay_records_replies_only_and_one_per_thread() {
+        let mut threads = rpc::ThreadState::default();
+        let standalone: Vec<Value> = (0..250)
+            .flat_map(|n| {
+                [
+                    human_event(&format!("$human{n}"), "@robb:x", false, None),
+                    agent_event(&format!("$agent{n}"), None, "research_agent", None),
+                ]
+            })
+            .collect();
+        replay_thread_events(&mut threads, &personas(), None, ROOM, &standalone);
+        assert_eq!(threads.threads_with_replies(), 0);
+        assert_eq!(threads.latest_in_thread("$human0"), "$human0");
+        assert_eq!(threads.latest_in_thread("$agent249"), "$agent249");
+
+        let replies = [
+            human_thread_reply("$reply1", "$agent0", "one"),
+            agent_event("$reply2", Some("$agent0"), "writer_agent", None),
+            human_thread_reply("$reply3", "$agent0", "three"),
+        ];
+        replay_thread_events(&mut threads, &personas(), None, ROOM, &replies);
+        assert_eq!(threads.threads_with_replies(), 1);
+        assert_eq!(threads.latest_in_thread("$agent0"), "$reply3");
     }
 
     #[test]
@@ -3170,10 +3211,7 @@ mod replay_tests {
             threads.target_for_thread("$root").as_deref(),
             Some("writer_agent")
         );
-        assert_eq!(
-            threads.latest_in_thread("$root").as_deref(),
-            Some("$reply2")
-        );
+        assert_eq!(threads.latest_in_thread("$root"), "$reply2");
         assert_eq!(
             threads.root_for_task(ROOM, "t").as_deref(),
             Some("$root"),
@@ -3424,7 +3462,7 @@ mod replay_tests {
                 tts_reply,
             ],
         );
-        assert_eq!(threads.latest_in_thread("$v").as_deref(), Some("$text"));
+        assert_eq!(threads.latest_in_thread("$v"), "$text");
         assert!(threads.inbound_was_voice(ROOM, Some("$v"), "@alice:x"));
         // The bot's own `m.audio` and the peer's voice reply never reset
         // alice's "spoken" slot — only a message from alice does.
@@ -3486,7 +3524,7 @@ mod replay_tests {
             threads.target_for_thread("$root").as_deref(),
             Some("research_agent")
         );
-        assert_eq!(threads.latest_in_thread("$root").as_deref(), Some("$reply"));
+        assert_eq!(threads.latest_in_thread("$root"), "$reply");
     }
 
     #[test]
@@ -5717,6 +5755,98 @@ mod catch_up_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// #440: a live event is pushed to every connected socket as the one line
+    /// [`message_event`] renders. That includes a direct message, which only
+    /// the mailbox files by recipient, and the mailbox files it regardless.
+    #[tokio::test]
+    async fn live_handoffs_are_pushed_one_line_each_to_every_socket_and_still_filed() {
+        let hs = Homeserver::start().await;
+        let dir = test_support::tempdir("safehoused-live-push");
+        let mut daemon = Daemon::start(&hs, &dir).await;
+        // A long TMPDIR can exceed the Unix socket address limit.
+        let socket_dir = test_support::tempdir_in(Path::new("/tmp"), "push");
+        let socket = socket_dir.join("sock");
+        let (_stop, stop) = tokio::sync::watch::channel(());
+        let rpc = tokio::spawn(rpc::serve(
+            daemon.client.clone(),
+            daemon.contexts.registry.clone(),
+            socket.clone(),
+            stop,
+        ));
+        let answer = Duration::from_secs(10);
+        let mut agents = Vec::new();
+        for persona in personas() {
+            let stream = loop {
+                match tokio::net::UnixStream::connect(&socket).await {
+                    Ok(stream) => break stream,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        tokio::task::yield_now().await
+                    }
+                    Err(err) => panic!("connect: {err}"),
+                }
+            };
+            let mut agent = BufReader::new(stream);
+            let hello = format!("{}\n", json!({"op": "hello", "persona": persona}));
+            agent.write_all(hello.as_bytes()).await.expect("hello");
+            let mut reply = String::new();
+            tokio::time::timeout(answer, agent.read_line(&mut reply))
+                .await
+                .expect("a hello reply")
+                .expect("read");
+            assert!(reply.contains(r#""ok":true"#), "{reply}");
+            agents.push(agent);
+        }
+
+        hs.post(handoff("$live", "writer_agent", "over to you"));
+        hs.post(handoff("$next", "reviewer_agent", "and to you"));
+        daemon.sync_until_caught_up(&hs).await;
+
+        let mut pushed = Vec::new();
+        for agent in &mut agents {
+            let mut lines = String::new();
+            for _ in 0..2 {
+                tokio::time::timeout(answer, agent.read_line(&mut lines))
+                    .await
+                    .expect("a push")
+                    .expect("read");
+            }
+            pushed.push(lines);
+        }
+        let events: Vec<Value> = pushed[0]
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("a JSON line"))
+            .collect();
+        assert_eq!(
+            pushed[0],
+            format!("{}\n{}\n", events[0], events[1]),
+            "one line and one newline for each event"
+        );
+        assert_eq!(pushed[1], pushed[0], "the other persona's socket");
+        let push = &events[0];
+        assert_eq!(push["event"], "message");
+        assert_eq!(push["room_id"], ROOM);
+        assert_eq!(push["sender"], PEER);
+        assert_eq!(push["event_id"], "$live");
+        assert_eq!(push["envelope"]["to"], "writer_agent");
+        assert_eq!(push["envelope"]["body"], "over to you");
+        assert!(push.get("id").is_none(), "a push carries no `id`");
+        assert_eq!(events[1]["event_id"], "$next");
+
+        assert_eq!(
+            daemon.check("writer_agent").await,
+            [mail("$live", "writer_agent", "over to you")],
+            "the push does not stand in for the mailbox"
+        );
+        assert_eq!(
+            daemon.check("reviewer_agent").await,
+            [mail("$next", "reviewer_agent", "and to you")]
+        );
+        rpc.abort();
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&socket_dir);
+    }
+
     /// The batch is routed like a live sync response, not merely filed:
     /// events keep their order, an un-tokened thread reply (§5.2) goes to
     /// whoever the thread addressed *when it was sent* — not to the persona a
@@ -6646,6 +6776,60 @@ mod catch_up_tests {
                 Some("$retracted".to_owned()),
             )]
         );
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #438: with the default empty `personas` allowlist no event has a
+    /// mailbox to go to, and nothing else it sets off waits on one. A public
+    /// completion is still published to the feed, and a human who addresses
+    /// a persona still gets the unknown-persona ack.
+    #[tokio::test]
+    async fn an_empty_allowlist_still_feeds_and_acknowledges() {
+        let hs = Homeserver::start().await;
+        let dir = test_support::tempdir("safehoused-empty-allowlist");
+        let sink = dir.join("sink.jsonl");
+        let config = EgressConfig {
+            rooms: vec![ROOM.to_owned()],
+            deny_patterns: vec!["secret".to_owned()],
+            delay_seconds: 0,
+            sink_path: Some(sink.clone()),
+            sink_url: None,
+            sink_url_file: None,
+        };
+        let egress = Egress::open(config, &dir.join("egress.sqlite3")).expect("egress");
+        let mut daemon = Daemon::start_with(&hs, &dir, Vec::new(), Some(egress), None, None).await;
+
+        let mut completion = handoff("$done", "*", "done");
+        let mut meta = test_support::completion_meta();
+        meta["visibility"] = json!("public");
+        let env = &mut completion["content"][envelope::ENVELOPE_KEY];
+        env["type"] = json!("completion");
+        env["meta"] = meta;
+        hs.post(completion);
+        hs.post(human("$who", None, "@nobody are you there"));
+        daemon.sync_until_caught_up(&hs).await;
+
+        assert_eq!(hs.log.lock().unwrap().sends, 1, "the unknown-persona ack");
+        let published = || std::fs::read_to_string(&sink).unwrap_or_default();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !published().ends_with('\n') {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the completion never reached the feed");
+        let fed: Vec<Value> = published()
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("sink line"))
+            .collect();
+        assert_eq!(fed.len(), 1, "{fed:?}");
+        assert_eq!(fed[0]["event_id"], "$done");
+        let filed: i64 = rusqlite::Connection::open(dir.join("mailbox.sqlite3"))
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM messages", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(filed, 0, "there is no persona to file for");
         drop(daemon);
         let _ = std::fs::remove_dir_all(&dir);
     }

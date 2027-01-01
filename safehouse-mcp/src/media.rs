@@ -37,7 +37,7 @@ use anyhow::{Context, Result};
 use base64::Engine as _;
 use serde_json::{json, Value};
 
-use crate::{guard, AfterDelivery, Response};
+use crate::{guard, tool_error, tool_text, AfterDelivery, Response};
 
 /// Introduces every image and every saved file, scoped to the attachment so
 /// it does not read as "this whole reply is untrusted".
@@ -319,12 +319,9 @@ fn save_to(output: &Path, bytes: &[u8], temp_dir: &Path) -> Result<String> {
 pub fn tool_result(reply: &Value, dir: &Path) -> Result<Response> {
     if !succeeded(reply) {
         let diagnostic = serde_json::to_string_pretty(&refusal(reply))?;
-        return Ok(Response::plain(error(&guard::fenced(&diagnostic))));
+        return Ok(Response::plain(tool_text(guard::fenced(&diagnostic), true)));
     }
-    match deliver(reply, dir) {
-        Ok(result) => Ok(result),
-        Err(err) => Ok(Response::plain(error(&format!("{err:#}")))),
-    }
+    Ok(deliver(reply, dir).unwrap_or_else(tool_error))
 }
 
 /// Prepare a successful result, keeping any private copy under guard.
@@ -413,7 +410,7 @@ fn saved(
 
 fn text_result(text: String, after_delivery: AfterDelivery) -> Response {
     Response {
-        value: json!({"content": [{"type": "text", "text": text}], "isError": false}),
+        value: tool_text(text, false),
         after_delivery,
     }
 }
@@ -487,11 +484,6 @@ fn refusal(reply: &Value) -> Value {
 
 fn succeeded(reply: &Value) -> bool {
     reply.get("ok").and_then(Value::as_bool) == Some(true)
-}
-
-/// A failure as a tool result, which a client shows as the tool's own error.
-fn error(text: &str) -> Value {
-    json!({"content": [{"type": "text", "text": text}], "isError": true})
 }
 
 #[cfg(test)]

@@ -154,7 +154,8 @@ pub struct Registry {
     /// second root. See [`RootClaims`].
     root_claims: RootClaims,
     /// The durable per-persona mailbox (D16/D17) — populated as the room
-    /// stream is dispatched (`mailbox_deliver`), consumed via the `check` op.
+    /// stream is dispatched (`on_message` files for [`Self::mailbox_recipients`]),
+    /// consumed via the `check` op.
     /// Delivery to a live connection above is a low-latency convenience; the
     /// mailbox is what makes receipt independent of being connected at all.
     pub(super) mailbox: Mailbox,
@@ -225,8 +226,11 @@ pub struct ThreadState {
     /// an `m.thread` relation to an event that doesn't exist in its own room
     /// (clients render that as an orphaned or top-level message).
     task_roots: HashMap<(String, String), String>,
-    /// thread root event id -> the most recent event id observed in that
-    /// thread, for the `m.in_reply_to` rich-reply fallback (§2).
+    /// thread root event id -> the most recent reply observed in that
+    /// thread, for the `m.in_reply_to` rich-reply fallback (§2). A thread
+    /// nobody has replied to has no entry: its root is its own fallback
+    /// (`ThreadState::latest_in_thread`), so a standalone message costs
+    /// nothing here.
     latest_in_thread: HashMap<String, String>,
     /// thread root event id -> the persona most recently addressed within
     /// that thread, so a human's un-tokened in-thread reply (§5.2) still
@@ -289,9 +293,18 @@ impl ThreadState {
     }
 
     /// The most recent event id observed in the thread rooted at
-    /// `root_event_id`, if any.
-    pub fn latest_in_thread(&self, root_event_id: &str) -> Option<String> {
-        self.latest_in_thread.get(root_event_id).cloned()
+    /// `root_event_id`: its latest reply, or the root itself while it has
+    /// none.
+    pub fn latest_in_thread<'a>(&'a self, root_event_id: &'a str) -> &'a str {
+        self.latest_in_thread
+            .get(root_event_id)
+            .map_or(root_event_id, String::as_str)
+    }
+
+    /// How many threads have a reply on record.
+    #[cfg(test)]
+    pub fn threads_with_replies(&self) -> usize {
+        self.latest_in_thread.len()
     }
 
     /// The persona currently addressed within the thread rooted at
@@ -415,8 +428,14 @@ impl ThreadState {
         if let Some(recipient) = recipient {
             self.record_recipient(room_id, event_id, recipient);
         }
-        self.latest_in_thread
-            .insert(thread_root.to_owned(), event_id.to_owned());
+        // #436: only a reply is recorded. A root is already its own fallback,
+        // and it is observed again after its replies (a send's sync echo, a
+        // replay): that is not new thread activity, and must leave the reply
+        // on record in place.
+        if event_id != thread_root {
+            self.latest_in_thread
+                .insert(thread_root.to_owned(), event_id.to_owned());
+        }
         if let Some(task_id) = &env.task_id {
             self.task_roots
                 .entry((room_id.to_owned(), task_id.clone()))
@@ -528,7 +547,17 @@ impl RootInFlight {
 
 struct ConnHandle {
     persona: String,
-    tx: mpsc::UnboundedSender<String>,
+    /// Each queued push is a finished line, newline included, which every
+    /// socket it was pushed to shares (#440).
+    tx: mpsc::UnboundedSender<Arc<str>>,
+}
+
+impl ConnHandle {
+    /// Whether this socket is pushed an event `author` wrote: the filter of
+    /// [`Registry::dispatch`].
+    fn hears(&self, own_event: bool, author: &str) -> bool {
+        !(own_event && self.persona == author)
+    }
 }
 
 /// Held by the connection from its first successful hello until EOF, an
@@ -673,7 +702,7 @@ impl Registry {
     fn register_push<'a>(
         &'a self,
         req: &Value,
-        tx: &mpsc::UnboundedSender<String>,
+        tx: &mpsc::UnboundedSender<Arc<str>>,
         registration: &mut Option<PushRegistration<'a>>,
     ) -> Result<()> {
         let name = req
@@ -708,23 +737,32 @@ impl Registry {
     /// excluded when the event came from this daemon's own Matrix user — that
     /// is the loop-back rule (§7) refined for same-host traffic: local agents
     /// still hear each other; only the author is skipped.
-    pub fn dispatch(&self, line: &str, own_event: bool, author: &str) {
+    ///
+    /// `event` is rendered at most once, and only when some socket is to get
+    /// it (#440): a restart delivers its downtime mail before any socket can
+    /// connect. Every eligible socket is queued the same line. Rendering runs
+    /// without the registration lock, so the filter is applied again to the
+    /// sockets registered once the line exists: a handshake or a disconnect
+    /// in between takes effect.
+    pub fn dispatch(&self, event: impl FnOnce() -> Value, own_event: bool, author: &str) {
+        let wanted = self
+            .lock_conns()
+            .values()
+            .any(|handle| handle.hears(own_event, author));
+        if !wanted {
+            return;
+        }
+        let line: Arc<str> = format!("{}\n", event()).into();
         for handle in self.lock_conns().values() {
-            if own_event && handle.persona == author {
-                continue;
+            if handle.hears(own_event, author) {
+                let _ = handle.tx.send(line.clone());
             }
-            let _ = handle.tx.send(line.to_owned());
         }
     }
 
-    /// Route one inbound envelope into the durable mailbox of every
-    /// locally-hosted persona it's addressed to, per envelope-v1 §7's
-    /// resolution rules — a broadcast (`to: "*"`) fans out to every
-    /// registered persona; a direct `to:` lands only in that persona's
-    /// mailbox; anything else (a persona hosted elsewhere, or a Matrix user
-    /// id) is not ours to keep. This is what makes receipt independent of
-    /// whether any agent is connected right now (D16/D17) — unlike the live
-    /// `dispatch` above, this always runs, for every event.
+    /// The durable mailbox write `on_message` makes for one inbound
+    /// envelope — [`Self::mailbox_recipients`] handed to
+    /// [`Mailbox::deliver_with_matrix`] — with no Matrix metadata.
     #[cfg(test)]
     pub async fn mailbox_deliver(
         &self,
@@ -734,36 +772,31 @@ impl Registry {
         sender: &str,
         env: &Envelope,
     ) -> anyhow::Result<()> {
-        self.mailbox_deliver_with_matrix(own_event, room_id, event_id, sender, env, None)
+        self.mailbox
+            .deliver_with_matrix(
+                &self.mailbox_recipients(own_event, env),
+                room_id,
+                event_id,
+                sender,
+                env,
+                std::future::ready(crate::envelope::MatrixMeta::default()),
+            )
             .await
     }
 
-    /// [`Self::mailbox_deliver`] plus the event's Matrix addressing metadata
-    /// (#194). The same `matrix` goes to every recipient: it describes the
-    /// underlying Matrix event, not the addressing resolution, so a broadcast
-    /// recipient sees exactly what a directly-addressed one would.
-    pub async fn mailbox_deliver_with_matrix(
-        &self,
-        own_event: bool,
-        room_id: &str,
-        event_id: &str,
-        sender: &str,
-        env: &Envelope,
-        matrix: Option<&crate::envelope::MatrixMeta>,
-    ) -> anyhow::Result<()> {
-        for persona in self.mailbox_recipients(own_event, env) {
-            self.mailbox
-                .deliver_with_matrix(persona, room_id, event_id, sender, env, matrix)
-                .await?;
-        }
-        Ok(())
-    }
-
-    /// The set of locally-registered personas that should receive `env` in
-    /// their mailbox (§7). Same-host loop-back rule: when the Matrix sender
-    /// is this daemon's own user, the authoring persona is skipped — same
-    /// nuance as `dispatch`'s `own_event`/`author` handling.
-    fn mailbox_recipients(&self, own_event: bool, env: &Envelope) -> Vec<&str> {
+    /// The locally-registered personas that should receive `env` in their
+    /// durable mailbox, per envelope-v1 §7's resolution rules — a broadcast
+    /// (`to: "*"`) fans out to every registered persona; a direct `to:` lands
+    /// only in that persona's mailbox; anything else (a persona hosted
+    /// elsewhere, or a Matrix user id) is not ours to keep. Filing for these
+    /// is what makes receipt independent of whether any agent is connected
+    /// right now (D16/D17) — unlike the live `dispatch` above, `on_message`
+    /// resolves this for every event.
+    ///
+    /// Same-host loop-back rule: when the Matrix sender is this daemon's own
+    /// user, the authoring persona is skipped — same nuance as `dispatch`'s
+    /// `own_event`/`author` handling.
+    pub fn mailbox_recipients(&self, own_event: bool, env: &Envelope) -> Vec<&str> {
         if env.to == "*" {
             self.personas
                 .iter()
@@ -971,20 +1004,25 @@ async fn serve_connections(
 async fn handle_conn(stream: UnixStream, client: Client, registry: Arc<Registry>) -> Result<()> {
     let (read_half, mut write_half) = stream.into_split();
     let mut lines = BufReader::new(read_half).lines();
-    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+    let (tx, mut rx) = mpsc::unbounded_channel::<Arc<str>>();
     let mut registration = None;
 
     loop {
         tokio::select! {
             pushed = rx.recv() => {
                 let Some(pushed) = pushed else { break };
+                // A push is queued as its whole line, newline included.
                 write_half.write_all(pushed.as_bytes()).await?;
-                write_half.write_all(b"\n").await?;
             }
             line = lines.next_line() => {
                 let Some(line) = line? else { break };
                 if line.trim().is_empty() { continue; }
-                let req: Value = match serde_json::from_str(&line) {
+                let parsed = serde_json::from_str::<Value>(&line);
+                // #443: the parsed request owns its strings, so the line is
+                // not held while the op runs. For an upload it is the
+                // largest buffer there is.
+                drop(line);
+                let req = match parsed {
                     Ok(v) => v,
                     Err(e) => {
                         let reply = json!({"ok": false, "error": format!("bad json: {e}")});
@@ -1045,7 +1083,7 @@ async fn handle_conn(stream: UnixStream, client: Client, registry: Arc<Registry>
                     status["rooms"] = rooms_json(&summaries);
                     status
                 } else if let Some(conn) = &registration {
-                    match handle_op(op, &req, conn.persona, &client, &registry).await {
+                    match handle_op(req, conn.persona, &client, &registry).await {
                         Ok(v) => v,
                         Err(e) => json!({"ok": false, "error": format!("{e:#}")}),
                     }
@@ -1063,20 +1101,21 @@ async fn handle_conn(stream: UnixStream, client: Client, registry: Arc<Registry>
     Ok(())
 }
 
+/// One op from a connection past `hello`. It owns the request (#443) so an
+/// upload can drop it, and the Base64 payload in it, before waiting on Matrix.
 async fn handle_op(
-    op: &str,
-    req: &Value,
+    req: Value,
     persona: &str,
     client: &Client,
     registry: &Registry,
 ) -> Result<Value> {
-    match op {
+    match req["op"].as_str().unwrap_or("") {
         "send" => {
             let OutboundSend {
                 env,
                 degraded_from,
                 speak,
-            } = build_send_envelope(persona, req)?;
+            } = build_send_envelope(persona, &req)?;
             let room = resolve_room(client, req.get("room").and_then(Value::as_str))?;
             // D6, before any root claim, so a refusal holds nothing. Covers
             // the voice reply too.
@@ -1102,7 +1141,7 @@ async fn handle_op(
             let (known_root, relates_to, should_speak, root_claim) = loop {
                 let in_flight = {
                     let threads = registry.threads.lock().await;
-                    let (root, relation) = resolve_send_thread(&threads, room_id, req, &env);
+                    let (root, relation) = resolve_send_thread(&threads, room_id, &req, &env);
                     // No root with a `task_id` means no explicit `thread_root`
                     // either: that would have been the root (#194).
                     let claim = match (&root, &env.task_id) {
@@ -1189,8 +1228,11 @@ async fn handle_op(
             Ok(reply)
         }
         "send_image" => {
-            let img = parse_send_image(req)?;
+            let img = parse_send_image(&req)?;
             let room = resolve_room(client, req.get("room").and_then(Value::as_str))?;
+            // #443: `img` and `room` are owned, and the request still holds
+            // the image as Base64.
+            drop(req);
             // D6, before the upload, so a refusal leaves nothing behind.
             ensure_encrypted("send_image", &room).await?;
             let mut config = AttachmentConfig::new().info(AttachmentInfo::Image(BaseImageInfo {
@@ -1273,22 +1315,13 @@ async fn handle_op(
                 .and_then(Value::as_str)
                 .unwrap_or("");
             let content_type = fetch_media_type(claimed, &data)?;
-            let name = attachment
-                .get("name")
-                .cloned()
-                .unwrap_or(json!("attachment"));
-            use base64::Engine as _;
-            Ok(json!({
-                "ok": true,
-                "event_id": event_id.as_str(),
-                "content_type": content_type,
-                "name": name,
-                "size": data.len(),
-                "data_base64": base64::engine::general_purpose::STANDARD.encode(&data),
-            }))
+            let name = attachment["name"].as_str().unwrap_or("attachment");
+            let mut reply = download_reply(event_id.as_str(), name, &data);
+            reply["content_type"] = json!(content_type);
+            Ok(reply)
         }
         "send_file" => file::send_file(req, persona, client).await,
-        "fetch_file" => file::fetch_file(req, client).await,
+        "fetch_file" => file::fetch_file(&req, client).await,
         "react" => {
             // #220: an `m.annotation` reaction, sent as the daemon's own
             // account (D4 — one Matrix account speaks for every persona; the
@@ -1298,8 +1331,8 @@ async fn handle_op(
             // guard below only keeps them out of unencrypted rooms (D6). The
             // request is validated before the room is resolved, so a bad key
             // is reported on its own terms.
-            let target = parse_react(req)?;
-            let room = resolve_room(client, Some(required_room("react", req)?))?;
+            let target = parse_react(&req)?;
+            let room = resolve_room(client, Some(required_room("react", &req)?))?;
             ensure_encrypted("react", &room).await?;
             let content = ReactionEventContent::new(Annotation::new(target.event_id, target.key));
             let response = room.send(content).await.context("sending reaction")?;
@@ -1323,8 +1356,8 @@ async fn handle_op(
             // in an encrypted room; `Room::event` decrypts the target, so an
             // encrypted reaction is checked by its real type, and one it
             // cannot decrypt stays `m.room.encrypted` and is refused.
-            let target = parse_redact(req)?;
-            let room = resolve_room(client, Some(required_room("redact", req)?))?;
+            let target = parse_redact(&req)?;
+            let room = resolve_room(client, Some(required_room("redact", &req)?))?;
             let event = room
                 .event(&target.event_id, None)
                 .await
@@ -1354,8 +1387,8 @@ async fn handle_op(
             // homeserver files it under the target. `Room::relations`
             // decrypts each one; one that stays encrypted is counted in
             // `undecryptable`, never dropped silently (`reaction_rows`).
-            let target = parse_reactions(req)?;
-            let room = resolve_room(client, Some(required_room("reactions", req)?))?;
+            let target = parse_reactions(&req)?;
+            let room = resolve_room(client, Some(required_room("reactions", &req)?))?;
             let mut events: Vec<Value> = Vec::new();
             let mut from: Option<String> = None;
             let mut unscanned = true;
@@ -1515,12 +1548,12 @@ async fn handle_op(
             // hazard — it keeps being thread-replayed at boot and stays
             // addressable over RPC.
             // `room` is mandatory here, unlike every other room-taking op:
-            // `resolve_room(None)` falls through to "the sole joined room"
-            // (`pick_room_index`), which is a convenience worth having for
-            // `send`/`read` and a hazard for a destructive op — on a host that
-            // happens to be in exactly one room, a `leave` that forgot its
-            // `room` field would silently leave that room. Required
-            // explicitly, so the shorthand can never apply.
+            // `resolve_room(None)` falls through to "the sole joined room",
+            // which is a convenience worth having for `send`/`read` and a
+            // hazard for a destructive op — on a host that happens to be in
+            // exactly one room, a `leave` that forgot its `room` field would
+            // silently leave that room. Required explicitly, so the shorthand
+            // can never apply.
             let spec = req
                 .get("room")
                 .and_then(Value::as_str)
@@ -1649,7 +1682,7 @@ async fn handle_op(
             // by `DEFAULT_CHECK_BYTE_BUDGET` (#190), so large envelopes may
             // come back in fewer rows than `limit` — reported via
             // `more_available`/`remaining` like any other truncation.
-            let check = parse_check(req)?;
+            let check = parse_check(&req)?;
             let result = registry.check(persona, !check.peek, check.limit).await?;
             let more_available = result.more_available;
             let remaining = result.remaining;
@@ -1880,15 +1913,9 @@ fn resolve_send_thread(
         (None, Some(task_id)) => threads.root_for_task(room_id, task_id),
         (None, None) => None,
     };
-    let relates_to = match &known_root {
-        Some(root) => {
-            let latest = threads
-                .latest_in_thread(root)
-                .unwrap_or_else(|| root.clone());
-            Some(envelope::thread_relation(root, &latest))
-        }
-        None => None,
-    };
+    let relates_to = known_root
+        .as_deref()
+        .map(|root| envelope::thread_relation(root, threads.latest_in_thread(root)));
     (known_root, relates_to)
 }
 
@@ -2070,6 +2097,20 @@ fn build_send_envelope(persona: &str, req: &Value) -> Result<OutboundSend> {
         degraded_from,
         speak,
     })
+}
+
+/// Shared success fields after `fetch_media` or `fetch_file` validates the download.
+fn download_reply(event_id: &str, name: &str, data: &[u8]) -> Value {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    let mut reply = json!({
+        "ok": true,
+        "event_id": event_id,
+        "name": name,
+        "size": data.len(),
+    });
+    // Move the encoded string into the reply. Interpolating it in json! copies it.
+    reply["data_base64"] = Value::String(STANDARD.encode(data));
+    reply
 }
 
 /// Largest attachment `fetch_media` returns. matrix-sdk 0.18 buffers the
@@ -2537,68 +2578,6 @@ struct OutboundSend {
     speak: Option<bool>,
 }
 
-/// A joined room's addressable identifiers, projected out of a `Room` so the
-/// resolution logic (`pick_room_index`) is pure and unit-testable without a
-/// live homeserver — a `matrix_sdk::Room` can't be constructed offline.
-struct RoomAddr {
-    id: String,
-    name: Option<String>,
-    canonical_alias: Option<String>,
-    alt_aliases: Vec<String>,
-}
-
-impl RoomAddr {
-    fn of(room: &Room) -> Self {
-        RoomAddr {
-            id: room.room_id().to_string(),
-            name: room.name(),
-            canonical_alias: room.canonical_alias().map(|a| a.as_str().to_owned()),
-            alt_aliases: room
-                .alt_aliases()
-                .iter()
-                .map(|a| a.as_str().to_owned())
-                .collect(),
-        }
-    }
-
-    /// Whether `s` names this room — by id, display name, canonical alias, or
-    /// any alt alias (the issue's accepted address forms).
-    fn matches(&self, s: &str) -> bool {
-        self.id == s
-            || self.name.as_deref() == Some(s)
-            || self.canonical_alias.as_deref() == Some(s)
-            || self.alt_aliases.iter().any(|a| a == s)
-    }
-}
-
-/// Decide which room a spec resolves to. Returns the index into `rooms`.
-///
-/// Ambiguity is an **error**, never a silent first-match: once the fleet has
-/// several similarly-named rooms, guessing would misroute. A `None` spec is
-/// only valid when exactly one room is joined.
-fn pick_room_index(rooms: &[RoomAddr], spec: Option<&str>) -> Result<usize> {
-    match spec {
-        Some(s) => {
-            let matches: Vec<usize> = rooms
-                .iter()
-                .enumerate()
-                .filter(|(_, r)| r.matches(s))
-                .map(|(i, _)| i)
-                .collect();
-            match matches.as_slice() {
-                [only] => Ok(*only),
-                [] => anyhow::bail!("no joined room matching {s:?}"),
-                many => anyhow::bail!(
-                    "ambiguous room spec {s:?}: {} joined rooms match",
-                    many.len()
-                ),
-            }
-        }
-        None if rooms.len() == 1 => Ok(0),
-        None => anyhow::bail!("`room` required: {} rooms joined", rooms.len()),
-    }
-}
-
 /// How long `create_room` waits for the concurrent sync loop to deliver the
 /// new room's state before acknowledging anyway (#58). Normally one sync
 /// round-trip (well under a second); the ceiling only matters when the
@@ -2660,17 +2639,40 @@ where
         .collect()
 }
 
-/// Room by id, name, or alias, or the sole joined room when unambiguous.
-/// Ambiguous specs (more than one match) error rather than guessing.
+/// Whether `spec` names `room` — by id, display name, canonical alias, or
+/// any alt alias (the accepted address forms).
+fn room_matches(room: &Room, spec: &str) -> bool {
+    room.room_id().as_str() == spec
+        || room.name().as_deref() == Some(spec)
+        || room.canonical_alias().is_some_and(|a| a.as_str() == spec)
+        || room.alt_aliases().iter().any(|a| a.as_str() == spec)
+}
+
+/// Room by id, name, or alias, or the sole joined room when `spec` is omitted.
+///
+/// Ambiguity is an **error**, never a silent first-match: once the fleet has
+/// several similarly-named rooms, guessing would misroute. So every joined
+/// room is checked against the spec and counted once, however many of its
+/// fields match — and a spec that looks like a room id gets no shortcut,
+/// because another room may carry that id as its name. An omitted spec is
+/// only valid when exactly one room is joined, and reads no room fields.
 fn resolve_room(client: &Client, spec: Option<&str>) -> Result<Room> {
-    let joined: Vec<Room> = client
-        .joined_rooms()
-        .into_iter()
-        .filter(|r| r.state() == RoomState::Joined)
-        .collect();
-    let addrs: Vec<RoomAddr> = joined.iter().map(RoomAddr::of).collect();
-    let idx = pick_room_index(&addrs, spec)?;
-    Ok(joined.into_iter().nth(idx).expect("index within bounds"))
+    let mut rooms = client.joined_rooms();
+    rooms.retain(|room| room.state() == RoomState::Joined);
+    if let Some(s) = spec {
+        rooms.retain(|room| room_matches(room, s));
+    }
+    match (<[Room; 1]>::try_from(rooms), spec) {
+        (Ok([room]), _) => Ok(room),
+        (Err(rooms), Some(s)) if rooms.is_empty() => {
+            anyhow::bail!("no joined room matching {s:?}")
+        }
+        (Err(rooms), Some(s)) => anyhow::bail!(
+            "ambiguous room spec {s:?}: {} joined rooms match",
+            rooms.len()
+        ),
+        (Err(rooms), None) => anyhow::bail!("`room` required: {} rooms joined", rooms.len()),
+    }
 }
 
 /// D6: refuse to put anything into an unencrypted room (a Space, or a
@@ -3466,7 +3468,7 @@ mod tests {
         send(&mut write, json!({"op": "leave"})).await;
         let reply = recv(&mut read).await;
         assert_eq!(reply["ok"], false);
-        // The leave-specific message, not `pick_room_index`'s "`room`
+        // The leave-specific message, not `resolve_room`'s "`room`
         // required: N rooms joined" — the distinction is the point. This test
         // runs with no joined rooms, where the shorthand would have errored
         // anyway, so asserting the generic text would pass even if the
@@ -3571,14 +3573,14 @@ mod tests {
         .await;
         recv(&mut read).await;
 
-        registry.dispatch(r#"{"event":"from-self"}"#, true, "writer_agent");
+        registry.dispatch(|| json!({"event":"from-self"}), true, "writer_agent");
         let nothing = tokio::time::timeout(Duration::from_millis(200), recv(&mut read)).await;
         assert!(
             nothing.is_err(),
             "the authoring persona must not hear its own event"
         );
 
-        registry.dispatch(r#"{"event":"from-other"}"#, true, "research_agent");
+        registry.dispatch(|| json!({"event":"from-other"}), true, "research_agent");
         let pushed = tokio::time::timeout(Duration::from_millis(200), recv(&mut read))
             .await
             .expect("a different author's own-event should still be delivered");
@@ -3604,8 +3606,8 @@ mod tests {
             assert_eq!(reply["id"], 7);
 
             // A second distinct event exposes duplicate pushes without a sleep.
-            registry.dispatch(r#"{"event":"one"}"#, false, "writer_agent");
-            registry.dispatch(r#"{"event":"two"}"#, false, "writer_agent");
+            registry.dispatch(|| json!({"event":"one"}), false, "writer_agent");
+            registry.dispatch(|| json!({"event":"two"}), false, "writer_agent");
             for conn in [&mut first, &mut second] {
                 assert_eq!(conn.reply().await, json!({"event":"one"}));
                 assert_eq!(conn.reply().await, json!({"event":"two"}));
@@ -3613,7 +3615,7 @@ mod tests {
             first.write.shutdown().await.unwrap();
             first.handler.await.unwrap().unwrap();
             assert_eq!(registry.lock_conns().len(), 1);
-            registry.dispatch(r#"{"event":"three"}"#, false, "writer_agent");
+            registry.dispatch(|| json!({"event":"three"}), false, "writer_agent");
             assert_eq!(second.reply().await, json!({"event":"three"}));
             second.write.shutdown().await.unwrap();
             second.handler.await.unwrap().unwrap();
@@ -3643,10 +3645,185 @@ mod tests {
             deliver(&registry, "research_agent", "$research").await;
             agent.send(json!({"op": "check", "peek": true})).await;
             assert_eq!(event_ids(&agent.reply().await), ["$research"]);
-            registry.dispatch(r#"{"event":"self"}"#, true, "research_agent");
-            registry.dispatch(r#"{"event":"other"}"#, true, "writer_agent");
+            registry.dispatch(|| json!({"event":"self"}), true, "research_agent");
+            registry.dispatch(|| json!({"event":"other"}), true, "writer_agent");
             assert_eq!(agent.reply().await, json!({"event":"other"}));
             assert_eq!(registry.lock_conns().len(), 1);
+        })
+        .await;
+    }
+
+    // --- #440: one rendered push line, shared by the sockets that get it ---
+
+    /// A socket's push registration without the socket: the test keeps the
+    /// receiving end, so it holds the very lines `dispatch` queued.
+    struct PushListener<'a> {
+        registry: &'a Registry,
+        tx: mpsc::UnboundedSender<Arc<str>>,
+        queued: mpsc::UnboundedReceiver<Arc<str>>,
+        registration: Option<PushRegistration<'a>>,
+    }
+
+    impl<'a> PushListener<'a> {
+        fn hello(registry: &'a Registry, persona: &str) -> Self {
+            let (tx, queued) = mpsc::unbounded_channel();
+            let mut listener = PushListener {
+                registry,
+                tx,
+                queued,
+                registration: None,
+            };
+            listener.hello_again(persona);
+            listener
+        }
+
+        /// Another accepted `hello` on the same socket.
+        fn hello_again(&mut self, persona: &str) {
+            self.registry
+                .register_push(
+                    &json!({"persona": persona}),
+                    &self.tx,
+                    &mut self.registration,
+                )
+                .expect("an allowlisted persona");
+        }
+
+        /// What EOF does to the socket's registration.
+        fn disconnect(&mut self) {
+            self.registration = None;
+        }
+
+        /// The next line queued for this socket, if there is one.
+        fn next(&mut self) -> Option<Arc<str>> {
+            self.queued.try_recv().ok()
+        }
+    }
+
+    fn push_registry() -> Arc<Registry> {
+        Registry::new(
+            vec!["writer_agent".into(), "research_agent".into()],
+            Mailbox::open_in_memory().unwrap(),
+        )
+    }
+
+    /// `event` as [`Registry::dispatch`] takes it, counting each rendering.
+    fn counted(rendered: &std::cell::Cell<usize>, event: Value) -> impl FnOnce() -> Value + '_ {
+        move || {
+            rendered.set(rendered.get() + 1);
+            event
+        }
+    }
+
+    #[test]
+    fn dispatch_renders_no_push_when_no_socket_is_eligible() {
+        let registry = push_registry();
+        let rendered = std::cell::Cell::new(0);
+        let event = || counted(&rendered, json!({"event": "message"}));
+
+        // No socket at all, as when a restart delivers its downtime mail.
+        registry.dispatch(event(), false, "research_agent");
+        registry.dispatch(event(), true, "research_agent");
+        // Only the author's own sockets, however many of them.
+        let mut author = PushListener::hello(&registry, "research_agent");
+        let mut same_persona = PushListener::hello(&registry, "research_agent");
+        registry.dispatch(event(), true, "research_agent");
+        assert_eq!(rendered.get(), 0);
+        assert_eq!(author.next(), None);
+        assert_eq!(same_persona.next(), None);
+
+        // The same sockets do hear another host's agent of that name.
+        registry.dispatch(event(), false, "research_agent");
+        assert_eq!(rendered.get(), 1);
+        assert!(author.next().is_some());
+        assert!(same_persona.next().is_some());
+    }
+
+    #[test]
+    fn dispatch_renders_once_and_queues_every_eligible_socket_the_same_line() {
+        let registry = push_registry();
+        let mut writer = PushListener::hello(&registry, "writer_agent");
+        let mut same_persona = PushListener::hello(&registry, "writer_agent");
+        let mut author = PushListener::hello(&registry, "research_agent");
+        let rendered = std::cell::Cell::new(0);
+        // Newlines inside the event are escaped: only the framing one is raw.
+        let event = json!({"event": "message", "envelope": {"body": "two\nlines\n"}});
+
+        registry.dispatch(counted(&rendered, event.clone()), true, "research_agent");
+
+        assert_eq!(rendered.get(), 1);
+        let first = writer.next().expect("an eligible socket");
+        let second = same_persona.next().expect("an eligible socket");
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "each socket was queued its own copy of the line"
+        );
+        assert_eq!(&*first, format!("{event}\n"));
+        assert_eq!(first.matches('\n').count(), 1);
+        assert_eq!(writer.next(), None);
+        assert_eq!(same_persona.next(), None);
+        assert_eq!(author.next(), None);
+    }
+
+    #[test]
+    fn dispatch_filters_the_sockets_registered_once_the_push_is_rendered() {
+        let registry = push_registry();
+        let mut disconnects = PushListener::hello(&registry, "writer_agent");
+        let mut becomes_author = PushListener::hello(&registry, "writer_agent");
+        let mut was_author = PushListener::hello(&registry, "research_agent");
+        let mut connects = None;
+
+        registry.dispatch(
+            || {
+                // Every step below takes the registration lock.
+                assert!(
+                    registry.conns.try_lock().is_ok(),
+                    "the push is rendered under the registration lock"
+                );
+                disconnects.disconnect();
+                becomes_author.hello_again("research_agent");
+                was_author.hello_again("writer_agent");
+                connects = Some(PushListener::hello(&registry, "writer_agent"));
+                json!({"event": "message"})
+            },
+            true,
+            "research_agent",
+        );
+
+        assert_eq!(disconnects.next(), None);
+        assert_eq!(becomes_author.next(), None);
+        let switched = was_author.next().expect("no longer the author's socket");
+        let connected = connects
+            .expect("the push was rendered")
+            .next()
+            .expect("a socket that said hello during rendering");
+        assert!(Arc::ptr_eq(&switched, &connected));
+    }
+
+    #[tokio::test]
+    async fn pushes_reach_the_socket_one_line_each_and_replies_keep_their_framing() {
+        use tokio::io::AsyncReadExt as _;
+
+        within_ten_seconds(async {
+            let registry = push_registry();
+            let mut agent =
+                AgentConn::open(&offline_client().await, &registry, "writer_agent").await;
+            registry.dispatch(|| json!({"event": "one"}), false, "research_agent");
+            registry.dispatch(|| json!({"event": "two"}), false, "research_agent");
+            let pushes = "{\"event\":\"one\"}\n{\"event\":\"two\"}\n";
+            let mut written = vec![0; pushes.len()];
+            agent.read.read_exact(&mut written).await.unwrap();
+            assert_eq!(String::from_utf8(written).unwrap(), pushes);
+
+            // What follows the pushes is the next reply, not a blank line.
+            agent
+                .send(json!({"op": "hello", "persona": "writer_agent", "id": 7}))
+                .await;
+            let mut reply = String::new();
+            agent.read.read_line(&mut reply).await.unwrap();
+            assert_eq!(reply.matches('\n').count(), 1, "{reply:?}");
+            let reply: Value = serde_json::from_str(reply.trim_end_matches('\n')).unwrap();
+            assert_eq!(reply["id"], 7);
+            assert_eq!(reply["ok"], true);
         })
         .await;
     }
@@ -3896,87 +4073,154 @@ mod tests {
 
     // ---- room resolution: id/name/alias matching + ambiguity (AC #3) ------
     //
-    // `resolve_room` needs a live `Client`'s joined rooms, but its decision
-    // logic is factored into the pure `pick_room_index`/`RoomAddr::matches`,
-    // which are exercised here with no homeserver — the same match predicate
-    // and ambiguity rule `resolve_room` runs against real `Room`s.
+    // `resolve_room` filters the client's own joined `Room`s, and a
+    // `matrix_sdk::Room` can't be constructed offline — so each test syncs a
+    // client against a loopback `FakeHomeserver` holding the rooms it needs.
+    // That also covers how the SDK reads each address form out of room state
+    // (`m.room.name`, `m.room.canonical_alias`), not just the match rule.
 
-    fn addr(id: &str, name: Option<&str>, canonical: Option<&str>, alt: &[&str]) -> RoomAddr {
-        RoomAddr {
-            id: id.to_owned(),
-            name: name.map(str::to_owned),
-            canonical_alias: canonical.map(str::to_owned),
-            alt_aliases: alt.iter().map(|a| (*a).to_owned()).collect(),
+    /// A joined room to seed: `(id, name, canonical alias, alt aliases)`.
+    type SeedRoom<'a> = (&'a str, Option<&'a str>, Option<&'a str>, &'a [&'a str]);
+
+    /// A client that has joined exactly `rooms`.
+    async fn client_joined_to(rooms: &[SeedRoom<'_>]) -> Client {
+        let mut state = FakeSpaceState::default();
+        for &(id, name, canonical, alt) in rooms {
+            state.put(id, "m.room.member", FAKE_BOT, json!({"membership": "join"}));
+            if let Some(name) = name {
+                state.put(id, "m.room.name", "", json!({"name": name}));
+            }
+            if canonical.is_some() || !alt.is_empty() {
+                let mut aliases = json!({"alt_aliases": alt});
+                if let Some(canonical) = canonical {
+                    aliases["alias"] = json!(canonical);
+                }
+                state.put(id, "m.room.canonical_alias", "", aliases);
+            }
         }
+        FakeHomeserver::with_space(state)
+            .await
+            .logged_in_client()
+            .await
     }
 
-    #[test]
-    fn pick_room_ambiguous_name_errors_instead_of_first_match() {
+    /// The id `spec` resolves to, or the error text it fails with.
+    fn resolved(client: &Client, spec: Option<&str>) -> Result<String, String> {
+        resolve_room(client, spec)
+            .map(|room| room.room_id().to_string())
+            .map_err(|e| e.to_string())
+    }
+
+    #[tokio::test]
+    async fn resolve_room_ambiguous_name_errors_instead_of_first_match() {
         // The latent bug this fixes: two joined rooms sharing a display name
         // must error, not silently route to whichever one happens to be first.
-        let rooms = [
-            addr("!a:x", Some("fleet"), None, &[]),
-            addr("!b:x", Some("fleet"), None, &[]),
-        ];
-        let err = pick_room_index(&rooms, Some("fleet")).unwrap_err();
-        assert!(
-            err.to_string().contains("ambiguous"),
-            "expected an ambiguity error, got: {err}"
-        );
-    }
-
-    #[test]
-    fn pick_room_resolves_by_canonical_alias() {
-        let rooms = [
-            addr("!a:x", Some("General"), Some("#fleet-vibesql:x"), &[]),
-            addr("!b:x", Some("Other"), Some("#other:x"), &[]),
-        ];
+        let client = client_joined_to(&[
+            ("!a:x", Some("fleet"), None, &[]),
+            ("!b:x", Some("fleet"), None, &[]),
+        ])
+        .await;
         assert_eq!(
-            pick_room_index(&rooms, Some("#fleet-vibesql:x")).unwrap(),
-            0
+            resolved(&client, Some("fleet")),
+            Err("ambiguous room spec \"fleet\": 2 joined rooms match".to_owned())
         );
     }
 
-    #[test]
-    fn pick_room_resolves_by_alt_alias() {
-        let rooms = [
-            addr("!a:x", Some("General"), Some("#canon:x"), &["#alt-fleet:x"]),
-            addr("!b:x", Some("Other"), None, &[]),
-        ];
-        assert_eq!(pick_room_index(&rooms, Some("#alt-fleet:x")).unwrap(), 0);
+    #[tokio::test]
+    async fn resolve_room_by_canonical_alias() {
+        let client = client_joined_to(&[
+            ("!a:x", Some("General"), Some("#fleet-vibesql:x"), &[]),
+            ("!b:x", Some("Other"), Some("#other:x"), &[]),
+        ])
+        .await;
+        assert_eq!(
+            resolved(&client, Some("#fleet-vibesql:x")),
+            Ok("!a:x".to_owned())
+        );
     }
 
-    #[test]
-    fn pick_room_resolves_by_id_and_name_unchanged() {
+    #[tokio::test]
+    async fn resolve_room_by_alt_alias() {
+        let client = client_joined_to(&[
+            ("!a:x", Some("General"), Some("#canon:x"), &["#alt-fleet:x"]),
+            ("!b:x", Some("Other"), None, &[]),
+        ])
+        .await;
+        assert_eq!(
+            resolved(&client, Some("#alt-fleet:x")),
+            Ok("!a:x".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_room_by_id_and_name_unchanged() {
         // Regression: the existing id/name paths still resolve as before.
-        let rooms = [
-            addr("!a:x", Some("writer"), None, &[]),
-            addr("!b:x", Some("research"), None, &[]),
-        ];
-        assert_eq!(pick_room_index(&rooms, Some("!b:x")).unwrap(), 1);
-        assert_eq!(pick_room_index(&rooms, Some("research")).unwrap(), 1);
+        let client = client_joined_to(&[
+            ("!a:x", Some("writer"), None, &[]),
+            ("!b:x", Some("research"), None, &[]),
+        ])
+        .await;
+        assert_eq!(resolved(&client, Some("!b:x")), Ok("!b:x".to_owned()));
+        assert_eq!(resolved(&client, Some("research")), Ok("!b:x".to_owned()));
     }
 
-    #[test]
-    fn pick_room_unknown_spec_errors() {
-        let rooms = [addr("!a:x", Some("writer"), None, &[])];
-        let err = pick_room_index(&rooms, Some("nope")).unwrap_err();
-        assert!(err.to_string().contains("no joined room matching"));
+    #[tokio::test]
+    async fn resolve_room_unknown_spec_errors() {
+        let client = client_joined_to(&[("!a:x", Some("writer"), None, &[])]).await;
+        assert_eq!(
+            resolved(&client, Some("nope")),
+            Err("no joined room matching \"nope\"".to_owned())
+        );
     }
 
-    #[test]
-    fn pick_room_none_spec_defaults_only_when_single_room() {
-        let one = [addr("!a:x", Some("writer"), None, &[])];
-        assert_eq!(pick_room_index(&one, None).unwrap(), 0);
+    #[tokio::test]
+    async fn resolve_room_none_spec_defaults_only_when_single_room() {
+        let one = client_joined_to(&[("!a:x", Some("writer"), None, &[])]).await;
+        assert_eq!(resolved(&one, None), Ok("!a:x".to_owned()));
 
-        let two = [
-            addr("!a:x", Some("writer"), None, &[]),
-            addr("!b:x", Some("research"), None, &[]),
-        ];
-        assert!(pick_room_index(&two, None).is_err());
+        let two = client_joined_to(&[
+            ("!a:x", Some("writer"), None, &[]),
+            ("!b:x", Some("research"), None, &[]),
+        ])
+        .await;
+        assert_eq!(
+            resolved(&two, None),
+            Err("`room` required: 2 rooms joined".to_owned())
+        );
 
-        let none: [RoomAddr; 0] = [];
-        assert!(pick_room_index(&none, None).is_err());
+        let none = client_joined_to(&[]).await;
+        assert_eq!(
+            resolved(&none, None),
+            Err("`room` required: 0 rooms joined".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_room_counts_a_room_matching_by_name_and_alias_once() {
+        // One room reachable through three of its own fields is still one
+        // room: unambiguous, even with a second room joined.
+        let client = client_joined_to(&[
+            ("!a:x", Some("#fleet:x"), Some("#fleet:x"), &["#fleet:x"]),
+            ("!b:x", Some("Other"), None, &[]),
+        ])
+        .await;
+        assert_eq!(resolved(&client, Some("#fleet:x")), Ok("!a:x".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn resolve_room_id_matching_another_rooms_name_is_ambiguous() {
+        // A room id gets no shortcut past the other rooms: a second room
+        // named after it makes the spec ambiguous, so a `send` or `leave`
+        // addressed that way fails instead of picking one.
+        let client = client_joined_to(&[
+            ("!a:x", Some("writer"), None, &[]),
+            ("!b:x", Some("!a:x"), None, &[]),
+        ])
+        .await;
+        assert_eq!(
+            resolved(&client, Some("!a:x")),
+            Err("ambiguous room spec \"!a:x\": 2 joined rooms match".to_owned())
+        );
     }
 
     // ---- unsupported-version surfacing dedup (§7.2, §9) --------------------
@@ -4164,7 +4408,7 @@ mod tests {
             "$root",
             &thread_env("research_agent", Some("t")),
         );
-        assert_eq!(threads.latest_in_thread("$root").as_deref(), Some("$root"));
+        assert_eq!(threads.latest_in_thread("$root"), "$root");
 
         threads.observe(
             TEST_ROOM,
@@ -4172,10 +4416,48 @@ mod tests {
             "$reply1",
             &thread_env("writer_agent", Some("t")),
         );
+        assert_eq!(threads.latest_in_thread("$root"), "$reply1");
+    }
+
+    /// #436: a standalone event is its own thread root and its own fallback,
+    /// so observing it records no reply. A thread holds one entry however
+    /// many replies it has, and seeing its root again is not one of them.
+    #[test]
+    fn thread_state_records_replies_only_and_one_per_thread() {
+        let mut threads = ThreadState::default();
+        for n in 0..300 {
+            let (id, task) = (format!("${n}"), format!("task_{n}"));
+            // Broadcasts, addressed messages and new tasks alike.
+            let env = match n % 3 {
+                0 => thread_env("*", None),
+                1 => thread_env("research_agent", None),
+                _ => thread_env("research_agent", Some(&task)),
+            };
+            threads.observe(TEST_ROOM, &id, &id, &env);
+            assert_eq!(threads.latest_in_thread(&id), id);
+        }
+        assert_eq!(threads.threads_with_replies(), 0);
+        // Everything else an observation records is still there.
+        assert_eq!(threads.recipient_of(TEST_ROOM, "$0").as_deref(), Some("*"));
         assert_eq!(
-            threads.latest_in_thread("$root").as_deref(),
-            Some("$reply1")
+            threads.target_for_thread("$1").as_deref(),
+            Some("research_agent")
         );
+        assert_eq!(
+            threads.root_for_task(TEST_ROOM, "task_2").as_deref(),
+            Some("$2")
+        );
+
+        let env = thread_env("writer_agent", Some("task_2"));
+        for reply in ["$reply1", "$reply2", "$reply3"] {
+            threads.observe(TEST_ROOM, "$2", reply, &env);
+            assert_eq!(threads.latest_in_thread("$2"), reply);
+            assert_eq!(threads.threads_with_replies(), 1);
+        }
+        // The root comes round again (a send's sync echo, a replay).
+        threads.observe(TEST_ROOM, "$2", "$2", &env);
+        assert_eq!(threads.latest_in_thread("$2"), "$reply3");
+        assert_eq!(threads.threads_with_replies(), 1);
     }
 
     #[test]
@@ -4765,14 +5047,16 @@ mod tests {
             joined_members: Some(2),
             ..Default::default()
         };
+        let env = env_to("@robb:x", "*");
         registry
-            .mailbox_deliver_with_matrix(
-                false,
+            .mailbox
+            .deliver_with_matrix(
+                &registry.mailbox_recipients(false, &env),
                 "!room:x",
                 "$1",
                 "@robb:x",
-                &env_to("@robb:x", "*"),
-                Some(&meta),
+                &env,
+                std::future::ready(meta),
             )
             .await
             .unwrap();
@@ -4819,13 +5103,14 @@ mod tests {
             panic!("expected Envelope");
         };
         registry
-            .mailbox_deliver_with_matrix(
-                false,
+            .mailbox
+            .deliver_with_matrix(
+                &registry.mailbox_recipients(false, &env),
                 "!room:x",
                 "$1",
                 "@safehoused-hostb:x",
                 &env,
-                Some(&envelope::matrix_meta_from_content(&content)),
+                std::future::ready(envelope::matrix_meta_from_content(&content)),
             )
             .await
             .unwrap();
@@ -7686,7 +7971,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_file_round_trips_encrypted() {
+    async fn a_file_and_an_image_round_trip_encrypted() {
         let hs = FakeHomeserver::with_files().await;
         let (mut write, mut read) = spawn_live_conn(&hs).await;
         for data in [random_bytes(4096), Vec::new()] {
@@ -7723,6 +8008,69 @@ mod tests {
             assert_eq!(got["name"], "s.tar");
             assert_eq!(got["mimetype"], "application/octet-stream");
         }
+
+        // #443: an image, on the connection that has already carried the
+        // uploads above.
+        let mut image = b"\x89PNG\r\n\x1a\n".to_vec();
+        image.extend(random_bytes(4096));
+        let sent = ask(
+            &mut write,
+            &mut read,
+            json!({"op": "send_image", "id": 9, "content_type": "image/png",
+                   "image_base64": b64(&image), "filename": "s.png"}),
+        )
+        .await;
+        assert_eq!(sent["ok"], true, "{sent}");
+        assert_eq!(sent["id"], 9);
+        {
+            let files = hs.files.lock().unwrap();
+            let files = files.as_ref().unwrap();
+            assert_eq!(files.events.last().unwrap().1, "m.room.encrypted");
+            assert_ne!(files.media.last().unwrap(), &image);
+        }
+        let got = ask(
+            &mut write,
+            &mut read,
+            json!({"op": "fetch_media", "room": FAKE_ROOM, "event_id": sent["event_id"]}),
+        )
+        .await;
+        assert_eq!(got["ok"], true, "{got}");
+        assert_eq!(got["data_base64"], b64(&image));
+        assert_eq!(got["size"], image.len());
+        assert_eq!(got["content_type"], "image/png");
+        assert_eq!(got["name"], "s.png");
+    }
+
+    #[tokio::test]
+    async fn fetch_media_round_trips_an_image() {
+        let hs = FakeHomeserver::with_files().await;
+        let (mut write, mut read) = spawn_live_conn(&hs).await;
+        let data = b"\x89PNG\r\n\x1a\n\xff\xff";
+        let encoded = b64(data);
+        // Put a multibyte character at the 200-character media name limit.
+        let name = format!("{}é", "a".repeat(199));
+        let sent = ask(
+            &mut write,
+            &mut read,
+            json!({"op": "send_image", "content_type": "image/png",
+                   "image_base64": encoded, "filename": format!("{name}.png")}),
+        )
+        .await;
+        assert_eq!(sent["ok"], true, "{sent}");
+        let got = ask(
+            &mut write,
+            &mut read,
+            json!({"op": "fetch_media", "id": 7, "event_id": sent["event_id"]}),
+        )
+        .await;
+        assert_eq!(
+            got,
+            json!({
+                "ok": true, "id": 7, "event_id": sent["event_id"],
+                "content_type": "image/png", "name": name,
+                "size": data.len(), "data_base64": encoded,
+            })
+        );
     }
 
     #[tokio::test]
@@ -9023,6 +9371,123 @@ mod tests {
 
             first.accept("$first");
             assert_eq!(writer.reply().await["event_id"], "$first");
+        })
+        .await;
+    }
+
+    /// #436: a send records its own event at once, and sync hands the same
+    /// event back later. By then the task's root can have a reply, and the
+    /// root coming round again is not a newer event: the next send still
+    /// falls back to the reply (§2), before that reply's own echo arrives.
+    #[tokio::test]
+    async fn a_root_echo_leaves_the_newer_reply_as_the_thread_fallback() {
+        within_ten_seconds(async {
+            let (hs, mut sends) = FakeHomeserver::with_held_text_sends().await;
+            let client = hs.logged_in_client().await;
+            let registry = Registry::new(
+                vec!["writer_agent".to_owned(), "research_agent".to_owned()],
+                Mailbox::open_in_memory().unwrap(),
+            );
+            let mut writer = AgentConn::open(&client, &registry, "writer_agent").await;
+            let mut researcher = AgentConn::open(&client, &registry, "research_agent").await;
+
+            writer.send(task_send(FAKE_ROOM, "first")).await;
+            let root = next_held(&mut sends).await.accept("$root");
+            assert_eq!(root.body.get("m.relates_to"), None);
+            assert_eq!(writer.reply().await["event_id"], "$root");
+
+            researcher.send(task_send(FAKE_ROOM, "second")).await;
+            let reply = next_held(&mut sends).await.accept("$reply");
+            assert_eq!(
+                reply.body["m.relates_to"],
+                json!({
+                    "rel_type": "m.thread",
+                    "event_id": "$root",
+                    "is_falling_back": true,
+                    "m.in_reply_to": {"event_id": "$root"},
+                })
+            );
+            assert_eq!(researcher.reply().await["event_id"], "$reply");
+
+            // Sync delivers the root, exactly as the homeserver accepted it.
+            // The reply's echo is still to come.
+            let echo = serde_json::from_value(json!({
+                "type": "m.room.message", "event_id": "$root", "sender": FAKE_BOT,
+                "origin_server_ts": 1, "content": root.body,
+            }))
+            .expect("raw event");
+            let contexts = crate::HandlerContexts {
+                registry,
+                invite_allowlist: Arc::new(None),
+                unknown_persona_ack: true,
+                egress: None,
+                transcriber: None,
+                alone_watch: None,
+            };
+            let room = client
+                .get_room(<&RoomId>::try_from(FAKE_ROOM).unwrap())
+                .expect("joined room");
+            crate::route_timeline_event(&client, &room, &contexts, &echo, crate::Turn::default())
+                .await;
+            // It was routed as the daemon's own event: the other agent hears it.
+            let heard = researcher.reply().await;
+            assert_eq!(heard["event"], "message", "{heard}");
+            assert_eq!(heard["event_id"], "$root", "{heard}");
+
+            writer.send(task_send(FAKE_ROOM, "third")).await;
+            let third = next_held(&mut sends).await.accept("$third");
+            assert_eq!(
+                third.body["m.relates_to"],
+                json!({
+                    "rel_type": "m.thread",
+                    "event_id": "$root",
+                    "is_falling_back": true,
+                    "m.in_reply_to": {"event_id": "$reply"},
+                })
+            );
+            assert_eq!(writer.reply().await["event_id"], "$third");
+        })
+        .await;
+    }
+
+    /// #436: a `thread_root` the daemon has never observed is its own
+    /// fallback. #194: it wins over the root its `task_id` already has, and
+    /// that task keeps its root and its latest reply.
+    #[tokio::test]
+    async fn an_unseen_explicit_thread_root_leaves_an_established_task_thread_alone() {
+        within_ten_seconds(async {
+            let (mut writer, mut researcher, mut sends, _hs) = two_agents_and_held_sends().await;
+
+            writer.send(task_send(FAKE_ROOM, "first")).await;
+            next_held(&mut sends).await.accept("$root");
+            assert_eq!(writer.reply().await["event_id"], "$root");
+            researcher.send(task_send(FAKE_ROOM, "second")).await;
+            next_held(&mut sends).await.accept("$reply");
+            assert_eq!(researcher.reply().await["event_id"], "$reply");
+
+            let mut explicit = task_send(FAKE_ROOM, "in the human's thread");
+            explicit["thread_root"] = json!("$human-thread");
+            researcher.send(explicit).await;
+            let threaded = next_held(&mut sends).await.accept("$threaded");
+            assert_eq!(
+                threaded.body["m.relates_to"],
+                json!({
+                    "rel_type": "m.thread",
+                    "event_id": "$human-thread",
+                    "is_falling_back": true,
+                    "m.in_reply_to": {"event_id": "$human-thread"},
+                })
+            );
+            assert_eq!(researcher.reply().await["event_id"], "$threaded");
+
+            // The task's own thread is where it was.
+            writer.send(task_send(FAKE_ROOM, "third")).await;
+            let third = next_held(&mut sends).await.accept("$third");
+            assert_eq!(
+                third.body["m.relates_to"],
+                envelope::thread_relation("$root", "$reply")
+            );
+            assert_eq!(writer.reply().await["event_id"], "$third");
         })
         .await;
     }
