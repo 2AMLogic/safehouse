@@ -51,8 +51,9 @@
 //! minted credential. A *definite* rejection (a duplicate account, a
 //! disallowed username — any failed-command reply) is the exception: the
 //! handoff file is removed and the process exits non-zero. Only a reply that
-//! names the event id of the command this run sent is considered; anything
-//! else in the admin room (another run's reply, chatter) is skipped.
+//! names the event id of the command this run sent is considered, and the
+//! first one decides; anything else in the admin room (another run's reply,
+//! chatter, a later answer) is skipped without being kept.
 //!
 //! Deliberately NOT a persistent session: a fresh login every run,
 //! matrix-sdk's default in-memory store, nothing written to disk.
@@ -69,7 +70,7 @@ use std::{
     fs,
     io::Write as _,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::Duration,
 };
 
@@ -79,12 +80,11 @@ use matrix_sdk::{
     event_handler::Ctx,
     ruma::{
         events::room::message::{OriginalSyncRoomMessageEvent, Relation},
-        EventId, OwnedEventId, OwnedRoomAliasId, OwnedRoomId,
+        OwnedEventId, OwnedRoomAliasId, OwnedRoomId, UserId,
     },
     Client, Room,
 };
 use serde_json::json;
-use tokio::sync::mpsc;
 
 fn required(var: &str) -> Result<String> {
     env::var(var).with_context(|| format!("{var} must be set"))
@@ -342,76 +342,63 @@ async fn resolve_room(client: &Client, spec: &str) -> Result<Room> {
     })
 }
 
-/// A non-own message seen in the admin room, with the event it answers.
-struct AdminMessage {
-    sender: String,
-    /// The `m.in_reply_to` target or thread root, if the message has one.
-    answers: Option<OwnedEventId>,
-    body: String,
-}
-
-/// Shared state for the reply-capture event handler below: which room to
-/// watch, and where to forward what it sees.
+/// Shared state for the reply-capture event handler below: the command this
+/// run sent, and the first admin-room message that answers it. Nothing else
+/// seen in the room is retained.
 struct AckWatch {
-    target_room: OwnedRoomId,
-    tx: mpsc::UnboundedSender<AdminMessage>,
+    command_id: OwnedEventId,
+    reply: OnceLock<OriginalSyncRoomMessageEvent>,
 }
 
-/// Forwards every non-own message seen in the target room to the ack
-/// channel. Named function (not a closure) to match this codebase's
-/// established `add_event_handler` convention (see `safehoused/src/
-/// main.rs`'s `on_invite`/`on_message`) rather than fighting the
-/// `EventHandler` trait's bounds with a capturing closure.
+impl AckWatch {
+    /// Keeps `event` if it is the first message from anyone but `own_user`
+    /// that answers the command; every other event is dropped here.
+    fn offer(&self, own_user: Option<&UserId>, event: OriginalSyncRoomMessageEvent) {
+        if Some(event.sender.as_ref()) == own_user {
+            return; // our own echoed command, not a reply
+        }
+        // Tuwunel tags admin-command output as a reply to the command, or (with
+        // `admin_output_threads`) as a thread rooted at it.
+        let answers = match &event.content.relates_to {
+            Some(Relation::Reply(reply)) => Some(&reply.in_reply_to.event_id),
+            Some(Relation::Thread(thread)) => Some(&thread.event_id),
+            _ => None,
+        };
+        if answers == Some(&self.command_id) {
+            // A later answer to the same command loses to the one already held.
+            let _ = self.reply.set(event);
+        }
+    }
+}
+
+/// Offers each admin-room message to the ack watch. Registered on the room
+/// itself (`Room::add_event_handler`), so no other room's events reach it.
+/// Named function (not a closure) to match this codebase's established
+/// `add_event_handler` convention (see `safehoused/src/main.rs`'s
+/// `on_invite`/`on_message`) rather than fighting the `EventHandler` trait's
+/// bounds with a capturing closure.
 async fn on_message(
     event: OriginalSyncRoomMessageEvent,
-    room: Room,
     client: Client,
     Ctx(watch): Ctx<Arc<AckWatch>>,
 ) {
-    if room.room_id() != watch.target_room {
-        return;
-    }
-    if Some(event.sender.as_ref()) == client.user_id() {
-        return; // our own echoed command, not a reply
-    }
-    // Tuwunel tags admin-command output as a reply to the command, or (with
-    // `admin_output_threads`) as a thread rooted at it.
-    let answers = match &event.content.relates_to {
-        Some(Relation::Reply(reply)) => Some(reply.in_reply_to.event_id.clone()),
-        Some(Relation::Thread(thread)) => Some(thread.event_id.clone()),
-        _ => None,
-    };
-    let _ = watch.tx.send(AdminMessage {
-        sender: event.sender.to_string(),
-        answers,
-        body: event.content.body().to_owned(),
-    });
-}
-
-/// Drains `rx` up to the first message that answers `command_id`, discarding
-/// every other message.
-fn take_reply(
-    rx: &mut mpsc::UnboundedReceiver<AdminMessage>,
-    command_id: &EventId,
-) -> Option<AdminMessage> {
-    std::iter::from_fn(|| rx.try_recv().ok())
-        .find(|message| message.answers.as_deref() == Some(command_id))
+    watch.offer(client.user_id(), event);
 }
 
 /// Polls forward via repeated `sync_once` calls (matrix-sdk reuses the
 /// previous sync token by default — see `SyncSettings::default()`'s
 /// `SyncToken::ReusePrevious` — so each call continues where the last left
-/// off) until either a reply to `command_id` arrives on `rx` or `deadline`
-/// elapses.
-async fn wait_for_ack(
+/// off) until either `watch` holds a reply to its command or `deadline`
+/// elapses. The slot is read before the deadline is, so a sync that runs past
+/// the deadline still has its reply honoured.
+async fn wait_for_ack<'a>(
     client: &Client,
-    rx: &mut mpsc::UnboundedReceiver<AdminMessage>,
-    command_id: &EventId,
+    watch: &'a AckWatch,
     deadline: Duration,
-) -> Option<AdminMessage> {
+) -> Option<&'a OriginalSyncRoomMessageEvent> {
     let start = tokio::time::Instant::now();
     loop {
-        if let Some(reply) = take_reply(rx, command_id) {
+        if let Some(reply) = watch.reply.get() {
             return Some(reply);
         }
         if start.elapsed() >= deadline {
@@ -427,9 +414,6 @@ async fn wait_for_ack(
         let _ = client
             .sync_once(SyncSettings::default().timeout(step))
             .await;
-        if let Some(reply) = take_reply(rx, command_id) {
-            return Some(reply);
-        }
     }
 }
 
@@ -510,13 +494,6 @@ async fn main() -> Result<()> {
 
     let room = resolve_room(&client, &admin_room_spec).await?;
 
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    client.add_event_handler_context(Arc::new(AckWatch {
-        target_room: room.room_id().to_owned(),
-        tx,
-    }));
-    client.add_event_handler(on_message);
-
     // The handoff is established BEFORE the command is sent: an existing
     // destination or a write failure aborts here, while no account has been
     // minted yet. The file is exclusive and complete (a partial write removes
@@ -559,22 +536,34 @@ async fn main() -> Result<()> {
             ),
             None => "sending admin command".to_owned(),
         })?;
-    let command_id = sent.response.event_id;
+
+    // The reply watch starts only now that the command has an id to match:
+    // the initial sync is done and the next one runs inside the wait below
+    // (no background sync), so no reply can slip past in between.
+    let watch = Arc::new(AckWatch {
+        command_id: sent.response.event_id,
+        reply: OnceLock::new(),
+    });
+    client.add_event_handler_context(Arc::clone(&watch));
+    room.add_event_handler(on_message);
 
     println!(
         "provision-host: waiting up to {ack_timeout_secs}s for a reply in the admin room \
          (best-effort — see module docs; absence of a reply is not treated as failure)"
     );
     let ack_timeout = Duration::from_secs(ack_timeout_secs);
-    match wait_for_ack(&client, &mut rx, &command_id, ack_timeout).await {
-        Some(AdminMessage { sender, body, .. }) => {
+    match wait_for_ack(&client, &watch, ack_timeout).await {
+        Some(reply) => {
+            // Classified on the body as sent; only the echo is redacted.
+            let body = reply.content.body();
             println!(
-                "provision-host: reply from {sender}: {}",
-                redact_reply(&body, &new_password)
+                "provision-host: reply from {}: {}",
+                reply.sender,
+                redact_reply(body, &new_password)
             );
             let outcome = if is_create {
-                classify_create_reply(&body, &bot_localpart)
-            } else if ack_mentions_user(&body, &bot_localpart) {
+                classify_create_reply(body, &bot_localpart)
+            } else if ack_mentions_user(body, &bot_localpart) {
                 CreateOutcome::Acknowledged
             } else {
                 CreateOutcome::Unconfirmed
@@ -723,28 +712,57 @@ mod tests {
         }
     }
 
-    #[test]
-    fn take_reply_skips_everything_that_does_not_answer_the_command() {
-        let ours = EventId::parse("$ours").unwrap();
-        let other = EventId::parse("$other").unwrap();
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        for (answers, body) in [
-            (None, "chatter"),
-            (Some(other), "other reply"),
-            (Some(ours.clone()), "our reply"),
-        ] {
-            let sender = "@server:example.com".to_owned();
-            let body = body.to_owned();
-            assert!(tx
-                .send(AdminMessage {
-                    sender,
-                    answers,
-                    body
-                })
-                .is_ok());
+    /// An admin-room message as sync delivers it, optionally related to
+    /// another event.
+    fn message(
+        sender: &str,
+        relates_to: Option<serde_json::Value>,
+        body: &str,
+    ) -> OriginalSyncRoomMessageEvent {
+        let mut content = json!({"msgtype": "m.notice", "body": body});
+        if let Some(relates_to) = relates_to {
+            content["m.relates_to"] = relates_to;
         }
-        assert_eq!(take_reply(&mut rx, &ours).unwrap().body, "our reply");
-        assert!(take_reply(&mut rx, &ours).is_none());
+        serde_json::from_value(json!({
+            "type": "m.room.message",
+            "event_id": "$reply",
+            "sender": sender,
+            "origin_server_ts": 1,
+            "content": content,
+        }))
+        .unwrap()
+    }
+
+    /// Only the first message answering our command is kept — as a direct
+    /// reply or as a thread rooted at it, in either order — and nothing that
+    /// comes before or after it in the room is.
+    #[test]
+    fn ack_watch_keeps_only_the_first_answer_to_the_command() {
+        let admin = UserId::parse("@admin:example.com").unwrap();
+        let server = "@server:example.com";
+        let reply_to = |id: &str| Some(json!({"m.in_reply_to": {"event_id": id}}));
+        let thread_on = |id: &str| Some(json!({"rel_type": "m.thread", "event_id": id}));
+        for [first, second] in [
+            [reply_to("$ours"), thread_on("$ours")],
+            [thread_on("$ours"), reply_to("$ours")],
+        ] {
+            let watch = AckWatch {
+                command_id: OwnedEventId::try_from("$ours").unwrap(),
+                reply: OnceLock::new(),
+            };
+            for (sender, relates_to, body) in [
+                (server, None, "chatter"),
+                (server, reply_to("$other"), "another command's reply"),
+                (server, thread_on("$other"), "another command's thread"),
+                (admin.as_str(), reply_to("$ours"), "our own message"),
+            ] {
+                watch.offer(Some(&admin), message(sender, relates_to, body));
+            }
+            assert!(watch.reply.get().is_none());
+            watch.offer(Some(&admin), message(server, first, "first answer"));
+            watch.offer(Some(&admin), message(server, second, "second answer"));
+            assert_eq!(watch.reply.get().unwrap().content.body(), "first answer");
+        }
     }
 
     #[test]

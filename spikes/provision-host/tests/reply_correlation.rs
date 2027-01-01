@@ -1,7 +1,8 @@
 //! Runs the real `provision-host create` against a loopback fake homeserver
 //! whose admin room answers two commands: this run's and another's. Only the
 //! reply tagged with this run's command may decide whether the password
-//! handoff file survives, in either arrival order.
+//! handoff file survives, in either arrival order — and when this run's
+//! command is answered twice, only the first answer does.
 
 use std::{
     fs,
@@ -175,6 +176,16 @@ fn our_rejection_after_another_commands_success_removes_the_handoff() {
 #[test]
 fn our_rejection_before_another_commands_success_removes_the_handoff() {
     assert_rejected("d", "fixture-pw", &[(OURS, DUPLICATE), ("$other", CREATED)]);
+}
+
+#[test]
+fn our_success_before_our_rejection_keeps_the_handoff() {
+    assert_kept("f", "fixture-pw", &[(OURS, CREATED), (OURS, DUPLICATE)]);
+}
+
+#[test]
+fn our_rejection_before_our_success_removes_the_handoff() {
+    assert_rejected("g", "fixture-pw", &[(OURS, DUPLICATE), (OURS, CREATED)]);
 }
 
 #[test]

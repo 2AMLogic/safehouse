@@ -817,48 +817,6 @@ impl Registry {
         }
     }
 
-    /// #229: fan a redaction notification out to **every** locally-registered
-    /// persona's durable mailbox, so `check` (not live push) delivers the
-    /// deletion signal to archive-keeping clients.
-    ///
-    /// A dedicated delivery method on purpose — it deliberately bypasses
-    /// [`Self::mailbox_recipients`]: the §7 recipient-selection rules (direct
-    /// address, own-author loop-back suppression) are meaningless for a
-    /// redaction, because after the target event is stripped its routing can
-    /// no longer be reconstructed — every local persona may hold an archived
-    /// copy, so every local persona is told, including for redactions sent by
-    /// this daemon's own Matrix account.
-    ///
-    /// Every persona is attempted even when an earlier one fails (one
-    /// persona's broken mailbox must not starve the rest); the first failure
-    /// is returned so the caller can log it. Re-observed redactions are
-    /// deduplicated per persona by [`Mailbox::deliver_redaction`].
-    pub async fn mailbox_deliver_redaction(
-        &self,
-        room_id: &str,
-        event_id: &str,
-        sender: &str,
-        redacts: &str,
-    ) -> anyhow::Result<()> {
-        let env = crate::mailbox::redaction_envelope(sender, room_id, redacts);
-        let mut first_err: Option<anyhow::Error> = None;
-        for persona in &self.personas {
-            if let Err(err) = self
-                .mailbox
-                .deliver_redaction(persona, room_id, event_id, sender, redacts, &env)
-                .await
-            {
-                first_err.get_or_insert(anyhow::anyhow!(
-                    "delivering redaction {event_id} to persona {persona:?}: {err:#}"
-                ));
-            }
-        }
-        match first_err {
-            Some(err) => Err(err),
-            None => Ok(()),
-        }
-    }
-
     /// #302: durably note that `event_id` addressed the thread rooted at
     /// `thread_root` to `persona` — see [`Mailbox::record_thread_target`].
     pub async fn record_thread_target(
@@ -1612,7 +1570,11 @@ async fn handle_op(
                     "parent_space": reciprocal_parent_space(&room).await,
                 }));
             }
-            Ok(json!({"ok": true, "rooms": rooms}))
+            // #484: the rows are finished, so they are moved into the reply.
+            // Handed to `json!`, each one would be serialized a second time.
+            let mut reply = json!({"ok": true});
+            reply["rooms"] = Value::Array(rooms);
+            Ok(reply)
         }
         "members" => {
             // Who is in a room (#250): the joined and the invited, which are
@@ -1630,18 +1592,14 @@ async fn handle_op(
                 .members(RoomMemberships::JOIN | RoomMemberships::INVITE)
                 .await
                 .with_context(|| format!("reading members of {}", room.room_id()))?;
-            let rows = present.iter().map(|m| {
-                (
-                    m.user_id().to_string(),
-                    m.membership().clone(),
-                    m.display_name().map(str::to_owned),
-                )
-            });
-            Ok(json!({
-                "ok": true,
-                "room_id": room.room_id(),
-                "members": members_rows(rows),
-            }))
+            // #484: the rows borrow from `present` and are moved into the
+            // reply, as `list_rooms` moves its own.
+            let rows = present
+                .iter()
+                .map(|m| (m.user_id().as_str(), m.membership(), m.display_name()));
+            let mut reply = json!({"ok": true, "room_id": room.room_id()});
+            reply["members"] = Value::Array(members_rows(rows));
+            Ok(reply)
         }
         "read" => {
             let room = resolve_room(client, req.get("room").and_then(Value::as_str))?;
@@ -1661,16 +1619,21 @@ async fn handle_op(
                 .rev()
                 .filter_map(|event| serde_json::from_str::<Value>(event.raw().json().get()).ok())
                 .collect();
-            let messages = read_messages(room.room_id().as_str(), &events, &own, registry).await?;
             // #252: events that stayed encrypted produce no row; say how
             // many, so a caller that counts rows can tell "nothing was
-            // said" from "something was said I can't see".
-            Ok(json!({
+            // said" from "something was said I can't see". Counted on the
+            // whole page, before `read_messages` keeps only the messages.
+            let undecryptable = read_undecryptable(&events);
+            let messages = read_messages(room.room_id().as_str(), events, &own, registry).await?;
+            let mut reply = json!({
                 "ok": true,
                 "room_id": room.room_id(),
-                "messages": messages,
-                "undecryptable": read_undecryptable(&events),
-            }))
+                "undecryptable": undecryptable,
+            });
+            // #465: the finished rows move into the reply. `json!` would
+            // serialize them into a second tree.
+            reply["messages"] = Value::Array(messages);
+            Ok(reply)
         }
         "check" => {
             // Peek mode (no-advance) and `limit`, per the issue spec. Default
@@ -1740,31 +1703,35 @@ async fn handle_op(
 /// `room_id` is the room the events came from: where an edit's original
 /// went (#308), and where a reply without an `@persona` went when the daemon
 /// delivered it (#322), are on record per room.
+///
+/// #465: the page is the caller's own parsed copy, handed over. Each row is
+/// built from its event's `content` in place rather than from a copy of it,
+/// so an event that is not an `m.room.message` is dropped here: anything the
+/// caller wants from the whole page (`read_undecryptable`) it reads first.
 pub(super) async fn read_messages(
     room_id: &str,
-    events: &[Value],
+    mut events: Vec<Value>,
     own: &str,
     registry: &Registry,
 ) -> Result<Vec<Value>> {
-    let parsed_messages: Vec<&Value> = events
-        .iter()
-        .filter(|parsed| parsed.get("type").and_then(Value::as_str) == Some("m.room.message"))
-        .collect();
+    events.retain(|event| event.get("type").and_then(Value::as_str) == Some("m.room.message"));
     // #414: the lookup borrows the page as it is, so a page with no audio on
-    // it (most pages) is not copied body by body to find that out.
+    // it (most pages) is not copied body by body to find that out. It runs
+    // before any content is taken below: a queued job copies what it needs.
     let transcripts = match registry.voice.get() {
-        Some(voice) => voice.bodies_for_read(&parsed_messages).await,
+        Some(voice) => voice.bodies_for_read(&events).await,
         None => HashMap::new(),
     };
-    let mut messages = Vec::new();
+    let mut messages = Vec::with_capacity(events.len());
     let mut missing_recipients = Vec::new();
-    for parsed in parsed_messages {
-        let sender = parsed
-            .get("sender")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        let mut content = parsed.get("content").cloned().unwrap_or(Value::Null);
+    for parsed in &mut events {
+        let mut content = parsed
+            .get_mut("content")
+            .map(Value::take)
+            .unwrap_or_default();
+        // The event is only read from here on.
+        let parsed: &Value = parsed;
+        let sender = parsed.get("sender").and_then(Value::as_str).unwrap_or("");
         // #308: a human's edit is read as the message it turns its target
         // into, before anything below looks at the body, exactly as live
         // delivery reads it.
@@ -1805,7 +1772,7 @@ pub(super) async fn read_messages(
         // §7.2: never hand an agent a guessed envelope for a version we
         // don't support — mark it so the agent can surface, not act.
         let (inbound, addressing) =
-            envelope::from_event_json_with_addressing(&content, &sender, &registry.personas, None);
+            envelope::from_event_json_with_addressing(&content, sender, &registry.personas, None);
         match inbound {
             envelope::Inbound::Envelope(mut env, _unknown_persona) => {
                 // Live delivery skips synthesized voice copies. They remain
@@ -2589,23 +2556,20 @@ async fn await_room_name_visible(client: &Client, room_id: &RoomId, name: &str) 
 /// of the same room compare equal. Any other membership state (left, banned,
 /// knocked) is dropped here even if the caller handed it in, so the op's
 /// contract does not depend on which states the SDK query was asked for.
+/// The rows are borrowed (#484), so each string is copied once, into the row
+/// it ends up in, and `membership` is the state's own Matrix name.
 /// Pure, so it is tested without a live room.
-fn members_rows<I>(rows: I) -> Vec<Value>
+fn members_rows<'a, I>(rows: I) -> Vec<Value>
 where
-    I: IntoIterator<Item = (String, MembershipState, Option<String>)>,
+    I: IntoIterator<Item = (&'a str, &'a MembershipState, Option<&'a str>)>,
 {
-    let mut kept: Vec<(String, &'static str, Option<String>)> = rows
+    let mut kept: Vec<_> = rows
         .into_iter()
-        .filter_map(|(user_id, membership, display_name)| {
-            let state = match membership {
-                MembershipState::Join => "join",
-                MembershipState::Invite => "invite",
-                _ => return None,
-            };
-            Some((user_id, state, display_name))
+        .filter(|(_, membership, _)| {
+            matches!(membership, MembershipState::Join | MembershipState::Invite)
         })
         .collect();
-    kept.sort_by(|a, b| a.0.cmp(&b.0));
+    kept.sort_by_key(|&(user_id, ..)| user_id);
     kept.into_iter()
         .map(|(user_id, membership, display_name)| {
             json!({
@@ -3464,16 +3428,16 @@ mod tests {
 
     #[test]
     fn members_rows_keeps_join_and_invite_sorted_and_drops_the_rest() {
-        let rows = members_rows(vec![
-            (
-                "@zed:x".to_owned(),
-                MembershipState::Join,
-                Some("Zed".to_owned()),
-            ),
-            ("@gone:x".to_owned(), MembershipState::Leave, None),
-            ("@banned:x".to_owned(), MembershipState::Ban, None),
-            ("@knock:x".to_owned(), MembershipState::Knock, None),
-            ("@amy:x".to_owned(), MembershipState::Invite, None),
+        // #484: a state outside the spec is dropped like the named ones,
+        // now that `membership` is the state's own serialization.
+        let custom = MembershipState::from("org.example.custom");
+        let rows = members_rows([
+            ("@zed:x", &MembershipState::Join, Some("Zed")),
+            ("@gone:x", &MembershipState::Leave, None),
+            ("@banned:x", &MembershipState::Ban, None),
+            ("@knock:x", &MembershipState::Knock, None),
+            ("@custom:x", &custom, Some("Custom")),
+            ("@amy:x", &MembershipState::Invite, None),
         ]);
         assert_eq!(
             rows,
@@ -4023,6 +3987,29 @@ mod tests {
         let req = json!({"to": "*", "body": "shipped it", "type": "completion", "meta": meta});
         let err = build_send_envelope("writer_agent", &req).unwrap_err();
         assert!(err.to_string().contains("invalid completion-v1 meta"));
+    }
+
+    /// #479: a send validates `meta` without taking a copy of it first. The
+    /// envelope still carries every field the agent supplied, and a `meta`
+    /// serde refuses still fails the send with the reason spelled out.
+    #[test]
+    fn build_send_envelope_validates_meta_and_sends_it_whole() {
+        let mut meta = crate::test_support::completion_meta();
+        meta["visibility"] = json!("public");
+        meta["x_trace"] = json!({"parent": {"id": 7}, "tags": ["a", "b"]});
+        let req = json!({"to": "*", "body": "shipped it", "type": "completion", "meta": meta});
+        let env = build_send_envelope("writer_agent", &req).unwrap().env;
+        assert_eq!(env.kind, "completion");
+        assert_eq!(env.meta.as_ref(), Some(&meta));
+
+        meta["result"] = json!("maybe");
+        let req = json!({"to": "*", "body": "shipped it", "type": "completion", "meta": meta});
+        let err = build_send_envelope("writer_agent", &req).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "invalid completion-v1 meta: not a valid completion-v1 object: \
+             unknown variant `maybe`, expected `success` or `failure`"
+        );
     }
 
     #[test]
@@ -4627,7 +4614,7 @@ mod tests {
 
     /// The single `read` row for one raw event, or `None` if it is skipped.
     async fn read_row(registry: &Registry, ev: &Value, own: &str) -> Option<Value> {
-        read_messages(TEST_ROOM, std::slice::from_ref(ev), own, registry)
+        read_messages(TEST_ROOM, vec![ev.clone()], own, registry)
             .await
             .unwrap()
             .into_iter()
@@ -4980,7 +4967,7 @@ mod tests {
             .unwrap();
         let early = human_message("$early", Some("$root"), "use the 2024 figures");
         let missing = human_message("$missing", Some("$root"), "what about 2023?");
-        let rows = read_messages(TEST_ROOM, &[missing, early.clone()], "@bot:x", &registry)
+        let rows = read_messages(TEST_ROOM, vec![missing, early.clone()], "@bot:x", &registry)
             .await
             .unwrap();
         assert_eq!(rows[0]["event_id"], "$missing");
@@ -5192,7 +5179,14 @@ mod tests {
             Mailbox::open_in_memory().unwrap(),
         );
         registry
-            .mailbox_deliver_redaction("!room:x", "$redaction1", "@safehoused:x", "$target1")
+            .mailbox
+            .deliver_redaction(
+                &registry.personas,
+                "!room:x",
+                "$redaction1",
+                "@safehoused:x",
+                "$target1",
+            )
             .await
             .unwrap();
         for persona in ["writer_agent", "research_agent"] {
@@ -5212,7 +5206,14 @@ mod tests {
         );
         for _ in 0..2 {
             registry
-                .mailbox_deliver_redaction("!room:x", "$redaction1", "@robb:x", "$target1")
+                .mailbox
+                .deliver_redaction(
+                    &registry.personas,
+                    "!room:x",
+                    "$redaction1",
+                    "@robb:x",
+                    "$target1",
+                )
                 .await
                 .unwrap();
         }
@@ -5236,7 +5237,14 @@ mod tests {
             .await
             .unwrap();
         registry
-            .mailbox_deliver_redaction("!room:x", "$redaction1", "@robb:x", "$msg1")
+            .mailbox
+            .deliver_redaction(
+                &registry.personas,
+                "!room:x",
+                "$redaction1",
+                "@robb:x",
+                "$msg1",
+            )
             .await
             .unwrap();
         send(
@@ -6552,21 +6560,39 @@ mod tests {
     const FAKE_AUDIO_ID: &str = "$audio-message";
     const FAKE_MXC: &str = "mxc://example.org/tts-audio";
 
+    /// A later message in `fake_messages`, from someone else.
+    const FAKE_LATER_EVENT: &str = "$bob-message";
+
     /// The room's recent history as `/messages` returns it, newest first
-    /// (#252): one readable message, and one nobody shared the key for.
+    /// (#252, #465): two readable messages, and between them a message and a
+    /// reaction nobody shared the key for.
     fn fake_messages() -> Value {
+        let sealed = json!({
+            "algorithm": "m.megolm.v1.aes-sha2", "ciphertext": "AwgAEhAAAAAAAAAAAA",
+            "session_id": "unknown-session", "sender_key": "unknown-key",
+            "device_id": "FRANKDEVICE",
+        });
+        let mut sealed_reaction = sealed.clone();
+        sealed_reaction["m.relates_to"] =
+            json!({"rel_type": "m.annotation", "event_id": FAKE_OTHER_EVENT});
         json!({
             "start": "t2", "end": "t0",
             "chunk": [
                 {
+                    "type": "m.room.message", "room_id": FAKE_ROOM,
+                    "sender": "@bob:example.org", "event_id": FAKE_LATER_EVENT,
+                    "origin_server_ts": 8,
+                    "content": {"msgtype": "m.text", "body": "hello back"},
+                },
+                {
+                    "type": "m.room.encrypted", "room_id": FAKE_ROOM,
+                    "sender": "@frank:example.org", "event_id": "$sealed-reaction",
+                    "origin_server_ts": 7, "content": sealed_reaction,
+                },
+                {
                     "type": "m.room.encrypted", "room_id": FAKE_ROOM,
                     "sender": "@frank:example.org", "event_id": "$sealed-message",
-                    "origin_server_ts": 6,
-                    "content": {
-                        "algorithm": "m.megolm.v1.aes-sha2", "ciphertext": "AwgAEhAAAAAAAAAAAA",
-                        "session_id": "unknown-session", "sender_key": "unknown-key",
-                        "device_id": "FRANKDEVICE",
-                    },
+                    "origin_server_ts": 6, "content": sealed,
                 },
                 {
                     "type": "m.room.message", "room_id": FAKE_ROOM,
@@ -7461,9 +7487,24 @@ mod tests {
         send(&mut write, json!({"op": "read", "room": FAKE_ROOM})).await;
         let reply = recv(&mut read).await;
         assert_eq!(reply["ok"], true, "{reply}");
-        let rows = reply["messages"].as_array().unwrap();
-        assert_eq!(rows.len(), 1, "{reply}");
-        assert_eq!(rows[0]["event_id"], FAKE_OTHER_EVENT);
+        // Oldest first, and each row with its own event's body.
+        let rows: Vec<(&str, &str)> = reply["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                let body = row["envelope"]["body"].as_str().unwrap();
+                (row["event_id"].as_str().unwrap(), body)
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [(FAKE_OTHER_EVENT, "hi"), (FAKE_LATER_EVENT, "hello back")],
+            "{reply}"
+        );
+        // #465: counted on the page as it arrived. The sealed message is the
+        // one; the sealed reaction could never have been a row. Counting what
+        // is left once the page is down to its messages would say zero.
         assert_eq!(reply["undecryptable"], 1, "{reply}");
     }
 
@@ -7760,13 +7801,13 @@ mod tests {
         );
         let mut enveloped = element_edit("$orig", "ignored");
         enveloped[envelope::ENVELOPE_KEY] = json!(env_to("writer_agent", "*"));
-        let events = [
+        let events = vec![
             message_event("$plain", text("* not an edit")),
             message_event("$threaded", text_in_thread("$root", "follow-up")),
             message_event("$enveloped", enveloped),
             message_event("$edit", element_edit("$orig", "corrected")),
         ];
-        let rows = read_messages(FAKE_ROOM, &events, FAKE_BOT, &registry)
+        let rows = read_messages(FAKE_ROOM, events, FAKE_BOT, &registry)
             .await
             .unwrap();
         assert_eq!(rows.len(), 4);
@@ -8258,18 +8299,90 @@ mod tests {
 
         // Space management still works on the same unencrypted Space.
         let (mut write, mut read) = spawn_live_conn(&hs).await;
+        // #484: the two listings are checked whole, arrays included.
+        assert_eq!(
+            ask(&mut write, &mut read, json!({"op": "list_rooms"})).await,
+            json!({
+                "ok": true,
+                "id": null,
+                "rooms": [{
+                    "room_id": FAKE_SPACE,
+                    "name": null,
+                    "encrypted": false,
+                    "type": "space",
+                    "parent_space": null,
+                }],
+            })
+        );
         for req in [
-            json!({"op": "list_rooms"}),
-            json!({"op": "status"}),
             json!({"op": "members", "room": FAKE_SPACE}),
+            // No `room`: the Space is the sole joined room.
+            json!({"op": "members"}),
+        ] {
+            assert_eq!(
+                ask(&mut write, &mut read, req).await,
+                json!({
+                    "ok": true,
+                    "id": null,
+                    "room_id": FAKE_SPACE,
+                    "members": [
+                        {"user_id": FAKE_BOT, "membership": "join", "display_name": null},
+                    ],
+                })
+            );
+        }
+        for req in [
+            json!({"op": "status"}),
             json!({"op": "invite", "room": FAKE_SPACE, "user": "@alice:example.org"}),
             json!({"op": "create_room", "name": "child", "parent": FAKE_SPACE}),
             json!({"op": "add_to_space", "space": FAKE_SPACE, "room": FAKE_CHILD}),
-            json!({"op": "leave", "room": FAKE_SPACE}),
         ] {
             let reply = ask(&mut write, &mut read, req).await;
             assert_eq!(reply["ok"], true, "{reply}");
         }
+        // The linked room is listed after its Space, and names it as parent
+        // once a sync has brought both halves of the link back.
+        let listed = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let reply = ask(&mut write, &mut read, json!({"op": "list_rooms"})).await;
+                if !reply["rooms"][1]["parent_space"].is_null() {
+                    break reply;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the Space link is synced");
+        assert_eq!(
+            listed,
+            json!({
+                "ok": true,
+                "id": null,
+                "rooms": [
+                    {
+                        "room_id": FAKE_SPACE,
+                        "name": null,
+                        "encrypted": false,
+                        "type": "space",
+                        "parent_space": null,
+                    },
+                    {
+                        "room_id": FAKE_CHILD,
+                        "name": "child",
+                        "encrypted": true,
+                        "type": "room",
+                        "parent_space": FAKE_SPACE,
+                    },
+                ],
+            })
+        );
+        let reply = ask(
+            &mut write,
+            &mut read,
+            json!({"op": "leave", "room": FAKE_SPACE}),
+        )
+        .await;
+        assert_eq!(reply["ok"], true, "{reply}");
     }
 
     #[tokio::test]
@@ -8856,7 +8969,7 @@ mod tests {
         let mut threaded = reply.clone();
         threaded["event_id"] = json!("$threaded");
         threaded["content"]["m.relates_to"] = reply_relation(Some("$root"), true, "$text");
-        let rows = read_messages(TEST_ROOM, &[reply, threaded], FAKE_BOT, &registry)
+        let rows = read_messages(TEST_ROOM, vec![reply, threaded], FAKE_BOT, &registry)
             .await
             .unwrap();
         assert_eq!(rows.len(), 2);
@@ -8873,7 +8986,7 @@ mod tests {
         // The same event without the marker is a human's voice note, and is.
         let mut human = voice_event("$human");
         human["content"]["m.relates_to"] = reply_relation(Some("$root"), true, "$text");
-        let rows = read_messages(TEST_ROOM, &[human], FAKE_BOT, &registry)
+        let rows = read_messages(TEST_ROOM, vec![human], FAKE_BOT, &registry)
             .await
             .unwrap();
         assert_eq!(rows[0]["routing"], "unresolved");
@@ -8965,7 +9078,7 @@ mod tests {
             .await;
         let rows = read_messages(
             TEST_ROOM,
-            &[voice_event("$live")],
+            vec![voice_event("$live")],
             "@bot:example.org",
             &registry,
         )
@@ -8994,7 +9107,7 @@ mod tests {
         let mut ev = voice_event("$tv");
         ev["content"]["m.relates_to"] = json!({"rel_type": "m.thread", "event_id": "$root",
             "is_falling_back": true, "m.in_reply_to": {"event_id": "$prev"}});
-        let rows = read_messages(TEST_ROOM, &[ev, voice_event("$plain")], "", &registry)
+        let rows = read_messages(TEST_ROOM, vec![ev, voice_event("$plain")], "", &registry)
             .await
             .unwrap();
         // #232 transcript and #224 thread_root on the same threaded row.
@@ -9021,7 +9134,7 @@ mod tests {
                 },
             )
             .await;
-        let rows = read_messages(TEST_ROOM, &[voice_event("$failed")], "", &registry)
+        let rows = read_messages(TEST_ROOM, vec![voice_event("$failed")], "", &registry)
             .await
             .unwrap();
         assert_eq!(body_of(&rows[0]), body);
@@ -9037,7 +9150,7 @@ mod tests {
 
         // First read: every row keeps its file name, and only the two newest
         // are queued. Nothing ran inline.
-        let rows = read_messages(TEST_ROOM, &events, "", &registry)
+        let rows = read_messages(TEST_ROOM, events.clone(), "", &registry)
             .await
             .unwrap();
         assert!(rows
@@ -9062,7 +9175,7 @@ mod tests {
         assert_eq!(model_runs(&runs), 2);
 
         // Re-read: the two have transcripts, the next two are queued.
-        let rows = read_messages(TEST_ROOM, &events, "", &registry)
+        let rows = read_messages(TEST_ROOM, events.clone(), "", &registry)
             .await
             .unwrap();
         assert_eq!(body_of(&rows[4]), "🎙 (voice note, 0:42) from the archive");
@@ -9084,7 +9197,7 @@ mod tests {
         assert_eq!(model_runs(&runs), 4);
 
         // Re-reading transcribed notes runs no model a second time.
-        let _ = read_messages(TEST_ROOM, &events, "", &registry)
+        let _ = read_messages(TEST_ROOM, events.clone(), "", &registry)
             .await
             .unwrap();
         let queued: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
@@ -9100,7 +9213,7 @@ mod tests {
                 .backfill_one(job, |_| async { Ok(b"last".to_vec()) })
                 .await;
         }
-        let rows = read_messages(TEST_ROOM, &events, "", &registry)
+        let rows = read_messages(TEST_ROOM, events, "", &registry)
             .await
             .unwrap();
         assert!(rows
@@ -9116,11 +9229,13 @@ mod tests {
         let dir = crate::test_support::tempdir("safehoused-read-voice");
         let (registry, _voice, mut rx) = voice_registry(&dir.join("runs"), 2).await;
         let text = message_event("$t", json!({ "msgtype": "m.text", "body": "hello" }));
-        let with_voice = read_messages(TEST_ROOM, std::slice::from_ref(&text), "", &registry)
+        let with_voice = read_messages(TEST_ROOM, vec![text.clone()], "", &registry)
             .await
             .unwrap();
         let plain = Registry::new(vec!["writer".into()], Mailbox::open_in_memory().unwrap());
-        let without_voice = read_messages(TEST_ROOM, &[text], "", &plain).await.unwrap();
+        let without_voice = read_messages(TEST_ROOM, vec![text], "", &plain)
+            .await
+            .unwrap();
         assert_eq!(with_voice, without_voice);
         assert_eq!(body_of(&with_voice[0]), "hello");
         assert!(rx.try_recv().is_err());
@@ -9130,7 +9245,7 @@ mod tests {
     #[tokio::test]
     async fn read_without_transcription_returns_the_filename() {
         let plain = Registry::new(vec!["writer".into()], Mailbox::open_in_memory().unwrap());
-        let rows = read_messages(TEST_ROOM, &[voice_event("$v")], "", &plain)
+        let rows = read_messages(TEST_ROOM, vec![voice_event("$v")], "", &plain)
             .await
             .unwrap();
         assert_eq!(body_of(&rows[0]), "voice-message-recording.ogg");

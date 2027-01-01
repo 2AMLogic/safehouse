@@ -296,12 +296,15 @@ pub fn edit_target(content: &Value) -> Option<String> {
 }
 
 /// One row that cleared the delay buffer and was published to the sink.
+///
+/// Only the `(room_id, event_id)` key, which is all the publisher's log line
+/// reads. The redacted payload is moved into the outbound body and freed when
+/// its own send finishes (`publish_to_sink`), so a large poll never holds
+/// every decoded payload until its last send is done.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PublishedRecord {
     pub room_id: String,
     pub event_id: String,
-    /// The redacted `completion-v1` payload actually published.
-    pub payload: Value,
 }
 
 /// Where a published record actually goes. Chosen once at construction from
@@ -530,9 +533,9 @@ impl Egress {
 
     /// Flush every row whose delay has elapsed (`publish_after <= now`), was
     /// neither retracted, already published, nor given up on (`failed`):
-    /// publish each to the sink and mark the outcome. Returns what was
-    /// actually published. Idempotent across calls — a published row is never
-    /// re-emitted.
+    /// publish each to the sink and mark the outcome. Returns the key of each
+    /// row actually published, in publish order. Idempotent across calls — a
+    /// published row is never re-emitted.
     ///
     /// Shape: **select due rows under the lock, release it, publish (the only
     /// part that may hit the network), then re-acquire the lock per row just
@@ -571,7 +574,7 @@ impl Egress {
         for (id, room_id, event_id, payload_json, attempts) in rows {
             let payload: Value =
                 serde_json::from_str(&payload_json).context("decoding buffered egress payload")?;
-            match self.publish_to_sink(&room_id, &event_id, &payload).await {
+            match self.publish_to_sink(&room_id, &event_id, payload).await {
                 Ok(()) => {
                     let conn = self.conn.lock().await;
                     conn.execute(
@@ -579,11 +582,7 @@ impl Egress {
                         params![id],
                     )
                     .context("marking pending_publish row published")?;
-                    published.push(PublishedRecord {
-                        room_id,
-                        event_id,
-                        payload,
-                    });
+                    published.push(PublishedRecord { room_id, event_id });
                 }
                 Err(SinkError::Terminal(msg)) => {
                     eprintln!(
@@ -634,21 +633,24 @@ impl Egress {
     /// Publish one record to the configured sink. Never holds `self.conn`'s
     /// lock — callers (`publish_due`) must have already released it before
     /// calling this.
+    ///
+    /// Takes `payload` by value: it becomes part of the one body either sink
+    /// emits and is freed when this returns, whatever the outcome.
     async fn publish_to_sink(
         &self,
         room_id: &str,
         event_id: &str,
-        payload: &Value,
+        payload: Value,
     ) -> std::result::Result<(), SinkError> {
+        // Built once, before the sink choice, so the file line and the HTTP
+        // body cannot drift apart. The payload is assigned rather than named
+        // inside `json!`, which would serialize it into a second tree.
+        let mut body = json!({ "room_id": room_id, "event_id": event_id });
+        body["payload"] = payload;
         match &self.sink {
-            Sink::File(path) => Self::write_to_file_sink(path, room_id, event_id, payload)
+            Sink::File(path) => Self::write_to_file_sink(path, &body)
                 .map_err(|e| SinkError::Terminal(e.to_string())),
             Sink::Http { url, client } => {
-                let body = json!({
-                    "room_id": room_id,
-                    "event_id": event_id,
-                    "payload": payload,
-                });
                 let response = client.post(url).json(&body).send().await;
                 match response {
                     Ok(resp) => {
@@ -690,29 +692,19 @@ impl Egress {
 
     /// Append one published record to the local JSON-lines sink (the #30
     /// default, kept for `sink_path`-only configs).
-    fn write_to_file_sink(
-        sink_path: &Path,
-        room_id: &str,
-        event_id: &str,
-        payload: &Value,
-    ) -> Result<()> {
+    fn write_to_file_sink(sink_path: &Path, body: &Value) -> Result<()> {
         if let Some(parent) = sink_path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)
                     .with_context(|| format!("creating sink dir {}", parent.display()))?;
             }
         }
-        let line = json!({
-            "room_id": room_id,
-            "event_id": event_id,
-            "payload": payload,
-        });
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
             .open(sink_path)
             .with_context(|| format!("opening sink {}", sink_path.display()))?;
-        writeln!(file, "{line}")
+        writeln!(file, "{body}")
             .with_context(|| format!("writing to sink {}", sink_path.display()))?;
         Ok(())
     }
@@ -1052,7 +1044,7 @@ mod tests {
         };
         let url = format!("http://127.0.0.1:{port}/ingest?key=transport-secret&x=1");
         let egress = Egress::open_in_memory(http_config(&["!r:x"], &["nothing"], 0, url)).unwrap();
-        let Err(err) = egress.publish_to_sink("!r:x", "$e", &json!({})).await else {
+        let Err(err) = egress.publish_to_sink("!r:x", "$e", json!({})).await else {
             panic!("nothing listens there, the POST must fail");
         };
         let msg = err.to_string();
@@ -1134,6 +1126,37 @@ mod tests {
         let conn = egress.conn.lock().await;
         conn.query_row("SELECT COUNT(*) FROM pending_publish", [], |row| row.get(0))
             .unwrap()
+    }
+
+    /// The `payload_json` buffered for one source event, exactly as stored —
+    /// what is at rest in the delay buffer, whether or not it has published.
+    async fn queued_payload_json(egress: &Egress, room_id: &str, event_id: &str) -> String {
+        let conn = egress.conn.lock().await;
+        conn.query_row(
+            "SELECT payload_json FROM pending_publish WHERE room_id = ?1 AND event_id = ?2",
+            params![room_id, event_id],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    /// `(event_id, published, failed, attempts)` for every buffered row, in
+    /// queue order.
+    async fn row_outcomes(egress: &Egress) -> Vec<(String, bool, bool, i64)> {
+        let conn = egress.conn.lock().await;
+        let mut stmt = conn
+            .prepare(
+                "SELECT event_id, published, failed, attempts FROM pending_publish ORDER BY id",
+            )
+            .unwrap();
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        rows
     }
 
     #[tokio::test]
@@ -1384,13 +1407,23 @@ mod tests {
             )
             .await
             .unwrap());
+
+        // At rest, before anything publishes: the buffered row is already clean.
+        let queued_json = queued_payload_json(&egress, "!r:x", "$1").await;
+        assert!(!queued_json.contains("rjwalters"), "{queued_json}");
+        let queued: Value = serde_json::from_str(&queued_json).unwrap();
+        assert_eq!(queued["repo"], "[REDACTED]/safehouse");
+        assert!(!queued["ref"].as_str().unwrap().contains("rjwalters"));
+        assert!(!sink.exists(), "nothing may be delivered before the poll");
+
+        // At delivery: the sink receives exactly that queued payload.
         let due = egress.publish_due(unix_now() + 10).await.unwrap();
         assert_eq!(due.len(), 1);
-        assert_eq!(due[0].payload["repo"], "[REDACTED]/safehouse");
-        assert!(!due[0].payload["ref"]
-            .as_str()
-            .unwrap()
-            .contains("rjwalters"));
+        let sink_body = std::fs::read_to_string(&sink).unwrap();
+        assert!(!sink_body.contains("rjwalters"), "{sink_body}");
+        assert_eq!(sink_body.lines().count(), 1);
+        let line: Value = serde_json::from_str(sink_body.lines().next().unwrap()).unwrap();
+        assert_eq!(line["payload"], queued);
         std::fs::remove_dir_all(dir).ok();
     }
 
@@ -1443,8 +1476,10 @@ mod tests {
     async fn opening_a_pre_31_store_adds_attempts_and_failed_columns() {
         let dir = crate::test_support::tempdir("safehoused-egress-test");
         let db = dir.join("egress.sqlite3");
-        let cfg = config(&["!r:x"], &["nothing"], 0, dir.join("sink.jsonl"));
-        let payload = json!({"schema": "completion-v1"});
+        let sink = dir.join("sink.jsonl");
+        let cfg = config(&["!r:x"], &["nothing"], 0, sink.clone());
+        let old_payload = json!({"schema": "completion-v1", "ref": "before"});
+        let new_payload = json!({"schema": "completion-v1", "ref": "after"});
         {
             // Simulate a #30-vintage store: the base table, no attempts/failed.
             let conn = Connection::open(&db).unwrap();
@@ -1463,22 +1498,38 @@ mod tests {
             conn.execute(
                 "INSERT INTO pending_publish (room_id, event_id, publish_after, payload_json) \
                  VALUES ('!r:x', '$old', 0, ?1)",
-                [payload.to_string()],
+                [old_payload.to_string()],
             )
             .unwrap();
         }
         // The retry defaults must work for rows queued on either side of the upgrade.
         let egress = Egress::open(cfg.clone(), &db).unwrap();
-        egress.enqueue("!r:x", "$new", 0, &payload).await.unwrap();
+        egress
+            .enqueue("!r:x", "$new", 0, &new_payload)
+            .await
+            .unwrap();
         let due = egress.publish_due(0).await.unwrap();
         assert_eq!(due.len(), 2);
         assert_eq!(due[0].event_id, "$old");
-        assert_eq!(due[0].payload, payload);
         assert_eq!(due[1].event_id, "$new");
         drop(egress);
 
         let reopened = Egress::open(cfg, &db).unwrap();
         assert!(reopened.publish_due(0).await.unwrap().is_empty());
+
+        // After both polls, the sink must contain each row's original payload exactly once.
+        let delivered: Vec<Value> = std::fs::read_to_string(sink)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(
+            delivered,
+            [
+                json!({"room_id": "!r:x", "event_id": "$old", "payload": old_payload}),
+                json!({"room_id": "!r:x", "event_id": "$new", "payload": new_payload}),
+            ]
+        );
         std::fs::remove_dir_all(dir).ok();
     }
 
@@ -1640,5 +1691,167 @@ mod tests {
             .await
             .unwrap();
         assert!(queued);
+    }
+
+    // ---- one body for either sink (#439) -----------------------------------
+
+    /// [`public_completion_meta`] plus extra nested fields that all carry the
+    /// `rjwalters` substring, so a deny pattern has to reach every depth of
+    /// what is delivered, not only the top-level strings.
+    fn nested_public_completion_meta() -> Value {
+        let mut meta = public_completion_meta();
+        meta["detail"] = json!({
+            "reviewers": ["rjwalters", "someone-else"],
+            "links": { "fork": "https://github.com/rjwalters/fork" },
+        });
+        meta
+    }
+
+    #[tokio::test]
+    async fn file_and_http_sinks_publish_the_same_redacted_body() {
+        let dir = crate::test_support::tempdir("safehoused-egress-test");
+        let sink = dir.join("sink.jsonl");
+        let (url, received) = spawn_mock_sink(vec![200]).await;
+        let to_file =
+            Egress::open_in_memory(config(&["!r:x"], &["rjwalters"], 0, sink.clone())).unwrap();
+        let to_http =
+            Egress::open_in_memory(http_config(&["!r:x"], &["rjwalters"], 0, url)).unwrap();
+        let completion = env("completion", Some(nested_public_completion_meta()));
+        for egress in [&to_file, &to_http] {
+            assert!(egress.consider("!r:x", "$1", &completion).await.unwrap());
+            let due = egress.publish_due(unix_now() + 10).await.unwrap();
+            assert_eq!(
+                due,
+                [PublishedRecord {
+                    room_id: "!r:x".to_owned(),
+                    event_id: "$1".to_owned(),
+                }]
+            );
+        }
+
+        // Redaction reached the nested fields of the buffered payload...
+        let queued: Value =
+            serde_json::from_str(&queued_payload_json(&to_file, "!r:x", "$1").await).unwrap();
+        assert_eq!(
+            queued["detail"],
+            json!({
+                "reviewers": ["[REDACTED]", "someone-else"],
+                "links": { "fork": "https://github.com/[REDACTED]/fork" },
+            })
+        );
+        // ...the file line is that payload wrapped with both ids, nothing more...
+        let sink_body = std::fs::read_to_string(&sink).unwrap();
+        assert!(!sink_body.contains("rjwalters"), "{sink_body}");
+        assert_eq!(sink_body.lines().count(), 1);
+        let line: Value = serde_json::from_str(sink_body.lines().next().unwrap()).unwrap();
+        assert_eq!(
+            line,
+            json!({ "room_id": "!r:x", "event_id": "$1", "payload": queued })
+        );
+        // ...and the HTTP sink POSTs the same body.
+        assert_eq!(*received.lock().await, [line]);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn mixed_sink_responses_in_one_poll_keep_published_ids_in_order() {
+        // One response per row, in queue order; the last status repeats.
+        let (url, received) = spawn_mock_sink(vec![200, 500, 400, 200]).await;
+        let egress =
+            Egress::open_in_memory(http_config(&["!r:x"], &["rjwalters"], 0, url)).unwrap();
+        let completion = env("completion", Some(nested_public_completion_meta()));
+        for n in 0..5 {
+            assert!(egress
+                .consider("!r:x", &format!("${n}"), &completion)
+                .await
+                .unwrap());
+        }
+        let event_ids = |due: &[PublishedRecord]| -> Vec<String> {
+            due.iter().map(|r| r.event_id.clone()).collect()
+        };
+
+        let now = unix_now() + 10;
+        let due = egress.publish_due(now).await.unwrap();
+        assert_eq!(event_ids(&due), ["$0", "$3", "$4"]);
+        assert_eq!(
+            row_outcomes(&egress).await,
+            [
+                ("$0".to_owned(), true, false, 0),
+                ("$1".to_owned(), false, false, 1), // 500: rescheduled
+                ("$2".to_owned(), false, true, 0),  // 400: terminal
+                ("$3".to_owned(), true, false, 0),
+                ("$4".to_owned(), true, false, 0),
+            ]
+        );
+        // Every row was attempted once, each with its own three-field body.
+        let mut expected = Vec::new();
+        for n in 0..5 {
+            let event_id = format!("${n}");
+            let queued: Value =
+                serde_json::from_str(&queued_payload_json(&egress, "!r:x", &event_id).await)
+                    .unwrap();
+            assert!(!queued.to_string().contains("rjwalters"), "{queued}");
+            expected.push(json!({ "room_id": "!r:x", "event_id": event_id, "payload": queued }));
+        }
+        assert_eq!(*received.lock().await, expected);
+
+        // A later poll (past any backoff) retries only the 500, which now lands.
+        let due = egress.publish_due(now + 1_000_000).await.unwrap();
+        assert_eq!(event_ids(&due), ["$1"]);
+        let outcomes = row_outcomes(&egress).await;
+        assert_eq!(outcomes[1], ("$1".to_owned(), true, false, 1));
+        assert_eq!(outcomes[2], ("$2".to_owned(), false, true, 0));
+        let bodies = received.lock().await;
+        assert_eq!(bodies.len(), 6, "the 400 row must not be attempted again");
+        assert_eq!(bodies[5], expected[1]);
+    }
+
+    #[tokio::test]
+    async fn an_undecodable_row_fails_the_poll_after_earlier_rows_are_recorded() {
+        let dir = crate::test_support::tempdir("safehoused-egress-test");
+        let sink = dir.join("sink.jsonl");
+        let egress =
+            Egress::open_in_memory(config(&["!r:x"], &["nothing"], 0, sink.clone())).unwrap();
+        let payload = redact(
+            &crate::test_support::completion_meta(),
+            &egress.deny_patterns,
+        );
+        egress
+            .enqueue("!r:x", "$good", 1_000, &payload)
+            .await
+            .unwrap();
+        egress
+            .conn
+            .lock()
+            .await
+            .execute(
+                "INSERT INTO pending_publish (room_id, event_id, publish_after, payload_json) \
+                 VALUES ('!r:x', '$bad', 1000, 'not json')",
+                [],
+            )
+            .unwrap();
+
+        // The poll reports the failure instead of a record list, so `run` logs
+        // the error and no per-record line — but the row ahead of the bad one
+        // was already delivered and marked, and is never sent twice.
+        for _ in 0..2 {
+            let err = egress.publish_due(1_000).await.unwrap_err();
+            assert!(
+                format!("{err:#}").contains("decoding buffered egress payload"),
+                "{err:#}"
+            );
+            let sink_body = std::fs::read_to_string(&sink).unwrap();
+            assert_eq!(sink_body.lines().count(), 1, "{sink_body}");
+            let line: Value = serde_json::from_str(sink_body.lines().next().unwrap()).unwrap();
+            assert_eq!(line["event_id"], "$good");
+            assert_eq!(
+                row_outcomes(&egress).await,
+                [
+                    ("$good".to_owned(), true, false, 0),
+                    ("$bad".to_owned(), false, false, 0),
+                ]
+            );
+        }
+        std::fs::remove_dir_all(dir).ok();
     }
 }

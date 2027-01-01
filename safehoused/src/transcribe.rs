@@ -803,11 +803,12 @@ pub(crate) enum RunError {
 }
 
 /// Run one local speech command. The slot wait and the process each get the
-/// full timeout. Dropping this future stops the writer and the process group.
+/// full timeout. Dropping this future stops the stdin write, frees `input`
+/// and stops the process group.
 pub(crate) async fn run_subprocess(
     program: &str,
     args: &[String],
-    input: impl Into<Vec<u8>>,
+    input: impl AsRef<[u8]>,
     timeout_seconds: u64,
     slot: &Arc<Mutex<()>>,
     stdout_limit: Option<u64>,
@@ -838,11 +839,10 @@ pub(crate) async fn run_subprocess(
 
     // Feed stdin concurrently with the readers. A command can close stdin early:
     // its exit status and stdout still decide the outcome.
-    let input = input.into();
-    let _writer = AbortOnDrop(tokio::spawn(async move {
-        let _ = stdin.write_all(&input).await;
+    let feed = async move {
+        let _ = stdin.write_all(input.as_ref()).await;
         let _ = stdin.shutdown().await;
-    }));
+    };
     let collect = async {
         let (status, stdout, stderr) = tokio::join!(
             running.child_mut().wait(),
@@ -855,7 +855,16 @@ pub(crate) async fn run_subprocess(
             stderr: stderr?,
         })
     };
-    let output = timeout(bound, collect)
+    // The status and outputs end the run, not the write: a descendant that
+    // still holds stdin open must not keep a finished command waiting.
+    let run = async {
+        tokio::pin!(collect);
+        tokio::select! {
+            output = &mut collect => output,
+            () = feed => collect.await,
+        }
+    };
+    let output = timeout(bound, run)
         .await
         .map_err(|_| RunError::TimedOut)?
         .map_err(|e| RunError::Failed(format!("{program} failed: {e}")))?;
@@ -971,15 +980,6 @@ impl Drop for Running {
             // dropping `child` hands the leader to tokio's orphan reaping.
             Err(_) => signal_group(pgid, libc::SIGKILL),
         }
-    }
-}
-
-/// Aborts a spawned task when dropped.
-struct AbortOnDrop(tokio::task::JoinHandle<()>);
-
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        self.0.abort();
     }
 }
 
@@ -1355,6 +1355,68 @@ mod tests {
             .await;
         assert!(out.body().contains("max_bytes"), "{out:?}");
         assert_eq!(kind_of(&out), Some(FailureKind::OverSizeCap));
+    }
+
+    // --- the runner feeds stdin itself (#481) ------------------------------
+
+    /// Run `script` under `/bin/sh` with `input` on stdin and a free slot.
+    async fn run_sh(
+        script: &str,
+        input: impl AsRef<[u8]>,
+        timeout_seconds: u64,
+    ) -> std::result::Result<Output, String> {
+        let args = ["-c".to_owned(), script.to_owned()];
+        let slot = Arc::new(Mutex::new(()));
+        run_subprocess("/bin/sh", &args, input, timeout_seconds, &slot, None)
+            .await
+            .map_err(|err| match err {
+                RunError::SlotTimeout => "slot timeout".to_owned(),
+                RunError::TimedOut => "timed out".to_owned(),
+                RunError::Failed(message) => message,
+            })
+    }
+
+    #[tokio::test]
+    async fn both_outputs_are_drained_while_stdin_is_still_being_written() {
+        // The command fills each output far past a pipe's capacity before it
+        // reads a byte, then echoes stdin. Writing all of stdin first, or
+        // reading the outputs to the end first, would each stall until the
+        // timeout.
+        const CHUNK: usize = 2 * 1024 * 1024;
+        let script = format!("head -c {CHUNK} /dev/zero; head -c {CHUNK} /dev/zero >&2; cat");
+        let output = run_sh(&script, vec![b'a'; CHUNK], 10).await.unwrap();
+        assert!(output.status.success(), "{}", output.status);
+        assert_eq!(output.stdout.len(), 2 * CHUNK);
+        let (zeros, echoed) = output.stdout.split_at(CHUNK);
+        assert!(zeros.iter().all(|byte| *byte == 0));
+        assert!(echoed.iter().all(|byte| *byte == b'a'));
+        assert_eq!(output.stderr.len(), DIAGNOSTIC_BYTES as usize);
+    }
+
+    #[tokio::test]
+    async fn a_finished_command_does_not_wait_for_a_descendant_holding_stdin_open() {
+        // The leader exits successfully at once without reading stdin. Its
+        // descendant outlives the timeout holding only the stdin pipe, which
+        // it never reads, so a write this far over a pipe's capacity can
+        // never finish.
+        let script = "exec 3<&0; sleep 30 <&3 3<&- >/dev/null 2>&1 & echo $!";
+        let input = vec![b'a'; 1024 * 1024];
+        let output = run_sh(script, input.as_slice(), 2).await.unwrap();
+        let descendant: libc::pid_t = String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(descendant > 1, "not one process's id: {descendant}");
+        // SAFETY: `kill` takes plain integers; signal 0 only checks that the
+        // target exists, and the SIGKILL keeps the sleep from outliving the
+        // test.
+        let held_open = unsafe {
+            let alive = libc::kill(descendant, 0) == 0;
+            libc::kill(descendant, libc::SIGKILL);
+            alive
+        };
+        assert!(output.status.success(), "{}", output.status);
+        assert!(held_open, "the descendant was gone before the run returned");
     }
 
     // --- final vs. transient (#231) ---------------------------------------
