@@ -14,6 +14,7 @@ mod envelope;
 mod leave;
 mod mailbox;
 mod rpc;
+mod sqlite;
 mod state_dir;
 mod state_lock;
 #[cfg(test)]
@@ -2006,7 +2007,8 @@ fn redaction_target(raw: &str) -> Option<String> {
 
 /// Resolve the target once for key cancellation, mailbox delivery and feed
 /// retraction. Every persona gets the deletion signal before and independently
-/// of any retraction from an opted-in room's feed (envelope-v1 §7b).
+/// of the retraction (envelope-v1 §7b), which is tried in every room: a
+/// completion queued before its room left `[egress].rooms` still publishes.
 async fn on_redaction(registry: &Registry, egress: Option<&Egress>, room_id: &str, raw: &str) {
     let Ok(OriginalSyncRoomRedactionEvent {
         event_id, sender, ..
@@ -2039,12 +2041,10 @@ async fn on_redaction(registry: &Registry, egress: Option<&Egress>, room_id: &st
         );
     }
     if let Some(egress) = egress {
-        if egress.is_egress_room(room_id) {
-            if let Err(err) = egress.retract(room_id, &redacts).await {
-                eprintln!(
-                    "safehoused: egress retract (redaction of {redacts}) in {room_id} failed: {err:#}"
-                );
-            }
+        if let Err(err) = egress.retract(room_id, &redacts).await {
+            eprintln!(
+                "safehoused: egress retract (redaction of {redacts}) in {room_id} failed: {err:#}"
+            );
         }
     }
 }
@@ -3887,6 +3887,37 @@ mod redaction_tests {
     }
 
     #[tokio::test]
+    async fn redaction_retracts_a_completion_whose_room_left_the_list() {
+        // #535: a pending row outlives the restart that takes its room off
+        // `[egress].rooms`, and `publish_due` does not ask which rooms are
+        // listed. The redaction has to reach it all the same.
+        let dir = crate::test_support::tempdir("safehoused-redaction-test");
+        let (db, sink) = (dir.join("egress.sqlite3"), dir.join("sink.jsonl"));
+        let egress = Egress::open(egress_config(&["!egressroom:x"], sink.clone()), &db).unwrap();
+        queued_egress(egress.as_ref(), "$target1").await;
+        drop(egress);
+        let egress = Egress::open(egress_config(&["!otherroom:x"], sink.clone()), &db).unwrap();
+
+        let registry = test_registry(&["writer_agent"]);
+        on_redaction(
+            registry.as_ref(),
+            Some(&egress),
+            "!egressroom:x",
+            &v11_redaction("$redaction1", "@robb:x", "$target1"),
+        )
+        .await;
+
+        let published = egress.publish_due(4_000_000_000_000).await.unwrap();
+        assert!(
+            published.is_empty(),
+            "a completion redacted inside its delay window must not publish, \
+             whether or not its room is still listed"
+        );
+        assert!(!sink.exists(), "nothing may reach the public feed");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
     async fn mailbox_failure_does_not_suppress_egress_retraction() {
         // Independence in the other direction: sabotage the mailbox store
         // (drop its table from a second connection), then verify the
@@ -5082,12 +5113,13 @@ mod catch_up_tests {
         event
     }
 
-    /// Both candidates have a pending completion. Keep the background poll
-    /// out of the test so we can see exactly which one would publish.
-    async fn pending_completions(dir: &Path, db: &str) -> Arc<Egress> {
-        let egress = Egress::open(
+    /// The delay buffer `db`, opened with `room` as the only listed room.
+    /// The hour's delay keeps the background poll out of the test, so we can
+    /// see exactly what would publish.
+    fn delay_buffer(dir: &Path, db: &str, room: &str) -> Arc<Egress> {
+        Egress::open(
             EgressConfig {
-                rooms: vec![ROOM.to_owned()],
+                rooms: vec![room.to_owned()],
                 sink_path: Some(dir.join("feed.jsonl")),
                 sink_url: None,
                 sink_url_file: None,
@@ -5096,7 +5128,12 @@ mod catch_up_tests {
             },
             &dir.join(db),
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    /// Both candidates have a pending completion.
+    async fn pending_completions(dir: &Path, db: &str) -> Arc<Egress> {
+        let egress = delay_buffer(dir, db, ROOM);
         let mut meta = test_support::completion_meta();
         meta["visibility"] = json!("public");
         let completion = envelope::Envelope {
@@ -5647,6 +5684,81 @@ mod catch_up_tests {
         drop(db);
         drop(daemon);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// #538: the mailbox cleanup shares each delivery's transaction, and here
+    /// it fails for every persona while `event` is routed. The room's
+    /// position still passes the event, so nothing delivers it again: it has
+    /// to be in the mailbox already, once, when the daemon comes back.
+    /// Returns what each of [`personas`] then has to read.
+    async fn routed_while_the_cleanup_fails(
+        event: Value,
+    ) -> Vec<Vec<(String, String, String, Option<String>)>> {
+        let hs = Homeserver::start().await;
+        let dir = test_support::tempdir("safehoused-cleanup-fault");
+        let mut daemon = Daemon::start(&hs, &dir).await;
+        // Read mail, for each persona's next delivery to collect.
+        hs.post(handoff("$read", "*", "read"));
+        daemon.sync_until_caught_up(&hs).await;
+        for persona in personas() {
+            assert_eq!(daemon.check(&persona).await.len(), 1);
+        }
+        let db = rusqlite::Connection::open(dir.join("mailbox.sqlite3")).unwrap();
+        let stored = |event_id: &str| -> i64 {
+            let count = "SELECT COUNT(*) FROM messages WHERE event_id = ?1";
+            db.query_row(count, [event_id], |row| row.get(0)).unwrap()
+        };
+        db.execute_batch(
+            "CREATE TRIGGER refuse BEFORE DELETE ON messages
+             BEGIN SELECT RAISE(FAIL, 'injected'); END",
+        )
+        .unwrap();
+        hs.post(event);
+        daemon.sync_until_caught_up(&hs).await;
+        assert_eq!(stored("$read"), 2, "the cleanup went through");
+        db.execute_batch("DROP TRIGGER refuse").unwrap();
+        drop(daemon);
+
+        let mut daemon = Daemon::start(&hs, &dir).await;
+        hs.post(handoff("$after", "*", "after"));
+        daemon.sync_until_caught_up(&hs).await;
+        assert_eq!(stored("$read"), 0, "a later delivery did not clean up");
+        let mut unread = Vec::new();
+        for persona in personas() {
+            unread.push(daemon.check(&persona).await);
+        }
+        drop(db);
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(dir);
+        unread
+    }
+
+    #[tokio::test]
+    async fn mail_routed_while_the_cleanup_fails_survives_a_restart() {
+        let unread = routed_while_the_cleanup_fails(handoff("$new", "writer_agent", "new")).await;
+        let after = mail("$after", "*", "after");
+        assert_eq!(
+            unread,
+            [
+                vec![mail("$new", "writer_agent", "new"), after.clone()],
+                vec![after],
+            ]
+        );
+    }
+
+    /// Every persona is notified of a redaction, each behind its own failing
+    /// cleanup.
+    #[tokio::test]
+    async fn a_redaction_routed_while_the_cleanup_fails_survives_a_restart() {
+        let unread = routed_while_the_cleanup_fails(redaction("$gone", "$read")).await;
+        let notice = (
+            "$gone".to_owned(),
+            "*".to_owned(),
+            format!("redaction: {HUMAN} redacted $read in {ROOM}"),
+            Some("$read".to_owned()),
+        );
+        let each = vec![notice, mail("$after", "*", "after")];
+        assert_eq!(unread, [each.clone(), each]);
     }
 
     /// A message whose unknown-persona ack the daemon can be stopped in.

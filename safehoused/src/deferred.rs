@@ -203,12 +203,8 @@ impl Deferred {
         // Before queueing, so a stop in between repeats it. A retraction
         // cannot wait: the publish delay keeps running behind a note.
         if let (Some(egress), Some(target)) = (contexts.egress.as_ref(), target.as_deref()) {
-            if egress.is_egress_room(room_id) {
-                if let Err(err) = egress.retract(room_id, target).await {
-                    eprintln!(
-                        "safehoused: egress retract of {target} in {room_id} failed: {err:#}"
-                    );
-                }
+            if let Err(err) = egress.retract(room_id, target).await {
+                eprintln!("safehoused: egress retract of {target} in {room_id} failed: {err:#}");
             }
         }
         if let Err(err) = mailbox
