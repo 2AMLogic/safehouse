@@ -1126,20 +1126,17 @@ const THREAD_REPLAY_MAX_EVENTS: usize = 500;
 // event went, or a restart would forget the oldest of it as it replayed.
 const _: () = assert!(THREAD_REPLAY_MAX_EVENTS <= rpc::RECIPIENTS_PER_ROOM);
 
-/// Seed thread routing from history preceding this room's delivery batch.
+/// Seed thread routing from history preceding this room's delivery batch,
+/// given as the IDs of its events.
 async fn replay_room_history(
     room: &Room,
     registry: &Registry,
     from: Option<String>,
-    batch: &[Raw<AnySyncTimelineEvent>],
+    batch: &std::collections::HashSet<String>,
 ) {
     match collect_recent_events(room, THREAD_REPLAY_MAX_EVENTS, from).await {
         Ok(mut events) => {
-            let batch = batch
-                .iter()
-                .filter_map(|raw| raw.get_field::<String>("event_id").ok().flatten())
-                .collect();
-            events.truncate(history_before_catch_up(&events, &batch));
+            events.truncate(history_before_catch_up(&events, batch));
             if !events.is_empty() {
                 // Recover saved routing evidence for events in this replay,
                 // including original recipients that history cannot establish.
