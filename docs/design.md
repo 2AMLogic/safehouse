@@ -288,10 +288,11 @@ When configured (`safehoused/src/tts.rs`, driven from `handle_op("send")` in `rp
   envelope/thread/task_id routing or force two calls per reply. `"speak": true` speaks regardless of
   policy (and of envelope type); `"speak": false` declines; omitted, `tts.when` decides: `"explicit"`
   never; `"always"` on every `chat` reply; `"voice_reply"` (the default) only when the message being
-  answered was an `m.audio` event. That is tracked in `ThreadState` from non-own inbound events —
-  per thread (the latest non-own message in the thread), and on the main timeline per Matrix user
-  the reply is addressed to — and reset by the next typed message. Own replies never count: the
-  question is whether the message *being answered* was spoken. `safehouse-mcp` forwards `speak` on
+  answered was an `m.audio` event. Only `"voice_reply"` keeps this history in `ThreadState`.
+  It tracks the latest non-own turn per thread and, on each room's main timeline, per Matrix user.
+  Typing on the main timeline clears that user's entry. A first threaded reply to their earlier
+  voice note still answers the note. Enabling `"voice_reply"` on restart rebuilds this history
+  from the usual room replay, independently of `[transcribe]`. `safehouse-mcp` forwards `speak` on
   `safehouse_send` and takes `--speak` / `--no-speak` on `send`.
 - **A separate `m.audio` event related to the text, not a caption.** `AttachmentInfo::Voice` makes
   it an MSC3245 voice message (`msgtype: "m.audio"` plus `org.matrix.msc3245.voice`), encrypted like

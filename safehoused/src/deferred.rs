@@ -75,7 +75,7 @@ impl Shape {
 
 /// Check again at the queue head: a transcript may have been stored while waiting.
 async fn untranscribed_note(contexts: &HandlerContexts, raw: &Event) -> Option<(AudioNote, Value)> {
-    let voice = contexts.transcriber.as_ref()?;
+    let voice = contexts.registry.voice.as_ref()?;
     let shape: Shape = serde_json::from_str(raw.json().get()).ok()?;
     if !shape.needs_transcription(voice).await {
         return None;
@@ -187,7 +187,7 @@ impl Deferred {
                 false
             });
         if !waiting {
-            let Some(voice) = &contexts.transcriber else {
+            let Some(voice) = &contexts.registry.voice else {
                 return false;
             };
             if !deliver || !shape.needs_transcription(voice).await {
@@ -370,7 +370,7 @@ impl Deferred {
             }
         }
         self.done = None;
-        let Some(voice) = contexts.transcriber.as_ref() else {
+        let Some(voice) = &contexts.registry.voice else {
             return;
         };
         if self.job.is_none() {
