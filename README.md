@@ -160,10 +160,16 @@ follows this note and remains the documented, always-available path.
 
 **Provisioning parity (issue #101).** `scripts/install.sh` is deliberately **no-clobber**: it never
 rewrites an existing `config.toml`, so a host provisioned before a new optional field was added (e.g.
-`[egress]`, #30) never picks it up on its own. Every re-run now compares the config's `schema_version`
-(see [`safehoused/example-config.toml`](safehoused/example-config.toml)) against the binary's current
-one (`safehoused --schema-version`) and **warns** — never rewrites — when the config is behind, so
-drift is visible instead of silent. `safehouse-mcp status` (and `hello`) also surface the running
+`[egress]`, #30) never picks it up on its own. Every re-run now has the daemon it just installed
+compare the config's `schema_version` (see
+[`safehoused/example-config.toml`](safehoused/example-config.toml)) against its own current one
+(`safehoused --schema-version`) and **warns** — never rewrites — when the config is behind, so
+drift is visible instead of silent. The comparison is `safehoused --check-schema <config.toml>`
+(#473): the same TOML parse and the same warning as a boot, so the installer and the daemon cannot
+disagree about a valid file. It reads the config and nothing else — no credential file, no state
+lock, no homeserver — so you can run it by hand next to a live daemon; an older schema warns and
+exits 0, and only a config the daemon could not load at all fails (on a re-run, before the running
+service is stopped). `safehouse-mcp status` (and `hello`) also surface the running
 daemon's own build version (`version`, alongside `known_types` from #95) for the same reason spelled
 out below in "Diagnosing envelope-type skew": a fleet host quietly running a weeks-old binary is the
 same class of invisible-until-it-bites-you problem, just for the binary instead of the config.

@@ -48,6 +48,12 @@ setup_case() {
 	# shape on stderr when that is non-zero. If the file STANDIN_EXIT_WHEN
 	# appears first, it ends on its own with exit 0 instead, the way the daemon
 	# would if its sync loop returned: no shutdown was requested.
+	#
+	# Before any of that the installer asks it to check the existing config
+	# (`--check-schema <config>`, issue #473). Each such call is recorded in
+	# STANDIN_CHECK_LOG, one line of arguments per call, and exits
+	# STANDIN_CHECK_RC — with the daemon's fatal-error shape on stderr when that
+	# is non-zero, the way the daemon rejects a config it cannot load.
 	cat >"$dir/standin-daemon" <<'PERL'
 #!/usr/bin/env perl
 use strict;
@@ -55,6 +61,18 @@ use warnings;
 $| = 1;
 
 if (@ARGV && $ARGV[0] eq '--schema-version') { print "1\n"; exit 0; }
+if (@ARGV && $ARGV[0] eq '--check-schema') {
+	open(my $log, '>>', $ENV{STANDIN_CHECK_LOG}) or die "stand-in: $ENV{STANDIN_CHECK_LOG}: $!\n";
+	print $log join("\t", @ARGV[1 .. $#ARGV]), "\n";
+	close($log);
+	my $check_rc = $ENV{STANDIN_CHECK_RC} // 0;
+	if ($check_rc) {
+		print STDERR "safehoused: fatal: parsing $ARGV[1]: stand-in parse error\n";
+	} else {
+		print "safehoused: config schema_version=1 is current\n";
+	}
+	exit $check_rc;
+}
 
 my $shutdown_rc = $ENV{STANDIN_SHUTDOWN_RC} // 0;
 my $exit_when = $ENV{STANDIN_EXIT_WHEN} // '';
@@ -148,16 +166,21 @@ STUB
 	chmod +x "$dir/stubs/grep"
 }
 
-# run_case NAME SHUTDOWN_RC — run the case's installer against a stand-in that
-# exits SHUTDOWN_RC when asked to stop. Sets RC, OUT, ERR, CALLS, CASE_HOME.
+# run_case NAME SHUTDOWN_RC [CHECK_RC [INSTALLER_ARG]] — run the case's
+# installer against a stand-in that exits CHECK_RC (default 0) when asked to
+# check the existing config and SHUTDOWN_RC when asked to stop. Sets RC, OUT,
+# ERR, CALLS, CHECKS, CASE_HOME.
 run_case() {
 	local dir="$T/$1"
 	OUT="$dir/stdout" ERR="$dir/stderr" CALLS="$dir/service-calls.log" CASE_HOME="$dir/home"
+	CHECKS="$dir/schema-checks.log"
 	: >"$CALLS"
+	: >"$CHECKS"
 	RC=0
 	STANDIN_SHUTDOWN_RC="$2" STANDIN_PIDFILE="$dir/standin.pid" STANDIN_EXIT_WHEN="$dir/exit-now" \
+		STANDIN_CHECK_RC="${3:-0}" STANDIN_CHECK_LOG="$CHECKS" \
 		STUB_DAEMON="$dir/standin-daemon" HOME="$CASE_HOME" TMPDIR="$dir/tmp" PATH="$dir/stubs:$PATH" \
-		"$dir/$CHECKOUT/scripts/install.sh" <"$dir/stdin" >"$OUT" 2>"$ERR" || RC=$?
+		"$dir/$CHECKOUT/scripts/install.sh" ${4:+"$4"} <"$dir/stdin" >"$OUT" 2>"$ERR" || RC=$?
 	# Every exit path must remove the private directories the installer made.
 	[ -z "$(ls -A "$dir/tmp")" ] ||
 		fail "the installer left temporary files behind: $(ls -A "$dir/tmp")$(transcript)"
@@ -258,10 +281,51 @@ pass "the failure says the shutdown request failed and shows the daemon's exit s
 assert_not_installed
 pass "no service is registered and no handoff is printed after an exit that was not requested"
 
+# --- the daemon cannot load the existing config (issue #473) ------------------
+# The installer asks the daemon about an existing config before it touches the
+# service. A config the daemon rejects there must stop the run with the running
+# service left alone: verification would stop it, and could not start it again.
+setup_case rejected-config
+cp "$T/rejected-config/home/.config/safehoused/config.toml" "$T/rejected-config/config.before"
+run_case rejected-config 0 1
+[ "$RC" -ne 0 ] ||
+	fail "installer exited 0 although the daemon rejected the existing config$(transcript)"
+printf '%s\n' "$CASE_HOME/.config/safehoused/config.toml" | cmp -s - "$CHECKS" ||
+	fail "expected one '--check-schema <config>' call, got: $(cat "$CHECKS")$(transcript)"
+grep -qF "safehoused: fatal: parsing $CASE_HOME/.config/safehoused/config.toml: stand-in parse error" "$ERR" ||
+	fail "the daemon's own error is not shown$(transcript)"
+grep -q "safehoused cannot load $CASE_HOME/.config/safehoused/config.toml" "$ERR" ||
+	fail "the failure does not say the daemon rejected the config$(transcript)"
+pass "a config the daemon cannot load fails the installer (exit $RC) with the daemon's own error"
+
+[ ! -s "$CALLS" ] ||
+	fail "the service manager was called although the config was rejected: $(cat "$CALLS")"
+[ ! -e "$T/rejected-config/standin.pid" ] ||
+	fail "the daemon was started for verification although the config was rejected$(transcript)"
+if grep -q "Verifying boot" "$OUT"; then
+	fail "installer went on to boot verification after the config was rejected$(transcript)"
+fi
+assert_not_installed
+cmp -s "$T/rejected-config/config.before" "$CASE_HOME/.config/safehoused/config.toml" ||
+	fail "the installer modified the config the daemon rejected"
+pass "the running service is not stopped, no daemon is started, and the config is untouched"
+
+# --binaries-only never reads the config, so the same host can still refresh
+# its binaries.
+run_case rejected-config 0 1 --binaries-only
+[ "$RC" -eq 0 ] || fail "--binaries-only failed (exit $RC) on a host whose config is rejected$(transcript)"
+[ ! -s "$CHECKS" ] || fail "--binaries-only checked the config: $(cat "$CHECKS")"
+[ ! -s "$CALLS" ] || fail "--binaries-only called the service manager: $(cat "$CALLS")"
+pass "--binaries-only still installs on a host whose config the daemon rejects"
+
 # --- the daemon boots, then shuts down cleanly --------------------------------
 setup_case clean-shutdown
 run_case clean-shutdown 0
 [ "$RC" -eq 0 ] || fail "installer failed (exit $RC) although the daemon shut down cleanly$(transcript)"
+printf '%s\n' "$CASE_HOME/.config/safehoused/config.toml" | cmp -s - "$CHECKS" ||
+	fail "expected one '--check-schema <config>' call before verification, got: $(cat "$CHECKS")$(transcript)"
+grep -qxF "safehoused: config schema_version=1 is current" "$OUT" ||
+	fail "the daemon's schema report is not shown$(transcript)"
 grep -q "boot verified" "$OUT" || fail "installer did not report the boot verified$(transcript)"
 case "$(uname -s)" in
 Darwin)

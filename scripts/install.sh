@@ -282,17 +282,19 @@ if [ -f "$CONFIG" ]; then
 	# no-clobber block, so the only allowed action here is a warning; a
 	# stale config keeps booting exactly as before until an operator
 	# chooses to hand-edit it (see safehoused/example-config.toml).
-	CONFIG_SCHEMA_VERSION=$(grep -E '^schema_version[[:space:]]*=' "$CONFIG" | head -1 | grep -oE '[0-9]+' || true)
-	CONFIG_SCHEMA_VERSION=${CONFIG_SCHEMA_VERSION:-0}
-	if [ "$CONFIG_SCHEMA_VERSION" -lt "$CURRENT_SCHEMA_VERSION" ]; then
-		warn "$CONFIG has schema_version=$CONFIG_SCHEMA_VERSION, behind the current"
-		warn "schema_version=$CURRENT_SCHEMA_VERSION. A newer optional field may exist that this"
-		warn "config predates (e.g. [egress], #30) and will never appear on its own —"
-		warn "compare against safehoused/example-config.toml and hand-edit $CONFIG"
-		warn "if you want it. This installer never rewrites an existing config."
-	else
-		ok "$CONFIG schema_version=$CONFIG_SCHEMA_VERSION is current"
-	fi
+	#
+	# The daemon makes the comparison (issue #473): it reads the file with the
+	# TOML parser it boots with and prints the very warning it logs at boot,
+	# so this script cannot disagree with the binary it just installed. (A
+	# grep here once took `schema_version = 6 # from 2026` for current and an
+	# indented key for absent.) The check reads the config and nothing else —
+	# no credential file, no state lock, no homeserver — so it is safe while
+	# the service is still running. A config the daemon cannot load at all
+	# stops the run here, before that service is stopped for verification.
+	"$BIN" --check-schema "$CONFIG" ||
+		die "safehoused cannot load $CONFIG — its own error is shown above.
+     The binaries were replaced, but the config was left as it is and the
+     service was neither stopped nor restarted. Fix the config and re-run."
 
 	ok "$CONFIG left untouched"
 else

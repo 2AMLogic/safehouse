@@ -68,7 +68,9 @@ See `decisions.md` for all nineteen (D1–D19) with rationale. The load-bearing 
     `flock` on `<state_dir>/safehoused.lock` (`safehoused/src/state_lock.rs`) just before `boot()`
     and holds it until the process exits; a second start exits non-zero naming the directory.
     Anything new that opens the store, session, mailbox or socket goes *after* that call.
-    `--print-config` and `--schema-version` take no lock. The file is never unlinked (the lock is
+    `--print-config`, `--schema-version` and `--check-schema` (#473: the boot's own config load
+    and schema comparison, which is what `scripts/install.sh` runs on an existing config — never a
+    second parser in shell) take no lock. The file is never unlinked (the lock is
     on the inode), so one left behind by a crash is not a stale lock.
 
 ## Recommended first moves (in order)

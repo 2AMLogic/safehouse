@@ -94,9 +94,10 @@ type AloneWatchHandle = Option<Arc<AloneWatch>>;
 /// automatically. `0` (`u32::default()`, what [`Config::schema_version`]
 /// deserializes to when the key is absent) means "predates this
 /// versioning scheme entirely" — every config written before this change.
-/// `scripts/install.sh` reads this via `safehoused --schema-version` (see
-/// `main()`) so the check has one source of truth instead of a
-/// hand-duplicated number in the shell script.
+/// `scripts/install.sh` stamps a fresh config with `safehoused
+/// --schema-version` and checks an existing one with `safehoused
+/// --check-schema` (see `main()`), so neither the number nor the comparison
+/// ([`schema_warning`]) is duplicated in the shell script.
 ///
 /// `6` (issue #215): `password_file`, `store_passphrase_file`,
 /// `recovery_passphrase_file` and `[egress].sink_url_file` credential
@@ -224,10 +225,11 @@ struct Config {
     /// Config schema version this file was written against (issue #101,
     /// provisioning parity). Absent defaults to `0` — "predates this
     /// versioning scheme" — and the daemon boots identically either way;
-    /// this field exists purely so `scripts/install.sh` can warn an
-    /// operator when re-running against a config that predates the
-    /// current schema, without silently rewriting it (`install.sh` stays
-    /// no-clobber by design). See [`CONFIG_SCHEMA_VERSION`].
+    /// this field exists purely so an operator is warned ([`schema_warning`],
+    /// at boot and on every `scripts/install.sh` re-run) about a config that
+    /// predates the current schema, without it being silently rewritten
+    /// (`install.sh` stays no-clobber by design). See
+    /// [`CONFIG_SCHEMA_VERSION`].
     #[serde(default)]
     schema_version: u32,
 }
@@ -442,21 +444,68 @@ fn validate_homeserver_mode(
     Ok(())
 }
 
-/// Load the config and return it with the directory its relative `*_file`
-/// references resolve against.
-fn load_config() -> Result<(Config, PathBuf)> {
-    let path = env::args()
-        .nth(1)
-        .or_else(|| env::var("SAFEHOUSED_CONFIG").ok())
-        .context("usage: safehoused <config.toml> (or set SAFEHOUSED_CONFIG)")?;
-    let raw = fs::read_to_string(&path).with_context(|| format!("reading {path}"))?;
+/// Load the config at `path` and return it with the directory its relative
+/// `*_file` references resolve against.
+fn load_config(path: &str) -> Result<(Config, PathBuf)> {
+    let raw = fs::read_to_string(path).with_context(|| format!("reading {path}"))?;
     // Not `toml`'s own error Display: it quotes the offending source line,
     // which can be a secret, straight into the journal (#215).
     let config = parse_config(&raw).map_err(|err| anyhow::anyhow!("parsing {path}: {err}"))?;
     Ok((
         config,
-        config_secrets::config_dir(std::path::Path::new(&path)),
+        config_secrets::config_dir(std::path::Path::new(path)),
     ))
+}
+
+/// The advisory schema check (issue #101), **defined once** (issue #473):
+/// the warning for a config written against an older schema than this
+/// binary's, else `None`. Boot and `--check-schema` both print exactly this,
+/// so `scripts/install.sh` — which used to `grep` the key out of the file and
+/// disagreed with the daemon on valid TOML (a trailing comment, an indented
+/// key) — can never say something different from the daemon it installed.
+///
+/// It points at `example-config.toml`, not at the installer: the installer is
+/// one of the two places this is shown.
+fn schema_warning(schema_version: u32) -> Option<String> {
+    (schema_version < CONFIG_SCHEMA_VERSION).then(|| {
+        format!(
+            "config schema_version={schema_version} is behind current \
+             {CONFIG_SCHEMA_VERSION} — compare it against safehoused/example-config.toml \
+             to see what may be missing (this config is NOT modified automatically)"
+        )
+    })
+}
+
+/// `safehoused --check-schema <config.toml>` (issue #473): run the config
+/// through the same load and the same [`schema_warning`] as a boot, then stop.
+///
+/// A config behind the current schema gets the boot warning on stderr; a
+/// current or newer one has its version reported on stdout. Both exit
+/// successfully — the field is advisory. Only a config the daemon could not
+/// boot from at all (unreadable, or rejected by [`parse_config`]) fails, with
+/// the error a boot would give.
+///
+/// Like `--print-config`, this is safe next to a live daemon: it returns
+/// before any `*_file` reference is read, before the state-directory lock,
+/// and before any homeserver I/O, and it never writes the file.
+fn check_schema(args: &[String]) -> Result<()> {
+    let path = match args {
+        [path] if !path.starts_with("--") => path,
+        _ => anyhow::bail!("usage: safehoused --check-schema <config.toml>"),
+    };
+    let (config, _) = load_config(path)?;
+    match schema_warning(config.schema_version) {
+        Some(warning) => eprintln!("safehoused: warning: {warning}"),
+        // Not a fault, so not a warning: a newer config is what a rolled-back
+        // binary sees.
+        None if config.schema_version > CONFIG_SCHEMA_VERSION => println!(
+            "safehoused: config schema_version={} is newer than this binary's \
+             {CONFIG_SCHEMA_VERSION}",
+            config.schema_version
+        ),
+        None => println!("safehoused: config schema_version={CONFIG_SCHEMA_VERSION} is current"),
+    }
+    Ok(())
 }
 
 #[tokio::main]
@@ -475,7 +524,15 @@ async fn main() -> ExitCode {
         let rest: Vec<String> = env::args().skip(2).collect();
         return print_config(&rest);
     }
-    match run().await {
+    // The installer's check of an existing config (#473): the boot's own
+    // load and schema comparison, and nothing after them.
+    let result = if env::args().nth(1).as_deref() == Some("--check-schema") {
+        let rest: Vec<String> = env::args().skip(2).collect();
+        check_schema(&rest)
+    } else {
+        run().await
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("safehoused: fatal: {err:#}");
@@ -485,18 +542,17 @@ async fn main() -> ExitCode {
 }
 
 async fn run() -> Result<()> {
-    let (config, config_dir) = load_config()?;
+    let path = env::args()
+        .nth(1)
+        .or_else(|| env::var("SAFEHOUSED_CONFIG").ok())
+        .context("usage: safehoused <config.toml> (or set SAFEHOUSED_CONFIG)")?;
+    let (config, config_dir) = load_config(&path)?;
     // Advisory only — boot continues either way. A stale schema means a
     // field like `egress` (#30) may exist that this config predates and
     // never picked up automatically, since `scripts/install.sh` is
     // deliberately no-clobber on an existing config.toml.
-    if config.schema_version < CONFIG_SCHEMA_VERSION {
-        eprintln!(
-            "safehoused: warning: config schema_version={} is behind current {} — \
-             re-run scripts/install.sh to see what may be missing (this config is NOT \
-             modified automatically)",
-            config.schema_version, CONFIG_SCHEMA_VERSION
-        );
+    if let Some(warning) = schema_warning(config.schema_version) {
+        eprintln!("safehoused: warning: {warning}");
     }
     // Fail fast, before `boot()` opens a client connection: a config that
     // declares a federated homeserver without an invite allowlist would
@@ -520,8 +576,8 @@ async fn run() -> Result<()> {
     // which only read the config and its secret files, and before `boot()`:
     // a second start on a held directory exits here, with the session, the
     // store, the mailbox, the socket and the homeserver all untouched.
-    // `--schema-version` and `--print-config` return from `main()` before
-    // this and take no lock.
+    // `--schema-version`, `--print-config` and `--check-schema` return from
+    // `main()` before this and take no lock.
     let state_lock = StateDirLock::acquire(&config.state_dir)?;
     // Held until the process exits, so never dropped: a guard that unlocked
     // when `run()` returns would release while the runtime is still tearing
@@ -2575,6 +2631,55 @@ mod config_tests {
     fn config_parses_an_explicit_schema_version() {
         let config: Config = toml::from_str(&config_toml("schema_version = 1\n")).unwrap();
         assert_eq!(config.schema_version, 1);
+    }
+
+    // ---- #473: one schema verdict for boot and `--check-schema` -----------
+
+    /// The two spellings `scripts/install.sh` used to misread with `grep`
+    /// (#473) are ordinary TOML to the parser behind the check: a number in a
+    /// trailing comment is not the value, and leading whitespace does not
+    /// hide the key.
+    #[test]
+    fn schema_version_is_read_as_toml_not_as_text() {
+        let behind = CONFIG_SCHEMA_VERSION - 1;
+        let config = parse_config(&config_toml(&format!(
+            "schema_version = {behind} # from 2026\n"
+        )))
+        .unwrap();
+        assert_eq!(config.schema_version, behind);
+        assert!(schema_warning(config.schema_version).is_some());
+
+        let config = parse_config(&config_toml(&format!(
+            "  schema_version = {CONFIG_SCHEMA_VERSION}\n"
+        )))
+        .unwrap();
+        assert_eq!(config.schema_version, CONFIG_SCHEMA_VERSION);
+        assert_eq!(schema_warning(config.schema_version), None);
+    }
+
+    #[test]
+    fn schema_warning_is_only_for_a_config_behind_the_binary() {
+        let behind = CONFIG_SCHEMA_VERSION - 1;
+        for version in [0, behind] {
+            let warning = schema_warning(version).expect("an older schema is warned about");
+            assert!(
+                warning.contains(&format!(
+                    "schema_version={version} is behind current {CONFIG_SCHEMA_VERSION}"
+                )),
+                "{warning}"
+            );
+            assert!(warning.contains("NOT modified automatically"), "{warning}");
+            // The installer shows this on a re-run, so it must not send the
+            // operator back to the installer.
+            assert!(
+                warning.contains("safehoused/example-config.toml")
+                    && !warning.contains("install.sh"),
+                "{warning}"
+            );
+        }
+        for version in [CONFIG_SCHEMA_VERSION, CONFIG_SCHEMA_VERSION + 1, u32::MAX] {
+            assert_eq!(schema_warning(version), None);
+        }
     }
 
     // ---- #215: credential references and --print-config ------------------
