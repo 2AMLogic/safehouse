@@ -11,6 +11,7 @@ use tempfile::tempdir;
 
 /// Not a credential: it only has to be recognizable in the shim's output.
 const TOKEN: &str = "SYNTHETIC-TOKEN-0123456789";
+const HOST: &str = "git.example.test";
 
 /// A repository with one remote, written by hand so the test needs no `git`.
 /// `HEAD`, `objects` and `refs` are what git checks for, so it is a repository
@@ -27,14 +28,6 @@ fn repository(dir: &Path, remote_url: &str) {
     .unwrap();
 }
 
-/// In any letter case: the matcher lowercases each remote to compare it, and a
-/// copy in that form would give the token away just the same.
-fn shows_token(stream: &[u8]) -> bool {
-    String::from_utf8_lossy(stream)
-        .to_ascii_lowercase()
-        .contains(&TOKEN.to_ascii_lowercase())
-}
-
 #[test]
 fn remote_refusal_names_the_rule_and_never_the_remote_url() {
     let dir = tempdir().unwrap();
@@ -42,7 +35,7 @@ fn remote_refusal_names_the_rule_and_never_the_remote_url() {
     let repo = fs::canonicalize(dir.path()).unwrap().join("notebook");
     repository(
         &repo,
-        &format!("https://x-access-token:{TOKEN}@github.com/acme/secret-notebook.git"),
+        &format!("https://x-access-token:{TOKEN}@{HOST}/acme/secret-notebook.git"),
     );
     let firewall = dir.path().join("firewall");
     fs::write(&firewall, "remote acme/secret-notebook\n").unwrap();
@@ -61,8 +54,16 @@ fn remote_refusal_names_the_rule_and_never_the_remote_url() {
         let output = finish(child);
 
         assert!(!output.status.success(), "{args:?}: {output:?}");
-        assert!(!shows_token(&output.stdout), "{args:?}: {output:?}");
-        assert!(!shows_token(&output.stderr), "{args:?}: {output:?}");
+        for stream in [&output.stdout, &output.stderr] {
+            // Catch both the lowercased URL used for matching and a URL
+            // printed with just the credentials stripped.
+            let text = String::from_utf8_lossy(stream).to_ascii_lowercase();
+            assert!(
+                !text.contains(&TOKEN.to_ascii_lowercase()),
+                "{args:?}: {output:?}"
+            );
+            assert!(!text.contains(HOST), "{args:?}: {output:?}");
+        }
         let err = String::from_utf8_lossy(&output.stderr);
         assert!(
             err.contains("invention firewall: refusing")
