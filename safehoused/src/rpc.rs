@@ -832,18 +832,20 @@ impl Registry {
             .await
     }
 
-    /// Best-effort recovery of saved routes for a page of room history.
+    /// Best-effort recovery of saved routes for a page of room history:
+    /// those of `replay_ids` and no others (#561).
     pub async fn recorded_thread_targets<'a>(
         &self,
         room_id: &str,
         replay_ids: impl Iterator<Item = &'a str>,
     ) -> HashMap<String, crate::mailbox::ThreadTarget> {
         let replay_ids: Vec<_> = replay_ids.collect();
+        // Not passed on: to the mailbox, no ids means the whole room.
         if replay_ids.is_empty() {
             return HashMap::new();
         }
         self.mailbox
-            .thread_targets(room_id, &replay_ids)
+            .thread_targets(room_id, replay_ids)
             .await
             .unwrap_or_else(|err| {
                 eprintln!("safehoused: reading the recorded routes of {room_id} failed: {err:#}");
@@ -1807,8 +1809,9 @@ pub(super) async fn read_messages(
         messages.push(message);
     }
 
-    // Batch cache misses so the mailbox loads the room's saved thread
-    // targets once before checking retained deliveries by event id.
+    // Batch cache misses so the mailbox scans the room's saved thread
+    // targets once, keeping those of these events, before checking retained
+    // deliveries by event id.
     let saved = registry
         .recorded_thread_targets(room_id, missing_recipients.iter().filter_map(|(_, id)| *id))
         .await;
@@ -5074,6 +5077,38 @@ mod tests {
         let r = read_row(&registry, &early, "@bot:x").await.unwrap();
         assert_eq!(r["envelope"]["to"], "*");
         assert_eq!(r["routing"], "unresolved");
+    }
+
+    /// #561: the saved routes handed back are those of the events named.
+    /// With no events there is nothing to recover: the mailbox is not asked,
+    /// because to it an empty list means every saved route of the room.
+    #[tokio::test]
+    async fn recorded_thread_targets_are_those_asked_for_and_none_for_no_events() {
+        let registry = Registry::new(vec![], Mailbox::open_in_memory().unwrap());
+        for (root, event_id) in [("$root", "$saved"), ("$quiet", "$unasked")] {
+            registry
+                .record_thread_target(TEST_ROOM, root, "writer_agent", event_id)
+                .await
+                .unwrap();
+        }
+        assert!(registry
+            .recorded_thread_targets(TEST_ROOM, std::iter::empty())
+            .await
+            .is_empty());
+        let recorded = registry
+            .recorded_thread_targets(TEST_ROOM, ["$missing", "$saved"].into_iter())
+            .await;
+        assert_eq!(recorded.keys().collect::<Vec<_>>(), ["$saved"]);
+        assert_eq!(
+            registry
+                .mailbox
+                .thread_targets(TEST_ROOM, vec![])
+                .await
+                .unwrap()
+                .len(),
+            2,
+            "both routes are on file for the room"
+        );
     }
 
     #[tokio::test]
