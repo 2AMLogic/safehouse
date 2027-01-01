@@ -5388,6 +5388,51 @@ mod catch_up_tests {
         rejoined_between_syncs(true).await;
     }
 
+    /// Cold history establishes one position. Live and warm sync commit each
+    /// routed event once, including the last event in each response (#418).
+    #[tokio::test]
+    async fn routing_positions_are_committed_once_in_order() {
+        let hs = Homeserver::start().await;
+        let dir = test_support::tempdir("safehoused-position-order");
+        let path = dir.join("mailbox.sqlite3");
+        Mailbox::open(&path).unwrap();
+        let db = rusqlite::Connection::open(path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE positions (event_id TEXT);
+             CREATE TRIGGER record_position AFTER INSERT ON routing_positions
+             BEGIN INSERT INTO positions VALUES (NEW.event_id); END",
+        )
+        .unwrap();
+
+        hs.post(human("$old", None, "history"));
+        hs.post(human("$baseline", None, "history"));
+        let mut daemon = Daemon::start(&hs, &dir).await;
+        hs.post(human("$single", None, "live"));
+        daemon.sync_until_caught_up(&hs).await;
+        for id in ["$a", "$b", "$c"] {
+            hs.post(human(id, None, "live"));
+        }
+        daemon.sync_until_caught_up(&hs).await;
+        drop(daemon);
+        hs.post(human("$warm", None, "while down"));
+        let daemon = Daemon::start(&hs, &dir).await;
+
+        let positions: Vec<String> = db
+            .prepare("SELECT event_id FROM positions ORDER BY rowid")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            positions,
+            ["$baseline", "$single", "$a", "$b", "$c", "$warm"]
+        );
+        drop(daemon);
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// A position the database refuses is that room's problem: the response
     /// is still routed, and the next fill starts from where routing really got.
     #[tokio::test]
@@ -5398,14 +5443,13 @@ mod catch_up_tests {
         hs.post(handoff("$first", "writer_agent", "one"));
         daemon.sync_until_caught_up(&hs).await;
         assert_eq!(daemon.check("writer_agent").await.len(), 1);
-        rusqlite::Connection::open(dir.join("mailbox.sqlite3"))
-            .unwrap()
-            .execute_batch(
-                "CREATE TRIGGER refuse BEFORE INSERT ON routing_positions
-                 WHEN NEW.room_id = '!fleet:example.org'
-                 BEGIN SELECT RAISE(FAIL, 'injected'); END",
-            )
-            .unwrap();
+        let db = rusqlite::Connection::open(dir.join("mailbox.sqlite3")).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER refuse BEFORE INSERT ON routing_positions
+             WHEN NEW.room_id = '!fleet:example.org'
+             BEGIN SELECT RAISE(FAIL, 'injected'); END",
+        )
+        .unwrap();
         // The other room's update is routed after the one that fails.
         hs.log.lock().unwrap().beside = Some(handoff("$other", "writer_agent", "elsewhere"));
         hs.post(handoff("$second", "writer_agent", "two"));
@@ -5419,15 +5463,23 @@ mod catch_up_tests {
         );
         assert_eq!(daemon.contexts.registry.status()["unfilled_sync_gaps"], 1);
 
-        // The stored position is now behind: a fill back to it would refile.
-        let mut expected = Vec::new();
-        for i in 0..11 {
-            let id = format!("$later{i}");
-            hs.post(handoff(&id, "writer_agent", "later"));
-            expected.push(mail(&id, "writer_agent", "later"));
+        // The first two fills need the in-memory position. Once writes
+        // recover, the third must use the newer stored one or refile mail.
+        for batch in 1..=3 {
+            if batch == 2 {
+                db.execute_batch("DROP TRIGGER refuse").unwrap();
+            }
+            let mut expected = Vec::new();
+            for i in 0..11 {
+                let id = format!("$later{batch}-{i}");
+                hs.post(handoff(&id, "writer_agent", "later"));
+                expected.push(mail(&id, "writer_agent", "later"));
+            }
+            daemon.sync_until_caught_up(&hs).await;
+            assert_eq!(daemon.check("writer_agent").await, expected);
         }
-        daemon.sync_until_caught_up(&hs).await;
-        assert_eq!(daemon.check("writer_agent").await, expected);
+        assert_eq!(daemon.contexts.registry.status()["unfilled_sync_gaps"], 2);
+        drop(db);
         drop(daemon);
         let _ = std::fs::remove_dir_all(dir);
     }
