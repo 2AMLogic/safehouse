@@ -11,8 +11,8 @@
 # whose name holds a double quote or a backslash still yields valid JSON.
 #
 # safehoused is a copy of $STUB_DAEMON, the calling suite's own stand-in
-# daemon. Any other package is an inert script: the installer installs the
-# safehouse-mcp shim but never runs it.
+# daemon. Other packages use $STUB_TOOL for provisioning tests, or an inert
+# script when the installer only needs to copy the binary.
 set -euo pipefail
 while [ $# -gt 0 ]; do
 	if [ "$1" = "-p" ] && [ $# -ge 2 ]; then
@@ -20,6 +20,8 @@ while [ $# -gt 0 ]; do
 		mkdir -p target/release
 		if [ "$2" = safehoused ]; then
 			cp "${STUB_DAEMON:?set it to the stand-in daemon to build as safehoused}" "$exe"
+		elif [ -n "${STUB_TOOL:-}" ]; then
+			cp "$STUB_TOOL" "$exe"
 		else
 			printf '#!/bin/sh\n' >"$exe"
 		fi

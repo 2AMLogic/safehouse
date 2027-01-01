@@ -385,10 +385,11 @@ automatically: it hands over a file inside its own private temp directory, reads
 config, and deletes the directory only once the config is written (on an earlier failure the file is
 kept and its path reported) — the value is never echoed to the terminal.
 
-`scripts/install.sh` calls this automatically when `SAFEHOUSE_ADMIN_*` is present in the
-environment and it is writing a fresh config — see "Running it" above. The manual walkthrough in
-steps 1–4 below remains the documented fallback: it always works, requires no admin-room setup, and
-is what `provision-host.sh` itself is automating.
+For a fresh config with all four admin settings, `scripts/install.sh` adds `provision-host` to
+the release build so Cargo compiles the Matrix SDK once for the daemon and provisioner. Account
+creation and the optional invite use binaries from that build. Only `safehoused` and
+`safehouse-mcp` are installed. Running `scripts/provision-host.sh` directly still uses `cargo run`.
+The [manual walkthrough](#running-it) requires no admin-room setup.
 
 **Decommissioning a host** (ephemeral/spot hosts should not leave dead accounts and stale room
 members behind): `scripts/deprovision-host.sh --host studio` sends `users deactivate` for that

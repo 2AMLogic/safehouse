@@ -154,18 +154,25 @@ Linux)
 *) die "unsupported OS '$OS' — only macOS (launchd) and Linux (systemd) are supported." ;;
 esac
 
-printf '\n'
-if [ -n "${SAFEHOUSE_ADMIN_HOMESERVER:-}" ] && [ -n "${SAFEHOUSE_ADMIN_USERNAME:-}" ] &&
-	[ -n "${SAFEHOUSE_ADMIN_PASSWORD:-}" ] && [ -n "${SAFEHOUSE_ADMIN_ROOM:-}" ]; then
-	ok "SAFEHOUSE_ADMIN_* env present — will mint the bot account via admin-room automation"
-	info "(scripts/provision-host.sh, issue #94) if this is a fresh config, no admin step needed."
-else
-	info "Reminder: this installer does NOT create the bot's Matrix account unless"
-	info "SAFEHOUSE_ADMIN_HOMESERVER/SAFEHOUSE_ADMIN_USERNAME/SAFEHOUSE_ADMIN_PASSWORD/"
-	info "SAFEHOUSE_ADMIN_ROOM are set (see scripts/provision-host.sh, issue #94). Without"
-	info "those, it is a homeserver-admin action — if the bot user does not exist yet,"
-	info "create it first — see:"
-	info "  docs/research/2026-07-26-homeserver.md#creating-a-user-on-an-already-running-server"
+# Build the one-shot provisioner with the daemon so Cargo can share the Matrix
+# SDK. Check the config again below in case it appears during the build.
+BUILD_ARGS=(-p safehoused -p safehouse-mcp)
+AUTO_PROVISION=0
+if [ "$BINARIES_ONLY" = 0 ] && [ ! -f "$CONFIG" ]; then
+	printf '\n'
+	if [ -n "${SAFEHOUSE_ADMIN_HOMESERVER:-}" ] && [ -n "${SAFEHOUSE_ADMIN_USERNAME:-}" ] &&
+		[ -n "${SAFEHOUSE_ADMIN_PASSWORD:-}" ] && [ -n "${SAFEHOUSE_ADMIN_ROOM:-}" ]; then
+		AUTO_PROVISION=1
+		BUILD_ARGS+=(-p provision-host)
+		ok "SAFEHOUSE_ADMIN_* env present — will mint the bot account via admin-room automation"
+	else
+		info "Reminder: this installer does NOT create the bot's Matrix account unless"
+		info "SAFEHOUSE_ADMIN_HOMESERVER/SAFEHOUSE_ADMIN_USERNAME/SAFEHOUSE_ADMIN_PASSWORD/"
+		info "SAFEHOUSE_ADMIN_ROOM are set (see scripts/provision-host.sh, issue #94). Without"
+		info "those, it is a homeserver-admin action — if the bot user does not exist yet,"
+		info "create it first — see:"
+		info "  docs/research/2026-07-26-homeserver.md#creating-a-user-on-an-already-running-server"
+	fi
 fi
 printf '\n'
 
@@ -173,14 +180,14 @@ printf '\n'
 # 1. Build the binaries
 # ---------------------------------------------------------------------------
 
-step "Building safehoused + safehouse-mcp (cargo build --release)"
+step "Building host binaries (cargo build --release ${BUILD_ARGS[*]})"
 # Install what this build produced, from wherever Cargo put it. CARGO_TARGET_DIR,
 # build.target-dir and build.target each move the output away from
 # $REPO_ROOT/target/release, where an earlier build's pair may still be sitting.
 # So ask Cargo rather than assume: its JSON messages (stdout, one object per
 # line) name each binary's "executable", rebuilt or already fresh. Progress and
 # compiler diagnostics still render on stderr.
-BUILD_MESSAGES=$(cd "$REPO_ROOT" && cargo build --release -p safehoused -p safehouse-mcp \
+BUILD_MESSAGES=$(cd "$REPO_ROOT" && cargo build --release "${BUILD_ARGS[@]}" \
 	--message-format=json-render-diagnostics)
 
 # Print the decoded path from the requested binary's compiler-artifact message.
@@ -197,6 +204,9 @@ built_executable() {
 }
 BUILT_BIN=$(built_executable safehoused)
 BUILT_MCP_BIN=$(built_executable safehouse-mcp)
+if [ "$AUTO_PROVISION" = 1 ]; then
+	BUILT_PROVISION_BIN=$(built_executable provision-host)
+fi
 
 mkdir -p "$BIN_DIR"
 install -m 0755 "$BUILT_BIN" "$BIN"
@@ -303,8 +313,7 @@ else
 	read -r HOMESERVER
 	HOMESERVER=${HOMESERVER:-$HOMESERVER_DEFAULT}
 
-	if [ -n "${SAFEHOUSE_ADMIN_HOMESERVER:-}" ] && [ -n "${SAFEHOUSE_ADMIN_USERNAME:-}" ] &&
-		[ -n "${SAFEHOUSE_ADMIN_PASSWORD:-}" ] && [ -n "${SAFEHOUSE_ADMIN_ROOM:-}" ]; then
+	if [ "$AUTO_PROVISION" = 1 ]; then
 		step "Minting the bot account via admin-room automation (scripts/provision-host.sh, #94)"
 		HOST_LABEL=${SAFEHOUSE_HOST_LABEL:-$(hostname -s 2>/dev/null || hostname)}
 		# The minted password travels by 0600 file, never by a stream or a
@@ -317,7 +326,8 @@ else
 		PASSWORD_FILE="$PROV_DIR/password"
 		export PROVISION_PASSWORD_FILE="$PASSWORD_FILE"
 		PROV_OUT="$PROV_DIR/output"
-		if "$SCRIPT_DIR/provision-host.sh" --host "$HOST_LABEL" >"$PROV_OUT" 2>&1; then
+		if "$SCRIPT_DIR/provision-host.sh" --host "$HOST_LABEL" \
+			--built-binaries "$BUILT_PROVISION_BIN" "$BUILT_MCP_BIN" >"$PROV_OUT" 2>&1; then
 			USERNAME=$(grep -E '^USERNAME=' "$PROV_OUT" | tail -1 | cut -d= -f2- || true)
 			[ -n "$USERNAME" ] || die "provision-host.sh did not print USERNAME — see $PROV_OUT (handoff kept in $PROV_DIR)."
 			[ -f "$PASSWORD_FILE" ] || die "provision-host.sh did not write the password file $PASSWORD_FILE — see $PROV_OUT."
