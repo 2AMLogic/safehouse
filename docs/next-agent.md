@@ -163,6 +163,13 @@ of the full `/members` fetch. If sync advanced, the SDK may have overwritten a r
 departure (matrix-rust-sdk#1205). The sweep skips the room and marks the list incomplete in memory
 and on disk so the next sweep fetches it again, even after a restart.
 
+The sweep is not the only caller that fetches the list: the `members` op does, and so does the SDK
+before an encrypted send. Their replies can be overtaken by sync in the same way, and the stored list
+then counts as complete. So when a room is due, `alone_since_on_server` asks the homeserver for
+`/members` once more, checks the sync token around that request and applies the same rules to the
+reply. Only that answer can lead to a leave. If it disagrees, the daemon stays and discards the
+stored list. Spaces and server-notices rooms are ruled out first, so they cost no request per sweep.
+
 Spaces and server-notices rooms are always kept and logged once per process. A failed read of the
 `m.server_notice` tag also keeps the room to protect the account's admin channel. Unit tests in
 `leave.rs` cover the grace period and exclusions. The loopback tests in `main.rs` (`catch_up_tests`)

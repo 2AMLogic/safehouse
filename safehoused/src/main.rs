@@ -7090,54 +7090,75 @@ mod catch_up_tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// A new room needs its first full member list after live sync has started.
-    /// Hold that list until the SDK has stored a more recent rejoin.
-    async fn rejoin_during_member_fetch(departure_age_secs: u64, restart: bool) {
+    /// A daemon in a room it joined while running, which [`HUMAN`], the only
+    /// other member, left at `went`. Nothing has fetched its member list yet.
+    async fn room_without_member_list(went: SystemTime) -> (Homeserver, PathBuf, Daemon) {
         let hs = Homeserver::start().await;
         hs.log.lock().unwrap().before_join = true;
         let dir = test_support::tempdir("safehoused-alone");
         let mut daemon = Daemon::start_leaving_when_alone(&hs, &dir).await;
-        let now = SystemTime::now();
         hs.post(member("$came", HUMAN, "join", UNIX_EPOCH));
         hs.log.lock().unwrap().before_join = false;
         daemon.sync_until_caught_up(&hs).await;
-        hs.post(member(
-            "$went",
-            HUMAN,
-            "leave",
-            now - Duration::from_secs(departure_age_secs),
-        ));
+        hs.post(member("$went", HUMAN, "leave", went));
         daemon.sync_until_caught_up(&hs).await;
         assert_eq!(hs.member_requests(), 0);
+        (hs, dir, daemon)
+    }
 
+    /// [`HUMAN`]'s latest event in [`ROOM`], as the daemon has it stored:
+    /// membership and time.
+    async fn stored_human(daemon: &Daemon) -> (String, SystemTime) {
+        let room = daemon
+            .client
+            .get_room(<&RoomId>::try_from(ROOM).unwrap())
+            .unwrap();
+        let human = room
+            .get_member_no_sync(<&UserId>::try_from(HUMAN).unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        let at = human.event().origin_server_ts().unwrap();
+        (human.membership().to_string(), at.to_system_time().unwrap())
+    }
+
+    /// Hold the reply to the next `/members` request until the daemon has
+    /// synced and stored `changes`, which the reply therefore predates. To be
+    /// joined with, and polled before, whatever makes that request.
+    async fn sync_overtakes_member_list(daemon: &Daemon, hs: &Homeserver, changes: Vec<Value>) {
         let (captured, ready) = oneshot::channel();
         let (release, held) = oneshot::channel();
         hs.log.lock().unwrap().hold_members = Some((captured, held));
+        tokio::time::timeout(Duration::from_secs(10), ready)
+            .await
+            .expect("members were never fetched")
+            .unwrap();
+        let newest = changes.last().unwrap()["content"]["membership"].clone();
+        for change in changes {
+            hs.post(change);
+        }
+        daemon
+            .client
+            .sync_once(SyncSettings::default())
+            .await
+            .unwrap();
+        assert_eq!(json!(stored_human(daemon).await.0), newest);
+        release.send(()).unwrap();
+    }
+
+    /// A new room needs its first full member list after live sync has started.
+    /// Hold that list until the SDK has stored a more recent rejoin.
+    async fn rejoin_during_member_fetch(departure_age_secs: u64, restart: bool) {
+        let now = SystemTime::now();
+        let went = now - Duration::from_secs(departure_age_secs);
+        let (hs, dir, mut daemon) = room_without_member_list(went).await;
+
         let mut declined = HashSet::new();
-        let rejoin = async {
-            tokio::time::timeout(Duration::from_secs(10), ready)
-                .await
-                .expect("the sweep never fetched members")
-                .unwrap();
-            hs.post(member("$back", HUMAN, "join", now));
-            daemon
-                .client
-                .sync_once(SyncSettings::default())
-                .await
-                .unwrap();
-            let room = daemon
-                .client
-                .get_room(<&RoomId>::try_from(ROOM).unwrap())
-                .unwrap();
-            let human = room
-                .get_member_no_sync(<&UserId>::try_from(HUMAN).unwrap())
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(human.membership().as_str(), "join");
-            release.send(()).unwrap();
-        };
-        let (logged, ()) = tokio::join!(daemon.sweep(now, &mut declined), rejoin);
+        let back = vec![member("$back", HUMAN, "join", now)];
+        let ((), logged) = tokio::join!(
+            sync_overtakes_member_list(&daemon, &hs, back),
+            daemon.sweep(now, &mut declined),
+        );
         assert!(!hs.left(), "the old snapshot cannot authorize a leave");
         assert_eq!(logged, NOTHING);
 
@@ -7167,6 +7188,137 @@ mod catch_up_tests {
     async fn a_rejoin_during_the_first_member_fetch_keeps_the_room_across_restart() {
         // The stale snapshot would authorize a leave even on the first sweep.
         rejoin_during_member_fetch(610, true).await;
+    }
+
+    /// The `members` op for [`ROOM`], asked over the agent socket.
+    async fn members_over_socket(daemon: &Daemon) -> Value {
+        // A long TMPDIR can exceed the Unix socket address limit.
+        let dir = test_support::tempdir_in(Path::new("/tmp"), "sh-members");
+        let path = dir.join("sock");
+        let (_running, stop) = tokio::sync::watch::channel(());
+        let registry = daemon.contexts.registry.clone();
+        let serve = rpc::serve(daemon.client.clone(), registry, path.clone(), stop);
+        let ask = async {
+            let stream = loop {
+                match tokio::net::UnixStream::connect(&path).await {
+                    Ok(stream) => break stream,
+                    Err(_) => tokio::time::sleep(Duration::from_millis(5)).await,
+                }
+            };
+            let mut stream = BufReader::new(stream);
+            let mut reply = Value::Null;
+            for request in [
+                json!({"op": "hello", "persona": "writer_agent"}),
+                json!({"op": "members", "room": ROOM}),
+            ] {
+                let request = format!("{request}\n");
+                stream.write_all(request.as_bytes()).await.unwrap();
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                reply = serde_json::from_str(&line).unwrap();
+                assert_eq!(reply["ok"], true, "{reply}");
+            }
+            reply
+        };
+        let reply = tokio::select! {
+            result = serve => panic!("the socket closed: {result:?}"),
+            reply = tokio::time::timeout(Duration::from_secs(30), ask) => reply.expect("no reply"),
+        };
+        let _ = std::fs::remove_dir_all(dir);
+        reply
+    }
+
+    /// The sweep is not the only one to fetch a member list. Here the
+    /// `members` op does, and its reply, overtaken by sync, puts a departure
+    /// that is long out of date back in the store, marked complete. Since
+    /// then [`HUMAN`] has come back and, if `gone_again`, left again.
+    async fn outdated_member_list_from_rpc(gone_again: bool, restart: bool) {
+        let now = SystemTime::now();
+        let ago = |secs| now - Duration::from_secs(secs);
+        let (hs, dir, mut daemon) = room_without_member_list(ago(610)).await;
+        let outdated = stored_human(&daemon).await;
+        let mut changes = vec![member("$back", HUMAN, "join", ago(20))];
+        if gone_again {
+            changes.push(member("$gone", HUMAN, "leave", ago(5)));
+        }
+        tokio::join!(
+            sync_overtakes_member_list(&daemon, &hs, changes),
+            members_over_socket(&daemon),
+        );
+        assert_eq!(stored_human(&daemon).await, outdated);
+        assert_eq!(hs.member_requests(), 1);
+
+        if restart {
+            drop(daemon);
+            daemon = Daemon::start_leaving_when_alone(&hs, &dir).await;
+            assert!(!hs.left(), "kept by the check at boot");
+        }
+        if gone_again {
+            assert_grace_period(&daemon, &hs, now, ago(5)).await;
+        } else {
+            let mut declined = HashSet::new();
+            for minute in 0..20 {
+                let at = now + minute * leave::ALONE_SWEEP_INTERVAL;
+                assert_eq!(daemon.sweep(at, &mut declined).await, NOTHING);
+                assert!(!hs.left(), "the rejoined member is still present");
+            }
+            assert_eq!(
+                hs.member_requests(),
+                3,
+                "asked before leaving, then once more to replace the stored list"
+            );
+        }
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn an_outdated_list_from_the_members_op_does_not_hide_a_rejoin() {
+        outdated_member_list_from_rpc(false, false).await;
+    }
+
+    #[tokio::test]
+    async fn an_outdated_list_from_the_members_op_does_not_hide_a_rejoin_across_restart() {
+        outdated_member_list_from_rpc(false, true).await;
+    }
+
+    #[tokio::test]
+    async fn an_outdated_list_from_the_members_op_does_not_hide_a_later_departure() {
+        outdated_member_list_from_rpc(true, false).await;
+    }
+
+    #[tokio::test]
+    async fn an_outdated_list_from_the_members_op_does_not_hide_a_later_departure_across_restart() {
+        outdated_member_list_from_rpc(true, true).await;
+    }
+
+    /// The last look at the member list before leaving can be overtaken by
+    /// sync like any other.
+    #[tokio::test]
+    async fn a_rejoin_during_the_last_check_before_leaving_keeps_the_room() {
+        let hs = Homeserver::start().await;
+        let dir = test_support::tempdir("safehoused-alone");
+        let now = SystemTime::now();
+        hs.post(member("$came", HUMAN, "join", UNIX_EPOCH));
+        let mut daemon = Daemon::start_leaving_when_alone(&hs, &dir).await;
+        assert_eq!(hs.member_requests(), 1, "the list, fetched at boot");
+        let went = now - Duration::from_secs(610);
+        hs.post(member("$went", HUMAN, "leave", went));
+        daemon.sync_until_caught_up(&hs).await;
+
+        let mut declined = HashSet::new();
+        let back = vec![member("$back", HUMAN, "join", now)];
+        let ((), logged) = tokio::join!(
+            sync_overtakes_member_list(&daemon, &hs, back),
+            daemon.sweep(now, &mut declined),
+        );
+        assert_eq!(logged, NOTHING);
+        assert!(!hs.left(), "the reply predates the rejoin");
+        let later = now + Duration::from_secs(600);
+        assert_eq!(daemon.sweep(later, &mut declined).await, NOTHING);
+        assert!(!hs.left(), "the rejoined member is still present");
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Whether a sweep leaves [`ROOM`] once [`HUMAN`], its only other member,
@@ -7273,7 +7425,7 @@ mod catch_up_tests {
         let due = now + Duration::from_secs(10);
         assert_eq!(daemon.sweep(due, &mut declined).await, [leaving(joined)]);
         assert!(hs.left());
-        assert_eq!(hs.member_requests(), 1);
+        assert_eq!(hs.member_requests(), 2, "asked again just before leaving");
         drop(daemon);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -7299,6 +7451,7 @@ mod catch_up_tests {
         let next = now + leave::ALONE_SWEEP_INTERVAL;
         assert_eq!(daemon.sweep(next, &mut declined).await, NOTHING);
         assert!(!hs.left());
+        assert_eq!(hs.member_requests(), 1, "not asked about once a minute");
         drop(daemon);
         let _ = std::fs::remove_dir_all(dir);
     }

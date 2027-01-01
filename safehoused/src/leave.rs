@@ -15,6 +15,10 @@
 //! departure, however those events arrived. A start time remembered from an
 //! earlier look could outlive the rejoin that should have reset it, and did
 //! (#445): that is what made the grace period skippable.
+//!
+//! The store only picks the rooms worth asking about. Any caller's `/members`
+//! reply can leave an outdated departure in it, so the homeserver has the last
+//! word before a room is left ([`alone_since_on_server`]).
 
 use std::{
     collections::HashSet,
@@ -23,9 +27,10 @@ use std::{
 
 use anyhow::{Context, Result};
 use matrix_sdk::{
+    config::RequestConfig,
     deserialized_responses::MemberEvent,
     ruma::{
-        api::client::membership::leave_room,
+        api::client::membership::{get_member_events, leave_room},
         events::{
             room::member::MembershipState,
             tag::{TagName, Tags},
@@ -156,20 +161,27 @@ async fn sync_members_for_sweep(room: &Room) -> Result<bool> {
     let fetched = room.sync_members().await;
     let unchanged = sync_token(&client).await.map(|after| after == before);
     if !matches!(unchanged, Ok(true)) {
-        // Require a fresh fetch even if the daemon restarts before the next
-        // sweep. Invalidate in memory first in case the store write fails.
-        room.mark_members_missing();
-        room.update_and_save_room_info(|mut info| {
-            info.mark_members_missing();
-            (info, Default::default())
-        })
-        .await?;
+        discard_member_list(room).await?;
     }
     fetched?;
     unchanged
 }
 
-/// When the daemon became the only member, if the full list establishes it.
+/// Have the next sweep fetch the member list again, even if the daemon
+/// restarts before then.
+async fn discard_member_list(room: &Room) -> Result<()> {
+    // In memory first, in case the store write fails.
+    room.mark_members_missing();
+    room.update_and_save_room_info(|mut info| {
+        info.mark_members_missing();
+        (info, Default::default())
+    })
+    .await?;
+    Ok(())
+}
+
+/// When the daemon became the only member, if the stored list establishes it.
+/// That list can be outdated: [`alone_since_on_server`] decides.
 pub async fn alone_since(room: &Room, own_user: &UserId) -> Result<Option<SystemTime>> {
     if !sync_members_for_sweep(room).await? {
         return Ok(None);
@@ -186,8 +198,41 @@ pub async fn alone_since(room: &Room, own_user: &UserId) -> Result<Option<System
     ))
 }
 
-/// The store keeps one event per user. A knock can replace a recent leave,
-/// so use the knock as the conservative start of the grace period.
+/// [`alone_since`] as the homeserver sees it now. The SDK saves a `/members`
+/// reply over newer synced events and then calls the list complete, whoever
+/// asked for it: the `members` op, or the SDK itself before an encrypted send.
+/// So the stored list alone must never end in a leave.
+///
+/// This reply is only read, never saved. It counts for nothing if sync
+/// advanced in the meantime, as it may predate what sync brought.
+async fn alone_since_on_server(room: &Room, own_user: &UserId) -> Result<Option<SystemTime>> {
+    let client = room.client();
+    let before = sync_token(&client).await?;
+    let response = client
+        .send(get_member_events::v3::Request::new(
+            room.room_id().to_owned(),
+        ))
+        // As the SDK's own member fetch: the list can be slow to load, and the
+        // default is to retry without limit, which would hold up the boot.
+        .with_request_config(
+            RequestConfig::new()
+                .timeout(Duration::from_secs(60))
+                .retry_limit(3),
+        )
+        .await?;
+    if sync_token(&client).await? != before {
+        return Ok(None);
+    }
+    let events = response
+        .chunk
+        .iter()
+        .map(|event| Ok(MemberEvent::Sync(event.deserialize()?.into())))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(alone_since_events(events.iter(), own_user))
+}
+
+/// There is one event per user, the latest. A knock can replace a recent
+/// leave, so use the knock as the conservative start of the grace period.
 fn alone_since_events<'a>(
     events: impl Iterator<Item = &'a MemberEvent>,
     own_user: &UserId,
@@ -295,39 +340,56 @@ pub async fn sweep_at(
         return;
     };
     for room in client.joined_rooms() {
-        let room_id = room.room_id();
-        let since = match alone_since(&room, own_user).await {
-            Ok(Some(since)) if grace_elapsed(since, now, ALONE_GRACE) => since,
-            // Not alone, or not for long enough yet.
-            Ok(_) => continue,
-            Err(err) => {
-                eprintln!("safehoused: alone-check for {room_id} skipped: {err:#}");
-                continue;
-            }
-        };
-        // Short-circuited rather than evaluating both: a Space needs no tag
-        // read (and must not produce that read's failure log).
-        let veto = if room.is_space() {
-            auto_leave_veto(true, false)
-        } else {
-            auto_leave_veto(false, is_server_notice_room(&room).await)
-        };
-        if let Some(veto) = veto {
-            if declined.insert(room_id.to_owned()) {
-                log(format!(
-                    "safehoused: not leaving {room_id} despite being its only member ({veto})"
-                ));
-            }
-            continue;
-        }
-        log(format!(
-            "safehoused: leaving {room_id} (alone since {})",
-            rfc3339_utc(since)
-        ));
-        if let Err(err) = leave_and_forget(client, &room, Some(ALONE_LEAVE_REASON)).await {
-            eprintln!("safehoused: leaving {room_id} failed: {err:#}");
+        if let Err(err) = sweep_room(&room, own_user, now, declined, log).await {
+            eprintln!(
+                "safehoused: alone-check for {} skipped: {err:#}",
+                room.room_id()
+            );
         }
     }
+}
+
+/// [`sweep_at`] for one room.
+async fn sweep_room(
+    room: &Room,
+    own_user: &UserId,
+    now: SystemTime,
+    declined: &mut HashSet<OwnedRoomId>,
+    log: &mut impl FnMut(String),
+) -> Result<()> {
+    let room_id = room.room_id();
+    let due = |since: &SystemTime| grace_elapsed(*since, now, ALONE_GRACE);
+    if alone_since(room, own_user).await?.filter(due).is_none() {
+        return Ok(()); // not alone, or not for long enough yet
+    }
+    // Before asking the homeserver, which would otherwise be asked about every
+    // Space once a minute. Short-circuited rather than evaluating both: a Space
+    // needs no tag read (and must not produce that read's failure log).
+    let veto = if room.is_space() {
+        auto_leave_veto(true, false)
+    } else {
+        auto_leave_veto(false, is_server_notice_room(room).await)
+    };
+    if let Some(veto) = veto {
+        if declined.insert(room_id.to_owned()) {
+            log(format!(
+                "safehoused: not leaving {room_id} despite being its only member ({veto})"
+            ));
+        }
+        return Ok(());
+    }
+    let Some(since) = alone_since_on_server(room, own_user).await?.filter(due) else {
+        // The stored list is outdated, or sync has just moved past it.
+        return discard_member_list(room).await;
+    };
+    log(format!(
+        "safehoused: leaving {room_id} (alone since {})",
+        rfc3339_utc(since)
+    ));
+    if let Err(err) = leave_and_forget(&room.client(), room, Some(ALONE_LEAVE_REASON)).await {
+        eprintln!("safehoused: leaving {room_id} failed: {err:#}");
+    }
+    Ok(())
 }
 
 /// [`sweep_alone_rooms`] on a timer, for the life of the daemon. Spawned only
