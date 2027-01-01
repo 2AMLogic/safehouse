@@ -95,6 +95,7 @@ pub async fn route_response(
     pass: Pass,
 ) {
     let at_boot = pass != Pass::Live;
+    let mailbox = &contexts.registry.mailbox;
     // An incremental response can omit an unchanged room altogether, including
     // one the daemon had not finished routing when it last stopped.
     let mut omitted = Vec::new();
@@ -142,13 +143,7 @@ pub async fn route_response(
             let filled = if previously_joined {
                 let marker = match rooms.unsaved.get(&id) {
                     Some(position) => Ok(position.clone()),
-                    None => {
-                        contexts
-                            .registry
-                            .mailbox
-                            .routing_position(id.as_str())
-                            .await
-                    }
+                    None => mailbox.routing_position(id.as_str()).await,
                 };
                 match marker {
                     // No position to resume from, and the server skipped nothing.
@@ -175,9 +170,7 @@ pub async fn route_response(
         // A room first seen now has no thread state yet.
         if (at_boot || !previously_joined) && room.state() == RoomState::Joined {
             // What is still queued is routed later, like this batch.
-            let mut unrouted: Vec<Event> = contexts
-                .registry
-                .mailbox
+            let mut unrouted: Vec<Event> = mailbox
                 .deferred_events(id.as_str())
                 .await
                 .unwrap_or_default()
@@ -205,6 +198,8 @@ pub async fn route_response(
             .registry
             .recorded_thread_targets(id.as_str(), history_ids.iter().map(String::as_str))
             .await;
+        let mut position = None;
+        let mut last_saved = false;
         for (event, deliver) in batch.events.iter().zip(deliverable) {
             if rooms.deferred.defer(&room, contexts, event, deliver).await {
                 // Held durably, so the position may pass it.
@@ -213,39 +208,42 @@ pub async fn route_response(
             } else {
                 observe_thread(&room, contexts, event, &recorded).await;
             }
-            // Where a restart resumes if the daemon stops before the next
-            // event. Not on a cold boot, whose unrouted events are history a
-            // resume would file as mail. A failed write is reported by the
-            // save below, which covers the whole batch.
-            if let (true, true, Some(id)) = (pass != Pass::ColdBoot, is_joined, event_id(event)) {
-                let _ = contexts
-                    .registry
-                    .mailbox
-                    .set_routing_position(room.room_id().as_str(), Some(&id))
-                    .await;
+            if !is_joined {
+                continue;
             }
+            let Some(event_id) = event_id(event) else {
+                // The batch save still uses the last usable ID.
+                last_saved = false;
+                continue;
+            };
+            position = Some(event_id);
+            // A restart can resume here, except on a cold boot where the
+            // remaining history would be mistaken for new mail.
+            last_saved = pass != Pass::ColdBoot
+                && mailbox
+                    .set_routing_position(id.as_str(), position.as_deref())
+                    .await
+                    .is_ok();
         }
-        let latest = batch.events.iter().rev().find_map(event_id);
-        if !is_joined || !previously_joined || latest.is_some() {
-            let position = if is_joined { latest } else { None };
-            let saved = contexts
-                .registry
-                .mailbox
+        // A quiet room keeps its position. A leave or empty first join clears it.
+        if is_joined && previously_joined && position.is_none() {
+            continue;
+        }
+        // Retry a failed final write, or save a position the loop didn't cover.
+        if !last_saved {
+            if let Err(err) = mailbox
                 .set_routing_position(id.as_str(), position.as_deref())
-                .await;
-            match saved {
-                Ok(()) => {
-                    rooms.unsaved.remove(&id);
-                }
-                Err(err) => {
-                    let err = err.context(
-                        "saving the routing position (a restart may redeliver this room's mail)",
-                    );
-                    contexts.registry.record_unfilled_sync_gap(&id, &err);
-                    rooms.unsaved.insert(id, position);
-                }
+                .await
+            {
+                let err = err.context(
+                    "saving the routing position (a restart may redeliver this room's mail)",
+                );
+                contexts.registry.record_unfilled_sync_gap(&id, &err);
+                rooms.unsaved.insert(id, position);
+                continue;
             }
         }
+        rooms.unsaved.remove(&id);
     }
 }
 
