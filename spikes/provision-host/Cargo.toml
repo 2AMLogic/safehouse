@@ -13,3 +13,5 @@ serde_json = { workspace = true }
 
 [dev-dependencies]
 toml = "0.8"
+# `tests/reply_correlation.rs` serves its loopback fixture from `tokio::net`.
+tokio = { workspace = true, features = ["net"] }
