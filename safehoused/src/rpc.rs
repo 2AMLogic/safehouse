@@ -1612,7 +1612,11 @@ async fn handle_op(
                     "parent_space": reciprocal_parent_space(&room).await,
                 }));
             }
-            Ok(json!({"ok": true, "rooms": rooms}))
+            // #484: the rows are finished, so they are moved into the reply.
+            // Handed to `json!`, each one would be serialized a second time.
+            let mut reply = json!({"ok": true});
+            reply["rooms"] = Value::Array(rooms);
+            Ok(reply)
         }
         "members" => {
             // Who is in a room (#250): the joined and the invited, which are
@@ -1630,18 +1634,14 @@ async fn handle_op(
                 .members(RoomMemberships::JOIN | RoomMemberships::INVITE)
                 .await
                 .with_context(|| format!("reading members of {}", room.room_id()))?;
-            let rows = present.iter().map(|m| {
-                (
-                    m.user_id().to_string(),
-                    m.membership().clone(),
-                    m.display_name().map(str::to_owned),
-                )
-            });
-            Ok(json!({
-                "ok": true,
-                "room_id": room.room_id(),
-                "members": members_rows(rows),
-            }))
+            // #484: the rows borrow from `present` and are moved into the
+            // reply, as `list_rooms` moves its own.
+            let rows = present
+                .iter()
+                .map(|m| (m.user_id().as_str(), m.membership(), m.display_name()));
+            let mut reply = json!({"ok": true, "room_id": room.room_id()});
+            reply["members"] = Value::Array(members_rows(rows));
+            Ok(reply)
         }
         "read" => {
             let room = resolve_room(client, req.get("room").and_then(Value::as_str))?;
@@ -2589,23 +2589,20 @@ async fn await_room_name_visible(client: &Client, room_id: &RoomId, name: &str) 
 /// of the same room compare equal. Any other membership state (left, banned,
 /// knocked) is dropped here even if the caller handed it in, so the op's
 /// contract does not depend on which states the SDK query was asked for.
+/// The rows are borrowed (#484), so each string is copied once, into the row
+/// it ends up in, and `membership` is the state's own Matrix name.
 /// Pure, so it is tested without a live room.
-fn members_rows<I>(rows: I) -> Vec<Value>
+fn members_rows<'a, I>(rows: I) -> Vec<Value>
 where
-    I: IntoIterator<Item = (String, MembershipState, Option<String>)>,
+    I: IntoIterator<Item = (&'a str, &'a MembershipState, Option<&'a str>)>,
 {
-    let mut kept: Vec<(String, &'static str, Option<String>)> = rows
+    let mut kept: Vec<_> = rows
         .into_iter()
-        .filter_map(|(user_id, membership, display_name)| {
-            let state = match membership {
-                MembershipState::Join => "join",
-                MembershipState::Invite => "invite",
-                _ => return None,
-            };
-            Some((user_id, state, display_name))
+        .filter(|(_, membership, _)| {
+            matches!(membership, MembershipState::Join | MembershipState::Invite)
         })
         .collect();
-    kept.sort_by(|a, b| a.0.cmp(&b.0));
+    kept.sort_by_key(|&(user_id, ..)| user_id);
     kept.into_iter()
         .map(|(user_id, membership, display_name)| {
             json!({
@@ -3464,16 +3461,16 @@ mod tests {
 
     #[test]
     fn members_rows_keeps_join_and_invite_sorted_and_drops_the_rest() {
-        let rows = members_rows(vec![
-            (
-                "@zed:x".to_owned(),
-                MembershipState::Join,
-                Some("Zed".to_owned()),
-            ),
-            ("@gone:x".to_owned(), MembershipState::Leave, None),
-            ("@banned:x".to_owned(), MembershipState::Ban, None),
-            ("@knock:x".to_owned(), MembershipState::Knock, None),
-            ("@amy:x".to_owned(), MembershipState::Invite, None),
+        // #484: a state outside the spec is dropped like the named ones,
+        // now that `membership` is the state's own serialization.
+        let custom = MembershipState::from("org.example.custom");
+        let rows = members_rows([
+            ("@zed:x", &MembershipState::Join, Some("Zed")),
+            ("@gone:x", &MembershipState::Leave, None),
+            ("@banned:x", &MembershipState::Ban, None),
+            ("@knock:x", &MembershipState::Knock, None),
+            ("@custom:x", &custom, Some("Custom")),
+            ("@amy:x", &MembershipState::Invite, None),
         ]);
         assert_eq!(
             rows,
@@ -8258,18 +8255,90 @@ mod tests {
 
         // Space management still works on the same unencrypted Space.
         let (mut write, mut read) = spawn_live_conn(&hs).await;
+        // #484: the two listings are checked whole, arrays included.
+        assert_eq!(
+            ask(&mut write, &mut read, json!({"op": "list_rooms"})).await,
+            json!({
+                "ok": true,
+                "id": null,
+                "rooms": [{
+                    "room_id": FAKE_SPACE,
+                    "name": null,
+                    "encrypted": false,
+                    "type": "space",
+                    "parent_space": null,
+                }],
+            })
+        );
         for req in [
-            json!({"op": "list_rooms"}),
-            json!({"op": "status"}),
             json!({"op": "members", "room": FAKE_SPACE}),
+            // No `room`: the Space is the sole joined room.
+            json!({"op": "members"}),
+        ] {
+            assert_eq!(
+                ask(&mut write, &mut read, req).await,
+                json!({
+                    "ok": true,
+                    "id": null,
+                    "room_id": FAKE_SPACE,
+                    "members": [
+                        {"user_id": FAKE_BOT, "membership": "join", "display_name": null},
+                    ],
+                })
+            );
+        }
+        for req in [
+            json!({"op": "status"}),
             json!({"op": "invite", "room": FAKE_SPACE, "user": "@alice:example.org"}),
             json!({"op": "create_room", "name": "child", "parent": FAKE_SPACE}),
             json!({"op": "add_to_space", "space": FAKE_SPACE, "room": FAKE_CHILD}),
-            json!({"op": "leave", "room": FAKE_SPACE}),
         ] {
             let reply = ask(&mut write, &mut read, req).await;
             assert_eq!(reply["ok"], true, "{reply}");
         }
+        // The linked room is listed after its Space, and names it as parent
+        // once a sync has brought both halves of the link back.
+        let listed = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let reply = ask(&mut write, &mut read, json!({"op": "list_rooms"})).await;
+                if !reply["rooms"][1]["parent_space"].is_null() {
+                    break reply;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the Space link is synced");
+        assert_eq!(
+            listed,
+            json!({
+                "ok": true,
+                "id": null,
+                "rooms": [
+                    {
+                        "room_id": FAKE_SPACE,
+                        "name": null,
+                        "encrypted": false,
+                        "type": "space",
+                        "parent_space": null,
+                    },
+                    {
+                        "room_id": FAKE_CHILD,
+                        "name": "child",
+                        "encrypted": true,
+                        "type": "room",
+                        "parent_space": FAKE_SPACE,
+                    },
+                ],
+            })
+        );
+        let reply = ask(
+            &mut write,
+            &mut read,
+            json!({"op": "leave", "room": FAKE_SPACE}),
+        )
+        .await;
+        assert_eq!(reply["ok"], true, "{reply}");
     }
 
     #[tokio::test]
