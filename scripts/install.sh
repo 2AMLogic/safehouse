@@ -644,8 +644,11 @@ printf '    export SAFEHOUSED_SOCKET=%s\n' "$(shell_quote "$SOCKET_PATH")"
 printf '\n%sBefore it works end-to-end:%s\n' "$C_BOLD" "$C_RESET"
 printf '  1. The persona allowlist already includes "loom_daemon" in your\n'
 printf '     config (it is read once at boot — do not add it after start).\n'
-printf '  2. Invite the bot to the fleet room from a human Element session:\n'
-printf '     invite  @%s:<your-server>  to  %s\n' "${USERNAME:-safehouse-bot}" "$FLEET_ROOM"
+# The account to invite is the one the daemon logged in as, which boot
+# verification printed. The installer cannot name it: a re-run never asks for
+# the login name, and USERNAME is then whatever the caller's shell exports.
+printf '  2. From your Element account, invite the bot to %s\n' "$FLEET_ROOM"
+printf '     Use the full Matrix ID from the cross-signed device line above.\n'
 printf '     (the daemon auto-joins invites; it never provisions rooms itself).\n'
 printf '  3. Restart loom-daemon so it picks up the new config.\n'
 printf '  4. Verify: send a message to the fleet room and watch it arrive on\n'
