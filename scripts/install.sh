@@ -438,19 +438,23 @@ sync_started() {
 	grep -q "entering sync loop" "$VERIFY_LOG"
 }
 
+# Require the final NUL and preserve even a trailing newline in the bound name.
+read_socket_report() {
+	[ -f "$VERIFY_SOCKET" ] && IFS= read -r -d '' SOCKET_PATH <"$VERIFY_SOCKET"
+}
+
 ready=0
-deadline=$((SECONDS + 180))
-# The RPC task can bind after the sync loop starts. Read its NUL-terminated
-# report directly so even a trailing newline in the bound name survives. The
-# daemon is ready only with both the report and the sync line, so the log is
-# searched only once the report is complete.
+boot_timeout=180
+deadline=$((SECONDS + boot_timeout))
+# The RPC task can bind after the sync loop starts. Both are required, so
+# search the log only once the socket report is complete.
 while :; do
 	# Note whether the daemon is running before reading what it wrote, not
 	# after: one that exits between two polls still gets a last poll, which
 	# sees everything it left behind.
 	running=1
 	kill -0 "$VERIFY_PID" 2>/dev/null || running=0
-	if [ -f "$VERIFY_SOCKET" ] && IFS= read -r -d '' SOCKET_PATH <"$VERIFY_SOCKET" && sync_started; then
+	if read_socket_report && sync_started; then
 		ready=1
 		break
 	fi
@@ -507,15 +511,20 @@ else
 		kill -INT "$VERIFY_PID" 2>/dev/null || true
 		wait "$VERIFY_PID" 2>/dev/null || true
 	fi
-	# The daemon has stopped, so its log is complete. Search it now instead of
-	# relying on an earlier poll: the sync line may have been printed since.
+	# Either signal can arrive while we wait for shutdown. The final output
+	# explains the failure, but cannot turn a timeout into a successful boot.
 	if sync_started; then
-		printf '\n%s--- daemon reached the sync loop but never reported its rpc socket ---%s\n' "$C_RED" "$C_RESET" >&2
+		if read_socket_report; then
+			reason="boot verification timed out after ${boot_timeout}s waiting for the sync loop and rpc socket report"
+		else
+			reason="daemon reached the sync loop but never reported its rpc socket"
+		fi
 	elif [ "$running" -eq 1 ]; then
-		printf '\n%s--- daemon did not reach the sync loop within 180s ---%s\n' "$C_RED" "$C_RESET" >&2
+		reason="daemon did not reach the sync loop within ${boot_timeout}s"
 	else
-		printf '\n%s--- daemon exited before boot completed ---%s\n' "$C_RED" "$C_RESET" >&2
+		reason="daemon exited before boot completed"
 	fi
+	printf '\n%s--- %s ---%s\n' "$C_RED" "$reason" "$C_RESET" >&2
 	sed 's/^/    /' "$VERIFY_LOG" >&2
 	die "boot verification failed — service NOT installed. Fix the config
      ($CONFIG) and re-run. Common causes: wrong bot password, wrong recovery
