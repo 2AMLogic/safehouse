@@ -241,6 +241,36 @@ async fn waiting_events_survive_a_stop_and_do_not_delay_the_next_start() {
     finish(daemon, &gate, &dir);
 }
 
+/// #442: the thread replay at a restart stops before what is still queued,
+/// so a handoff waiting there cannot claim the reply queued ahead of it.
+#[tokio::test]
+async fn a_queued_handoff_does_not_redirect_the_reply_queued_before_it() {
+    let (hs, dir, gate, mut daemon) = voice_daemon("safehoused-voice-replay").await;
+    hs.post(human("$root", None, "@reviewer_agent please review"));
+    daemon.sync_until_caught_up(&hs).await;
+    hs.post(note("$note"));
+    hs.post(human("$first", Some("$root"), "one more thing"));
+    hs.post(human("$handoff", Some("$root"), "@writer_agent your turn"));
+    daemon.sync_until_caught_up(&hs).await;
+    assert!(daemon.bodies().await.is_empty());
+    drop(daemon);
+    gate.idle().await;
+
+    hs.post(human("$second", Some("$root"), "go ahead"));
+    let mut daemon = Daemon::start_voice(&hs, &dir, &gate, None).await;
+    gate.release();
+    daemon.sync_until_mail(3).await;
+    assert_eq!(
+        event_ids(&daemon.check("reviewer_agent").await),
+        ["$root", "$note", "$first"]
+    );
+    assert_eq!(
+        event_ids(&daemon.check("writer_agent").await),
+        ["$note", "$handoff", "$second"]
+    );
+    finish(daemon, &gate, &dir);
+}
+
 /// #462: what waits is decided by the durable queue, not by this run's
 /// settings. A daemon restarted with transcription turned off still delivers
 /// what the previous run left waiting before anything newer.
