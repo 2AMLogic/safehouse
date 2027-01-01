@@ -47,6 +47,7 @@ use matrix_sdk::{
     },
     Client, Room, RoomMemberships, RoomState,
 };
+use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -742,7 +743,7 @@ impl Registry {
     /// without the registration lock, so the filter is applied again to the
     /// sockets registered once the line exists: a handshake or a disconnect
     /// in between takes effect.
-    pub fn dispatch(&self, event: impl FnOnce() -> Value, own_event: bool, author: &str) {
+    pub fn dispatch<T: Serialize>(&self, event: impl FnOnce() -> T, own_event: bool, author: &str) {
         let wanted = self
             .lock_conns()
             .values()
@@ -750,7 +751,14 @@ impl Registry {
         if !wanted {
             return;
         }
-        let line: Arc<str> = json_line(event()).into();
+        let line: Arc<str> = match json_line(event()) {
+            Ok(line) => line.into(),
+            Err(err) => {
+                // A failed live push must not interrupt durable mailbox delivery.
+                eprintln!("safehoused: encoding live push failed: {err}");
+                return;
+            }
+        };
         for handle in self.lock_conns().values() {
             if handle.hears(own_event, author) {
                 let _ = handle.tx.send(line.clone());
@@ -922,8 +930,10 @@ async fn serve_connections(
 /// line exists — before the caller waits on a socket. A download reply holds
 /// the whole file as base64, and a client can stall that wait as long as it
 /// likes.
-fn json_line(value: Value) -> String {
-    format!("{value}\n")
+fn json_line(value: impl Serialize) -> serde_json::Result<String> {
+    let mut line = serde_json::to_string(&value)?;
+    line.push('\n');
+    Ok(line)
 }
 
 async fn handle_conn(stream: UnixStream, client: Client, registry: Arc<Registry>) -> Result<()> {
@@ -951,7 +961,7 @@ async fn handle_conn(stream: UnixStream, client: Client, registry: Arc<Registry>
                     Ok(v) => v,
                     Err(e) => {
                         let reply = json!({"ok": false, "error": format!("bad json: {e}")});
-                        write_half.write_all(json_line(reply).as_bytes()).await?;
+                        write_half.write_all(json_line(reply)?.as_bytes()).await?;
                         continue;
                     }
                 };
@@ -1025,7 +1035,7 @@ async fn handle_conn(stream: UnixStream, client: Client, registry: Arc<Registry>
                 if let Some(obj) = reply.as_object_mut() {
                     obj.insert("id".into(), id);
                 }
-                write_half.write_all(json_line(reply).as_bytes()).await?;
+                write_half.write_all(json_line(reply)?.as_bytes()).await?;
             }
         }
     }
@@ -3730,6 +3740,23 @@ mod tests {
         assert_eq!(writer.next(), None);
         assert_eq!(same_persona.next(), None);
         assert_eq!(author.next(), None);
+    }
+
+    #[test]
+    fn dispatch_skips_only_the_push_that_fails_to_encode() {
+        let registry = push_registry();
+        let mut writer = PushListener::hello(&registry, "writer_agent");
+
+        // JSON object keys cannot be tuples.
+        registry.dispatch(
+            || HashMap::from([((1, 2), "bad key")]),
+            false,
+            "research_agent",
+        );
+        assert_eq!(writer.next(), None);
+
+        registry.dispatch(|| json!({"event": "next"}), false, "research_agent");
+        assert_eq!(writer.next().as_deref(), Some("{\"event\":\"next\"}\n"));
     }
 
     #[test]

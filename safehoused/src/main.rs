@@ -57,7 +57,9 @@ use matrix_sdk::{
     Client, Error as MatrixError, Room, RoomState,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{json, value::RawValue, Value};
+#[cfg(test)]
+use serde_json::json;
+use serde_json::{value::RawValue, Value};
 
 use crate::{
     egress::{Egress, EgressConfig},
@@ -1550,21 +1552,14 @@ async fn on_member_change(
 /// (#323) — so a connected agent sees exactly what a later `check` or `read`
 /// would hand it. The event's native Matrix metadata is not here; it rides
 /// only on `check` entries (§7a).
-fn message_event(
-    room_id: &str,
+#[derive(Serialize)]
+#[serde(tag = "event", rename = "message")]
+struct MessageEvent<'a> {
+    room_id: &'a str,
     room_name: Option<String>,
-    sender: &str,
-    event_id: &str,
-    env: &envelope::Envelope,
-) -> Value {
-    json!({
-        "event": "message",
-        "room_id": room_id,
-        "room_name": room_name,
-        "sender": sender,
-        "event_id": event_id,
-        "envelope": env,
-    })
+    sender: &'a str,
+    event_id: &'a str,
+    envelope: &'a envelope::Envelope,
 }
 
 async fn on_message(
@@ -1740,14 +1735,12 @@ async fn on_message(
     // while staying loop-free. The push is built only if a socket gets it
     // (#440): none is connected while a restart delivers its downtime mail.
     registry.dispatch(
-        || {
-            message_event(
-                room.room_id().as_str(),
-                room.name(),
-                event.sender.as_str(),
-                event.event_id.as_str(),
-                &env,
-            )
+        || MessageEvent {
+            room_id: room.room_id().as_str(),
+            room_name: room.name(),
+            sender: event.sender.as_str(),
+            event_id: event.event_id.as_str(),
+            envelope: &env,
         },
         own_event,
         &env.from,
@@ -3275,28 +3268,27 @@ mod replay_tests {
         else {
             panic!("expected Envelope");
         };
-        let push = message_event(
-            ROOM,
-            Some("Fleet".to_owned()),
-            "@safehoused-hostb:x",
-            "$live",
-            &env,
+        let event = MessageEvent {
+            room_id: ROOM,
+            room_name: Some("Fleet".to_owned()),
+            sender: "@safehoused-hostb:x",
+            event_id: "$live",
+            envelope: &env,
+        };
+        let line = serde_json::to_string(&event).unwrap();
+        let push: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(
+            push,
+            json!({
+                "event": "message", "room_id": ROOM, "room_name": "Fleet",
+                "sender": "@safehoused-hostb:x", "event_id": "$live",
+                "envelope": content[envelope::ENVELOPE_KEY],
+            })
         );
-        assert_eq!(push["event"], "message");
-        assert_eq!(push["room_id"], ROOM);
-        assert_eq!(push["room_name"], "Fleet");
-        assert_eq!(push["sender"], "@safehoused-hostb:x");
-        assert_eq!(push["event_id"], "$live");
-        assert_eq!(push["envelope"], content[envelope::ENVELOPE_KEY]);
         assert_eq!(push["envelope"]["in_reply_to"], "request_7");
         assert_eq!(
             push["envelope"]["x_trace"],
             json!({"parent": {"id": 7}, "tags": ["a", "b"]})
-        );
-        assert_eq!(
-            serde_json::from_str::<Value>(&push.to_string()).unwrap(),
-            push,
-            "the line an agent receives is the same event"
         );
     }
 
@@ -6054,7 +6046,7 @@ mod catch_up_tests {
     }
 
     /// #440: a live event is pushed to every connected socket as the one line
-    /// [`message_event`] renders. That includes a direct message, which only
+    /// [`MessageEvent`] renders. That includes a direct message, which only
     /// the mailbox files by recipient, and the mailbox files it regardless.
     #[tokio::test]
     async fn live_handoffs_are_pushed_one_line_each_to_every_socket_and_still_filed() {
@@ -6096,7 +6088,7 @@ mod catch_up_tests {
         }
 
         hs.post(handoff("$live", "writer_agent", "over to you"));
-        hs.post(handoff("$next", "reviewer_agent", "and to you"));
+        hs.post(handoff("$next", "reviewer_agent", "and\nto you"));
         daemon.sync_until_caught_up(&hs).await;
 
         let mut pushed = Vec::new();
@@ -6108,27 +6100,37 @@ mod catch_up_tests {
                     .expect("a push")
                     .expect("read");
             }
+            // Drain through EOF so a trailing blank line or third push is visible.
+            agent.shutdown().await.expect("finish requests");
+            tokio::time::timeout(answer, agent.read_to_string(&mut lines))
+                .await
+                .expect("the server to close after EOF")
+                .expect("read");
             pushed.push(lines);
         }
-        let events: Vec<Value> = pushed[0]
-            .lines()
-            .map(|line| serde_json::from_str(line).expect("a JSON line"))
-            .collect();
-        assert_eq!(
-            pushed[0],
-            format!("{}\n{}\n", events[0], events[1]),
-            "one line and one newline for each event"
-        );
         assert_eq!(pushed[1], pushed[0], "the other persona's socket");
-        let push = &events[0];
-        assert_eq!(push["event"], "message");
-        assert_eq!(push["room_id"], ROOM);
-        assert_eq!(push["sender"], PEER);
-        assert_eq!(push["event_id"], "$live");
-        assert_eq!(push["envelope"]["to"], "writer_agent");
-        assert_eq!(push["envelope"]["body"], "over to you");
-        assert!(push.get("id").is_none(), "a push carries no `id`");
-        assert_eq!(events[1]["event_id"], "$next");
+        assert!(!pushed[0].contains('\r'), "expected LF framing");
+        let frames = pushed[0].split('\n').collect::<Vec<_>>();
+        let [first, second, ""] = frames.as_slice() else {
+            panic!("expected two newline-terminated pushes, got {frames:?}");
+        };
+        let expected = |event_id: &str, to: &str, body: &str| {
+            json!({
+                "event": "message", "room_id": ROOM, "room_name": null,
+                "sender": PEER, "event_id": event_id,
+                "envelope": {
+                    "v": 1, "from": "research_agent", "to": to, "type": "handoff", "body": body,
+                },
+            })
+        };
+        assert_eq!(
+            serde_json::from_str::<Value>(first).unwrap(),
+            expected("$live", "writer_agent", "over to you")
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(second).unwrap(),
+            expected("$next", "reviewer_agent", "and\nto you")
+        );
 
         assert_eq!(
             daemon.check("writer_agent").await,
@@ -6137,7 +6139,7 @@ mod catch_up_tests {
         );
         assert_eq!(
             daemon.check("reviewer_agent").await,
-            [mail("$next", "reviewer_agent", "and to you")]
+            [mail("$next", "reviewer_agent", "and\nto you")]
         );
         rpc.abort();
         drop(daemon);
