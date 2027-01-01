@@ -1,12 +1,23 @@
-//! #592: the built shim in a repository that a `remote` rule of the invention
-//! firewall denies. A remote URL can carry a credential, so the refusal must
-//! not repeat it.
+//! The built shim under deny files of the invention firewall.
+//!
+//! #592: in a repository that a `remote` rule denies. A remote URL can carry a
+//! credential, so the refusal must not repeat it.
+//!
+//! #681: beside a directory whose name contains `#`. The rule for it must
+//! cover that directory, and not the one its name begins with.
 
 mod common;
 
-use std::{fs, io::ErrorKind, os::unix::net::UnixListener, path::Path};
+use std::{
+    fs,
+    io::{BufRead, BufReader, ErrorKind, Write},
+    os::unix::net::UnixListener,
+    path::Path,
+    thread,
+};
 
 use common::{finish, shim};
+use serde_json::{json, Value};
 use tempfile::tempdir;
 
 /// Not a credential: it only has to be recognizable in the shim's output.
@@ -77,4 +88,64 @@ fn remote_refusal_names_the_rule_and_never_the_remote_url() {
     // Refused means the daemon never heard from either run.
     listener.set_nonblocking(true).unwrap();
     assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+}
+
+/// `path <root>/c#-notes`, with a comment after it, read by the shim itself:
+/// refused in that directory and below it, and allowed in `<root>/c`, which is
+/// all the rule named when the parser cut it at the `#`.
+#[test]
+fn a_hash_in_a_directory_name_is_part_of_the_path_rule() {
+    let dir = tempdir().unwrap();
+    // The shim reports the directory as the kernel spells it.
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let named = root.join("c#-notes");
+    fs::create_dir_all(named.join("src")).unwrap();
+    let prefix = root.join("c");
+    fs::create_dir(&prefix).unwrap();
+    let firewall = root.join("firewall");
+    fs::write(
+        &firewall,
+        format!("path {}   # C# scratch\n", named.display()),
+    )
+    .unwrap();
+    let socket = root.join("daemon.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let status = |cwd: &Path| {
+        let mut command = shim(&socket, "3", &["status"]);
+        command
+            .current_dir(cwd)
+            .env("SAFEHOUSE_FIREWALL", &firewall);
+        finish(command.spawn().unwrap())
+    };
+
+    for cwd in [&named, &named.join("src")] {
+        let output = status(cwd);
+        assert!(!output.status.success(), "{cwd:?}: {output:?}");
+        let err = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            err.contains("invention firewall: refusing")
+                && err.contains(&format!("`path {}`", named.display())),
+            "{cwd:?}: {err}"
+        );
+    }
+    // Refused means the daemon never heard from either run.
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+
+    // Past the firewall, `status` is the daemon's to answer. It needs no
+    // persona, so it is the first thing the daemon hears.
+    listener.set_nonblocking(false).unwrap();
+    let daemon = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut line = String::new();
+        BufReader::new(stream.try_clone().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        writeln!(stream, "{}", json!({"id": 1, "ok": true})).unwrap();
+        serde_json::from_str::<Value>(&line).unwrap()
+    });
+    let output = status(&prefix);
+    // Checked first: a run that was refused leaves the daemon waiting.
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(daemon.join().unwrap(), json!({"id": 1, "op": "status"}));
 }

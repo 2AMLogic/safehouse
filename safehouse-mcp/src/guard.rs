@@ -689,7 +689,8 @@ impl Rule {
 }
 
 /// Parses the deny file: one `path <prefix>` or `remote <substring>` per line,
-/// `#` comments and blank lines ignored.
+/// `#` comments and blank lines ignored. See [`without_comment`] for where a
+/// comment starts.
 ///
 /// An unrecognized line is a hard error rather than a skipped line: a firewall
 /// that silently ignores half its own configuration is worse than no firewall,
@@ -697,7 +698,7 @@ impl Rule {
 pub fn parse_firewall(text: &str) -> Result<Vec<Rule>> {
     let mut rules = Vec::new();
     for (n, raw) in text.lines().enumerate() {
-        let line = raw.split('#').next().unwrap_or("").trim();
+        let line = without_comment(raw);
         if line.is_empty() {
             continue;
         }
@@ -718,6 +719,24 @@ pub fn parse_firewall(text: &str) -> Result<Vec<Rule>> {
         }
     }
     Ok(rules)
+}
+
+/// A deny-file line with its comment and surrounding whitespace removed.
+///
+/// A `#` starts a comment only at the start of the line or after whitespace,
+/// as in a shell; anywhere else it is part of the name (#681). Cutting at every
+/// `#` turned `path ~/work/c#-notes` into a rule for `~/work/c`, and `path`
+/// rules match whole directory names, so the directory the operator named was
+/// left open and an unrelated one was closed.
+///
+/// A name containing whitespace followed by `#` is still cut there. Keeping it
+/// would take quoting, which the format does not have.
+fn without_comment(raw: &str) -> &str {
+    let comment = raw.match_indices('#').map(|(at, _)| at).find(|&at| {
+        let before = &raw[..at];
+        before.is_empty() || before.ends_with(char::is_whitespace)
+    });
+    raw[..comment.unwrap_or(raw.len())].trim()
 }
 
 /// Every spelling of `path` worth comparing on: the literal path, plus its
@@ -1709,6 +1728,66 @@ mod tests {
                 Rule::Remote("github.com/2amlogic/notebook".into()),
             ]
         );
+    }
+
+    #[test]
+    fn a_hash_starts_a_comment_only_at_the_start_of_a_line_or_after_whitespace() {
+        // #681: the parser used to cut every line at its first `#`, so
+        // `path ~/work/c#-notes` became a rule for `~/work/c`.
+        let path = |p: &str| Some(Rule::Path(p.into()));
+        for (line, expected) in [
+            // Inside a name, and as the first character of one.
+            (
+                "path /home/robb/work/c#-notes",
+                path("/home/robb/work/c#-notes"),
+            ),
+            ("path /home/robb/#drafts", path("/home/robb/#drafts")),
+            ("path ~/c#", path("~/c#")),
+            (
+                "remote acme/C#-notes",
+                Some(Rule::Remote("acme/c#-notes".into())),
+            ),
+            // After a space or a tab, with or without text before it.
+            ("path /home/robb/plain # note", path("/home/robb/plain")),
+            ("path /home/robb/plain\t# note", path("/home/robb/plain")),
+            ("path /home/robb/plain #", path("/home/robb/plain")),
+            ("# path /home/robb/plain", None),
+            ("#path /home/robb/plain", None),
+            ("   # indented", None),
+            ("\t#indented", None),
+            // The first `#` that follows whitespace, not the first `#`.
+            (
+                "path /home/robb/a#b   # c#-notes # twice",
+                path("/home/robb/a#b"),
+            ),
+            // Still cut: only quoting could keep a ` #` inside a name.
+            ("path /home/robb/my #1 idea", path("/home/robb/my")),
+        ] {
+            let expected: Vec<Rule> = expected.into_iter().collect();
+            assert_eq!(parse_firewall(line).unwrap(), expected, "{line:?}");
+            // Nothing changes with a CRLF line ending or a line after it.
+            let crlf = format!("{line}\r\npath /next\r\n");
+            let mut with_next = expected;
+            with_next.push(Rule::Path("/next".into()));
+            assert_eq!(parse_firewall(&crlf).unwrap(), with_next, "{crlf:?}");
+        }
+        // A value that is only a comment is still a missing value.
+        assert!(parse_firewall("path #drafts").is_err());
+        assert!(parse_firewall("path\t# /home/robb/plain").is_err());
+    }
+
+    #[test]
+    fn a_rule_for_a_name_with_a_hash_covers_that_directory_and_not_its_prefix() {
+        // #681, the two halves of the report: the shim ran inside `c#-notes`
+        // and refused to run in the unrelated `c` beside it.
+        let rules = parse_firewall("path ~/work/c#-notes   # C# scratch\n").unwrap();
+        let home = Some("/home/robb");
+        let denied = |cwd: &str| match_firewall(&rules, Path::new(cwd), &[], home).is_some();
+        assert!(denied("/home/robb/work/c#-notes"));
+        assert!(denied("/home/robb/work/c#-notes/src"));
+        assert!(!denied("/home/robb/work/c"));
+        assert!(!denied("/home/robb/work/c/src"));
+        assert!(!denied("/home/robb/work"));
     }
 
     #[test]

@@ -876,6 +876,7 @@ surface, so a repository whose material must not leave the session can be named 
 # ~/.config/safehouse/firewall — one rule per line, # comments
 path ~/2am/notebook                  # this directory and everything under it
 remote 2AMLogic/notebook             # any git remote of the invoking repo containing this
+path ~/work/c#-notes                 # a # inside a name is part of the name
 ```
 
 If a rule matches, the shim refuses the whole invocation, including MCP server mode. The error
@@ -899,6 +900,23 @@ not a mistake in the flags, and reads no `send-image` file.
 The shim checks both the literal and resolved paths on each side, so a rule written through a
 symlink (`~/work` → another mount) still fires from the resolved directory and vice versa. If a
 rule path cannot be resolved, the shim still checks its literal path.
+
+A `#` starts a comment only at the start of a line or after whitespace (a space or a tab), as in a
+shell. Anywhere else it is part of the name (#681), which has two consequences:
+
+- **A comment needs whitespace before it.** `path ~/plain#note` is a rule for a directory named
+  `plain#note` and does not cover `~/plain`. Releases before #681 cut every line at its first `#`,
+  so that line used to protect `~/plain` and no longer does. Before upgrading a host, list the
+  lines to check:
+
+  ```sh
+  grep -nE '[^[:space:]]#' "${SAFEHOUSE_FIREWALL:-${XDG_CONFIG_HOME:-$HOME/.config}/safehouse/firewall}"
+  ```
+
+  Put a space before each `#` that was meant as a comment.
+- **A name cannot contain whitespace followed by `#`.** `path ~/work/my #1 idea` is read as
+  `path ~/work/my` and a comment, because the deny file has no quoting. Deny the parent directory
+  instead (`path ~/work`).
 
 `remote` rules read only the invoking repository's own git config — `insteadOf` rewrites, `[include]`
 directives, and remotes defined in `~/.gitconfig` are *not* followed, so name the URL substring as
