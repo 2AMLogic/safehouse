@@ -1,6 +1,9 @@
 //! Order and bound mailbox delivery independently of the homeserver's /sync page size.
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
 
 use anyhow::{bail, Context, Result};
 use matrix_sdk::{
@@ -42,6 +45,7 @@ pub struct InitialSync {
 
 pub async fn initial_sync(client: &Client) -> Result<InitialSync> {
     let mut rooms = RoomTracking::default();
+    let mut settings = SyncSettings::default();
     let resumed = client
         .state_store()
         .get_kv_data(StateStoreDataKey::SyncToken)
@@ -54,11 +58,15 @@ pub async fn initial_sync(client: &Client) -> Result<InitialSync> {
                 .iter()
                 .map(|room| room.room_id().to_owned()),
         );
+        // With nothing missed the homeserver would hold this request for the
+        // default 30 s long poll, while `boot` waits on it with no socket
+        // open (#486). `sync_once` ignores `ignore_timeout_on_first_sync`.
+        // A cold start is answered at once anyway and keeps the default,
+        // which also leaves its full room state the longer request deadline
+        // the SDK derives from the timeout.
+        settings = settings.timeout(Duration::ZERO);
     }
-    let response = client
-        .sync_once(SyncSettings::default())
-        .await
-        .context("initial sync")?;
+    let response = client.sync_once(settings).await.context("initial sync")?;
     Ok(InitialSync {
         rooms,
         resumed,
@@ -262,7 +270,7 @@ pub async fn observe_thread(
         &contexts.registry.personas,
         room.client().user_id().map(|id| id.as_str()),
         room.room_id().as_str(),
-        &[parsed],
+        [parsed],
         recorded,
     );
 }
@@ -304,22 +312,26 @@ fn is_own_join(event: &Event, own: Option<&UserId>) -> bool {
 /// For each event of a timeline, whether the daemon was in the room to receive
 /// it. `otherwise` applies when the timeline itself does not say.
 fn sent_while_member(events: &[Event], own: Option<&UserId>, otherwise: bool) -> Vec<bool> {
-    let mut member = events
-        .iter()
-        .find_map(|event| own_membership(event, own))
-        .map_or(otherwise, |(now, previous)| match previous {
-            Some(previous) => previous == "join",
-            None => now != "join" && otherwise,
-        });
-    events
-        .iter()
-        .map(|event| {
-            if let Some((now, _)) = own_membership(event, own) {
-                member = now == "join";
-            }
-            member
-        })
-        .collect()
+    let mut flags = Vec::with_capacity(events.len());
+    // Whether the daemon's latest membership event so far left it in the room.
+    let mut member = None;
+    for (at, event) in events.iter().enumerate() {
+        let Some((now, previous)) = own_membership(event, own) else {
+            continue;
+        };
+        // Each event is parsed once (#480): what preceded the first change is
+        // only known on reaching it, so every change settles the run before it.
+        let before = match (member, previous) {
+            (Some(member), _) => member,
+            (None, Some(previous)) => previous == "join",
+            (None, None) => now != "join" && otherwise,
+        };
+        flags.resize(at, before);
+        member = Some(now == "join");
+    }
+    // One flag per event: the caller zips them with the timeline.
+    flags.resize(events.len(), member.unwrap_or(otherwise));
+    flags
 }
 
 fn event_id(event: &Event) -> Option<String> {
@@ -440,4 +452,193 @@ enum Boundary {
     Marker(Option<String>),
     /// The daemon's join, in a room it was not in at the last response.
     Join,
+}
+
+#[cfg(test)]
+mod tests {
+    use matrix_sdk::ruma::user_id;
+    use serde_json::json;
+
+    use super::*;
+
+    /// What one timeline event says about the daemon's membership.
+    #[derive(Clone, Copy, Debug)]
+    enum Step {
+        /// Nothing: it is someone's message.
+        Message,
+        /// The membership the daemon's own event sets, then the one the server
+        /// says it replaced.
+        Own(&'static str, Option<&'static str>),
+    }
+    use Step::{Message, Own};
+
+    /// A join or a leave, replacing a join, an invite, or nothing the server names.
+    const STEPS: [Step; 7] = [
+        Message,
+        Own("join", Some("join")),
+        Own("join", Some("invite")),
+        Own("join", None),
+        Own("leave", Some("join")),
+        Own("leave", Some("invite")),
+        Own("leave", None),
+    ];
+
+    fn own() -> &'static UserId {
+        user_id!("@safehoused:example.org")
+    }
+
+    fn event(step: Step) -> Event {
+        let event = match step {
+            Message => json!({
+                "type": "m.room.message", "event_id": "$event", "sender": "@robb:example.org",
+                "origin_server_ts": 1, "content": {"msgtype": "m.text", "body": "hello"},
+            }),
+            Own(now, previous) => {
+                let mut event = json!({
+                    "type": "m.room.member", "event_id": "$event", "sender": own(),
+                    "state_key": own(), "origin_server_ts": 1, "content": {"membership": now},
+                });
+                if let Some(previous) = previous {
+                    event["unsigned"] = json!({"prev_content": {"membership": previous}});
+                }
+                event
+            }
+        };
+        Raw::from_json_string(event.to_string()).expect("event json")
+    }
+
+    fn flags(steps: &[Step], otherwise: bool) -> Vec<bool> {
+        let events: Vec<Event> = steps.iter().copied().map(event).collect();
+        sent_while_member(&events, Some(own()), otherwise)
+    }
+
+    /// `absent` is what is expected when `otherwise` is false, `present` when
+    /// it is true.
+    #[track_caller]
+    fn assert_flags(steps: &[Step], absent: &[bool], present: &[bool]) {
+        assert_eq!(flags(steps, false), absent, "{steps:?}, otherwise absent");
+        assert_eq!(flags(steps, true), present, "{steps:?}, otherwise present");
+    }
+
+    #[test]
+    fn a_timeline_without_the_daemons_membership_takes_the_default() {
+        assert_flags(&[], &[], &[]);
+        assert_flags(&[Message, Message], &[false, false], &[true, true]);
+    }
+
+    #[test]
+    fn what_the_first_change_replaced_covers_the_events_before_it() {
+        let arrived = [false, true, true];
+        assert_flags(
+            &[Message, Own("join", Some("invite")), Message],
+            &arrived,
+            &arrived,
+        );
+        let departed = [true, false, false];
+        assert_flags(
+            &[Message, Own("leave", Some("join")), Message],
+            &departed,
+            &departed,
+        );
+        // A profile update: the daemon was in the room all along.
+        let stayed = [true, true, true];
+        assert_flags(
+            &[Message, Own("join", Some("join")), Message],
+            &stayed,
+            &stayed,
+        );
+        let declined = [false, false, false];
+        assert_flags(
+            &[Message, Own("leave", Some("invite")), Message],
+            &declined,
+            &declined,
+        );
+    }
+
+    #[test]
+    fn a_first_change_that_names_no_predecessor_is_an_arrival_or_the_default() {
+        let arrived = [false, true, true];
+        assert_flags(&[Message, Own("join", None), Message], &arrived, &arrived);
+        assert_flags(
+            &[Message, Own("leave", None), Message],
+            &[false, false, false],
+            &[true, false, false],
+        );
+    }
+
+    #[test]
+    fn later_changes_follow_the_one_before_them() {
+        // The second change names no predecessor, and is not asked for one.
+        let left_again = [true, true, false, false];
+        assert_flags(
+            &[Own("join", None), Message, Own("leave", None), Message],
+            &left_again,
+            &left_again,
+        );
+        // A profile update, a leave and a rejoin in one timeline.
+        let rejoined = [true, true, true, false, false, true, true];
+        assert_flags(
+            &[
+                Message,
+                Own("join", Some("join")),
+                Message,
+                Own("leave", Some("join")),
+                Message,
+                Own("join", Some("leave")),
+                Message,
+            ],
+            &rejoined,
+            &rejoined,
+        );
+    }
+
+    /// The rule for one event at a time: the daemon's latest membership up to
+    /// and including it, or else whatever its first change in the timeline
+    /// replaced.
+    fn expected(steps: &[Step], otherwise: bool) -> Vec<bool> {
+        let own = |step: &Step| match *step {
+            Own(now, previous) => Some((now, previous)),
+            Message => None,
+        };
+        let at_first = match steps.iter().find_map(own) {
+            Some((_, Some(previous))) => previous == "join",
+            Some((now, None)) => now != "join" && otherwise,
+            None => otherwise,
+        };
+        (0..steps.len())
+            .map(|at| {
+                steps[..=at]
+                    .iter()
+                    .rev()
+                    .find_map(own)
+                    .map_or(at_first, |(now, _)| now == "join")
+            })
+            .collect()
+    }
+
+    /// Every timeline of up to five events, under both defaults (#480).
+    #[test]
+    fn every_short_timeline_has_one_flag_per_event_by_the_rule() {
+        let mut compared = 0;
+        for len in 0..=5 {
+            for mut code in 0..STEPS.len().pow(len) {
+                let steps: Vec<Step> = (0..len)
+                    .map(|_| {
+                        let step = STEPS[code % STEPS.len()];
+                        code /= STEPS.len();
+                        step
+                    })
+                    .collect();
+                for otherwise in [false, true] {
+                    assert_eq!(
+                        flags(&steps, otherwise),
+                        expected(&steps, otherwise),
+                        "{steps:?}, otherwise {otherwise}"
+                    );
+                    compared += 1;
+                }
+            }
+        }
+        assert_eq!(compared, 39_216);
+    }
 }

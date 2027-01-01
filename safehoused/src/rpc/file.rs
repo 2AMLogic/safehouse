@@ -87,9 +87,12 @@ fn parse_send_file(req: &Value) -> Result<SendFile> {
     })
 }
 
-pub(super) async fn send_file(req: &Value, persona: &str, client: &Client) -> Result<Value> {
-    let file = parse_send_file(req)?;
+pub(super) async fn send_file(req: Value, persona: &str, client: &Client) -> Result<Value> {
+    let file = parse_send_file(&req)?;
     let room = super::resolve_room(client, req.get("room").and_then(Value::as_str))?;
+    // #443: `file` and `room` are owned, and the request still holds the
+    // file as Base64.
+    drop(req);
     // Before the upload, so a refusal leaves nothing on the homeserver.
     ensure_encrypted("send_file", &room).await?;
     let sha256 = sha256_hex(&file.data);
@@ -97,7 +100,7 @@ pub(super) async fn send_file(req: &Value, persona: &str, client: &Client) -> Re
     // D4: one Matrix account speaks for every persona, so the caption names
     // the sender.
     let (plain, html) =
-        envelope::attachment_caption(persona, file.to.as_deref(), "file", file.caption.as_deref());
+        envelope::render_parts(persona, file.to.as_deref(), "file", file.caption.as_deref());
     let config = AttachmentConfig::new()
         .info(AttachmentInfo::File(BaseFileInfo {
             size: UInt::new(size as u64),
@@ -193,15 +196,10 @@ pub(super) async fn fetch_file(req: &Value, client: &Client) -> Result<Value> {
         .context("downloading the file")?
         .context("the event carries no media source")?;
     let sha256 = verify(&data, advertised, expected)?;
-    Ok(json!({
-        "ok": true,
-        "event_id": event_id.as_str(),
-        "name": file.filename(),
-        "mimetype": file.info.as_ref().and_then(|i| i.mimetype.as_deref()),
-        "size": data.len(),
-        "sha256": sha256,
-        "data_base64": base64::engine::general_purpose::STANDARD.encode(&data),
-    }))
+    let mut reply = super::download_reply(event_id.as_str(), file.filename(), &data);
+    reply["mimetype"] = json!(file.info.as_ref().and_then(|i| i.mimetype.as_deref()));
+    reply["sha256"] = Value::String(sha256);
+    Ok(reply)
 }
 
 #[cfg(test)]
