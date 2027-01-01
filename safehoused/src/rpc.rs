@@ -547,7 +547,17 @@ impl RootInFlight {
 
 struct ConnHandle {
     persona: String,
-    tx: mpsc::UnboundedSender<String>,
+    /// Each queued push is a finished line, newline included, which every
+    /// socket it was pushed to shares (#440).
+    tx: mpsc::UnboundedSender<Arc<str>>,
+}
+
+impl ConnHandle {
+    /// Whether this socket is pushed an event `author` wrote: the filter of
+    /// [`Registry::dispatch`].
+    fn hears(&self, own_event: bool, author: &str) -> bool {
+        !(own_event && self.persona == author)
+    }
 }
 
 /// Held by the connection from its first successful hello until EOF, an
@@ -692,7 +702,7 @@ impl Registry {
     fn register_push<'a>(
         &'a self,
         req: &Value,
-        tx: &mpsc::UnboundedSender<String>,
+        tx: &mpsc::UnboundedSender<Arc<str>>,
         registration: &mut Option<PushRegistration<'a>>,
     ) -> Result<()> {
         let name = req
@@ -727,12 +737,26 @@ impl Registry {
     /// excluded when the event came from this daemon's own Matrix user — that
     /// is the loop-back rule (§7) refined for same-host traffic: local agents
     /// still hear each other; only the author is skipped.
-    pub fn dispatch(&self, line: &str, own_event: bool, author: &str) {
+    ///
+    /// `event` is rendered at most once, and only when some socket is to get
+    /// it (#440): a restart delivers its downtime mail before any socket can
+    /// connect. Every eligible socket is queued the same line. Rendering runs
+    /// without the registration lock, so the filter is applied again to the
+    /// sockets registered once the line exists: a handshake or a disconnect
+    /// in between takes effect.
+    pub fn dispatch(&self, event: impl FnOnce() -> Value, own_event: bool, author: &str) {
+        let wanted = self
+            .lock_conns()
+            .values()
+            .any(|handle| handle.hears(own_event, author));
+        if !wanted {
+            return;
+        }
+        let line: Arc<str> = format!("{}\n", event()).into();
         for handle in self.lock_conns().values() {
-            if own_event && handle.persona == author {
-                continue;
+            if handle.hears(own_event, author) {
+                let _ = handle.tx.send(line.clone());
             }
-            let _ = handle.tx.send(line.to_owned());
         }
     }
 
@@ -980,15 +1004,15 @@ async fn serve_connections(
 async fn handle_conn(stream: UnixStream, client: Client, registry: Arc<Registry>) -> Result<()> {
     let (read_half, mut write_half) = stream.into_split();
     let mut lines = BufReader::new(read_half).lines();
-    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+    let (tx, mut rx) = mpsc::unbounded_channel::<Arc<str>>();
     let mut registration = None;
 
     loop {
         tokio::select! {
             pushed = rx.recv() => {
                 let Some(pushed) = pushed else { break };
+                // A push is queued as its whole line, newline included.
                 write_half.write_all(pushed.as_bytes()).await?;
-                write_half.write_all(b"\n").await?;
             }
             line = lines.next_line() => {
                 let Some(line) = line? else { break };
@@ -3549,14 +3573,14 @@ mod tests {
         .await;
         recv(&mut read).await;
 
-        registry.dispatch(r#"{"event":"from-self"}"#, true, "writer_agent");
+        registry.dispatch(|| json!({"event":"from-self"}), true, "writer_agent");
         let nothing = tokio::time::timeout(Duration::from_millis(200), recv(&mut read)).await;
         assert!(
             nothing.is_err(),
             "the authoring persona must not hear its own event"
         );
 
-        registry.dispatch(r#"{"event":"from-other"}"#, true, "research_agent");
+        registry.dispatch(|| json!({"event":"from-other"}), true, "research_agent");
         let pushed = tokio::time::timeout(Duration::from_millis(200), recv(&mut read))
             .await
             .expect("a different author's own-event should still be delivered");
@@ -3582,8 +3606,8 @@ mod tests {
             assert_eq!(reply["id"], 7);
 
             // A second distinct event exposes duplicate pushes without a sleep.
-            registry.dispatch(r#"{"event":"one"}"#, false, "writer_agent");
-            registry.dispatch(r#"{"event":"two"}"#, false, "writer_agent");
+            registry.dispatch(|| json!({"event":"one"}), false, "writer_agent");
+            registry.dispatch(|| json!({"event":"two"}), false, "writer_agent");
             for conn in [&mut first, &mut second] {
                 assert_eq!(conn.reply().await, json!({"event":"one"}));
                 assert_eq!(conn.reply().await, json!({"event":"two"}));
@@ -3591,7 +3615,7 @@ mod tests {
             first.write.shutdown().await.unwrap();
             first.handler.await.unwrap().unwrap();
             assert_eq!(registry.lock_conns().len(), 1);
-            registry.dispatch(r#"{"event":"three"}"#, false, "writer_agent");
+            registry.dispatch(|| json!({"event":"three"}), false, "writer_agent");
             assert_eq!(second.reply().await, json!({"event":"three"}));
             second.write.shutdown().await.unwrap();
             second.handler.await.unwrap().unwrap();
@@ -3621,10 +3645,185 @@ mod tests {
             deliver(&registry, "research_agent", "$research").await;
             agent.send(json!({"op": "check", "peek": true})).await;
             assert_eq!(event_ids(&agent.reply().await), ["$research"]);
-            registry.dispatch(r#"{"event":"self"}"#, true, "research_agent");
-            registry.dispatch(r#"{"event":"other"}"#, true, "writer_agent");
+            registry.dispatch(|| json!({"event":"self"}), true, "research_agent");
+            registry.dispatch(|| json!({"event":"other"}), true, "writer_agent");
             assert_eq!(agent.reply().await, json!({"event":"other"}));
             assert_eq!(registry.lock_conns().len(), 1);
+        })
+        .await;
+    }
+
+    // --- #440: one rendered push line, shared by the sockets that get it ---
+
+    /// A socket's push registration without the socket: the test keeps the
+    /// receiving end, so it holds the very lines `dispatch` queued.
+    struct PushListener<'a> {
+        registry: &'a Registry,
+        tx: mpsc::UnboundedSender<Arc<str>>,
+        queued: mpsc::UnboundedReceiver<Arc<str>>,
+        registration: Option<PushRegistration<'a>>,
+    }
+
+    impl<'a> PushListener<'a> {
+        fn hello(registry: &'a Registry, persona: &str) -> Self {
+            let (tx, queued) = mpsc::unbounded_channel();
+            let mut listener = PushListener {
+                registry,
+                tx,
+                queued,
+                registration: None,
+            };
+            listener.hello_again(persona);
+            listener
+        }
+
+        /// Another accepted `hello` on the same socket.
+        fn hello_again(&mut self, persona: &str) {
+            self.registry
+                .register_push(
+                    &json!({"persona": persona}),
+                    &self.tx,
+                    &mut self.registration,
+                )
+                .expect("an allowlisted persona");
+        }
+
+        /// What EOF does to the socket's registration.
+        fn disconnect(&mut self) {
+            self.registration = None;
+        }
+
+        /// The next line queued for this socket, if there is one.
+        fn next(&mut self) -> Option<Arc<str>> {
+            self.queued.try_recv().ok()
+        }
+    }
+
+    fn push_registry() -> Arc<Registry> {
+        Registry::new(
+            vec!["writer_agent".into(), "research_agent".into()],
+            Mailbox::open_in_memory().unwrap(),
+        )
+    }
+
+    /// `event` as [`Registry::dispatch`] takes it, counting each rendering.
+    fn counted(rendered: &std::cell::Cell<usize>, event: Value) -> impl FnOnce() -> Value + '_ {
+        move || {
+            rendered.set(rendered.get() + 1);
+            event
+        }
+    }
+
+    #[test]
+    fn dispatch_renders_no_push_when_no_socket_is_eligible() {
+        let registry = push_registry();
+        let rendered = std::cell::Cell::new(0);
+        let event = || counted(&rendered, json!({"event": "message"}));
+
+        // No socket at all, as when a restart delivers its downtime mail.
+        registry.dispatch(event(), false, "research_agent");
+        registry.dispatch(event(), true, "research_agent");
+        // Only the author's own sockets, however many of them.
+        let mut author = PushListener::hello(&registry, "research_agent");
+        let mut same_persona = PushListener::hello(&registry, "research_agent");
+        registry.dispatch(event(), true, "research_agent");
+        assert_eq!(rendered.get(), 0);
+        assert_eq!(author.next(), None);
+        assert_eq!(same_persona.next(), None);
+
+        // The same sockets do hear another host's agent of that name.
+        registry.dispatch(event(), false, "research_agent");
+        assert_eq!(rendered.get(), 1);
+        assert!(author.next().is_some());
+        assert!(same_persona.next().is_some());
+    }
+
+    #[test]
+    fn dispatch_renders_once_and_queues_every_eligible_socket_the_same_line() {
+        let registry = push_registry();
+        let mut writer = PushListener::hello(&registry, "writer_agent");
+        let mut same_persona = PushListener::hello(&registry, "writer_agent");
+        let mut author = PushListener::hello(&registry, "research_agent");
+        let rendered = std::cell::Cell::new(0);
+        // Newlines inside the event are escaped: only the framing one is raw.
+        let event = json!({"event": "message", "envelope": {"body": "two\nlines\n"}});
+
+        registry.dispatch(counted(&rendered, event.clone()), true, "research_agent");
+
+        assert_eq!(rendered.get(), 1);
+        let first = writer.next().expect("an eligible socket");
+        let second = same_persona.next().expect("an eligible socket");
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "each socket was queued its own copy of the line"
+        );
+        assert_eq!(&*first, format!("{event}\n"));
+        assert_eq!(first.matches('\n').count(), 1);
+        assert_eq!(writer.next(), None);
+        assert_eq!(same_persona.next(), None);
+        assert_eq!(author.next(), None);
+    }
+
+    #[test]
+    fn dispatch_filters_the_sockets_registered_once_the_push_is_rendered() {
+        let registry = push_registry();
+        let mut disconnects = PushListener::hello(&registry, "writer_agent");
+        let mut becomes_author = PushListener::hello(&registry, "writer_agent");
+        let mut was_author = PushListener::hello(&registry, "research_agent");
+        let mut connects = None;
+
+        registry.dispatch(
+            || {
+                // Every step below takes the registration lock.
+                assert!(
+                    registry.conns.try_lock().is_ok(),
+                    "the push is rendered under the registration lock"
+                );
+                disconnects.disconnect();
+                becomes_author.hello_again("research_agent");
+                was_author.hello_again("writer_agent");
+                connects = Some(PushListener::hello(&registry, "writer_agent"));
+                json!({"event": "message"})
+            },
+            true,
+            "research_agent",
+        );
+
+        assert_eq!(disconnects.next(), None);
+        assert_eq!(becomes_author.next(), None);
+        let switched = was_author.next().expect("no longer the author's socket");
+        let connected = connects
+            .expect("the push was rendered")
+            .next()
+            .expect("a socket that said hello during rendering");
+        assert!(Arc::ptr_eq(&switched, &connected));
+    }
+
+    #[tokio::test]
+    async fn pushes_reach_the_socket_one_line_each_and_replies_keep_their_framing() {
+        use tokio::io::AsyncReadExt as _;
+
+        within_ten_seconds(async {
+            let registry = push_registry();
+            let mut agent =
+                AgentConn::open(&offline_client().await, &registry, "writer_agent").await;
+            registry.dispatch(|| json!({"event": "one"}), false, "research_agent");
+            registry.dispatch(|| json!({"event": "two"}), false, "research_agent");
+            let pushes = "{\"event\":\"one\"}\n{\"event\":\"two\"}\n";
+            let mut written = vec![0; pushes.len()];
+            agent.read.read_exact(&mut written).await.unwrap();
+            assert_eq!(String::from_utf8(written).unwrap(), pushes);
+
+            // What follows the pushes is the next reply, not a blank line.
+            agent
+                .send(json!({"op": "hello", "persona": "writer_agent", "id": 7}))
+                .await;
+            let mut reply = String::new();
+            agent.read.read_line(&mut reply).await.unwrap();
+            assert_eq!(reply.matches('\n').count(), 1, "{reply:?}");
+            let reply: Value = serde_json::from_str(reply.trim_end_matches('\n')).unwrap();
+            assert_eq!(reply["id"], 7);
+            assert_eq!(reply["ok"], true);
         })
         .await;
     }
