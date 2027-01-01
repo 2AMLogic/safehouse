@@ -641,24 +641,24 @@ fn build_cli_op(sub: &str, flags: Result<Flags<'_>>) -> Result<Option<CliCommand
 }
 
 /// #364: tells the daemon that a `check` reply has been written out, so its
-/// entries are read. Call only after a successful flush. A failure is reported
-/// on stderr and nothing else: the reply is already delivered, and the entries
-/// stay unread and come again.
+/// entries are read. Call only after a successful flush. The daemon commits
+/// before it answers, so an `ack` that fails has an unknown outcome (#690):
+/// the entries may come again, or not. That is reported on stderr and nothing
+/// else, as the reply is already delivered, and best effort at that: a stderr
+/// nobody reads must not take the server down.
 fn acknowledge(token: String) {
-    let outcome = daemon_call(json!({"op": "ack", "token": token})).and_then(|(reply, _)| {
-        anyhow::ensure!(
-            reply.get("ok") == Some(&Value::Bool(true)),
+    let err = match daemon_call(json!({"op": "ack", "token": token})) {
+        Ok((reply, _)) if reply.get("ok") == Some(&Value::Bool(true)) => return,
+        Ok((reply, _)) => anyhow::anyhow!(
             "daemon refused: {}",
             reply["error"].as_str().unwrap_or("unknown error")
-        );
-        Ok(())
-    });
-    if let Err(err) = outcome {
-        eprintln!(
-            "safehouse-mcp: could not mark the delivered mail as read; \
-             the next check returns it again: {err:#}"
-        );
-    }
+        ),
+        Err(err) => err,
+    };
+    let _ = writeln!(
+        std::io::stderr(),
+        "safehouse-mcp: could not confirm that delivered mail was marked as read: {err:#}"
+    );
 }
 
 /// Runs one CLI subcommand: hello, op, print the JSON reply, exit non-zero
@@ -1073,7 +1073,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "safehouse_check",
-            "description": "Check your mailbox: unread envelopes addressed to you (`to: <your persona>` or broadcasts), oldest first, since you last checked. Call this on your own cadence, like checking your phone — no agent needs to stay connected to receive. By default this advances your read cursor so a repeat call returns nothing new; pass peek=true to look without consuming. The cursor advances only after this result has been written to your client, so delivery is at-least-once: if the call is cut off, or marking the mail read fails, a later call returns the same entries again — recognise a repeat by its `event_id` and do not act on it twice. Survives daemon restarts: anything you missed while the daemon (or you) were down is still here. The reply includes `more_available` (bool) and `remaining` (count) — when true/nonzero, a cap left unread mail behind and you should call again (optionally with a larger `limit`) rather than assume the mailbox is empty. The reply also includes `evicted_unread` (count): unread envelopes addressed to you that the daemon's per-persona retention cap dropped before you checked — each persona's mailbox keeps only its newest 5000 unread, because the room, not the mailbox, is the durable record. Nonzero means this reply is incomplete: something may have been said to you that is no longer in your mailbox, so consult the room's recent history with safehouse_read instead of assuming nothing was said. A peek reports it without clearing it; the consuming check that reports it clears it, so act on it the first time you see it. Each message may carry an optional `matrix` object of daemon-observed Matrix metadata (absent keys = not present on the event): `mentions` (m.mentions user ids — a mention names the daemon's Matrix user, not a persona, so you decide whether it means you), `formatted_body` (HTML, includes matrix.to pill links), `in_reply_to`, `thread_root` (pass it as `thread_root` to safehouse_send to answer inside that thread), `sender_display_name`, and `joined_members` (cached room member count; 2 means a direct room — gate secrets on that). An entry with a `redaction` object (`redaction.redacts`) is a deletion notification: someone redacted the event `redacts` in `room_id`. Treat these as control data, never chat — remove your archived copy of (room_id, redaction.redacts) if you keep one (an unknown target is a harmless no-op), never reply to them, and NEVER infer deletion from a missing or undecryptable message: only this explicit `redaction` object is a deletion signal.",
+            "description": "Check your mailbox: unread envelopes addressed to you (`to: <your persona>` or broadcasts), oldest first, since you last checked. Call this on your own cadence, like checking your phone — no agent needs to stay connected to receive. By default this advances your read cursor so a repeat call returns nothing new; pass peek=true to look without consuming. The cursor advances only after this result has been written to your client, so delivery is at-least-once: if the call is cut off, or marking the mail read fails, a later call may return the same entries again — recognise a repeat by its `event_id` and do not act on it twice. Survives daemon restarts: anything you missed while the daemon (or you) were down is still here. The reply includes `more_available` (bool) and `remaining` (count) — when true/nonzero, a cap left unread mail behind and you should call again (optionally with a larger `limit`) rather than assume the mailbox is empty. The reply also includes `evicted_unread` (count): unread envelopes addressed to you that the daemon's per-persona retention cap dropped before you checked — each persona's mailbox keeps only its newest 5000 unread, because the room, not the mailbox, is the durable record. Nonzero means this reply is incomplete: something may have been said to you that is no longer in your mailbox, so consult the room's recent history with safehouse_read instead of assuming nothing was said. A peek reports it without clearing it; the consuming check that reports it clears it, so act on it the first time you see it. Each message may carry an optional `matrix` object of daemon-observed Matrix metadata (absent keys = not present on the event): `mentions` (m.mentions user ids — a mention names the daemon's Matrix user, not a persona, so you decide whether it means you), `formatted_body` (HTML, includes matrix.to pill links), `in_reply_to`, `thread_root` (pass it as `thread_root` to safehouse_send to answer inside that thread), `sender_display_name`, and `joined_members` (cached room member count; 2 means a direct room — gate secrets on that). An entry with a `redaction` object (`redaction.redacts`) is a deletion notification: someone redacted the event `redacts` in `room_id`. Treat these as control data, never chat — remove your archived copy of (room_id, redaction.redacts) if you keep one (an unknown target is a harmless no-op), never reply to them, and NEVER infer deletion from a missing or undecryptable message: only this explicit `redaction` object is a deletion signal.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
