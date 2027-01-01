@@ -13,7 +13,8 @@ mod socket;
 pub(crate) use socket::BoundListener;
 
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet},
+    hash::RandomState,
     io::{self, Write as _},
     path::{Path, PathBuf},
     sync::Arc,
@@ -22,6 +23,7 @@ use std::{
 
 use anyhow::{Context, Result};
 use futures_util::StreamExt;
+use hashlink::LinkedHashMap;
 use matrix_sdk::{
     attachment::{AttachmentConfig, AttachmentInfo, BaseAudioInfo, BaseImageInfo},
     deserialized_responses::SyncOrStrippedState,
@@ -253,36 +255,16 @@ pub struct ThreadState {
     recipients: HashMap<String, RoomRecipients>,
 }
 
-/// One room's share of [`ThreadState::recipients`]: at most
-/// [`RECIPIENTS_PER_ROOM`] events, oldest forgotten first. Per room, so a
-/// busy room cannot push a quiet one's entries out.
-#[derive(Default)]
-struct RoomRecipients {
-    /// event id -> the envelope `to` it resolved to when first observed.
-    to: HashMap<String, String>,
-    /// The same event ids, oldest first.
-    order: VecDeque<String>,
-}
-
-impl RoomRecipients {
-    /// Record `event_id`'s destination unless one is on record already. An
-    /// event is observed more than once (a send and its sync round trip, a
-    /// replayed event seen again live); what it resolved to the first time
-    /// is where it was delivered, and later thread activity must not move
-    /// it.
-    fn record(&mut self, event_id: &str, to: &str) {
-        if self.to.contains_key(event_id) {
-            return;
-        }
-        if self.order.len() >= RECIPIENTS_PER_ROOM {
-            if let Some(oldest) = self.order.pop_front() {
-                self.to.remove(&oldest);
-            }
-        }
-        self.to.insert(event_id.to_owned(), to.to_owned());
-        self.order.push_back(event_id.to_owned());
-    }
-}
+/// One room's share of [`ThreadState::recipients`]: event id -> the envelope
+/// `to` it resolved to when first observed. At most [`RECIPIENTS_PER_ROOM`]
+/// events, oldest forgotten first. Per room, so a busy room cannot push a
+/// quiet one's entries out.
+///
+/// Insertion-ordered, so each event id is stored once and the map's own
+/// front is the entry to forget (#581). Hashed with std's `RandomState`, as
+/// the `HashMap` this replaces was, rather than hashlink's default: event
+/// ids arrive from other servers.
+type RoomRecipients = LinkedHashMap<String, String, RandomState>;
 
 impl ThreadState {
     /// The thread root already recorded for `task_id` in `room_id`, if any.
@@ -319,16 +301,30 @@ impl ThreadState {
     /// said. `None` once the entry has aged out, or if this daemon never
     /// observed the event.
     pub fn recipient_of(&self, room_id: &str, event_id: &str) -> Option<String> {
-        self.recipients.get(room_id)?.to.get(event_id).cloned()
+        // A plain `get`: looking an event up must not refresh its place in
+        // the order it will be forgotten in.
+        self.recipients.get(room_id)?.get(event_id).cloned()
     }
 
     /// Preserve a known delivery for later edits without observing the
     /// event's thread, task or media state (e.g. for undecryptable history).
+    ///
+    /// Records `event_id`'s destination unless one is on record already. An
+    /// event is observed more than once (a send and its sync round trip, a
+    /// replayed event seen again live); what it resolved to the first time
+    /// is where it was delivered, and later thread activity must not move
+    /// it.
     pub fn record_recipient(&mut self, room_id: &str, event_id: &str, recipient: &str) {
-        self.recipients
-            .entry(room_id.to_owned())
-            .or_default()
-            .record(event_id, recipient);
+        let room = self.recipients.entry(room_id.to_owned()).or_default();
+        // Not `insert`: on a repeat that would replace the first destination
+        // and move the event to the back, past everything observed since.
+        if room.contains_key(event_id) {
+            return;
+        }
+        if room.len() >= RECIPIENTS_PER_ROOM {
+            room.pop_front();
+        }
+        room.insert(event_id.to_owned(), recipient.to_owned());
     }
 
     /// Where a human message that names no `@persona` goes, for
@@ -4612,6 +4608,47 @@ mod tests {
         assert!(threads.recipient_of(TEST_ROOM, &newest).is_some());
         // A busy room never costs a quiet one its entries.
         assert!(threads.recipient_of(OTHER_ROOM, "$quiet").is_some());
+    }
+
+    #[test]
+    fn thread_state_forgets_recipients_in_the_order_they_were_first_seen() {
+        let mut threads = ThreadState::default();
+        let research = thread_env("research_agent", None);
+        // The oldest event in the busy room is a broadcast, and a quiet room
+        // holds an event of the same id.
+        threads.observe(TEST_ROOM, "$0", "$0", &thread_env("*", None));
+        threads.observe(OTHER_ROOM, "$0", "$0", &research);
+        for n in 1..RECIPIENTS_PER_ROOM {
+            let id = format!("${n}");
+            threads.observe(TEST_ROOM, &id, &id, &research);
+        }
+
+        // At the bound, with nothing forgotten yet: the oldest is replayed
+        // resolving to someone else, and the next-oldest is looked up. The
+        // replay changes nothing, and neither one is any newer for it.
+        threads.observe(TEST_ROOM, "$0", "$0", &thread_env("writer_agent", None));
+        assert_eq!(threads.recipient_of(TEST_ROOM, "$0").as_deref(), Some("*"));
+        assert_eq!(
+            threads.recipient_of(TEST_ROOM, "$1").as_deref(),
+            Some("research_agent")
+        );
+
+        // So the next two events forget those two, oldest first.
+        threads.observe(TEST_ROOM, "$new-a", "$new-a", &research);
+        assert!(threads.recipient_of(TEST_ROOM, "$0").is_none());
+        assert!(threads.recipient_of(TEST_ROOM, "$1").is_some());
+        threads.observe(TEST_ROOM, "$new-b", "$new-b", &research);
+        assert!(threads.recipient_of(TEST_ROOM, "$1").is_none());
+        assert!(threads.recipient_of(TEST_ROOM, "$2").is_some());
+        assert!(threads.recipient_of(TEST_ROOM, "$new-a").is_some());
+        assert!(threads.recipient_of(TEST_ROOM, "$new-b").is_some());
+
+        // The quiet room's event of the same id was never the busy room's to
+        // forget.
+        assert_eq!(
+            threads.recipient_of(OTHER_ROOM, "$0").as_deref(),
+            Some("research_agent")
+        );
     }
 
     #[tokio::test]
