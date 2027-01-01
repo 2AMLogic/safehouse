@@ -153,22 +153,15 @@ REPO_ROOT=$(cd "$SCRIPT_DIR/.." && pwd)
 # Step 1: create_room (with invite) — over the socket.
 # ---------------------------------------------------------------------------
 
-# Builds the `invite` array as a JSON value from the space-separated list.
-build_invite_json() {
-	# shellcheck disable=SC2086 # word-splitting the space-separated list is intended
-	jq -n --args '$ARGS.positional' -- $INVITE_LIST
-}
-
-# Builds one JSON-RPC 2.0 tools/call frame for safehouse-mcp's stdio MCP
-# server (see README "Scripting the socket" / safehouse-mcp/src/main.rs).
-build_create_room_call() {
-	local args_json
-	args_json=$(jq -n --arg name "$ROOM_NAME" --argjson invite "$(build_invite_json)" '{name: $name, invite: $invite}')
-	jq -n --argjson args "$args_json" \
-		'{jsonrpc: "2.0", id: 1, method: "tools/call", params: {name: "safehouse_create_room", arguments: $args}}'
-}
-
-CREATE_FRAME=$(build_create_room_call)
+# safehouse-mcp reads one JSON-RPC frame per line. Split the invite list in
+# jq so the shell never expands user IDs as filename patterns.
+CREATE_FRAME=$(jq -cn --arg name "$ROOM_NAME" --arg ids "$INVITE_LIST" '{
+	jsonrpc: "2.0", id: 1, method: "tools/call",
+	params: {
+		name: "safehouse_create_room",
+		arguments: {name: $name, invite: [$ids | scan("[^ \t\n]+")]}
+	}
+}')
 ROOM_ID=""
 
 if [ "$DRY_RUN" -eq 1 ]; then
@@ -201,7 +194,7 @@ else
 	fi
 
 	step "Creating replacement room '$ROOM_NAME' via $SAFEHOUSED_SOCKET as $SAFEHOUSE_PERSONA, inviting: $INVITE_LIST"
-	CREATE_REPLY=$(printf '%s' "$CREATE_FRAME" | (cd "$REPO_ROOT" && cargo run --quiet -p safehouse-mcp))
+	CREATE_REPLY=$(printf '%s\n' "$CREATE_FRAME" | (cd "$REPO_ROOT" && cargo run --quiet -p safehouse-mcp))
 	CREATE_IS_ERROR=$(printf '%s' "$CREATE_REPLY" | jq -r '.result.isError // false')
 	[ "$CREATE_IS_ERROR" = "false" ] ||
 		die "create_room failed: $(printf '%s' "$CREATE_REPLY" | jq -r '.result.content[0].text // .')"
