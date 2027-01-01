@@ -21,17 +21,23 @@ pass() { echo "ok - $*"; }
 # inherits SIGINT as ignored, and a shell may not trap a signal that was
 # ignored when it started. perl (like the daemon) installs its handler anyway.
 command -v perl >/dev/null 2>&1 || fail "perl not found (the stand-in daemon is a perl script)"
+command -v jq >/dev/null 2>&1 || fail "jq not found (the installer and the stub cargo both need it)"
+
+# Every case's throwaway checkout is named with a space and double quotes. The
+# build step hands the installer its binaries' paths as JSON, and a path like
+# this one is where pasting a path into JSON, on either side, stops working.
+CHECKOUT='checkout "A"'
 
 # setup_case NAME — a throwaway checkout + HOME for one installer run. The
 # config already exists, so the installer takes its no-prompt re-run path and
 # goes straight from the "build" to boot verification.
 setup_case() {
 	local dir="$T/$1"
-	mkdir -p "$dir/repo/scripts" "$dir/repo/safehoused" "$dir/stubs" "$dir/tmp" \
+	mkdir -p "$dir/$CHECKOUT/scripts" "$dir/$CHECKOUT/safehoused" "$dir/stubs" "$dir/tmp" \
 		"$dir/home/.config/safehoused"
-	cp "$INSTALL" "$dir/repo/scripts/install.sh"
-	: >"$dir/repo/Cargo.toml"
-	: >"$dir/repo/safehoused/Cargo.toml"
+	cp "$INSTALL" "$dir/$CHECKOUT/scripts/install.sh"
+	: >"$dir/$CHECKOUT/Cargo.toml"
+	: >"$dir/$CHECKOUT/safehoused/Cargo.toml"
 	printf 'schema_version = 1\n' >"$dir/home/.config/safehoused/config.toml"
 	# The one prompt on this path: the optional fleet room, asked at the handoff.
 	printf '\n' >"$dir/stdin"
@@ -89,26 +95,12 @@ exit 97;
 PERL
 	chmod +x "$dir/standin-daemon"
 
-	# Stub cargo: "build" one stand-in per requested package (-p NAME) into
-	# ./target/release, and report it the way cargo does: one JSON
-	# compiler-artifact message per binary on stdout, naming the executable's
-	# path. The installer reads its binaries' paths from those messages.
-	cat >"$dir/stubs/cargo" <<'STUB'
-#!/usr/bin/env bash
-set -euo pipefail
-standin="$(cd "$(dirname "$0")/.." && pwd)/standin-daemon"
-mkdir -p target/release
-while [ $# -gt 0 ]; do
-	if [ "$1" = "-p" ] && [ $# -ge 2 ]; then
-		exe="$PWD/target/release/$2"
-		cp "$standin" "$exe"
-		printf '{"reason":"compiler-artifact","target":{"kind":["bin"],"name":"%s"},"executable":"%s"}\n' \
-			"$2" "$exe"
-		shift
-	fi
-	shift
-done
-STUB
+	# Stub cargo, shared with test-install.sh: "builds" each requested package
+	# (-p NAME) into ./target/release and reports it the way cargo does, as a
+	# JSON compiler-artifact message naming the executable's path. The installer
+	# reads its binaries' paths from those messages. safehoused is the stand-in
+	# above, which run_case names in STUB_DAEMON.
+	cp "$HERE/fixtures/stub-cargo.sh" "$dir/stubs/cargo"
 
 	# Stub service managers: record the call, do nothing.
 	cat >"$dir/stubs/systemctl" <<'STUB'
@@ -163,8 +155,8 @@ run_case() {
 	: >"$CALLS"
 	RC=0
 	STANDIN_SHUTDOWN_RC="$2" STANDIN_PIDFILE="$dir/standin.pid" STANDIN_EXIT_WHEN="$dir/exit-now" \
-		HOME="$CASE_HOME" TMPDIR="$dir/tmp" PATH="$dir/stubs:$PATH" \
-		"$dir/repo/scripts/install.sh" <"$dir/stdin" >"$OUT" 2>"$ERR" || RC=$?
+		STUB_DAEMON="$dir/standin-daemon" HOME="$CASE_HOME" TMPDIR="$dir/tmp" PATH="$dir/stubs:$PATH" \
+		"$dir/$CHECKOUT/scripts/install.sh" <"$dir/stdin" >"$OUT" 2>"$ERR" || RC=$?
 	# Every exit path must remove the private directories the installer made.
 	[ -z "$(ls -A "$dir/tmp")" ] ||
 		fail "the installer left temporary files behind: $(ls -A "$dir/tmp")$(transcript)"
@@ -186,6 +178,25 @@ assert_not_installed() {
 		fail "the service manager was asked to do more than the pre-verification stop (calls above)"
 	fi
 }
+
+# --- the stub cargo builds and reports only what it is asked for --------------
+# The cases below, and test-install.sh, rely on both halves: the installer
+# decides which binaries exist by asking for them, and it can read back the
+# path of each one.
+setup_case one-package
+built=$(cd "$T/one-package/$CHECKOUT" && STUB_DAEMON="$T/one-package/standin-daemon" \
+	"$T/one-package/stubs/cargo" build --release -p safehoused --message-format=json-render-diagnostics) ||
+	fail "the stub cargo failed to build one package"
+names=$(jq -r '.target.name' <<<"$built") || fail "the stub cargo's output is not JSON: $built"
+[ "$names" = safehoused ] ||
+	fail "asked to build safehoused alone, the stub cargo reported: $names"
+[ "$(ls -A "$T/one-package/$CHECKOUT/target/release")" = safehoused ] ||
+	fail "asked to build safehoused alone, the stub cargo built: $(ls -A "$T/one-package/$CHECKOUT/target/release")"
+[ "$(jq -r '.executable' <<<"$built")" = "$T/one-package/$CHECKOUT/target/release/safehoused" ] ||
+	fail "the stub cargo did not report the path it built into: $built"
+cmp -s "$T/one-package/standin-daemon" "$T/one-package/$CHECKOUT/target/release/safehoused" ||
+	fail "the stub cargo did not build the stand-in daemon as safehoused"
+pass "the stub cargo builds one binary per requested package and reports its path, double quotes included"
 
 # --- the daemon boots, then fails its shutdown --------------------------------
 setup_case failed-shutdown
