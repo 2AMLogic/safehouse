@@ -4344,6 +4344,8 @@ mod catch_up_tests {
         items: Vec<Item>,
         /// The `since` of every `/sync` request, in arrival order.
         syncs: Vec<Option<String>>,
+        /// The `timeout` of every `/sync` request, in the same order.
+        sync_timeouts: Vec<Duration>,
         /// Serve redacted events in their original encrypted wire form in history.
         encrypted_redactions: bool,
         /// How long `/messages` takes to answer.
@@ -4431,7 +4433,8 @@ mod catch_up_tests {
     /// D8) that keeps receiving messages and invites whether or not a daemon
     /// is running, and answers `/sync` the way a real one does: everything
     /// after `since`, one empty reply when there is nothing new, then a long
-    /// poll. A `/join` is recorded and answered.
+    /// poll held for the request's `timeout`. A `/join` is recorded and
+    /// answered.
     struct Homeserver {
         url: String,
         log: Arc<std::sync::Mutex<RoomLog>>,
@@ -4493,6 +4496,11 @@ mod catch_up_tests {
             self.log.lock().unwrap().syncs.clone()
         }
 
+        /// The `timeout` of every `/sync` request so far.
+        fn sync_timeouts(&self) -> Vec<Duration> {
+            self.log.lock().unwrap().sync_timeouts.clone()
+        }
+
         /// From now on `/messages` — the boot thread replay's read of room
         /// history — takes `delay` to answer.
         fn delay_history(&self, delay: Duration) {
@@ -4543,20 +4551,22 @@ mod catch_up_tests {
         }
     }
 
-    /// How long a `/sync` with nothing to report is held, standing in for a
-    /// long poll's timeout: after this it gets the same empty reply, which is
-    /// what a restart's first sync waits on when nothing arrived meanwhile.
-    const LONG_POLL: Duration = Duration::from_secs(2);
-
-    /// `/sync`: everything after `since`, and whether the request found
-    /// nothing new and is not the first from that position — a long poll,
-    /// which the caller holds for [`LONG_POLL`].
+    /// `/sync`: everything after `since`, and how long the caller holds it.
+    /// A request that found nothing new and is not the first from that
+    /// position is a long poll: it gets the same empty reply once the
+    /// `timeout` it asked for is up, which is what a restart's first sync
+    /// waits on when nothing arrived meanwhile.
     ///
     /// An invite is in exactly the response whose window contains it, as
     /// tuwunel offers it: never again in a later one.
-    fn sync_reply(log: &std::sync::Mutex<RoomLog>, since: Option<String>) -> (Value, bool) {
+    fn sync_reply(
+        log: &std::sync::Mutex<RoomLog>,
+        since: Option<String>,
+        timeout: Duration,
+    ) -> (Value, Duration) {
         let mut log = log.lock().unwrap();
         log.syncs.push(since.clone());
+        log.sync_timeouts.push(timeout);
         let seen = since
             .as_deref()
             .map_or(0, |s| s[1..].parse::<usize>().expect("sync token"));
@@ -4617,7 +4627,11 @@ mod catch_up_tests {
                 "next_batch": format!("s{}", log.items.len()),
                 "rooms": rooms,
             }),
-            fresh_is_empty && !first_request_here,
+            if fresh_is_empty && !first_request_here {
+                timeout
+            } else {
+                Duration::ZERO
+            },
         )
     }
 
@@ -4707,21 +4721,23 @@ mod catch_up_tests {
                 }
             }
             ("GET", "/_matrix/client/v3/sync") => {
-                let since = query
-                    .split('&')
-                    .find_map(|kv| kv.strip_prefix("since="))
-                    .map(str::to_owned);
+                let param = |name: &str| query.split('&').find_map(|kv| kv.strip_prefix(name));
+                let since = param("since=").map(str::to_owned);
+                // Absent means zero: the server answers at once.
+                let timeout = Duration::from_millis(
+                    param("timeout=").map_or(0, |ms| ms.parse().expect("sync timeout")),
+                );
                 let fail = std::mem::take(&mut log.lock().unwrap().fail_next_sync);
                 if fail {
                     (503, json!({"errcode": "M_UNKNOWN", "error": "offline"}))
                 } else {
-                    let (reply, held) = sync_reply(&log, since);
-                    if held {
+                    let (reply, hold) = sync_reply(&log, since, timeout);
+                    if !hold.is_zero() {
                         // A long poll: held until its timeout, or until the client
                         // goes away — a daemon that is dropped never reads it.
                         let mut closed = [0u8; 1];
                         tokio::select! {
-                            () = tokio::time::sleep(LONG_POLL) => {}
+                            () = tokio::time::sleep(hold) => {}
                             _ = stream.read(&mut closed) => return Ok(()),
                         }
                     }
@@ -5887,6 +5903,58 @@ mod catch_up_tests {
         );
         drop(daemon);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #486: `boot` waits on its first sync with no socket open, so a restart
+    /// that missed nothing must not leave that request in a long poll. Only
+    /// the resumed first sync asks to be answered at once: a cold start and
+    /// the live loop keep the SDK's 30 s.
+    #[tokio::test]
+    async fn only_a_restart_asks_the_homeserver_not_to_hold_its_first_sync() {
+        let long_poll = Duration::from_secs(30);
+        let hs = Homeserver::start().await;
+        let dir = test_support::tempdir("safehoused-quiet-restart");
+
+        let mut daemon = Daemon::start(&hs, &dir).await;
+        hs.post(handoff("$one", "writer_agent", "one"));
+        daemon.sync_until_caught_up(&hs).await;
+        drop(daemon);
+        assert_eq!(hs.syncs()[0], None, "a cold start has no saved position");
+        assert!(
+            hs.sync_timeouts().iter().all(|asked| *asked == long_poll),
+            "a cold start and the live loop long-poll: {:?}",
+            hs.sync_timeouts()
+        );
+
+        // Nothing arrives while the daemon is down.
+        let synced_before_restart = hs.syncs().len();
+        let mut daemon = Daemon::start(&hs, &dir).await;
+        assert_eq!(
+            hs.syncs()[synced_before_restart..],
+            [Some("s1".to_owned())],
+            "the restart syncs once, from the saved position"
+        );
+        assert_eq!(
+            hs.sync_timeouts()[synced_before_restart..],
+            [Duration::ZERO],
+            "and asks not to be held"
+        );
+
+        hs.post(handoff("$two", "writer_agent", "two"));
+        daemon.sync_until_caught_up(&hs).await;
+        assert_eq!(
+            hs.sync_timeouts()[synced_before_restart + 1..],
+            // `$two`, the empty reply after it, and the held long poll.
+            [long_poll; 3],
+            "the live loop after a restart still long-polls"
+        );
+        assert_eq!(
+            event_ids(&daemon.check("writer_agent").await),
+            ["$one", "$two"],
+            "and the quiet restart refiled nothing"
+        );
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// #440: a live event is pushed to every connected socket as the one line

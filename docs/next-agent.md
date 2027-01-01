@@ -206,6 +206,13 @@ and the egress publisher starts only after the batch is routed, so an overdue co
 batch retracts is never published. A first sync with **no** saved position (cold start) is a page of
 room history, not a catch-up, and is still not delivered — that would re-file consumed mail.
 
+**Quiet restart (#486).** `boot` waits on that first sync before the RPC socket is served, so a
+resumed first sync asks for `timeout=0`. With nothing missed, the homeserver would otherwise hold it
+for the SDK's default 30 s long poll (`ignore_timeout_on_first_sync` does not apply to `sync_once`).
+The SDK adds the sync timeout to its 30 s request deadline, so that one request now has 30 s to
+complete rather than 60. A cold start, which downloads full room state and is answered at once
+anyway, and the live loop keep the default.
+
 **Limited timelines (#325).** Boot and live sync both page backward from a joined room's
 `prev_batch` to its last processed event ID in the mailbox database. Recovered events are
 delivered oldest first, ahead of the response. A room's first timeline establishes its position
