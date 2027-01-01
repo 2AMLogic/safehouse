@@ -95,6 +95,7 @@ impl Daemon {
         async move {
             tokio::time::timeout(Duration::from_secs(30), async {
                 while registry
+                    .mailbox
                     .check("writer_agent", false, None)
                     .await
                     .expect("check")
@@ -458,6 +459,32 @@ async fn queued_audio_keeps_the_edit_and_rechecks_for_stored_transcripts() {
         pairs(&[("$saved", saved.body()), ("$after", "after")])
     );
     assert_eq!(hs.log.lock().unwrap().sends, 0);
+    finish(daemon, &gate, &dir);
+}
+
+/// An edited note at the size cap is downloaded, where one over it (above)
+/// is not. The download parses the corrected content as a message, which an
+/// edit is only while its `m.new_content` is still in it.
+#[tokio::test]
+async fn an_edited_note_within_the_size_cap_is_transcribed_in_order() {
+    let (hs, dir, gate, mut daemon) = voice_daemon("safehoused-voice-edit-heard").await;
+    let mut edit = note("$edit");
+    edit["content"]["m.relates_to"] = json!({"rel_type": "m.replace", "event_id": "$old"});
+    edit["content"]["m.new_content"] = json!({
+        "msgtype": "m.audio", "body": "corrected.ogg", "url": "mxc://example.org/a"
+    });
+    edit["content"]["info"] = json!({"size": transcribe::DEFAULT_MAX_BYTES});
+    hs.post(edit);
+    hs.post(human("$after", None, "after"));
+    daemon.sync_until_caught_up(&hs).await;
+    assert!(daemon.bodies().await.is_empty());
+
+    gate.release();
+    daemon.sync_until_mail(2).await;
+    assert_eq!(
+        daemon.bodies().await,
+        pairs(&[("$edit", HEARD), ("$after", "after")])
+    );
     finish(daemon, &gate, &dir);
 }
 

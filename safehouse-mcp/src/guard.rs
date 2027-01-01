@@ -406,10 +406,10 @@ pub fn scan_secret(body: &str) -> Option<SecretFinding> {
                 excerpt: mask(word),
             });
         }
-        if url_with_credentials(word) {
+        if let Some(excerpt) = url_with_credentials(word) {
             return Some(SecretFinding {
                 rule: "URL with embedded credentials",
-                excerpt: mask_url(word),
+                excerpt,
             });
         }
     }
@@ -500,22 +500,18 @@ fn whole_token_rule(word: &str) -> Option<&'static str> {
     is_jwt.then_some("JSON Web Token")
 }
 
-/// `scheme://user:password@host` — a password in a URL is still a password.
-fn url_with_credentials(word: &str) -> bool {
-    let Some((_scheme, rest)) = word.split_once("://") else {
-        return false;
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let Some((userinfo, host)) = authority.rsplit_once('@') else {
-        return false;
-    };
+/// For `scheme://user:password@host`, return only the scheme and host (including port).
+/// Limit the search for `@` to the authority so later URL components stay private.
+fn url_with_credentials(word: &str) -> Option<String> {
+    let (scheme, rest) = word.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let (userinfo, host) = authority.rsplit_once('@')?;
     if host.is_empty() {
-        return false;
+        return None;
     }
-    match userinfo.split_once(':') {
-        Some((_user, password)) => password.len() >= 4 && !looks_like_placeholder(password),
-        None => false,
-    }
+    let (_, password) = userinfo.split_once(':')?;
+    (password.len() >= 4 && !looks_like_placeholder(password))
+        .then(|| format!("{scheme}://…@{host}"))
 }
 
 /// `token = <high-entropy value>` and friends, on a single line.
@@ -647,24 +643,6 @@ fn mask(value: &str) -> String {
     format!("{head}… ({} chars)", value.chars().count())
 }
 
-/// For a URL, keep the scheme and host (useful for finding the offending line)
-/// and drop the userinfo entirely.
-fn mask_url(word: &str) -> String {
-    match word.split_once("://") {
-        Some((scheme, rest)) => {
-            let host = rest
-                .rsplit_once('@')
-                .map(|(_, host)| host)
-                .unwrap_or(rest)
-                .split(['/', '?', '#'])
-                .next()
-                .unwrap_or("");
-            format!("{scheme}://…@{host}")
-        }
-        None => mask(word),
-    }
-}
-
 // ---------------------------------------------------------------------------
 // 3. Invention firewall (deny list of working directories / git remotes)
 // ---------------------------------------------------------------------------
@@ -723,41 +701,14 @@ pub fn parse_firewall(text: &str) -> Result<Vec<Rule>> {
 /// Every spelling of `path` worth comparing on: the literal path, plus its
 /// canonical form when it resolves.
 ///
-/// Both sides of a `path` comparison go through this, because a prefix test on
-/// strings is only meaningful when the two sides are spelled the same way. If
-/// the rule says `~/work/notebook` and `~/work` is a symlink to another mount,
-/// the canonicalized working directory the shim computes for itself never
-/// starts with the rule's literal text, and the rule silently never fires —
-/// the exact fail-*open* the firewall exists to prevent.
-///
-/// A rule path that does **not** resolve (it names a directory that doesn't
-/// exist yet, or one this process can't stat) keeps only its literal spelling
-/// rather than being dropped: a rule that cannot be canonicalized still gets
-/// enforced verbatim. That is the closed choice — the alternative, skipping the
-/// rule, would let an unreadable path disarm it. In practice a `path` rule that
-/// can match at all names an ancestor of the working directory, which must
-/// exist for the process to be running there, so the fallback is a safety net
-/// rather than the normal case.
-///
-/// Matching on *any* candidate pair denies, which is likewise the closed
-/// direction: extra spellings can only add refusals, never remove them.
-fn path_candidates(path: &Path) -> Vec<String> {
-    let mut out = Vec::new();
-    let literal = path.to_string_lossy().trim_end_matches('/').to_owned();
-    if !literal.is_empty() {
-        out.push(literal.clone());
+/// Keep the literal spelling even when the directory is missing or unreadable.
+/// A match on any pair of spellings denies, so resolving symlinks can only add
+/// refusals. `Path::starts_with` handles trailing separators and preserves `/`.
+fn path_candidates(path: &Path) -> Vec<PathBuf> {
+    match fs::canonicalize(path) {
+        Ok(resolved) if resolved != path => vec![path.to_owned(), resolved],
+        _ => vec![path.to_owned()],
     }
-    if let Ok(resolved) = fs::canonicalize(path) {
-        let resolved = resolved.to_string_lossy().trim_end_matches('/').to_owned();
-        if !resolved.is_empty() && resolved != literal {
-            out.push(resolved);
-        }
-    }
-    out
-}
-
-fn is_at_or_under(cwd: &str, prefix: &str) -> bool {
-    cwd == prefix || cwd.starts_with(&format!("{prefix}/"))
 }
 
 /// Matcher: the first deny rule this working directory / remote set hits.
@@ -778,19 +729,21 @@ pub fn match_firewall<'a>(
 ) -> Option<&'a Rule> {
     let cwds = path_candidates(cwd);
     rules.iter().find(|rule| match rule {
-        Rule::Path(p) => path_candidates(Path::new(&expand_tilde(p, home)))
+        Rule::Path(p) => path_candidates(&expand_tilde(p, home))
             .iter()
-            .any(|prefix| cwds.iter().any(|c| is_at_or_under(c, prefix))),
+            .any(|prefix| cwds.iter().any(|c| c.starts_with(prefix))),
         Rule::Remote(needle) => remotes
             .iter()
             .any(|remote| remote.to_ascii_lowercase().contains(needle)),
     })
 }
 
-fn expand_tilde(path: &str, home: Option<&str>) -> String {
-    match (path.strip_prefix("~/"), home) {
-        (Some(rest), Some(home)) => format!("{}/{rest}", home.trim_end_matches('/')),
-        _ => path.to_owned(),
+fn expand_tilde(path: &str, home: Option<&str>) -> PathBuf {
+    match (Path::new(path).strip_prefix("~"), home) {
+        // Preserve the absolute expansion of `~/dir` to `/dir` for an empty HOME.
+        (Ok(rest), Some("")) => Path::new("/").join(rest),
+        (Ok(rest), Some(home)) => Path::new(home).join(rest),
+        _ => PathBuf::from(path),
     }
 }
 
@@ -1487,6 +1440,21 @@ mod tests {
     }
 
     #[test]
+    fn url_excerpt_ignores_at_signs_in_the_path_query_and_fragment() {
+        for suffix in ["/@team/project", "?owner=@team&tab=build", "#@section"] {
+            let url = format!("https://robb:s3cr3tpassw0rd@git.example.org:8443{suffix}");
+            assert_eq!(
+                scan_secret(&url),
+                Some(SecretFinding {
+                    rule: "URL with embedded credentials",
+                    excerpt: "https://…@git.example.org:8443".into(),
+                }),
+                "{suffix}"
+            );
+        }
+    }
+
+    #[test]
     fn refuses_credential_shaped_assignments() {
         for body in [
             "export API_KEY=9f3Ac7vQ2pLzR8mX1sT4",
@@ -1763,6 +1731,34 @@ mod tests {
         )
         .is_none());
         assert!(match_firewall(&rules, Path::new("/home/robb/safehouse"), &[], None).is_none());
+    }
+
+    #[test]
+    fn path_rules_match_root_and_home_by_component() {
+        let cwd = Path::new("/home/robb/src");
+        for (prefix, denied) in [
+            ("/", true),
+            ("//", true),
+            ("~", true),
+            ("~/", true),
+            ("/home//robb/", true),
+            ("~robb", false),
+            ("/home/rob", false),
+            ("~/src/deeper", false),
+        ] {
+            let rules = [Rule::Path(prefix.into())];
+            assert_eq!(
+                match_firewall(&rules, cwd, &[], Some("/home/robb")).is_some(),
+                denied,
+                "path {prefix}"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_home_keeps_tilde_rules_rooted() {
+        assert_eq!(expand_tilde("~", Some("")), Path::new("/"));
+        assert_eq!(expand_tilde("~/dir", Some("")), Path::new("/dir"));
     }
 
     #[test]
