@@ -80,7 +80,7 @@ fn mark_untrusted(mut reply: Value) -> Value {
 /// prose chosen by whoever can rename the room, mutable at any time after an
 /// (auto-)join. Rather than fence four trustworthy fields to protect one,
 /// `list_rooms` stays unfenced and that one field is marked and sanitized by
-/// [`annotate_reply`] / [`mark_room_names`] (#185).
+/// [`annotate_reply`] (#185).
 pub fn returns_room_content(op: &str) -> bool {
     matches!(op, "read" | "check")
 }
@@ -107,84 +107,69 @@ pub const ROOM_NAME_DISPLAY_MAX: usize = 64;
 
 /// Mark room content or individual remote-authored fields in the owned reply.
 /// The CLI and MCP add their respective fences after serialization.
-pub fn annotate_reply(op: &str, reply: Value) -> Value {
-    match op {
-        _ if returns_room_content(op) => mark_untrusted(reply),
-        "list_rooms" => mark_room_names(reply),
-        "members" => mark_member_display_names(reply),
-        _ => reply,
-    }
-}
-
-/// Moves each `rooms[].name` (the remote-authored `m.room.name`) under marked
-/// keys and adds a scoped [`UNTRUSTED_NAME_NOTICE`]:
 ///
-/// - `name_untrusted` — the raw value, byte-for-byte, so a script can still
-///   match on it (e.g. to pass it back as `--room`);
-/// - `name_display` — [`sanitize_display_text`] of it: one line, no control or
-///   bidi/format characters, capped at [`ROOM_NAME_DISPLAY_MAX`].
+/// `read`/`check` replies are marked whole ([`mark_untrusted`]). `list_rooms`
+/// and `members` stay unfenced and have one remote-authored field per row
+/// moved under marked keys, with a notice scoped to that field
+/// ([`UNTRUSTED_NAME_NOTICE`] / [`UNTRUSTED_DISPLAY_NAME_NOTICE`]):
 ///
-/// The bare `name` key is removed on purpose: leaving it would keep the
-/// unmarked copy that #185 is about. A reply without a `rooms` array (an
-/// `ok: false` error, say) is returned unchanged.
-fn mark_room_names(mut reply: Value) -> Value {
-    let Some(obj) = reply.as_object_mut() else {
+/// - `rooms[].name` (the remote-authored `m.room.name`, #185) becomes
+///   `name_untrusted` and `name_display`;
+/// - `members[].display_name` (set by the member themselves, #254) becomes
+///   `display_name_untrusted` and `display_name_display`.
+///
+/// The `_untrusted` key holds the raw value, byte-for-byte, so a script can
+/// still match on it (e.g. to pass a room name back as `--room`). The
+/// `_display` key holds [`sanitize_display_text`] of it — one line, no control
+/// or bidi/format characters, capped at [`ROOM_NAME_DISPLAY_MAX`] — or `null`
+/// when the raw value is not a string. The bare key is removed on purpose:
+/// leaving it would keep the unmarked copy that #185 is about.
+///
+/// The two lists differ in one way: a room without a `name` key is left alone,
+/// while a member without a `display_name` key still gets both marked keys, as
+/// `null`. An explicit `null` yields two `null`s in either list. Every other
+/// field (`room_id`, `user_id`, `membership`, …) and every row that is not an
+/// object is left as it is. A reply without the list as an array (an
+/// `ok: false` error, say) is returned unchanged; an empty list is still
+/// given its notice.
+pub fn annotate_reply(op: &str, mut reply: Value) -> Value {
+    let (list, bare, untrusted, display, notice, mark_absent) = match op {
+        _ if returns_room_content(op) => return mark_untrusted(reply),
+        "list_rooms" => (
+            "rooms",
+            "name",
+            "name_untrusted",
+            "name_display",
+            UNTRUSTED_NAME_NOTICE,
+            false,
+        ),
+        "members" => (
+            "members",
+            "display_name",
+            "display_name_untrusted",
+            "display_name_display",
+            UNTRUSTED_DISPLAY_NAME_NOTICE,
+            true,
+        ),
+        _ => return reply,
+    };
+    let Some(rows) = reply.get_mut(list).and_then(Value::as_array_mut) else {
         return reply;
     };
-    let Some(rooms) = obj.get_mut("rooms").and_then(Value::as_array_mut) else {
-        return reply;
-    };
-    for room in rooms.iter_mut() {
-        let Some(entry) = room.as_object_mut() else {
-            continue;
+    for row in rows.iter_mut().filter_map(Value::as_object_mut) {
+        let raw = match row.remove(bare) {
+            Some(raw) => raw,
+            None if mark_absent => Value::Null,
+            None => continue,
         };
-        let Some(raw) = entry.remove("name") else {
-            continue;
-        };
-        let display = raw
+        let flattened = raw
             .as_str()
-            .map(|s| Value::String(sanitize_display_text(s)))
-            .unwrap_or(Value::Null);
-        entry.insert("name_untrusted".into(), raw);
-        entry.insert("name_display".into(), display);
+            .map_or(Value::Null, |s| Value::String(sanitize_display_text(s)));
+        row.insert(untrusted.into(), raw);
+        row.insert(display.into(), flattened);
     }
-    obj.insert(
-        "untrusted_fields".into(),
-        Value::String(UNTRUSTED_NAME_NOTICE.into()),
-    );
-    reply
-}
-
-/// Moves each `members[].display_name` (set by the member themselves) under
-/// marked keys, the same way [`mark_room_names`] does for room names:
-/// `display_name_untrusted` (raw, or `null`) and `display_name_display`
-/// ([`sanitize_display_text`] of it, or `null`), plus a scoped
-/// [`UNTRUSTED_DISPLAY_NAME_NOTICE`]. `user_id` and `membership` are
-/// server-validated and left alone. A reply without a `members` array (an
-/// `ok: false` error) is returned unchanged.
-fn mark_member_display_names(mut reply: Value) -> Value {
-    let Some(obj) = reply.as_object_mut() else {
-        return reply;
-    };
-    let Some(members) = obj.get_mut("members").and_then(Value::as_array_mut) else {
-        return reply;
-    };
-    for member in members.iter_mut() {
-        let Some(entry) = member.as_object_mut() else {
-            continue;
-        };
-        let raw = entry.remove("display_name").unwrap_or(Value::Null);
-        let display = raw
-            .as_str()
-            .map(|s| Value::String(sanitize_display_text(s)))
-            .unwrap_or(Value::Null);
-        entry.insert("display_name_untrusted".into(), raw);
-        entry.insert("display_name_display".into(), display);
-    }
-    obj.insert(
-        "untrusted_fields".into(),
-        Value::String(UNTRUSTED_DISPLAY_NAME_NOTICE.into()),
-    );
+    // `reply` is an object: a string key just found the list in it.
+    reply["untrusted_fields"] = notice.into();
     reply
 }
 
@@ -1235,6 +1220,73 @@ mod tests {
         assert_eq!(empty["members"], json!([]));
         let err = json!({"ok": false, "error": "hello first"});
         assert_eq!(annotate_reply("members", err.clone()), err);
+    }
+
+    #[test]
+    fn empty_lists_get_their_own_notice() {
+        for (op, list, notice) in [
+            ("list_rooms", "rooms", UNTRUSTED_NAME_NOTICE),
+            ("members", "members", UNTRUSTED_DISPLAY_NAME_NOTICE),
+        ] {
+            assert_eq!(
+                annotate_reply(op, json!({"ok": true, list: []})),
+                json!({"ok": true, list: [], "untrusted_fields": notice}),
+                "{op}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_object_rows_survive_beside_a_named_row() {
+        // A row's other fields stay too, including the other list's bare key.
+        let rooms = json!({"ok": true, "rooms": [
+            "stray", 7, null, ["name"],
+            {"room_id": "!a:x", "name": "ops", "display_name": "kept"},
+        ]});
+        assert_eq!(
+            annotate_reply("list_rooms", rooms),
+            json!({"ok": true, "untrusted_fields": UNTRUSTED_NAME_NOTICE, "rooms": [
+                "stray", 7, null, ["name"],
+                {"room_id": "!a:x", "name_untrusted": "ops", "name_display": "ops",
+                 "display_name": "kept"},
+            ]})
+        );
+
+        let members = json!({"ok": true, "members": [
+            "stray", 7, null, ["display_name"],
+            {"user_id": "@a:x", "membership": "join", "display_name": "al", "name": "kept"},
+        ]});
+        assert_eq!(
+            annotate_reply("members", members),
+            json!({"ok": true, "untrusted_fields": UNTRUSTED_DISPLAY_NAME_NOTICE, "members": [
+                "stray", 7, null, ["display_name"],
+                {"user_id": "@a:x", "membership": "join", "display_name_untrusted": "al",
+                 "display_name_display": "al", "name": "kept"},
+            ]})
+        );
+    }
+
+    #[test]
+    fn missing_or_non_array_lists_pass_through_unmarked() {
+        let row = json!({"name": "x", "display_name": "x"});
+        for (op, list, other) in [
+            ("list_rooms", "rooms", "members"),
+            ("members", "members", "rooms"),
+        ] {
+            for reply in [
+                json!({"ok": true}),
+                json!({"ok": true, list: null}),
+                json!({"ok": true, list: "not a list"}),
+                json!({"ok": true, list: row.clone()}),
+                // The other operation's list is not this one's to mark.
+                json!({"ok": true, other: [row.clone()]}),
+                // Nor is a reply that is not an object at all.
+                json!([row.clone()]),
+                json!("rooms"),
+            ] {
+                assert_eq!(annotate_reply(op, reply.clone()), reply, "{op}: {reply}");
+            }
+        }
     }
 
     #[test]
