@@ -5426,6 +5426,74 @@ mod catch_up_tests {
         rejoined_between_syncs(true).await;
     }
 
+    /// One response's worth of the room in which the daemon changes its
+    /// profile, leaves and rejoins (#480). `writer_agent` is due
+    /// [`MAIL_AROUND_AN_ABSENCE`], and the thread `reviewer_agent` was asked
+    /// into while the daemon was away picks up again once it is back.
+    fn absence_within_a_response() -> [Value; 9] {
+        [
+            handoff("$first", "writer_agent", "before the profile change"),
+            membership("$renamed", "join", Some("join")),
+            handoff("$second", "writer_agent", "after the profile change"),
+            membership("$left", "leave", Some("join")),
+            handoff("$away", "writer_agent", "away"),
+            human("$root", None, "@reviewer_agent review this"),
+            membership("$rejoined", "join", Some("leave")),
+            human("$reply", Some("$root"), "any news"),
+            handoff("$back", "writer_agent", "after rejoining"),
+        ]
+    }
+
+    const MAIL_AROUND_AN_ABSENCE: [(&str, &str); 3] = [
+        ("$first", "before the profile change"),
+        ("$second", "after the profile change"),
+        ("$back", "after rejoining"),
+    ];
+
+    /// Mail is what was sent while the daemon was in the room, in order, even
+    /// when it left and came back within a single response. What was sent
+    /// while it was away still says whom a thread addresses (§5.2).
+    async fn left_and_rejoined_within_a_response(restart: bool) {
+        let hs = Homeserver::start().await;
+        let dir = test_support::tempdir("safehoused-absence-in-a-response");
+        let mut daemon = Daemon::start(&hs, &dir).await;
+        hs.post(handoff("$seen", "writer_agent", "before"));
+        daemon.sync_until_caught_up(&hs).await;
+        assert_eq!(daemon.check("writer_agent").await.len(), 1);
+
+        for event in absence_within_a_response() {
+            hs.post(event);
+        }
+        if restart {
+            // Nothing has synced since the posts: the warm boot routes them.
+            drop(daemon);
+            daemon = Daemon::start(&hs, &dir).await;
+        } else {
+            daemon.sync_until_caught_up(&hs).await;
+        }
+        assert_eq!(
+            daemon.check("writer_agent").await,
+            MAIL_AROUND_AN_ABSENCE.map(|(id, body)| mail(id, "writer_agent", body))
+        );
+        assert_eq!(
+            daemon.check("reviewer_agent").await,
+            [mail("$reply", "reviewer_agent", "any news")]
+        );
+        assert_eq!(daemon.contexts.registry.status()["unfilled_sync_gaps"], 0);
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn an_absence_within_a_live_response_bounds_delivery() {
+        left_and_rejoined_within_a_response(false).await;
+    }
+
+    #[tokio::test]
+    async fn an_absence_within_the_first_response_after_a_restart_bounds_delivery() {
+        left_and_rejoined_within_a_response(true).await;
+    }
+
     /// Cold history establishes one position. Live and warm sync commit each
     /// routed event once, including the last event in each response (#418).
     #[tokio::test]

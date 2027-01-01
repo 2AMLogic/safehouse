@@ -426,6 +426,33 @@ async fn leaving_and_rejoining_keep_what_was_waiting_in_order() {
 }
 
 #[tokio::test]
+async fn an_absence_within_a_response_keeps_its_bounds_while_waiting() {
+    let (hs, dir, gate, mut daemon) = voice_daemon("safehoused-voice-absence").await;
+    hs.post(note("$note"));
+    daemon.sync_until_caught_up(&hs).await;
+    for event in absence_within_a_response() {
+        hs.post(event);
+    }
+    daemon.sync_until_caught_up(&hs).await;
+    assert!(daemon.bodies().await.is_empty());
+
+    gate.release();
+    let mut expected = vec![("$note", HEARD)];
+    expected.extend(MAIL_AROUND_AN_ABSENCE);
+    // The last of the writer's mail is also the last event waiting.
+    daemon.sync_until_mail(expected.len()).await;
+    assert_eq!(daemon.bodies().await, pairs(&expected));
+    assert_eq!(
+        daemon.check("reviewer_agent").await,
+        [
+            mail("$note", "*", HEARD),
+            mail("$reply", "reviewer_agent", "any news"),
+        ]
+    );
+    finish(daemon, &gate, &dir);
+}
+
+#[tokio::test]
 async fn a_redaction_behind_a_note_retracts_egress_at_once() {
     let hs = Homeserver::start().await;
     let dir = test_support::tempdir("safehoused-voice-egress");
