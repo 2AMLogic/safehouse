@@ -406,10 +406,10 @@ pub fn scan_secret(body: &str) -> Option<SecretFinding> {
                 excerpt: mask(word),
             });
         }
-        if url_with_credentials(word) {
+        if let Some(excerpt) = url_with_credentials(word) {
             return Some(SecretFinding {
                 rule: "URL with embedded credentials",
-                excerpt: mask_url(word),
+                excerpt,
             });
         }
     }
@@ -500,22 +500,18 @@ fn whole_token_rule(word: &str) -> Option<&'static str> {
     is_jwt.then_some("JSON Web Token")
 }
 
-/// `scheme://user:password@host` — a password in a URL is still a password.
-fn url_with_credentials(word: &str) -> bool {
-    let Some((_scheme, rest)) = word.split_once("://") else {
-        return false;
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let Some((userinfo, host)) = authority.rsplit_once('@') else {
-        return false;
-    };
+/// For `scheme://user:password@host`, return only the scheme and host (including port).
+/// Limit the search for `@` to the authority so later URL components stay private.
+fn url_with_credentials(word: &str) -> Option<String> {
+    let (scheme, rest) = word.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let (userinfo, host) = authority.rsplit_once('@')?;
     if host.is_empty() {
-        return false;
+        return None;
     }
-    match userinfo.split_once(':') {
-        Some((_user, password)) => password.len() >= 4 && !looks_like_placeholder(password),
-        None => false,
-    }
+    let (_, password) = userinfo.split_once(':')?;
+    (password.len() >= 4 && !looks_like_placeholder(password))
+        .then(|| format!("{scheme}://…@{host}"))
 }
 
 /// `token = <high-entropy value>` and friends, on a single line.
@@ -645,24 +641,6 @@ fn trim_punctuation(word: &str) -> &str {
 fn mask(value: &str) -> String {
     let head: String = value.chars().take(4).collect();
     format!("{head}… ({} chars)", value.chars().count())
-}
-
-/// For a URL, keep the scheme and host (useful for finding the offending line)
-/// and drop the userinfo entirely.
-fn mask_url(word: &str) -> String {
-    match word.split_once("://") {
-        Some((scheme, rest)) => {
-            let host = rest
-                .rsplit_once('@')
-                .map(|(_, host)| host)
-                .unwrap_or(rest)
-                .split(['/', '?', '#'])
-                .next()
-                .unwrap_or("");
-            format!("{scheme}://…@{host}")
-        }
-        None => mask(word),
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1498,6 +1476,21 @@ mod tests {
         // Ordinary URLs, including one with a port, stay clear.
         assert!(scan_secret("see https://example.com:8443/a/b?c=d").is_none());
         assert!(scan_secret("mailto or https://user@example.com/x").is_none());
+    }
+
+    #[test]
+    fn url_excerpt_ignores_at_signs_in_the_path_query_and_fragment() {
+        for suffix in ["/@team/project", "?owner=@team&tab=build", "#@section"] {
+            let url = format!("https://robb:s3cr3tpassw0rd@git.example.org:8443{suffix}");
+            assert_eq!(
+                scan_secret(&url),
+                Some(SecretFinding {
+                    rule: "URL with embedded credentials",
+                    excerpt: "https://…@git.example.org:8443".into(),
+                }),
+                "{suffix}"
+            );
+        }
     }
 
     #[test]
