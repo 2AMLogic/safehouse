@@ -339,7 +339,10 @@ fn deliver(reply: &Value, dir: &Path) -> Result<Response> {
                     {"type": "text", "text": introduction},
                     {
                         "type": "image",
-                        "data": base64::engine::general_purpose::STANDARD.encode(&attachment.bytes),
+                        // `from_reply` decoded this string strictly, which only
+                        // the canonical encoding of the bytes passes, so it is
+                        // the image data as it stands: no second encoding.
+                        "data": reply["data_base64"],
                         "mimeType": mime,
                     },
                 ],
@@ -894,6 +897,15 @@ mod tests {
         invalid_base64["data_base64"] = json!("%%% not base64 %%%");
         let mut trailing = good.clone();
         trailing["data_base64"] = json!(format!("{}AAAA", b64(PNG)));
+        // An inline image reuses the reply's string, so a spelling that
+        // encoding the bytes would not produce must never decode: each of
+        // these would otherwise be the one byte `A` (`QQ==`), as declared.
+        let mut unpadded = good.clone();
+        unpadded["data_base64"] = json!("QQ");
+        unpadded["size"] = json!(1);
+        let mut unused_bits = good.clone();
+        unused_bits["data_base64"] = json!("QR==");
+        unused_bits["size"] = json!(1);
         let mut wrong_size = good.clone();
         wrong_size["size"] = json!(5);
         let mut no_size = good.clone();
@@ -912,6 +924,8 @@ mod tests {
             ),
             (invalid_base64, "invalid base64", "invalid base64"),
             (trailing, "invalid base64", "invalid base64"),
+            (unpadded, "invalid base64", "invalid base64"),
+            (unused_bits, "invalid base64", "invalid base64"),
             (
                 wrong_size,
                 "says 5 bytes but decoded to 11",
