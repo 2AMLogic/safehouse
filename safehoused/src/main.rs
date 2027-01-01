@@ -1757,9 +1757,7 @@ async fn on_message(
     // §7 refined: own events still dispatch to local agents, skipping only the
     // authoring persona — that's how same-host agent-to-agent traffic flows
     // while staying loop-free.
-    registry
-        .dispatch(&push.to_string(), own_event, &env.from)
-        .await;
+    registry.dispatch(&push.to_string(), own_event, &env.from);
 
     // D16/D17: the durable mailbox write. Unlike the live push above, this
     // always runs — receipt must not depend on any agent being connected.
