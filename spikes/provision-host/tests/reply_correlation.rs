@@ -9,12 +9,16 @@
 //! `USER_ID` carries (issue #510): the login's, never the URL's.
 
 use std::{
+    convert::Infallible,
     fs,
-    io::{BufRead, BufReader, Read, Write},
-    net::{TcpListener, TcpStream},
     path::PathBuf,
-    process::{Command, Output},
-    sync::{Arc, Mutex},
+    process::{Output, Stdio},
+};
+
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::{TcpListener, TcpStream},
+    process::Command,
 };
 
 const ROOM: &str = "!admin:example.test";
@@ -54,33 +58,45 @@ fn sync_body(since: usize, replies: &[Reply]) -> String {
     .to_string()
 }
 
-fn serve(stream: TcpStream, sent: Arc<Mutex<(bool, bool, usize)>>, replies: Vec<Reply>) {
-    let mut reader = BufReader::new(stream.try_clone().unwrap());
-    let mut stream = stream;
+/// Reads one request and returns its path, or `None` if the client left first.
+async fn request_path(stream: &mut BufReader<TcpStream>) -> Option<String> {
+    let mut request = String::new();
+    if stream.read_line(&mut request).await.unwrap_or(0) == 0 {
+        return None;
+    }
+    let mut length = 0;
     loop {
-        let mut request = String::new();
-        if reader.read_line(&mut request).unwrap_or(0) == 0 {
-            return;
+        let mut header = String::new();
+        if stream.read_line(&mut header).await.unwrap_or(0) == 0 {
+            return None;
         }
-        let mut length = 0;
-        loop {
-            let mut header = String::new();
-            if reader.read_line(&mut header).unwrap_or(0) == 0 {
-                return;
-            }
-            let header = header.to_ascii_lowercase();
-            if let Some(value) = header.strip_prefix("content-length:") {
-                length = value.trim().parse().unwrap();
-            }
-            if header == "\r\n" {
-                break;
-            }
+        let header = header.to_ascii_lowercase();
+        if let Some(value) = header.strip_prefix("content-length:") {
+            length = value.trim().parse().unwrap();
         }
-        let mut body = vec![0; length];
-        if reader.read_exact(&mut body).is_err() {
-            return;
+        if header == "\r\n" {
+            break;
         }
-        let path = request.split(' ').nth(1).unwrap_or("");
+    }
+    let mut body = vec![0; length];
+    stream.read_exact(&mut body).await.ok()?;
+    Some(request.split(' ').nth(1).unwrap_or("").to_owned())
+}
+
+/// The fake homeserver. It answers one request per connection, one connection
+/// at a time, so its state is plain locals; `Connection: close` tells the
+/// client not to reuse a connection this loop has already left. It runs until
+/// dropped, which closes the listener.
+async fn serve(listener: TcpListener, mut replies: &[Reply]) -> Infallible {
+    let (mut sent, mut syncs) = (false, 0);
+    loop {
+        let Ok((stream, _)) = listener.accept().await else {
+            continue;
+        };
+        let mut stream = BufReader::new(stream);
+        let Some(path) = request_path(&mut stream).await else {
+            continue;
+        };
         let (status, response) = if path.ends_with("/versions") {
             ("200 OK", r#"{"versions":["v1.11"]}"#.to_owned())
         } else if path.contains("/login") {
@@ -90,60 +106,62 @@ fn serve(stream: TcpStream, sent: Arc<Mutex<(bool, bool, usize)>>, replies: Vec<
                     .to_owned(),
             )
         } else if path.contains("/send/m.room.message/") {
-            sent.lock().unwrap().0 = true;
+            sent = true;
             ("200 OK", format!(r#"{{"event_id":"{OURS}"}}"#))
         } else if path.contains("/sync") {
-            let mut state = sent.lock().unwrap();
+            syncs += 1;
             // The replies go out once, on the first sync after the command.
-            let due = state.0 && !state.1;
-            state.1 |= due;
-            state.2 += 1;
-            let replies = if due { &replies[..] } else { &[] };
-            ("200 OK", sync_body(state.2, replies))
+            let due = if sent {
+                std::mem::take(&mut replies)
+            } else {
+                &[]
+            };
+            ("200 OK", sync_body(syncs, due))
         } else {
             (
                 "404 Not Found",
                 r#"{"errcode":"M_NOT_FOUND","error":"not in this fixture"}"#.to_owned(),
             )
         };
-        let written = write!(
-            stream,
-            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{response}",
+        let response = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
             response.len()
         );
-        if written.is_err() {
-            return;
-        }
+        let _ = stream.write_all(response.as_bytes()).await;
     }
 }
 
 /// Runs `create` against a homeserver that answers with `replies`, in order.
+/// The homeserver lasts exactly as long as the child.
 fn create(name: &str, password: &str, replies: &[Reply]) -> (Output, PathBuf) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let replies = replies.to_vec();
-    std::thread::spawn(move || {
-        let sent = Arc::default();
-        for stream in listener.incoming().flatten() {
-            let (sent, replies) = (Arc::clone(&sent), replies.clone());
-            std::thread::spawn(move || serve(stream, sent, replies));
-        }
-    });
     let file = std::env::temp_dir().join(format!("ph-reply-{}-{name}", std::process::id()));
     let _ = fs::remove_file(&file);
-    let output = Command::new(env!("CARGO_BIN_EXE_provision-host"))
-        .arg("create")
-        .env_clear()
-        .env("PROVISION_HOMESERVER", url)
-        .env("PROVISION_ADMIN_USERNAME", "admin")
-        .env("PROVISION_ADMIN_PASSWORD", "admin-fixture")
-        .env("PROVISION_ADMIN_ROOM", ROOM)
-        .env("PROVISION_HOST", "t")
-        .env("PROVISION_NEW_PASSWORD", password)
-        .env("PROVISION_PASSWORD_FILE", &file)
-        .env("PROVISION_ACK_TIMEOUT_SECS", "20")
-        .output()
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
         .unwrap();
+    let output = runtime.block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let child = Command::new(env!("CARGO_BIN_EXE_provision-host"))
+            .arg("create")
+            .env_clear()
+            .env("PROVISION_HOMESERVER", url)
+            .env("PROVISION_ADMIN_USERNAME", "admin")
+            .env("PROVISION_ADMIN_PASSWORD", "admin-fixture")
+            .env("PROVISION_ADMIN_ROOM", ROOM)
+            .env("PROVISION_HOST", "t")
+            .env("PROVISION_NEW_PASSWORD", password)
+            .env("PROVISION_PASSWORD_FILE", &file)
+            .env("PROVISION_ACK_TIMEOUT_SECS", "20")
+            // tokio would let the child inherit stdin; `std`'s `output` never did.
+            .stdin(Stdio::null())
+            .output();
+        tokio::select! {
+            output = child => output.unwrap(),
+            never = serve(listener, replies) => match never {},
+        }
+    });
     (output, file)
 }
 
