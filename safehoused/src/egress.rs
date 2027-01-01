@@ -46,6 +46,14 @@
 //! immediately without consuming retry attempts — the operator needs to look
 //! at it, not have the daemon hammer a broken endpoint.
 //!
+//! **Redirects are never followed** (#633): a `3xx` from the sink is the same
+//! kind of config problem and is marked `failed` the same way, so `sink_url`
+//! must be the sink's final address. Following one could mark a row published
+//! on the `200` of a page that never received it (a `301`/`302`/`303` turns
+//! the `POST` into a bodiless `GET`), deliver the completion to a host the
+//! operator never configured (`307`/`308`), and hand `sink_url`'s query
+//! string — ingest secret included — to that host as `Referer`.
+//!
 //! **At-least-once delivery.** A crash between a successful sink write and the
 //! `published = 1` update re-emits that row on restart. The wrapper object
 //! POSTed (`{"room_id", "event_id", "payload"}`) carries the natural dedup key
@@ -315,7 +323,8 @@ enum Sink {
     /// The #31 outbound HTTP POST target. `client` is a single shared
     /// `reqwest::Client` (connection pooling, one place to bound the
     /// request timeout) — never used to accept a connection, only to
-    /// originate one.
+    /// originate one, and only ever to `url` itself: it does not follow
+    /// redirects.
     Http {
         url: String,
         client: reqwest::Client,
@@ -327,8 +336,9 @@ enum Sink {
 enum SinkError {
     /// Network error or `5xx` — may well succeed on a later attempt.
     Retryable(String),
-    /// `4xx`, or a local file-sink error (bad path/permissions) — retrying
-    /// without operator intervention won't help; surface it instead.
+    /// `4xx`, a redirect (never followed), or a local file-sink error (bad
+    /// path/permissions) — retrying without operator intervention won't help;
+    /// surface it instead.
     Terminal(String),
 }
 
@@ -426,6 +436,17 @@ impl Egress {
                 url,
                 client: reqwest::Client::builder()
                     .timeout(HTTP_TIMEOUT)
+                    // Never follow a redirect (#633); reqwest's default
+                    // follows up to 10. Only `sink_url` itself may accept a
+                    // record: a followed `301`/`302`/`303` becomes a bodiless
+                    // `GET` whose `200` would mark the row published with
+                    // nothing delivered, a followed `307`/`308` re-POSTs the
+                    // completion to a host the operator never configured, and
+                    // either one can send `sink_url`'s query string — ingest
+                    // secret included — to that host as `Referer`. The `3xx`
+                    // comes back to `publish_to_sink` instead, which fails
+                    // the row.
+                    .redirect(reqwest::redirect::Policy::none())
                     .build()
                     .context("building egress HTTP client")?,
             },
@@ -661,6 +682,17 @@ impl Egress {
                             Err(SinkError::Retryable(format!(
                                 "sink returned {status} (transient)"
                             )))
+                        } else if status.is_redirection() {
+                            // 3xx: the client never follows a redirect, so
+                            // nothing has accepted this record. Only the
+                            // operator can fix that, by pointing `sink_url`
+                            // at the final address. The `Location` value is
+                            // left out of the message on purpose: the server
+                            // chose it, and it may carry a secret of its own.
+                            Err(SinkError::Terminal(format!(
+                                "sink returned {status}; redirects are not followed, so \
+                                 sink_url must be the final address (not retrying)"
+                            )))
                         } else {
                             // 4xx and anything else unexpected: our request
                             // was rejected on its merits — a config/schema
@@ -831,12 +863,28 @@ mod tests {
         on_request: impl AsyncFnOnce(Value),
     ) {
         let (read_half, mut write_half) = stream.split();
+        let Some((_head, body)) = read_mock_request(read_half).await else {
+            return;
+        };
+        if let Ok(json) = serde_json::from_slice::<Value>(&body) {
+            on_request(json).await;
+        }
+        write_mock_response(&mut write_half, status, None).await;
+    }
+
+    /// Read one HTTP/1.1 request: its head (the request line and each header
+    /// line, as sent) and its body, which is empty for a bodiless request such
+    /// as a `GET`. `None` if the peer went away before sending all of it.
+    async fn read_mock_request(
+        read_half: impl tokio::io::AsyncRead + Unpin,
+    ) -> Option<(String, Vec<u8>)> {
         let mut reader = BufReader::new(read_half);
+        let mut head = String::new();
         let mut content_length = 0usize;
         loop {
             let mut line = String::new();
             match reader.read_line(&mut line).await {
-                Ok(0) | Err(_) => return,
+                Ok(0) | Err(_) => return None,
                 Ok(_) => {}
             }
             let trimmed = line.trim_end();
@@ -848,24 +896,68 @@ mod tests {
                     content_length = value.trim().parse().unwrap_or(0);
                 }
             }
+            head.push_str(&line);
         }
         let mut body = vec![0u8; content_length];
         if content_length > 0 && reader.read_exact(&mut body).await.is_err() {
-            return;
+            return None;
         }
-        if let Ok(json) = serde_json::from_slice::<Value>(&body) {
-            on_request(json).await;
-        }
+        Some((head, body))
+    }
+
+    /// Answer a request with `status`, an empty body and, if given, a
+    /// `Location` header — what makes a `3xx` a redirect a client can follow.
+    async fn write_mock_response(
+        mut write_half: impl tokio::io::AsyncWrite + Unpin,
+        status: u16,
+        location: Option<&str>,
+    ) {
         let reason = match status {
             200 => "OK",
             400 => "Bad Request",
             500 => "Internal Server Error",
             _ => "Status",
         };
-        let response =
-            format!("HTTP/1.1 {status} {reason}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+        let location = location.map_or(String::new(), |l| format!("location: {l}\r\n"));
+        let response = format!(
+            "HTTP/1.1 {status} {reason}\r\n{location}content-length: 0\r\nconnection: close\r\n\r\n"
+        );
         let _ = write_half.write_all(response.as_bytes()).await;
         let _ = write_half.flush().await;
+    }
+
+    /// A mock server for the redirect tests (#633), which need two things
+    /// [`spawn_mock_sink`] does not give: a `Location` header on the reply,
+    /// and a record of *every* connection — a followed `301`/`302`/`303`
+    /// arrives as a bodiless `GET`, which a log of JSON bodies never shows.
+    ///
+    /// Answers each request with `status`, plus `Location: <location>` when
+    /// one is given. Returns its URL and one entry per accepted connection, in
+    /// arrival order: the head of the request it carried.
+    async fn spawn_recording_server(
+        status: u16,
+        location: Option<String>,
+    ) -> (String, Arc<TokioMutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen: Arc<TokioMutex<Vec<String>>> = Arc::new(TokioMutex::new(Vec::new()));
+        let seen_task = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let (read_half, mut write_half) = stream.split();
+                let Some((head, _body)) = read_mock_request(read_half).await else {
+                    // Still a connection this server was not meant to get.
+                    seen_task
+                        .lock()
+                        .await
+                        .push("<closed before a full request>".to_owned());
+                    continue;
+                };
+                seen_task.lock().await.push(head);
+                write_mock_response(&mut write_half, status, location.as_deref()).await;
+            }
+        });
+        (format!("http://{addr}"), seen)
     }
 
     /// A local address nothing is listening on — connecting to it fails fast
@@ -1612,6 +1704,100 @@ mod tests {
             1,
             "a 4xx row must never be retried, even much later"
         );
+    }
+
+    /// The statuses reqwest's default redirect policy would follow.
+    const REDIRECT_STATUSES: [u16; 5] = [301, 302, 303, 307, 308];
+
+    #[tokio::test]
+    async fn http_sink_redirect_is_not_followed_and_fails_the_row() {
+        // #633: a second server that answers 200 to anything stands in for
+        // wherever the redirect points — a login page, a moved host. Followed,
+        // a 301/302/303 reaches it as a bodiless GET and a 307/308 as a re-POST
+        // of the completion; either way its 200 would mark the row published.
+        for status in REDIRECT_STATUSES {
+            let (target_url, target_seen) = spawn_recording_server(200, None).await;
+            let (sink_url, sink_seen) =
+                spawn_recording_server(status, Some(format!("{target_url}/landing"))).await;
+            let egress = Egress::open_in_memory(http_config(
+                &["!r:x"],
+                &["nothing"],
+                0,
+                format!("{sink_url}/ingest?key=probe-secret"),
+            ))
+            .unwrap();
+            let payload = redact(
+                &crate::test_support::completion_meta(),
+                &["nothing".to_owned()],
+            );
+            egress.enqueue("!r:x", "$1", 1_000, &payload).await.unwrap();
+
+            let due = egress.publish_due(1_000).await.unwrap();
+            assert_eq!(
+                *target_seen.lock().await,
+                Vec::<String>::new(),
+                "a {status} must not be followed to the server it points at"
+            );
+            assert!(due.is_empty(), "a {status} must not count as published");
+            assert_eq!(
+                row_outcomes(&egress).await,
+                [("$1".to_owned(), false, true, 0)],
+                "a {status} must leave the row failed and unpublished, with no retry spent"
+            );
+
+            // A much later poll must not retry the row, nor follow the
+            // redirect then.
+            let due = egress.publish_due(1_000_000).await.unwrap();
+            assert!(due.is_empty());
+            let sink_seen = sink_seen.lock().await;
+            assert_eq!(
+                sink_seen.len(),
+                1,
+                "a {status} row gets exactly one attempt, ever: {sink_seen:?}"
+            );
+            assert!(
+                sink_seen[0].starts_with("POST /ingest?key=probe-secret "),
+                "{status}: {sink_seen:?}"
+            );
+            assert_eq!(
+                *target_seen.lock().await,
+                Vec::<String>::new(),
+                "a {status} must not be followed on a later poll either"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_redirect_error_says_what_to_fix_without_the_url_secret_or_the_target() {
+        // The `Location` points at a port nothing listens on, so a client that
+        // did follow it would fail at the transport rather than reach anyone.
+        let location = format!("{}/landing?token=location-secret", unreachable_addr());
+        for status in REDIRECT_STATUSES {
+            let (sink_url, _sink_seen) =
+                spawn_recording_server(status, Some(location.clone())).await;
+            let egress = Egress::open_in_memory(http_config(
+                &["!r:x"],
+                &["nothing"],
+                0,
+                format!("{sink_url}/ingest?key=probe-secret"),
+            ))
+            .unwrap();
+            let Err(err) = egress.publish_to_sink("!r:x", "$e", json!({})).await else {
+                panic!("a {status} must not count as delivered");
+            };
+            let msg = err.to_string();
+            assert!(
+                matches!(err, SinkError::Terminal(_)),
+                "a {status} is the operator's to fix, not a fault to retry: {msg}"
+            );
+            assert!(msg.contains(&format!("sink returned {status} ")), "{msg}");
+            assert!(msg.contains("sink_url must be the final address"), "{msg}");
+            assert!(!msg.contains("probe-secret"), "{msg}");
+            assert!(
+                !msg.contains("location-secret") && !msg.contains("/landing"),
+                "{msg}"
+            );
+        }
     }
 
     #[tokio::test]

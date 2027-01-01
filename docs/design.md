@@ -128,7 +128,12 @@ content:
   marked `failed` (inspectable, not silently dropped) rather than retried forever. A `4xx` is treated
   as a config/schema problem to surface to the operator, not a transient fault — it is marked
   `failed` immediately, without consuming retry attempts, on the reasoning that hammering a
-  provably-broken request will never succeed.
+  provably-broken request will never succeed. A redirect (`3xx`) gets the same treatment: the sink
+  client never follows one, so `sink_url` must be the sink's final address. Following it could mark
+  a row published on the `200` of a page that never received the completion (a `301`/`302`/`303`
+  turns the `POST` into a bodiless `GET`), deliver the completion to a host the operator never
+  configured (`307`/`308`), and pass `sink_url`'s query string, ingest secret included, to that
+  host as `Referer`.
 - **At-least-once delivery.** A crash between a successful sink write and marking the row published
   re-emits that row on the next flush after restart. The published body
   (`{"room_id", "event_id", "payload"}`) carries `(room_id, event_id)` as a natural dedup key — a
