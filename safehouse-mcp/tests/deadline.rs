@@ -160,23 +160,25 @@ fn a_trickled_reply_does_not_extend_the_deadline() {
 #[test]
 fn a_full_listen_backlog_does_not_block_connect_for_ever() {
     let socket = Socket::new("backlog");
-    // Never accepts. Fill the backlog until a connect blocks.
-    let _listener = UnixListener::bind(&socket.0).unwrap();
-    let (tx, rx) = std::sync::mpsc::channel();
-    let path = socket.0.clone();
-    thread::spawn(move || {
-        while let Ok(stream) = UnixStream::connect(&path) {
-            if tx.send(stream).is_err() {
-                break;
-            }
-        }
-    });
-    let mut held = Vec::new();
-    while let Ok(stream) = rx.recv_timeout(Duration::from_millis(500)) {
-        held.push(stream);
+    // Queue two clients before lowering the limit so setup never has to block.
+    let listener = UnixListener::bind(&socket.0).unwrap();
+    let _first = UnixStream::connect(&socket.0).unwrap();
+    let _second = UnixStream::connect(&socket.0).unwrap();
+    rustix::net::listen(&listener, 1).unwrap();
+
+    if cfg!(target_os = "macos") {
+        // macOS refuses the connection as soon as it sees a full queue.
+        let output = finish(shim(&socket.0, "0.5", &["status"]).spawn().unwrap());
+        assert!(!output.status.success());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        let connecting = format!("connecting to safehoused at {}", socket.path());
+        let refused = rustix::io::Errno::CONNREFUSED.to_string();
+        assert!(stderr.contains(&connecting), "{stderr}");
+        assert!(stderr.contains(&refused), "{stderr}");
+    } else {
+        let stderr = times_out(&socket, &["status"]);
+        assert!(stderr.contains("could not connect"), "{stderr}");
     }
-    let stderr = times_out(&socket, &["status"]);
-    assert!(stderr.contains("could not connect"), "{stderr}");
 }
 
 #[test]
