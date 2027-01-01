@@ -1382,14 +1382,16 @@ async fn handle_op(
                 target.limit,
                 unscanned,
             );
-            Ok(json!({
+            let mut reply = json!({
                 "ok": true,
                 "room_id": room.room_id().as_str(),
                 "event_id": target.event_id.as_str(),
-                "reactions": found.rows,
                 "undecryptable": found.undecryptable,
                 "truncated": found.truncated,
-            }))
+            });
+            // Moved in, not copied: `json!` would serialise the rows again.
+            reply["reactions"] = Value::Array(found.rows);
+            Ok(reply)
         }
         "create_room" => {
             let name = req
@@ -2358,6 +2360,11 @@ struct FoundReactions {
 /// - Rows are deduplicated by event id, sorted by `ts` then event id, and cut
 ///   to `limit`. `truncated` says more rows exist than were returned, or that
 ///   the scan stopped (`unscanned`) before the relations ran out.
+///
+/// The sort runs over fields borrowed from `events`; only the rows that
+/// survive the cut become JSON (#460). Every event is still examined whatever
+/// the `limit`: a row past a full page can sort first, and `undecryptable`
+/// counts them all.
 fn reaction_rows(
     events: &[Value],
     target: &str,
@@ -2366,7 +2373,7 @@ fn reaction_rows(
     unscanned: bool,
 ) -> FoundReactions {
     let mut seen = HashSet::new();
-    let mut rows: Vec<(u64, String, Value)> = Vec::new();
+    let mut rows: Vec<(u64, &str, &str, &str)> = Vec::new();
     let mut undecryptable = 0u64;
     for event in events {
         let redacted = event
@@ -2409,17 +2416,20 @@ fn reaction_rows(
         ) else {
             continue;
         };
-        rows.push((
-            ts,
-            event_id.to_owned(),
-            json!({"event_id": event_id, "sender": sender, "key": found_key, "ts": ts}),
-        ));
+        rows.push((ts, event_id, sender, found_key));
     }
-    rows.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    // `seen` leaves one row per event id, so `(ts, event_id)` is a total
+    // order and an unstable sort gives the same answer as a stable one.
+    rows.sort_unstable_by_key(|&(ts, event_id, ..)| (ts, event_id));
     let truncated = unscanned || rows.len() > limit;
-    rows.truncate(limit);
     FoundReactions {
-        rows: rows.into_iter().map(|(_, _, row)| row).collect(),
+        rows: rows
+            .into_iter()
+            .take(limit)
+            .map(|(ts, event_id, sender, key)| {
+                json!({"event_id": event_id, "sender": sender, "key": key, "ts": ts})
+            })
+            .collect(),
         undecryptable,
         truncated,
     }
@@ -7478,6 +7488,33 @@ mod tests {
         assert_eq!(reply["truncated"], true);
         // The sealed annotation's key is unknown, so it counts under a filter too.
         assert_eq!(reply["undecryptable"], 1);
+    }
+
+    /// #460: a `limit` of zero returns no row, but the scan must not stop
+    /// early on that account. The later page is still read, so `truncated`
+    /// and `undecryptable` describe every annotation, not just the first page.
+    #[tokio::test]
+    async fn reactions_at_limit_zero_still_reads_every_page() {
+        let hs = FakeHomeserver::start().await;
+        let (mut write, mut read) = spawn_live_conn(&hs).await;
+        send(
+            &mut write,
+            json!({"op": "reactions", "id": 4, "room": FAKE_ROOM, "event_id": FAKE_OTHER_EVENT, "key": "🤖", "limit": 0}),
+        )
+        .await;
+        let reply = recv(&mut read).await;
+        assert_eq!(
+            reply,
+            json!({
+                "ok": true, "id": 4, "room_id": FAKE_ROOM, "event_id": FAKE_OTHER_EVENT,
+                "reactions": [],
+                "undecryptable": 1,
+                "truncated": true,
+            })
+        );
+        let pages = hs.requests_matching("GET", "/relations/");
+        assert_eq!(pages.len(), 2, "{pages:?}");
+        assert!(pages[1].query.split('&').any(|kv| kv == "from=page2"));
     }
 
     #[tokio::test]
