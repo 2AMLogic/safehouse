@@ -547,32 +547,66 @@ fn parse_args(args: &[String]) -> Parsed<'_> {
 /// `--output` path here, so `main` calls this only once the firewall has let
 /// the invocation through.
 fn build_cli_op(sub: &str, flags: Result<Flags<'_>>) -> Result<Option<CliCommand>> {
-    // The op before any flag is applied, and the flags it cannot go without.
-    let (mut op, required): (Value, &[&str]) = match sub {
-        "read" => (json!({"op": "read"}), &[]),
-        "send" => (json!({"op": "send"}), &["--to", "--body"]),
-        // The arguments `send_image::build_op` makes the op from, below.
-        "send-image" => (json!({}), &[]),
+    let apply_flags = |mut op: Value, required: &[&str]| -> Result<Value> {
+        // Only a recognized subcommand reports flag errors.
+        let flags = flags?;
+        // A repeated flag's last value wins.
+        for &(flag, kind, value) in &flags {
+            match kind {
+                Flag::Text(field) => op[field] = json!(value),
+                Flag::Count(field) => op[field] = json!(count(flag, value)?),
+                Flag::Set(field, on) => op[field] = json!(on),
+                Flag::Default => {}
+            }
+        }
+        for &needed in required {
+            anyhow::ensure!(
+                flags.iter().any(|&(flag, ..)| flag == needed),
+                "{sub}: {needed} is required"
+            );
+        }
+        Ok(op)
+    };
+
+    // Keep one arm per command. scripts/test-install-skill.sh reads these
+    // arms to check that the commands documented in the skill exist.
+    let mut output = None;
+    let op = match sub {
+        "read" => apply_flags(json!({"op": "read"}), &[])?,
+        "send" => {
+            let op = apply_flags(json!({"op": "send"}), &["--to", "--body"])?;
+            if let Some(kind) = op.get("type").and_then(Value::as_str) {
+                anyhow::ensure!(
+                    KNOWN_MESSAGE_TYPES.contains(&kind),
+                    "send: --type must be one of {KNOWN_MESSAGE_TYPES:?}, got {kind:?}"
+                );
+            }
+            op
+        }
+        "send-image" => {
+            let args = apply_flags(json!({}), &[])?;
+            send_image::build_op(&args)?
+        }
         // `check` inverts the MCP tool's default: run bare, this is always a
         // stateless peek (no cursor advance). Advancing the persona's mailbox
         // cursor requires the explicit `--consume` flag. This is the
         // read-vs-check trap the issue calls out — the CLI makes the safe
         // choice the default.
-        "check" => (json!({"op": "check", "peek": true}), &[]),
-        "list-rooms" => (json!({"op": "list_rooms"}), &[]),
+        "check" => apply_flags(json!({"op": "check", "peek": true}), &[])?,
+        "list-rooms" => apply_flags(json!({"op": "list_rooms"}), &[])?,
         // #85 — the daemon's liveness/staleness one-liner:
         // `last_event_received` vs. `last_sync_completed` (are they
         // diverging?), connection state, and any in-progress retry/backoff
         // attempt, so diagnosing "is this cut off" doesn't require reading a
         // multi-MB log and running `lsof`.
-        "status" => (json!({"op": "status"}), &[]),
+        "status" => apply_flags(json!({"op": "status"}), &[])?,
         // Onboarding a new fleet host into an existing room (#94): sends the
         // daemon's `invite` RPC op (`safehoused/src/rpc.rs`) from an
         // already-onboarded host's socket — see README "Running it" step 4,
         // "Onboarding a new fleet host into an existing room". The daemon on
         // the *receiving* end auto-joins via `on_invite`; this CLI is only
         // the sending half.
-        "invite" => (json!({"op": "invite"}), &["--room", "--user"]),
+        "invite" => apply_flags(json!({"op": "invite"}), &["--room", "--user"])?,
         // Getting the daemon out of a room (#201): sends the daemon's `leave`
         // RPC op, which leaves *and* forgets it. Deliberately a CLI
         // subcommand only and **not** an MCP tool, exactly as `invite` is:
@@ -580,48 +614,17 @@ fn build_cli_op(sub: &str, flags: Result<Flags<'_>>) -> Result<Option<CliCommand
         // something an agent should reach for mid-conversation. `--room` is
         // required — there is no "the only joined room" shorthand for a
         // destructive op.
-        "leave" => (json!({"op": "leave"}), &["--room"]),
+        "leave" => apply_flags(json!({"op": "leave"}), &["--room"])?,
         // Who is in a room (#250): sends the daemon's `members` RPC op, which
         // lists the joined and invited members. Read-only, so `--room` is
         // optional like `read`'s: with one joined room the daemon's shorthand
         // picks it.
-        "members" => (json!({"op": "members"}), &[]),
+        "members" => apply_flags(json!({"op": "members"}), &[])?,
         // Opening one attachment (#366): sends the daemon's `fetch_media` op,
         // which downloads and decrypts that one event's image or file.
         // `--room` is optional like `read`'s.
-        "fetch-media" => (json!({"op": "fetch_media"}), &["--event-id"]),
-        _ => return Ok(None),
-    };
-    let flags = flags?;
-    // A repeated flag's last value wins.
-    for &(flag, kind, value) in &flags {
-        match kind {
-            Flag::Text(field) => op[field] = json!(value),
-            Flag::Count(field) => op[field] = json!(count(flag, value)?),
-            Flag::Set(field, on) => op[field] = json!(on),
-            Flag::Default => {}
-        }
-    }
-    for &needed in required {
-        anyhow::ensure!(
-            flags.iter().any(|&(flag, ..)| flag == needed),
-            "{sub}: {needed} is required"
-        );
-    }
-
-    // Whatever else a subcommand checks, it checks on the op as built.
-    let mut output = None;
-    match sub {
-        "send" => {
-            if let Some(kind) = op.get("type").and_then(Value::as_str) {
-                anyhow::ensure!(
-                    KNOWN_MESSAGE_TYPES.contains(&kind),
-                    "send: --type must be one of {KNOWN_MESSAGE_TYPES:?}, got {kind:?}"
-                );
-            }
-        }
-        "send-image" => op = send_image::build_op(&op)?,
         "fetch-media" => {
+            let mut op = apply_flags(json!({"op": "fetch_media"}), &["--event-id"])?;
             // Taken back out of the op: the path is the shim's, not the daemon's.
             if let Some(Value::String(path)) = op.as_object_mut().and_then(|op| op.remove("output"))
             {
@@ -634,9 +637,10 @@ fn build_cli_op(sub: &str, flags: Result<Flags<'_>>) -> Result<Option<CliCommand
                 );
                 output = Some(PathBuf::from(path));
             }
+            op
         }
-        _ => {}
-    }
+        _ => return Ok(None),
+    };
     Ok(Some(CliCommand { op, output }))
 }
 
@@ -1130,6 +1134,9 @@ mod tests {
         // CLI dispatcher at all, and any non-subcommand first word must not
         // be mistaken for one.
         assert!(cli_command("not-a-subcommand", &[]).unwrap().is_none());
+        assert!(cli_command("not-a-subcommand", &["--bogus"])
+            .unwrap()
+            .is_none());
         assert!(cli_command("--help", &[]).unwrap().is_none());
     }
 
