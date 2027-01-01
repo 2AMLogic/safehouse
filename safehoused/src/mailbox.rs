@@ -299,7 +299,12 @@ fn store_identity(conn: &Connection) -> Result<String> {
 }
 
 /// One delivered-and-stored envelope, as returned by [`Mailbox::check`].
-#[derive(Clone, Debug)]
+///
+/// Its `Serialize` form **is** an entry of the `check` reply's `messages`
+/// (envelope-v1 §7a/§7b), written straight into the reply (#435): every
+/// field here reaches every agent. Mark a field that is not part of that
+/// contract `#[serde(skip)]`.
+#[derive(Clone, Debug, Serialize)]
 pub struct MailboxEntry {
     pub room_id: String,
     pub event_id: String,
@@ -310,11 +315,22 @@ pub struct MailboxEntry {
     pub envelope: Envelope,
     /// Daemon-observed Matrix addressing metadata (#194); `None` when the
     /// event carried none (and for rows stored before this column existed).
+    /// Left out of the reply when it has nothing to report, which a stored
+    /// blob can decode to: `{}`, or only keys this build does not know.
+    #[serde(skip_serializing_if = "matrix_has_nothing_to_report")]
     pub matrix: Option<MatrixMeta>,
     /// #229: explicit deletion metadata when this row is a redaction
     /// notification; `None` for ordinary messages and rows stored before
-    /// this column existed. See [`RedactionMeta`].
+    /// this column existed. See [`RedactionMeta`]. Left out of the reply
+    /// when `None`: only an explicit object signals a deletion (§7b).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub redaction: Option<RedactionMeta>,
+}
+
+/// Whether a [`MailboxEntry`] has no `matrix` object to show. Its `check`
+/// entry then has no `matrix` key at all (§7a), rather than `null` or `{}`.
+fn matrix_has_nothing_to_report(matrix: &Option<MatrixMeta>) -> bool {
+    matrix.as_ref().is_none_or(MatrixMeta::is_empty)
 }
 
 /// #229: deletion metadata stored on a redaction-notification row and
@@ -1280,6 +1296,28 @@ impl Mailbox {
     pub(crate) async fn gc_with_cap(&self, persona: &str, cap: i64) -> Result<()> {
         let conn = self.conn.lock().await;
         gc_persona(&conn, persona, cap)
+    }
+
+    /// Overwrite one stored row's `matrix` blob verbatim — tests only.
+    /// [`Self::deliver_with_matrix`] stores an empty value as NULL, so this
+    /// is how a test plants what another build could have left there: `{}`,
+    /// keys this build does not know, or something that does not decode.
+    #[cfg(test)]
+    pub(crate) async fn set_stored_matrix(
+        &self,
+        persona: &str,
+        event_id: &str,
+        matrix: &str,
+    ) -> Result<()> {
+        let conn = self.conn.lock().await;
+        let rows = conn
+            .execute(
+                "UPDATE messages SET matrix = ?3 WHERE persona = ?1 AND event_id = ?2",
+                params![persona, event_id, matrix],
+            )
+            .context("overwriting stored matrix metadata")?;
+        anyhow::ensure!(rows == 1, "no stored row {event_id} for {persona}");
+        Ok(())
     }
 }
 
@@ -2607,6 +2645,50 @@ mod tests {
         let got = mailbox.check("writer_agent", true, None).await.unwrap();
         assert_eq!(got[0].matrix.as_ref(), Some(&meta));
         assert!(got[1].matrix.is_none());
+    }
+
+    /// #435: a `MailboxEntry` serializes as its `check` reply entry. `matrix`
+    /// and `redaction` are keys only when they have something to say: never
+    /// `null`, and never a `matrix` of `{}`.
+    #[test]
+    fn entry_serializes_as_its_check_reply_entry() {
+        let plain = MailboxEntry {
+            room_id: "!r:x".to_owned(),
+            event_id: "$1".to_owned(),
+            sender: "@robb:x".to_owned(),
+            envelope: env("@robb:x", "writer_agent", "hi"),
+            matrix: None,
+            redaction: None,
+        };
+        let four_keys = serde_json::json!({
+            "room_id": "!r:x",
+            "event_id": "$1",
+            "sender": "@robb:x",
+            "envelope": {
+                "v": 1, "from": "@robb:x", "to": "writer_agent", "type": "chat", "body": "hi",
+            },
+        });
+        assert_eq!(serde_json::to_value(&plain).unwrap(), four_keys);
+        let empty_matrix = MailboxEntry {
+            matrix: Some(MatrixMeta::default()),
+            ..plain.clone()
+        };
+        assert_eq!(serde_json::to_value(&empty_matrix).unwrap(), four_keys);
+
+        let full = MailboxEntry {
+            matrix: Some(MatrixMeta {
+                in_reply_to: Some("$e".to_owned()),
+                ..Default::default()
+            }),
+            redaction: Some(RedactionMeta {
+                redacts: "$gone".to_owned(),
+            }),
+            ..plain
+        };
+        let mut six_keys = four_keys;
+        six_keys["matrix"] = serde_json::json!({"in_reply_to": "$e"});
+        six_keys["redaction"] = serde_json::json!({"redacts": "$gone"});
+        assert_eq!(serde_json::to_value(&full).unwrap(), six_keys);
     }
 
     // ---- #229: durable redaction notifications ------------------------------
