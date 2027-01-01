@@ -2173,8 +2173,14 @@ async fn retry_undecryptable(
             _ => None,
         };
         // Queued before it is forgotten, so a stop cannot lose it (#389).
+        // Kept events can be from any room, so each reads its own queue.
         let queued = match (&room, &decrypted) {
-            (Some(room), Some(event)) => rooms.deferred.defer(room, contexts, event, true).await,
+            (Some(room), Some(event)) => {
+                rooms
+                    .deferred
+                    .defer(room, contexts, event, true, &mut None)
+                    .await
+            }
             _ => false,
         };
         // Forgotten first: if this fails, delivering would repeat every sync.
