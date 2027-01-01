@@ -1223,21 +1223,19 @@ async fn handle_op(
             }))
         }
         "fetch_media" => {
-            let event_id = req
-                .get("event_id")
-                .and_then(Value::as_str)
-                .context("fetch_media requires `event_id`")?;
-            let event_id = matrix_sdk::ruma::OwnedEventId::try_from(event_id)
-                .map_err(|_| anyhow::anyhow!("event_id {event_id:?} is not an event id"))?;
+            let event_id = parse_event_id("fetch_media", &req)?;
             let room = resolve_room(client, req.get("room").and_then(Value::as_str))?;
             let event = room
                 .event(&event_id, None)
                 .await
                 .context("fetching the event")?;
-            let raw: Value =
-                serde_json::from_str(event.raw().json().get()).context("event json")?;
-            let content = raw.get("content").cloned().unwrap_or(Value::Null);
-            let attachment = envelope::attachment_from_content(&content)
+            // #531: the parsed event is a temporary of this statement, so it
+            // is gone before the download; only the short description of the
+            // attachment outlives it.
+            let attachment = serde_json::from_str::<Value>(event.raw().json().get())
+                .context("event json")?
+                .get("content")
+                .and_then(envelope::attachment_from_content)
                 .context("that event carries no image or file")?;
             let advertised = attachment.get("size").and_then(Value::as_u64).unwrap_or(0);
             anyhow::ensure!(
@@ -2425,8 +2423,8 @@ fn reaction_rows(
     }
 }
 
-/// The `event_id` of a `react`/`redact`/`reactions` request, parsed as a
-/// Matrix event id.
+/// The `event_id` of a `react`/`redact`/`reactions`/`fetch_media`/`fetch_file`
+/// request, parsed as a Matrix event id.
 fn parse_event_id(op: &str, req: &Value) -> Result<OwnedEventId> {
     let event_id = req
         .get("event_id")
@@ -8159,6 +8157,89 @@ mod tests {
                 "size": data.len(), "data_base64": encoded,
             })
         );
+        assert_eq!(hs.requests_matching("GET", "/download/").len(), 1);
+    }
+
+    /// #531: what `fetch_media` refuses from the request alone, and from the
+    /// event's own description of its attachment.
+    #[tokio::test]
+    async fn fetch_media_refuses_a_bad_id_and_an_oversized_attachment_undownloaded() {
+        let hs = FakeHomeserver::with_files().await;
+        let (mut write, mut read) = spawn_live_conn(&hs).await;
+        for (req, error) in [
+            (
+                json!({"op": "fetch_media", "id": 1}),
+                "fetch_media requires `event_id`",
+            ),
+            (
+                json!({"op": "fetch_media", "id": 1, "event_id": 7}),
+                "fetch_media requires `event_id`",
+            ),
+            (
+                json!({"op": "fetch_media", "id": 1, "event_id": "nope"}),
+                "event_id \"nope\" is not an event id",
+            ),
+        ] {
+            let reply = ask(&mut write, &mut read, req).await;
+            assert_eq!(reply, json!({"ok": false, "id": 1, "error": error}));
+        }
+        assert!(hs.requests_matching("GET", "/event/").is_empty());
+
+        // Neither `m.file` has the `body` the typed event requires, so which
+        // error comes back shows which check ran first.
+        let file = |size: usize| {
+            json!({"msgtype": "m.file", "filename": "big.bin",
+                   "url": "mxc://example.org/0", "info": {"size": size}})
+        };
+        hs.files.lock().unwrap().as_mut().unwrap().events.extend([
+            (
+                "$over".to_owned(),
+                "m.room.message".to_owned(),
+                file(super::MAX_FETCH_BYTES + 1),
+            ),
+            (
+                "$within".to_owned(),
+                "m.room.message".to_owned(),
+                file(super::MAX_FETCH_BYTES),
+            ),
+            (
+                "$text".to_owned(),
+                "m.room.message".to_owned(),
+                json!({"msgtype": "m.text", "body": "hi"}),
+            ),
+        ]);
+        let reply = ask(
+            &mut write,
+            &mut read,
+            json!({"op": "fetch_media", "id": 2, "event_id": "$over"}),
+        )
+        .await;
+        assert_eq!(
+            reply,
+            json!({
+                "ok": false, "id": 2,
+                "error": "attachment is 10485761 bytes; fetch_media returns at most 10 MiB",
+            })
+        );
+        let reply = ask(
+            &mut write,
+            &mut read,
+            json!({"op": "fetch_media", "event_id": "$within"}),
+        )
+        .await;
+        assert!(
+            refusal(&reply).starts_with("deserializing the event"),
+            "{reply}"
+        );
+        let reply = ask(
+            &mut write,
+            &mut read,
+            json!({"op": "fetch_media", "event_id": "$text"}),
+        )
+        .await;
+        assert_eq!(refusal(&reply), "that event carries no image or file");
+        assert_eq!(hs.requests_matching("GET", "/event/").len(), 3);
+        assert!(hs.requests_matching("GET", "/download/").is_empty());
     }
 
     #[tokio::test]
