@@ -46,13 +46,13 @@ use matrix_sdk::{
             room::{
                 encrypted::OriginalSyncRoomEncryptedEvent,
                 member::{OriginalSyncRoomMemberEvent, StrippedRoomMemberEvent},
-                message::{MessageType, OriginalSyncRoomMessageEvent, RoomMessageEventContent},
+                message::MessageType,
                 redaction::OriginalSyncRoomRedactionEvent,
             },
             AnySyncTimelineEvent,
         },
         serde::Raw,
-        RoomId, UserId,
+        OwnedEventId, OwnedUserId, RoomId, UserId,
     },
     Client, Error as MatrixError, Room, RoomState,
 };
@@ -810,8 +810,8 @@ struct Turn {
 }
 
 /// Dispatch the same original (non-state, unredacted) event shapes for sync
-/// and recovered history alike. Messages are passed as raw events so an edit
-/// with unusable replacement content can still use its fallback body.
+/// and recovered history alike. Messages stay raw so malformed optional
+/// fields don't prevent delivery of a usable body.
 async fn route_timeline_event(
     client: &Client,
     room: &Room,
@@ -1574,22 +1574,22 @@ async fn on_message(
     contexts: &HandlerContexts,
     turn: Turn,
 ) -> Result<()> {
-    let mut content: Value = raw
-        .get_field("content")?
-        .context("missing message content")?;
-    let json = raw.json().get();
-    let event = match serde_json::from_str::<OriginalSyncRoomMessageEvent>(json) {
-        // Ruma requires a typed replacement payload before it can deserialize
-        // an edit. Validate the event using its outer fallback message as that
-        // payload. Delivery below still sees the actual wire content, including
-        // the original relation and whatever replacement the sender supplied.
-        Err(_) if envelope::correction_target(&content).is_some() => {
-            let mut fallback: Value = serde_json::from_str(json)?;
-            fallback["content"]["m.new_content"] = content.clone();
-            serde_json::from_value(fallback)?
+    // Validate identity and the required message fields. Like `read`, interpret
+    // optional content (mentions, relations, media) only where it's used.
+    #[derive(Deserialize)]
+    struct Message {
+        event_id: OwnedEventId,
+        sender: OwnedUserId,
+        content: Value,
+    }
+    let event: Message = serde_json::from_str(raw.json().get())?;
+    let event_id = event.event_id.as_str();
+    let mut content = event.content;
+    for field in ["msgtype", "body"] {
+        if !content[field].is_string() {
+            bail!("message content requires a string `{field}`");
         }
-        result => result?,
-    };
+    }
     let registry = &contexts.registry;
     // #85: any room event is evidence of life — narration chatter, not only
     // completions, is the sensitive liveness signal (it's far more frequent),
@@ -1637,7 +1637,7 @@ async fn on_message(
     let transcript_to_post = transcribe_audio_body(
         contexts.transcriber.as_ref(),
         client,
-        &event,
+        event_id,
         room.room_id().as_str(),
         &mut content,
         turn.ready,
@@ -1653,10 +1653,7 @@ async fn on_message(
             event.sender,
             // The (possibly transcribed) body, so the mirror log shows what
             // the agents were given rather than a file name.
-            content
-                .get("body")
-                .and_then(Value::as_str)
-                .unwrap_or_else(|| event.content.body())
+            content["body"].as_str().unwrap_or_default()
         );
     }
 
@@ -1666,9 +1663,8 @@ async fn on_message(
     // for human-message synthesis below, ignored for events that already
     // carry an envelope. §5.4: an edit is routed by what it replaces
     // instead, to wherever that event went (`ThreadState::route_for`).
-    let event_id = event.event_id.to_string();
     let relation_root = envelope::thread_root_from_content(&content);
-    let thread_root = relation_root.as_deref().unwrap_or(&event_id);
+    let thread_root = relation_root.as_deref().unwrap_or(event_id);
     let thread_agent = registry.threads.lock().await.route_for(
         room.room_id().as_str(),
         thread_root,
@@ -1686,10 +1682,9 @@ async fn on_message(
         envelope::Inbound::Envelope(env, unknown_persona) => (env, unknown_persona),
         envelope::Inbound::UnsupportedVersion(v) => {
             eprintln!(
-                "safehoused: ignoring unsupported envelope version {v} from {} in {} (event {})",
+                "safehoused: ignoring unsupported envelope version {v} from {} in {} (event {event_id})",
                 event.sender,
-                room.room_id(),
-                event.event_id
+                room.room_id()
             );
             if registry
                 .mark_unsupported_surfaced(event.sender.as_str(), v)
@@ -1706,7 +1701,7 @@ async fn on_message(
     // (e.g. this daemon's own subsequent `send`) already sees it.
     let addressed_thread = {
         let mut threads = registry.threads.lock().await;
-        let addressed = threads.observe(room.room_id().as_str(), thread_root, &event_id, &env);
+        let addressed = threads.observe(room.room_id().as_str(), thread_root, event_id, &env);
         if !own_event {
             threads.observe_inbound_media(
                 room.room_id().as_str(),
@@ -1725,7 +1720,7 @@ async fn on_message(
     if addressed_thread {
         if let Err(err) = registry
             .mailbox
-            .record_thread_target(room.room_id().as_str(), thread_root, &env.to, &event_id)
+            .record_thread_target(room.room_id().as_str(), thread_root, &env.to, event_id)
             .await
         {
             eprintln!(
@@ -1745,7 +1740,7 @@ async fn on_message(
                 room.room_id().as_str(),
                 room.name(),
                 event.sender.as_str(),
-                event.event_id.as_str(),
+                event_id,
                 &env,
             )
         },
@@ -1780,7 +1775,7 @@ async fn on_message(
         .deliver_with_matrix(
             &registry.mailbox_recipients(own_event, &env),
             room.room_id().as_str(),
-            event.event_id.as_str(),
+            event_id,
             event.sender.as_str(),
             &env,
             matrix,
@@ -1788,8 +1783,7 @@ async fn on_message(
         .await
     {
         eprintln!(
-            "safehoused: mailbox delivery failed for event {} in {}: {err:#}",
-            event.event_id,
+            "safehoused: mailbox delivery failed for event {event_id} in {}: {err:#}",
             room.room_id()
         );
     }
@@ -1809,10 +1803,9 @@ async fn on_message(
                     "safehoused: egress retract (edit of {target}) in {room_id} failed: {err:#}"
                 );
             }
-        } else if let Err(err) = egress.consider(&room_id, &event_id, &env).await {
+        } else if let Err(err) = egress.consider(&room_id, event_id, &env).await {
             eprintln!(
-                "safehoused: egress consider for event {} in {room_id} failed: {err:#}",
-                event.event_id
+                "safehoused: egress consider for event {event_id} in {room_id} failed: {err:#}"
             );
         }
     }
@@ -1844,7 +1837,7 @@ async fn on_message(
             room,
             event.sender.as_str(),
             thread_root,
-            &event_id,
+            event_id,
             &transcript,
         )
         .await;
@@ -1905,10 +1898,8 @@ async fn post_transcript_notice(
 /// succeeded *and* `post_transcript` is on, i.e. exactly when the caller
 /// should echo it back into the room.
 ///
-/// A no-op in three cases, each of which leaves `content` untouched and the
-/// daemon's behavior identical to before this feature: transcription is not
-/// configured; the event is not `m.audio`; or the typed msgtype disagrees with
-/// the raw JSON (nothing to download from).
+/// Leaves `content` untouched when transcription is off or the message isn't
+/// `m.audio`.
 ///
 /// Never returns an error: a failure rewrites `body` to the file name plus a
 /// visible "transcription failed" note (see
@@ -1927,7 +1918,7 @@ async fn post_transcript_notice(
 async fn transcribe_audio_body(
     voice: Option<&Arc<VoiceNotes>>,
     client: &Client,
-    event: &OriginalSyncRoomMessageEvent,
+    event_id: &str,
     room_id: &str,
     content: &mut Value,
     ready: Option<Transcription>,
@@ -1935,10 +1926,6 @@ async fn transcribe_audio_body(
     let voice = voice?;
     let transcriber = voice.transcriber();
     let note = transcribe::audio_note_from_content(content)?;
-    let MessageType::Audio(_) = &event.content.msgtype else {
-        return None;
-    };
-    let event_id = event.event_id.as_str();
     if let Some(body) = voice.stored(event_id).await {
         transcribe::apply_body(content, &body);
         return None;
@@ -1961,15 +1948,14 @@ async fn transcribe_audio_body(
     match outcome {
         Transcription::Transcribed { transcript, .. } => {
             println!(
-                "safehoused: transcribed {} ({} in {room_id})",
-                event.event_id, note.filename
+                "safehoused: transcribed {event_id} ({} in {room_id})",
+                note.filename
             );
             transcriber.post_transcript().then_some(transcript)
         }
         Transcription::Fallback { reason, kind, .. } => {
             eprintln!(
-                "safehoused: {} in {room_id} not transcribed ({}): {reason}{}",
-                event.event_id,
+                "safehoused: {event_id} in {room_id} not transcribed ({}): {reason}{}",
                 note.filename,
                 if kind.is_final() {
                     ""
@@ -1989,9 +1975,11 @@ async fn transcribe_audio_body(
 /// voice-note audio on disk for a one-shot read. The transcript is the
 /// artifact worth keeping; the plaintext audio is not.
 async fn fetch_audio(client: Client, content: Value) -> std::result::Result<Vec<u8>, String> {
-    let content: RoomMessageEventContent = serde_json::from_value(content)
+    // Only the media needs a typed parse. Mentions and relations don't
+    // affect the download, even on an edited note.
+    let msgtype: MessageType = serde_json::from_value(content)
         .map_err(|err| format!("the event content is not a message: {err}"))?;
-    let MessageType::Audio(audio) = &content.msgtype else {
+    let MessageType::Audio(audio) = &msgtype else {
         return Err("the event is not m.audio".to_owned());
     };
     client
@@ -4146,26 +4134,15 @@ mod live_transcript_tests {
         VoiceNotes::new(transcriber, store).0
     }
 
-    fn audio_event() -> (OriginalSyncRoomMessageEvent, Value) {
-        audio_event_lasting(41_500)
-    }
+    const VOICE_ID: &str = "$voice:example.org";
 
-    fn audio_event_lasting(duration_ms: u64) -> (OriginalSyncRoomMessageEvent, Value) {
-        let content = json!({
+    fn audio_content(duration_ms: u64) -> Value {
+        json!({
             "msgtype": "m.audio",
             "body": "voice-message-recording.ogg",
             "url": "mxc://example.org/abc",
             "info": { "duration": duration_ms },
-        });
-        let event = serde_json::from_value(json!({
-            "type": "m.room.message",
-            "event_id": "$voice:example.org",
-            "sender": "@alice:example.org",
-            "origin_server_ts": 1,
-            "content": content,
-        }))
-        .unwrap();
-        (event, content)
+        })
     }
 
     #[tokio::test]
@@ -4173,13 +4150,13 @@ mod live_transcript_tests {
         let dir = test_support::tempdir("safehoused-live-voice");
         let client = offline_client().await;
         let voice = voice(&client, &dir.join("runs")).await;
-        let (event, mut content) = audio_event();
+        let mut content = audio_content(41_500);
         // The offline client cannot download the media: a failure note, but a
         // passing one, so a later `read` may still backfill the transcript.
         let posted = transcribe_audio_body(
             Some(&voice),
             &client,
-            &event,
+            VOICE_ID,
             "!r:example.org",
             &mut content,
             None,
@@ -4189,7 +4166,7 @@ mod live_transcript_tests {
         let body = content["body"].as_str().unwrap().to_owned();
         assert!(body.contains("voice-message-recording.ogg"), "{body}");
         assert!(body.contains("transcription failed"), "{body}");
-        assert_eq!(voice.stored("$voice:example.org").await, None);
+        assert_eq!(voice.stored(VOICE_ID).await, None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4200,11 +4177,11 @@ mod live_transcript_tests {
         let voice = voice(&client, &dir.join("runs")).await;
         // Twenty minutes, over the 600s cap with no placeholder to trim with:
         // no retry can change that.
-        let (event, mut content) = audio_event_lasting(20 * 60 * 1000);
+        let mut content = audio_content(20 * 60 * 1000);
         transcribe_audio_body(
             Some(&voice),
             &client,
-            &event,
+            VOICE_ID,
             "!r:example.org",
             &mut content,
             None,
@@ -4212,10 +4189,7 @@ mod live_transcript_tests {
         .await;
         let body = content["body"].as_str().unwrap().to_owned();
         assert!(body.contains("max_seconds"), "{body}");
-        assert_eq!(
-            voice.stored("$voice:example.org").await.as_deref(),
-            Some(body.as_str())
-        );
+        assert_eq!(voice.stored(VOICE_ID).await.as_deref(), Some(body.as_str()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4227,18 +4201,18 @@ mod live_transcript_tests {
         let voice = voice(&client, &runs).await;
         voice
             .persist(
-                "$voice:example.org",
+                VOICE_ID,
                 &Transcription::Transcribed {
                     body: "🎙 (voice note, 0:42) already done".into(),
                     transcript: "already done".into(),
                 },
             )
             .await;
-        let (event, mut content) = audio_event();
+        let mut content = audio_content(41_500);
         let posted = transcribe_audio_body(
             Some(&voice),
             &client,
-            &event,
+            VOICE_ID,
             "!r:example.org",
             &mut content,
             None,

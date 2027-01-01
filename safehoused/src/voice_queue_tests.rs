@@ -410,6 +410,18 @@ async fn notes_waiting_in_two_rooms_are_both_transcribed() {
 }
 
 #[tokio::test]
+async fn a_note_with_a_malformed_mention_is_transcribed_and_delivered() {
+    let (hs, dir, gate, mut daemon) = voice_daemon("safehoused-voice-mention").await;
+    let mut audio = note("$note");
+    audio["content"]["m.mentions"] = json!({"user_ids": ["robb"]});
+    hs.post(audio);
+    gate.release();
+    daemon.sync_until_mail(1).await;
+    assert_eq!(daemon.bodies().await, pairs(&[("$note", HEARD)]));
+    finish(daemon, &gate, &dir);
+}
+
+#[tokio::test]
 async fn queued_audio_keeps_the_edit_and_rechecks_for_stored_transcripts() {
     let (hs, dir, gate, mut daemon) = voice_daemon("safehoused-voice-edit").await;
     let mut edit = note("$edit");
@@ -463,8 +475,7 @@ async fn queued_audio_keeps_the_edit_and_rechecks_for_stored_transcripts() {
 }
 
 /// An edited note at the size cap is downloaded, where one over it (above)
-/// is not. The download parses the corrected content as a message, which an
-/// edit is only while its `m.new_content` is still in it.
+/// is not. The download uses the outer audio source.
 #[tokio::test]
 async fn an_edited_note_within_the_size_cap_is_transcribed_in_order() {
     let (hs, dir, gate, mut daemon) = voice_daemon("safehoused-voice-edit-heard").await;
