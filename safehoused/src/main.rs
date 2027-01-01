@@ -3143,7 +3143,36 @@ mod replay_tests {
             threads.target_for_thread("$root").as_deref(),
             Some("research_agent")
         );
-        assert_eq!(threads.latest_in_thread("$root").as_deref(), Some("$root"));
+        assert_eq!(threads.latest_in_thread("$root"), "$root");
+    }
+
+    /// #436: a standalone message in a room's history is a thread root
+    /// nobody replied to, and replaying it records no reply. A thread with
+    /// replies is one entry, and its fallback is the last of them.
+    #[test]
+    fn replay_records_replies_only_and_one_per_thread() {
+        let mut threads = rpc::ThreadState::default();
+        let standalone: Vec<Value> = (0..250)
+            .flat_map(|n| {
+                [
+                    human_event(&format!("$human{n}"), "@robb:x", false, None),
+                    agent_event(&format!("$agent{n}"), None, "research_agent", None),
+                ]
+            })
+            .collect();
+        replay_thread_events(&mut threads, &personas(), None, ROOM, &standalone);
+        assert_eq!(threads.threads_with_replies(), 0);
+        assert_eq!(threads.latest_in_thread("$human0"), "$human0");
+        assert_eq!(threads.latest_in_thread("$agent249"), "$agent249");
+
+        let replies = [
+            human_thread_reply("$reply1", "$agent0", "one"),
+            agent_event("$reply2", Some("$agent0"), "writer_agent", None),
+            human_thread_reply("$reply3", "$agent0", "three"),
+        ];
+        replay_thread_events(&mut threads, &personas(), None, ROOM, &replies);
+        assert_eq!(threads.threads_with_replies(), 1);
+        assert_eq!(threads.latest_in_thread("$agent0"), "$reply3");
     }
 
     #[test]
@@ -3169,10 +3198,7 @@ mod replay_tests {
             threads.target_for_thread("$root").as_deref(),
             Some("writer_agent")
         );
-        assert_eq!(
-            threads.latest_in_thread("$root").as_deref(),
-            Some("$reply2")
-        );
+        assert_eq!(threads.latest_in_thread("$root"), "$reply2");
         assert_eq!(
             threads.root_for_task(ROOM, "t").as_deref(),
             Some("$root"),
@@ -3423,7 +3449,7 @@ mod replay_tests {
                 tts_reply,
             ],
         );
-        assert_eq!(threads.latest_in_thread("$v").as_deref(), Some("$text"));
+        assert_eq!(threads.latest_in_thread("$v"), "$text");
         assert!(threads.inbound_was_voice(ROOM, Some("$v"), "@alice:x"));
         // The bot's own `m.audio` and the peer's voice reply never reset
         // alice's "spoken" slot — only a message from alice does.
@@ -3486,7 +3512,7 @@ mod replay_tests {
             threads.target_for_thread("$root").as_deref(),
             Some("research_agent")
         );
-        assert_eq!(threads.latest_in_thread("$root").as_deref(), Some("$reply"));
+        assert_eq!(threads.latest_in_thread("$root"), "$reply");
     }
 
     #[test]
