@@ -14,6 +14,7 @@ mod envelope;
 mod leave;
 mod mailbox;
 mod rpc;
+mod sqlite;
 mod state_dir;
 mod state_lock;
 #[cfg(test)]
