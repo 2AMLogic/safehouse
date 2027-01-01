@@ -251,40 +251,44 @@ pub fn is_public_visibility(meta: &Value) -> bool {
 
 /// Apply the deny-pattern list to every string value in `meta`, recursively.
 ///
-/// **Matching is literal substring** (not regex): a deny pattern matches
-/// anywhere it appears inside any string, and every match is replaced with
-/// `[REDACTED]`. This was chosen over regex to avoid a new dependency and to
-/// keep the security-critical behavior trivially auditable — an operator's
-/// deny list means exactly what it says, with no metacharacter surprises.
-/// Empty patterns are ignored (they would otherwise "match" everywhere).
+/// Each pattern matches literal, case-sensitive substrings of the original
+/// text. Literal matching avoids regex dependencies and metacharacters.
+/// Overlapping matches share one `[REDACTED]` marker regardless of list order.
+/// Empty patterns are ignored and object keys are preserved.
 pub fn redact(meta: &Value, deny_patterns: &[String]) -> Value {
-    let mut cloned = meta.clone();
-    redact_in_place(&mut cloned, deny_patterns);
-    cloned
+    match meta {
+        Value::String(s) => Value::String(redact_string(s, deny_patterns)),
+        Value::Array(items) => items
+            .iter()
+            .map(|item| redact(item, deny_patterns))
+            .collect(),
+        Value::Object(map) => map
+            .iter()
+            .map(|(key, value)| (key.clone(), redact(value, deny_patterns)))
+            .collect(),
+        other => other.clone(),
+    }
 }
 
-fn redact_in_place(value: &mut Value, deny_patterns: &[String]) {
-    match value {
-        Value::String(s) => {
-            for pattern in deny_patterns {
-                if !pattern.is_empty() && s.contains(pattern.as_str()) {
-                    *s = s.replace(pattern.as_str(), "[REDACTED]");
-                }
+fn redact_string(text: &str, deny_patterns: &[String]) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut redacted_until = 0;
+    // A match starting inside a redacted span can extend past its end,
+    // so check every character boundary even inside an earlier match.
+    for (start, _) in text.char_indices() {
+        for pattern in deny_patterns {
+            if pattern.is_empty() || !text[start..].starts_with(pattern) {
+                continue;
             }
-        }
-        Value::Array(items) => {
-            for item in items.iter_mut() {
-                redact_in_place(item, deny_patterns);
+            if start >= redacted_until {
+                out.push_str(&text[redacted_until..start]);
+                out.push_str("[REDACTED]");
             }
+            redacted_until = redacted_until.max(start + pattern.len());
         }
-        Value::Object(map) => {
-            for v in map.values_mut() {
-                redact_in_place(v, deny_patterns);
-            }
-        }
-        // Numbers, bools, and null carry nothing to redact.
-        _ => {}
     }
+    out.push_str(&text[redacted_until..]);
+    out
 }
 
 /// If `content` is a native Matrix edit (`m.relates_to.rel_type == "m.replace"`),
@@ -1097,6 +1101,40 @@ mod tests {
     }
 
     #[test]
+    fn redact_covers_overlapping_matches_in_either_order() {
+        for ([a, b], input, expected) in [
+            (
+                ["example.com", "git.example.com"],
+                "git.example.com/x",
+                "[REDACTED]/x",
+            ),
+            (
+                ["acme", "acme-payments"],
+                "acme-payments/ledger",
+                "[REDACTED]/ledger",
+            ),
+            (["foo-bar", "bar-baz"], "foo-bar-baz", "[REDACTED]"),
+        ] {
+            for patterns in [[a, b], [b, a]] {
+                let deny = patterns.map(str::to_owned);
+                assert_eq!(redact(&json!(input), &deny), expected, "{patterns:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn redact_matches_only_original_string_values() {
+        let deny = ["secret", "RED", "éé", "a.b"].map(str::to_owned);
+        let meta = json!({ "secret": ["secretRED", "xéééé!", "a.b axb A.B", 7, false, null] });
+        assert_eq!(
+            redact(&meta, &deny),
+            json!({ "secret": [
+                "[REDACTED][REDACTED]", "x[REDACTED]!", "[REDACTED] axb A.B", 7, false, null
+            ] })
+        );
+    }
+
+    #[test]
     fn redact_with_no_patterns_is_identity() {
         let meta = crate::test_support::completion_meta();
         assert_eq!(redact(&meta, &[]), meta);
@@ -1540,6 +1578,44 @@ mod tests {
         let line: Value = serde_json::from_str(sink_body.lines().next().unwrap()).unwrap();
         assert_eq!(line["payload"], queued);
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn overlapping_patterns_are_redacted_in_the_queue_and_file_sink_in_either_order() {
+        let mut meta = public_completion_meta();
+        meta["repo"] = json!("acme-payments/ledger");
+        meta["ref"] = json!("https://git.example.com/acme-payments/ledger/pull/7");
+        meta["detail"] = json!(["foo-bar-baz"]);
+        let completion = env("completion", Some(meta));
+
+        let mut expected = public_completion_meta();
+        expected["repo"] = json!("[REDACTED]/ledger");
+        expected["ref"] = json!("https://[REDACTED]/[REDACTED]/ledger/pull/7");
+        expected["detail"] = json!(["[REDACTED]"]);
+
+        let patterns = [
+            "example.com",
+            "git.example.com",
+            "acme",
+            "acme-payments",
+            "foo-bar",
+            "bar-baz",
+        ];
+        let mut reversed = patterns;
+        reversed.reverse();
+        for deny in [patterns, reversed] {
+            let dir = crate::test_support::Scratch::new("safehoused-egress-test");
+            let sink = dir.join("sink.jsonl");
+            let egress = Egress::open_in_memory(config(&["!r:x"], &deny, 0, sink.clone())).unwrap();
+            assert!(egress.consider("!r:x", "$1", &completion).await.unwrap());
+            let queued: Value =
+                serde_json::from_str(&queued_payload_json(&egress, "!r:x", "$1").await).unwrap();
+
+            assert_eq!(egress.publish_due(unix_now() + 10).await.unwrap().len(), 1);
+            let line: Value = serde_json::from_slice(&std::fs::read(&sink).unwrap()).unwrap();
+            assert_eq!(line["payload"], expected, "{deny:?}");
+            assert_eq!(queued, expected, "{deny:?}");
+        }
     }
 
     #[tokio::test]

@@ -1736,6 +1736,7 @@ async fn on_message(
     // a failed write costs that one fallback, not this delivery.
     if addressed_thread {
         if let Err(err) = registry
+            .mailbox
             .record_thread_target(room.room_id().as_str(), thread_root, &env.to, &event_id)
             .await
         {
@@ -3625,7 +3626,7 @@ mod redaction_tests {
         redacts: &str,
     ) {
         for persona in personas {
-            let got = registry.check(persona, true, None).await.unwrap();
+            let got = registry.mailbox.check(persona, true, None).await.unwrap();
             assert_eq!(got.len(), 1, "persona {persona} must see the redaction");
             assert_eq!(got[0].room_id, room_id);
             assert_eq!(got[0].event_id, event_id);
@@ -3754,7 +3755,11 @@ mod redaction_tests {
         ] {
             on_redaction(registry.as_ref(), None, "!room:x", raw).await;
         }
-        let got = registry.check("writer_agent", true, None).await.unwrap();
+        let got = registry
+            .mailbox
+            .check("writer_agent", true, None)
+            .await
+            .unwrap();
         assert!(
             got.is_empty(),
             "an invalid redaction must not produce deletion signals"
@@ -3804,6 +3809,7 @@ mod redaction_tests {
         assert!(registry.status()["last_event_received_secs_ago"].is_number());
         assert_eq!(registry.mailbox.undecryptable().await.unwrap().len(), 1);
         assert!(registry
+            .mailbox
             .check("writer_agent", true, None)
             .await
             .unwrap()
@@ -4901,6 +4907,7 @@ mod catch_up_tests {
         async fn check(&self, persona: &str) -> Vec<(String, String, String, Option<String>)> {
             self.contexts
                 .registry
+                .mailbox
                 .check(persona, true, None)
                 .await
                 .expect("check")
@@ -6207,6 +6214,7 @@ mod catch_up_tests {
         let pending = daemon
             .contexts
             .registry
+            .mailbox
             .check("reviewer_agent", false, None)
             .await
             .unwrap();
@@ -6370,7 +6378,11 @@ mod catch_up_tests {
         daemon.sync_until_caught_up(&hs).await;
 
         let registry = &daemon.contexts.registry;
-        let received = registry.check("writer_agent", true, None).await.unwrap();
+        let received = registry
+            .mailbox
+            .check("writer_agent", true, None)
+            .await
+            .unwrap();
         let [entry] = received.entries.as_slice() else {
             panic!("expected one correction, got {:?}", received.entries);
         };
@@ -6464,6 +6476,7 @@ mod catch_up_tests {
         let reviewer = daemon
             .contexts
             .registry
+            .mailbox
             .check("reviewer_agent", true, None)
             .await
             .unwrap();
@@ -6472,6 +6485,7 @@ mod catch_up_tests {
         let writer = daemon
             .contexts
             .registry
+            .mailbox
             .check("writer_agent", true, None)
             .await
             .unwrap();
@@ -6587,6 +6601,7 @@ mod catch_up_tests {
             let mail = daemon
                 .contexts
                 .registry
+                .mailbox
                 .check(&persona, true, None)
                 .await
                 .unwrap();
@@ -6679,7 +6694,7 @@ mod catch_up_tests {
         assert_eq!(rows[0]["envelope"]["to"], "*");
         assert_eq!(rows[0]["envelope"]["body"], "use 2025");
         for persona in personas() {
-            let mail = registry.check(&persona, true, None).await.unwrap();
+            let mail = registry.mailbox.check(&persona, true, None).await.unwrap();
             let [entry] = mail.entries.as_slice() else {
                 panic!(
                     "expected one correction for {persona}, got {:?}",
@@ -6782,7 +6797,7 @@ mod catch_up_tests {
             assert_eq!(rows[0]["envelope"]["to"], to);
             assert_eq!(rows[0]["envelope"]["body"], body);
             for persona in &configured {
-                let mail = registry.check(persona, true, None).await.unwrap();
+                let mail = registry.mailbox.check(persona, true, None).await.unwrap();
                 if to == "*" || to == persona {
                     let [entry] = mail.entries.as_slice() else {
                         panic!(
@@ -7201,6 +7216,7 @@ mod catch_up_tests {
             let registry = daemon.contexts.registry.clone();
             async move {
                 registry
+                    .mailbox
                     .check(persona, false, None)
                     .await
                     .expect("check")

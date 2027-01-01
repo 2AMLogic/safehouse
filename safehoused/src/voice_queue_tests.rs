@@ -95,6 +95,7 @@ impl Daemon {
         async move {
             tokio::time::timeout(Duration::from_secs(30), async {
                 while registry
+                    .mailbox
                     .check("writer_agent", false, None)
                     .await
                     .expect("check")
