@@ -101,23 +101,30 @@ ln -s "$(command -v python3)" "$T/bin/python3"
 CONFIG="$T/home/.config/safehoused/config.toml"
 STDIN=$'https://matrix.example.com\nstub-bot\nstub-password\nstub-recovery\n\n'
 
+# Watchdog for run_installer: runs its arguments as a command for at most 120s.
+# Exits 0 if the command succeeded, 1 if it failed in any way, and 124 only if
+# it was still running at the limit, after killing and reaping it.
+WATCHDOG='import subprocess, sys
+try:
+    rc = subprocess.call(sys.argv[1:], timeout=120)
+except subprocess.TimeoutExpired:
+    sys.exit(124)
+sys.exit(0 if rc == 0 else 1)'
+
 # run_installer [stub report mode] — prints the installer's
-# stdout, or dumps its stderr and returns 1. A watchdog caps the run so a
-# regression can never hang the suite.
+# stdout, or dumps its stdout and stderr and returns 1. The watchdog caps the
+# run so a regression can never hang the suite. It kills a stalled installer
+# outright, which skips the installer's EXIT trap, so TMPDIR keeps the boot
+# verification directory inside the fixture this suite removes itself.
 run_installer() {
-	local pid secd=0
-	(cd "$T/service" && exec env -i HOME="$T/home" PATH="$T/bin:/usr/bin:/bin" STUB_DAEMON="$T/stub-daemon" \
-		TEST_REPORT="${1:-}" bash "$T/repo/scripts/install.sh") <<<"$STDIN" >"$T/out" 2>"$T/err" &
-	pid=$!
-	while kill -0 "$pid" 2>/dev/null; do
-		if [ "$secd" -ge 120 ]; then
-			kill -TERM "$pid" 2>/dev/null
-			fail "installer did not exit within 120s; last output: $(tail -n 5 "$T/out" "$T/err")"
-		fi
-		sleep 1
-		secd=$((secd + 1))
-	done
-	wait "$pid" || { cat "$T/out" "$T/err" >&2; return 1; }
+	local rc=0
+	(cd "$T/service" && exec env -i HOME="$T/home" PATH="$T/bin:/usr/bin:/bin" TMPDIR="$T" \
+		STUB_DAEMON="$T/stub-daemon" TEST_REPORT="${1:-}" \
+		python3 -c "$WATCHDOG" bash "$T/repo/scripts/install.sh") <<<"$STDIN" >"$T/out" 2>"$T/err" || rc=$?
+	if [ "$rc" -eq 124 ]; then
+		fail "installer did not exit within 120s; last output: $(tail -n 5 "$T/out" "$T/err")"
+	fi
+	[ "$rc" -eq 0 ] || { cat "$T/out" "$T/err" >&2; return 1; }
 	cat "$T/out"
 }
 

@@ -426,44 +426,57 @@ async fn leaving_and_rejoining_keep_what_was_waiting_in_order() {
 }
 
 #[tokio::test]
+async fn an_absence_within_a_response_keeps_its_bounds_while_waiting() {
+    let (hs, dir, gate, mut daemon) = voice_daemon("safehoused-voice-absence").await;
+    hs.post(note("$note"));
+    daemon.sync_until_caught_up(&hs).await;
+    for event in absence_within_a_response() {
+        hs.post(event);
+    }
+    daemon.sync_until_caught_up(&hs).await;
+    assert!(daemon.bodies().await.is_empty());
+
+    gate.release();
+    let mut expected = vec![("$note", HEARD)];
+    expected.extend(MAIL_AROUND_AN_ABSENCE);
+    // The last of the writer's mail is also the last event waiting.
+    daemon.sync_until_mail(expected.len()).await;
+    assert_eq!(daemon.bodies().await, pairs(&expected));
+    assert_eq!(
+        daemon.check("reviewer_agent").await,
+        [
+            mail("$note", "*", HEARD),
+            mail("$reply", "reviewer_agent", "any news"),
+        ]
+    );
+    finish(daemon, &gate, &dir);
+}
+
+#[tokio::test]
 async fn a_redaction_behind_a_note_retracts_egress_at_once() {
     let hs = Homeserver::start().await;
     let dir = test_support::tempdir("safehoused-voice-egress");
     let gate = Gate::new(&dir);
-    let sink = dir.join("feed.jsonl");
-    let egress = Egress::open(
-        EgressConfig {
-            rooms: vec![ROOM.to_owned()],
-            sink_path: Some(sink),
-            sink_url: None,
-            sink_url_file: None,
-            delay_seconds: 0,
-            deny_patterns: vec!["secret".to_owned()],
-        },
-        &dir.join("egress.sqlite3"),
-    )
-    .expect("egress");
+    let egress = pending_completions(&dir, "egress.sqlite3").await;
     hs.post(human("$old", None, "before startup"));
-    let mut daemon = Daemon::start_voice(&hs, &dir, &gate, Some(egress.clone())).await;
-    let mut meta = test_support::completion_meta();
-    meta["visibility"] = json!("public");
-    let completion = envelope::Envelope {
-        meta: Some(meta),
-        ..test_support::envelope("writer_agent", "*", "completion", "done")
-    };
-    // Queued after startup, so the background publisher's first poll is past.
-    egress
-        .consider(ROOM, "$done", &completion)
-        .await
-        .expect("consider");
+    let mut daemon = Daemon::start_voice(&hs, &dir, &gate, Some(egress)).await;
+    for id in ["$top", "$nested"] {
+        hs.post(encrypted(&human(id, None, "waiting"), &dir.join(id)));
+    }
+    daemon.sync_until_caught_up(&hs).await;
+    assert_eq!(daemon.waiting(), 2);
+
     hs.post(note("$note"));
-    hs.post(redaction("$redaction", "$done"));
+    hs.post(conflicting_redaction());
     daemon.sync_until_caught_up(&hs).await;
     assert!(daemon.bodies().await.is_empty());
-    assert!(egress
-        .publish_due(i64::MAX)
-        .await
-        .expect("publish")
-        .is_empty());
+    assert_only_top_level_target_remains(&daemon).await;
+
+    gate.release();
+    daemon.sync_until_mail(2).await;
+    let mail = daemon.check("writer_agent").await;
+    assert_eq!(event_ids(&mail), ["$note", "$redaction"]);
+    assert_eq!(mail[0].2, HEARD);
+    assert_eq!(mail[1].3.as_deref(), Some("$nested"));
     finish(daemon, &gate, &dir);
 }
