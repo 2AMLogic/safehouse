@@ -130,6 +130,7 @@ const ROUTING_UNRESOLVED: &str = "unresolved";
 
 use crate::{
     envelope::{self, Envelope},
+    json_line,
     mailbox::{Mailbox, MailboxCheckResult},
     transcribe,
     transcripts::VoiceNotes,
@@ -946,17 +947,6 @@ async fn serve_connections(
             }
         });
     }
-}
-
-/// One socket line for a push or a reply: the JSON, then the newline that
-/// frames it.
-///
-/// #505: it takes the value, not a reference, so the value is freed when the
-/// line exists — before the caller waits on a socket. A download reply holds
-/// the whole file as base64, and a client can stall that wait as long as it
-/// likes.
-fn json_line(value: Value) -> String {
-    format!("{value}\n")
 }
 
 async fn handle_conn(stream: UnixStream, client: Client, registry: Arc<Registry>) -> Result<()> {

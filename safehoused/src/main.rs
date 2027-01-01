@@ -71,6 +71,18 @@ use crate::{
     tts::{Synthesizer, TtsConfig},
 };
 
+/// One JSON line: the value, then the newline that frames it. The RPC socket
+/// (pushes and replies) and the egress file sink both emit it, so each hands
+/// its writer a whole record at once.
+///
+/// #505: it takes the value, not a reference, so the value is freed when the
+/// line exists — before the caller waits on a socket. A download reply holds
+/// the whole file as base64, and a client can stall that wait as long as it
+/// likes.
+pub(crate) fn json_line(value: Value) -> String {
+    format!("{value}\n")
+}
+
 /// Optional egress shared by the message and redaction handlers.
 type EgressHandle = Option<Arc<Egress>>;
 
