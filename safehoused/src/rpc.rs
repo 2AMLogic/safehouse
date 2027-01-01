@@ -817,48 +817,6 @@ impl Registry {
         }
     }
 
-    /// #229: fan a redaction notification out to **every** locally-registered
-    /// persona's durable mailbox, so `check` (not live push) delivers the
-    /// deletion signal to archive-keeping clients.
-    ///
-    /// A dedicated delivery method on purpose — it deliberately bypasses
-    /// [`Self::mailbox_recipients`]: the §7 recipient-selection rules (direct
-    /// address, own-author loop-back suppression) are meaningless for a
-    /// redaction, because after the target event is stripped its routing can
-    /// no longer be reconstructed — every local persona may hold an archived
-    /// copy, so every local persona is told, including for redactions sent by
-    /// this daemon's own Matrix account.
-    ///
-    /// Every persona is attempted even when an earlier one fails (one
-    /// persona's broken mailbox must not starve the rest); the first failure
-    /// is returned so the caller can log it. Re-observed redactions are
-    /// deduplicated per persona by [`Mailbox::deliver_redaction`].
-    pub async fn mailbox_deliver_redaction(
-        &self,
-        room_id: &str,
-        event_id: &str,
-        sender: &str,
-        redacts: &str,
-    ) -> anyhow::Result<()> {
-        let env = crate::mailbox::redaction_envelope(sender, room_id, redacts);
-        let mut first_err: Option<anyhow::Error> = None;
-        for persona in &self.personas {
-            if let Err(err) = self
-                .mailbox
-                .deliver_redaction(persona, room_id, event_id, sender, redacts, &env)
-                .await
-            {
-                first_err.get_or_insert(anyhow::anyhow!(
-                    "delivering redaction {event_id} to persona {persona:?}: {err:#}"
-                ));
-            }
-        }
-        match first_err {
-            Some(err) => Err(err),
-            None => Ok(()),
-        }
-    }
-
     /// #302: durably note that `event_id` addressed the thread rooted at
     /// `thread_root` to `persona` — see [`Mailbox::record_thread_target`].
     pub async fn record_thread_target(
@@ -5192,7 +5150,14 @@ mod tests {
             Mailbox::open_in_memory().unwrap(),
         );
         registry
-            .mailbox_deliver_redaction("!room:x", "$redaction1", "@safehoused:x", "$target1")
+            .mailbox
+            .deliver_redaction(
+                &registry.personas,
+                "!room:x",
+                "$redaction1",
+                "@safehoused:x",
+                "$target1",
+            )
             .await
             .unwrap();
         for persona in ["writer_agent", "research_agent"] {
@@ -5212,7 +5177,14 @@ mod tests {
         );
         for _ in 0..2 {
             registry
-                .mailbox_deliver_redaction("!room:x", "$redaction1", "@robb:x", "$target1")
+                .mailbox
+                .deliver_redaction(
+                    &registry.personas,
+                    "!room:x",
+                    "$redaction1",
+                    "@robb:x",
+                    "$target1",
+                )
                 .await
                 .unwrap();
         }
@@ -5236,7 +5208,14 @@ mod tests {
             .await
             .unwrap();
         registry
-            .mailbox_deliver_redaction("!room:x", "$redaction1", "@robb:x", "$msg1")
+            .mailbox
+            .deliver_redaction(
+                &registry.personas,
+                "!room:x",
+                "$redaction1",
+                "@robb:x",
+                "$msg1",
+            )
             .await
             .unwrap();
         send(
