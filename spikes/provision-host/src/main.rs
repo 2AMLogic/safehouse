@@ -56,11 +56,12 @@
 //! warning, not a failure — the command was still sent, and the operator (or
 //! calling script) can verify with `!admin users list` before trusting the
 //! minted credential. A *definite* rejection (a duplicate account, a
-//! disallowed username — any failed-command reply) makes either mode exit
-//! non-zero. In create mode it also removes the handoff file. Only a reply that
-//! names the event id of the command this run sent is considered, and the
-//! first one decides; anything else in the admin room (another run's reply,
-//! chatter, a later answer) is skipped without being kept.
+//! disallowed username, arguments the server cannot parse — any failed-command
+//! reply) makes either mode exit non-zero. In create mode it also removes the
+//! handoff file. Only a reply that names the event id of the command this run
+//! sent is considered, and the first one decides; anything else in the admin
+//! room (another run's reply, chatter, a later answer) is skipped without
+//! being kept.
 //!
 //! Deliberately NOT a persistent session: a fresh login every run,
 //! matrix-sdk's default in-memory store, nothing written to disk.
@@ -178,16 +179,22 @@ enum ReplyOutcome {
 /// so a password override cannot hide a rejection during [`redact_reply`].
 ///
 /// Match `Command failed with error:` as well as Tuwunel v1.8.2's
-/// unwrapped duplicate-account and disallowed-username errors.
+/// unwrapped duplicate-account and disallowed-username errors, and the
+/// plain text its argument parser (Clap) sends when the command never ran:
+/// an `error: ` message, or help with a `Usage: ` line if the username reads
+/// as a help flag.
 /// Check for `create_user` success first because it echoes the password,
 /// which may itself contain a rejection phrase.
 fn classify_reply(reply_body: &str, username: &str) -> ReplyOutcome {
     let lower = reply_body.to_lowercase();
     let created = lower.contains("created user with user_id:");
+    let never_ran = reply_body.starts_with("error: ")
+        || reply_body.lines().any(|line| line.starts_with("Usage: "));
     if !created
-        && ["already exists", "command failed", "disallowed characters"]
-            .iter()
-            .any(|marker| lower.contains(marker))
+        && (never_ran
+            || ["already exists", "command failed", "disallowed characters"]
+                .iter()
+                .any(|marker| lower.contains(marker)))
     {
         ReplyOutcome::Rejected
     } else if ack_mentions_user(reply_body, username) {

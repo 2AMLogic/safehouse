@@ -212,6 +212,14 @@ fn a_password_overlapping_the_rejection_wording_cannot_hide_it() {
 }
 
 #[test]
+fn a_create_command_that_did_not_parse_removes_the_handoff() {
+    let unparsed = "error: unexpected argument 'pw' found\n\n\
+                    Usage: admin users create-user <USERNAME> [PASSWORD]\n\n\
+                    For more information, try '--help'.\n";
+    assert_rejected("h", "fixture pw", &[(OURS, unparsed)]);
+}
+
+#[test]
 fn refused_deactivation_never_reports_success() {
     for (bot, refusal) in [
         (
@@ -220,8 +228,29 @@ fn refused_deactivation_never_reports_success() {
              User \"@safehoused-t:other.test\" does not belong to our server.\n```",
         ),
         (
-            "safehoused t",
+            "@safehoused-t",
             "Command failed with error:\n```\nThe supplied username is not a valid username.\n```",
+        ),
+        // Tuwunel v1.8.2 sends its argument parser's own text, unwrapped, when
+        // the command line does not parse and so never ran.
+        (
+            "safehoused t",
+            "error: unexpected argument 't' found\n\n\
+             Usage: admin users deactivate [OPTIONS] <USER_ID>\n\n\
+             For more information, try '--help'.\n",
+        ),
+        (
+            "-x",
+            "error: unexpected argument '-x' found\n\n  \
+             tip: to pass '-x' as a value, use '-- -x'\n\n\
+             Usage: admin users deactivate [OPTIONS] <USER_ID>\n\n\
+             For more information, try '--help'.\n",
+        ),
+        (
+            "--help",
+            "- Deactivate a user\n\n\
+             Usage: admin users deactivate [OPTIONS] <USER_ID>\n\n\
+             Options:\n  -h, --help\n          Print help (see a summary with '-h')\n",
         ),
     ] {
         let output = provision("deactivate", &[(OURS, refusal)])
