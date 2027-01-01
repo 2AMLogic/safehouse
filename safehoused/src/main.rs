@@ -837,32 +837,24 @@ async fn route_timeline_event(
     if shape.state_key.is_some() || shape.unsigned.redacted_because.is_some() {
         return;
     }
+    let registry = &contexts.registry;
+    let room_id = room.room_id().as_str();
     match shape.event_type.as_str() {
         "m.room.message" => {
             // A restart can route an event again, and by then it may decrypt.
             if let Ok(Some(id)) = raw.get_field::<String>("event_id") {
-                stop_waiting_for_key(room, contexts, &id).await;
+                stop_waiting_for_key(&registry.mailbox, room_id, &id).await;
             }
             if let Err(err) = on_message(raw, room, client, contexts, turn).await {
-                eprintln!(
-                    "safehoused: message event in {} could not be routed: {err:#}",
-                    room.room_id()
-                );
+                eprintln!("safehoused: message event in {room_id} could not be routed: {err:#}");
             }
         }
         "m.room.redaction" => {
-            let Ok(event) = serde_json::from_str::<OriginalSyncRoomRedactionEvent>(json.get())
-            else {
-                return;
-            };
-            if let Some(target) = redaction_target(json.get()) {
-                stop_waiting_for_key(room, contexts, &target).await;
-            }
-            on_redaction(event, room, json.get(), contexts).await;
+            on_redaction(registry, contexts.egress.as_deref(), room_id, json.get()).await;
         }
         "m.room.encrypted" => {
             if let Ok(event) = serde_json::from_str::<OriginalSyncRoomEncryptedEvent>(json.get()) {
-                on_undecryptable(&event, room, json.get(), &contexts.registry).await;
+                on_undecryptable(&event, room, json.get(), registry).await;
             }
         }
         _ => {}
@@ -2016,37 +2008,6 @@ async fn fetch_audio(client: Client, content: Value) -> std::result::Result<Vec<
         .ok_or_else(|| "the event carries no media source".to_owned())
 }
 
-/// #30: a native Matrix redaction of a source event suppresses any completion
-/// still sitting in the egress delay buffer for that event — reusing the human's
-/// existing "delete message" as the retract signal rather than a bespoke
-/// envelope type. No-op when egress is off, or when the redaction targets an
-/// event with no pending row (an unrelated redaction, or one arriving after the
-/// completion already published). The `redacts` target is read from the raw
-/// event JSON so this stays correct across room versions (v11 moved `redacts`
-/// into `content`).
-///
-/// #229: the same observation also files a **durable redaction notification**
-/// into every local persona's mailbox (envelope-v1 §7b), *before and
-/// independently of* the egress half — see [`handle_redaction`].
-async fn on_redaction(
-    event: OriginalSyncRoomRedactionEvent,
-    room: &Room,
-    raw: &str,
-    contexts: &HandlerContexts,
-) {
-    // #85: redactions count as evidence of life even when egress is off.
-    contexts.registry.record_event_received();
-    handle_redaction(
-        &contexts.registry,
-        contexts.egress.as_ref(),
-        room.room_id().as_str(),
-        event.event_id.as_str(),
-        event.sender.as_str(),
-        raw,
-    )
-    .await;
-}
-
 /// #229: the target of an `m.room.redaction`, read from raw event JSON —
 /// `content.redacts` in v11+ (the modern authoritative field, checked first),
 /// top-level `redacts` pre-v11. `None` when the event is unparseable or
@@ -2063,37 +2024,34 @@ fn redaction_target(raw: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// #229: the redaction handler core, split out of [`on_redaction`] so the
-/// full delivery path is exercisable without a homeserver — the regression
-/// this issue fixed lived exactly here: with egress unconfigured, the old
-/// early return meant *nothing* ever reached the mailbox, so an
-/// archive-keeping client could never learn a message was redacted.
-///
-/// Two independent consumers, in fixed order, each error contained so a
-/// failure in one can never suppress the attempt at the other:
-///
-/// 1. **Durable mailbox notification** — always attempted for a valid
-///    target, regardless of egress configuration or room allowlists. Fanned
-///    out to every local persona by [`Mailbox::deliver_redaction`].
-/// 2. **Egress retraction** (#30) — the pre-#229 behavior, guards unchanged:
-///    only when egress is configured *and* the room is opted in.
-///
-/// A redaction with no extractable target produces neither (there is nothing
-/// to identify — neither a deletion target nor a retract key).
-async fn handle_redaction(
-    registry: &Registry,
-    egress: Option<&Arc<Egress>>,
-    room_id: &str,
-    event_id: &str,
-    sender: &str,
-    raw: &str,
-) {
-    let Some(redacts) = redaction_target(raw) else {
+/// Resolve the target once for key cancellation, mailbox delivery and feed
+/// retraction. Every persona gets the deletion signal before and independently
+/// of any retraction from an opted-in room's feed (envelope-v1 §7b).
+async fn on_redaction(registry: &Registry, egress: Option<&Egress>, room_id: &str, raw: &str) {
+    let Ok(OriginalSyncRoomRedactionEvent {
+        event_id, sender, ..
+    }) = serde_json::from_str(raw)
+    else {
+        return;
+    };
+    let redacts = redaction_target(raw);
+    if let Some(target) = &redacts {
+        stop_waiting_for_key(&registry.mailbox, room_id, target).await;
+    }
+    // #85: a typed event counts even if the raw target lookup failed.
+    registry.record_event_received();
+    let Some(redacts) = redacts else {
         return;
     };
     if let Err(err) = registry
         .mailbox
-        .deliver_redaction(&registry.personas, room_id, event_id, sender, &redacts)
+        .deliver_redaction(
+            &registry.personas,
+            room_id,
+            event_id.as_str(),
+            sender.as_str(),
+            &redacts,
+        )
         .await
     {
         eprintln!(
@@ -2177,12 +2135,8 @@ async fn on_undecryptable(
 
 /// An event that was read or redacted must not be delivered by a later
 /// [`retry_undecryptable`].
-async fn stop_waiting_for_key(room: &Room, contexts: &HandlerContexts, event_id: &str) {
-    let mailbox = &contexts.registry.mailbox;
-    if let Err(err) = mailbox
-        .forget_undecryptable(room.room_id().as_str(), event_id)
-        .await
-    {
+async fn stop_waiting_for_key(mailbox: &Mailbox, room_id: &str, event_id: &str) {
+    if let Err(err) = mailbox.forget_undecryptable(room_id, event_id).await {
         eprintln!("safehoused: {event_id} may be delivered by a later retry: {err:#}");
     }
 }
@@ -3583,12 +3537,7 @@ mod replay_tests {
     }
 }
 
-/// #229: the redaction delivery path, exercised without a homeserver.
-/// [`handle_redaction`] is the exact code `on_redaction` runs (the handler
-/// only supplies the typed event's ids, the room, and the raw JSON), so these
-/// cover the acceptance criteria at the point the bug lived: with egress
-/// unconfigured, the old early return meant no notification ever reached the
-/// mailbox.
+/// #229: exercise redaction validation and delivery without a homeserver.
 #[cfg(test)]
 mod redaction_tests {
     use super::*;
@@ -3713,12 +3662,10 @@ mod redaction_tests {
         // Before #229 this was the bug: `on_redaction` returned the moment it
         // saw `egress: None`, so nothing ever reached the mailbox.
         let registry = test_registry(&["writer_agent", "research_agent"]);
-        handle_redaction(
+        on_redaction(
             registry.as_ref(),
             None,
             "!room:x",
-            "$redaction1",
-            "@robb:x",
             &v11_redaction("$redaction1", "@robb:x", "$target1"),
         )
         .await;
@@ -3736,12 +3683,10 @@ mod redaction_tests {
     #[tokio::test]
     async fn pre_v11_top_level_redacts_also_notifies() {
         let registry = test_registry(&["writer_agent"]);
-        handle_redaction(
+        on_redaction(
             registry.as_ref(),
             None,
             "!room:x",
-            "$redaction1",
-            "@robb:x",
             &pre_v11_redaction("$redaction1", "@robb:x", "$target1"),
         )
         .await;
@@ -3762,12 +3707,10 @@ mod redaction_tests {
         // `redact` op): no own-author suppression applies — every persona may
         // hold an archived copy of the target.
         let registry = test_registry(&["writer_agent", "research_agent"]);
-        handle_redaction(
+        on_redaction(
             registry.as_ref(),
             None,
             "!room:x",
-            "$redaction1",
-            "@safehoused:x",
             &v11_redaction("$redaction1", "@safehoused:x", "$target1"),
         )
         .await;
@@ -3791,7 +3734,7 @@ mod redaction_tests {
             r#"{"redacts":""}"#,
             "not json",
         ] {
-            handle_redaction(registry.as_ref(), None, "!room:x", "$r", "@s:x", raw).await;
+            on_redaction(registry.as_ref(), None, "!room:x", raw).await;
         }
         let got = registry.check("writer_agent", true, None).await.unwrap();
         assert!(
@@ -3814,6 +3757,44 @@ mod redaction_tests {
     }
 
     #[tokio::test]
+    async fn only_typed_redactions_count_as_live_and_only_usable_targets_act() {
+        let dir = test_support::tempdir("safehoused-redaction-test");
+        let room = "!egressroom:x";
+        let egress = Egress::open(
+            egress_config(&[room], dir.join("sink.jsonl")),
+            &dir.join("egress.sqlite3"),
+        )
+        .unwrap();
+        queued_egress(&egress, "$target").await;
+        let registry = test_registry(&["writer_agent"]);
+        registry
+            .mailbox
+            .keep_undecryptable(room, "$target", "{}")
+            .await
+            .unwrap();
+
+        // A raw target alone cannot bypass typed sender validation.
+        let invalid = v11_redaction("$invalid", "bad sender", "$target");
+        on_redaction(&registry, Some(&egress), room, &invalid).await;
+        assert!(registry.status()["last_event_received_secs_ago"].is_null());
+
+        // The typed decoder skips the unknown field, but a JSON Value cannot
+        // represent its number. This is evidence of life only.
+        let raw = r#"{"type":"m.room.redaction","event_id":"$r","sender":"@s:x",
+            "origin_server_ts":1,"content":{"redacts":"$target"},"extra":1e999}"#;
+        on_redaction(&registry, Some(&egress), room, raw).await;
+        assert!(registry.status()["last_event_received_secs_ago"].is_number());
+        assert_eq!(registry.mailbox.undecryptable().await.unwrap().len(), 1);
+        assert!(registry
+            .check("writer_agent", true, None)
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(egress.publish_due(i64::MAX).await.unwrap().len(), 1);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
     async fn egress_room_notifies_mailbox_and_retracts_independently() {
         let dir = crate::test_support::tempdir("safehoused-redaction-test");
         let egress = Egress::open(
@@ -3824,12 +3805,10 @@ mod redaction_tests {
         queued_egress(egress.as_ref(), "$target1").await;
 
         let registry = test_registry(&["writer_agent"]);
-        handle_redaction(
+        on_redaction(
             registry.as_ref(),
             Some(&egress),
             "!egressroom:x",
-            "$redaction1",
-            "@robb:x",
             &v11_redaction("$redaction1", "@robb:x", "$target1"),
         )
         .await;
@@ -3869,12 +3848,10 @@ mod redaction_tests {
         queued_egress(egress.as_ref(), "$target1").await;
 
         let registry = test_registry(&["writer_agent"]);
-        handle_redaction(
+        on_redaction(
             registry.as_ref(),
             Some(&egress),
             "!otherroom:x",
-            "$redaction1",
-            "@robb:x",
             &v11_redaction("$redaction1", "@robb:x", "$target1"),
         )
         .await;
@@ -3920,12 +3897,10 @@ mod redaction_tests {
                 .expect("sabotaging the mailbox store");
         }
 
-        handle_redaction(
+        on_redaction(
             registry.as_ref(),
             Some(&egress),
             "!egressroom:x",
-            "$redaction1",
-            "@robb:x",
             &v11_redaction("$redaction1", "@robb:x", "$target1"),
         )
         .await;
@@ -5162,6 +5137,96 @@ mod catch_up_tests {
             .map(|(id, ..)| id)
             .collect();
         assert_eq!(ids, ["$redaction", "$next"]);
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn conflicting_redaction() -> Value {
+        let mut event = redaction("$redaction", "$nested");
+        event["redacts"] = json!("$top");
+        event
+    }
+
+    /// Both candidates have a pending completion. Keep the background poll
+    /// out of the test so we can see exactly which one would publish.
+    async fn pending_completions(dir: &Path, db: &str) -> Arc<Egress> {
+        let egress = Egress::open(
+            EgressConfig {
+                rooms: vec![ROOM.to_owned()],
+                sink_path: Some(dir.join("feed.jsonl")),
+                sink_url: None,
+                sink_url_file: None,
+                delay_seconds: 3600,
+                deny_patterns: vec!["secret".to_owned()],
+            },
+            &dir.join(db),
+        )
+        .unwrap();
+        let mut meta = test_support::completion_meta();
+        meta["visibility"] = json!("public");
+        let completion = envelope::Envelope {
+            meta: Some(meta),
+            ..test_support::envelope("writer_agent", "*", "completion", "done")
+        };
+        for id in ["$top", "$nested"] {
+            assert!(egress.consider(ROOM, id, &completion).await.unwrap());
+        }
+        egress
+    }
+
+    async fn assert_only_top_level_target_remains(daemon: &Daemon) {
+        let waiting = daemon
+            .contexts
+            .registry
+            .mailbox
+            .undecryptable()
+            .await
+            .unwrap();
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(waiting[0].event_id, "$top");
+        let egress = daemon.contexts.egress.as_ref().unwrap();
+        let published = egress.publish_due(i64::MAX).await.unwrap();
+        assert_eq!(published.len(), 1);
+        assert_eq!(published[0].event_id, "$top");
+    }
+
+    #[tokio::test]
+    async fn redaction_prefers_content_target_on_dispatch_and_replay() {
+        let hs = Homeserver::start().await;
+        let dir = test_support::tempdir("safehoused-redaction-replay");
+        hs.post(human("$old", None, "before startup"));
+        let egress = pending_completions(&dir, "live.sqlite3").await;
+        let mut daemon = Daemon::start_with_egress(&hs, &dir, Some(egress)).await;
+        let nested = encrypted(&human("$nested", None, "nested"), &dir.join("nested"));
+        hs.post(encrypted(&human("$top", None, "top"), &dir.join("top")));
+        hs.post(nested.clone());
+        daemon.sync_until_caught_up(&hs).await;
+        assert_eq!(daemon.waiting(), 2);
+
+        hs.post(conflicting_redaction());
+        daemon.sync_until_caught_up(&hs).await;
+        assert_only_top_level_target_remains(&daemon).await;
+        let mail = daemon.check("writer_agent").await;
+        assert_eq!(event_ids(&mail), ["$redaction"]);
+        assert_eq!(mail[0].3.as_deref(), Some("$nested"));
+
+        // Replay just the redaction with a fresh retry and delay buffer. The
+        // writer has consumed the notice and the reviewer has not.
+        let mailbox = &daemon.contexts.registry.mailbox;
+        mailbox
+            .keep_undecryptable(ROOM, "$nested", &nested.to_string())
+            .await
+            .unwrap();
+        mailbox
+            .set_routing_position(ROOM, Some("$nested"))
+            .await
+            .unwrap();
+        drop(daemon);
+        let egress = pending_completions(&dir, "replay.sqlite3").await;
+        let daemon = Daemon::start_with_egress(&hs, &dir, Some(egress)).await;
+        assert_only_top_level_target_remains(&daemon).await;
+        assert!(daemon.check("writer_agent").await.is_empty());
+        assert_eq!(daemon.check("reviewer_agent").await, mail);
         drop(daemon);
         let _ = std::fs::remove_dir_all(dir);
     }
