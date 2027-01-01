@@ -399,7 +399,11 @@ is what `provision-host.sh` itself is automating.
 
 **Decommissioning a host** (ephemeral/spot hosts should not leave dead accounts and stale room
 members behind): `scripts/deprovision-host.sh --host studio` sends `users deactivate` for that
-host's bot account the same way. Tuwunel mirrors Synapse's admin-API deactivate semantics, which
+host's bot account the same way. When the script detects a refusal, it exits non-zero and
+warns that the account may still be active. A missing or ambiguous reply still produces a
+warning and `STATUS=deactivated`. In that case, verify the account with `!admin users list`.
+
+Tuwunel mirrors Synapse's admin-API deactivate semantics, which
 force-leave every room the account was a member of as part of deactivation — so this also retires
 the account's fleet-room membership without a separate kick/leave step; verify against your
 server's actual behavior if you rely on that for more than tidiness.
@@ -600,6 +604,15 @@ room, unknown event) is `{"ok": false, "error": "<reason>"}`.
 
 Run `safehouse-mcp --help` for the full flag list. With no subcommand (or on a bare TTY), the
 binary keeps its original behavior unchanged: a stdio MCP server for an MCP client to launch.
+
+**A flag's value can be any text except `--help`, `-h`, `--version` and `-V` (#648).** A value is
+taken as given even when it starts with a dash (`--body '--other'`). One of those four words in a
+value's place is an error that names the flag, and the command does not run:
+`safehouse-mcp leave --room fleet-ops --reason --help` neither prints the help nor leaves the room.
+It used to print the help and exit 0, which a script passing a variable as the value took for
+success. Where a flag may stand, including after a subcommand's other flags, the four words still
+print the help or the version and exit 0. To send a message that is exactly one of them, use the
+`safehouse_send` MCP tool.
 
 **Messages `read` can't decrypt (#252):** the `read` reply carries `undecryptable`, a count of
 events in the batch the daemon could not decrypt and so returned no row for (redacted events and
@@ -870,12 +883,18 @@ it's safe to display embedded tokens.
 The firewall fails **closed** if an explicitly configured file is missing, the file doesn't parse,
 or a `remote` rule requires a repository config the shim can't read. With no deny file, behavior is
 unchanged. `--help` and `--version` still work from inside a denied repository because they reach
-no room.
+no room. Everything else is refused before the shim acts on an argument: it reports the firewall,
+not a mistake in the flags, and reads no `send-image` file.
 
-`path` rules are compared on both the literal and the resolved spelling of each side, so a rule
-written through a symlink (`~/work` → another mount) still fires from the resolved directory and
-vice versa; a rule path that cannot be resolved is matched verbatim rather than dropped. `remote`
-rules read only the invoking repository's own git config — `insteadOf` rewrites, `[include]`
+`path` rules match whole directory names. `path /` covers every working directory. `path ~` and
+`path ~/` cover `$HOME` and everything under it. If `HOME` is set to an empty string, `~` expands to
+`/`. If `HOME` is unset, `~` stays literal.
+
+The shim checks both the literal and resolved paths on each side, so a rule written through a
+symlink (`~/work` → another mount) still fires from the resolved directory and vice versa. If a
+rule path cannot be resolved, the shim still checks its literal path.
+
+`remote` rules read only the invoking repository's own git config — `insteadOf` rewrites, `[include]`
 directives, and remotes defined in `~/.gitconfig` are *not* followed, so name the URL substring as
 it appears in the repo's `.git/config`.
 
