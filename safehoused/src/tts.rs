@@ -517,11 +517,12 @@ impl Synthesizer {
 mod tests {
     use std::time::Duration;
 
+    use rustix::process::{test_kill_process, test_kill_process_group, Signal};
     use serde_json::json;
     use tokio::{sync::OwnedMutexGuard, time::timeout};
 
     use super::*;
-    use crate::test_support::Scratch;
+    use crate::test_support::{parse_pid, Scratch};
     use crate::transcribe::DIAGNOSTIC_BYTES;
 
     fn cfg(command: &[&str]) -> TtsConfig {
@@ -909,16 +910,10 @@ mod tests {
         let err = s.synthesize("hi").await.unwrap_err();
         assert!(err.contains("tts.timeout_seconds"), "{err}");
 
-        let read_pid = |name: &str| -> libc::pid_t {
-            std::fs::read_to_string(dir.join(name))
-                .unwrap()
-                .trim()
-                .parse()
-                .unwrap()
-        };
+        let read_pid = |name: &str| parse_pid(&std::fs::read_to_string(dir.join(name)).unwrap());
         let (pgid, child) = (read_pid("pgid"), read_pid("child"));
-        // SAFETY: signal 0 only checks that the target exists.
-        let alive = || unsafe { libc::killpg(pgid, 0) == 0 || libc::kill(child, 0) == 0 };
+        // Signal 0 only checks that the target exists.
+        let alive = || test_kill_process_group(pgid).is_ok() || test_kill_process(child).is_ok();
         let gone = timeout(Duration::from_secs(5), async {
             while alive() {
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -927,7 +922,7 @@ mod tests {
         .await;
         if gone.is_err() {
             // Don't leak it past a failed assertion.
-            crate::transcribe::signal_group(pgid, libc::SIGKILL);
+            crate::transcribe::signal_group(pgid, Signal::KILL);
             panic!("synthesizer process group {pgid} (child {child}) survived");
         }
     }

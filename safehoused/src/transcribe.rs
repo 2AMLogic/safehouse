@@ -91,6 +91,7 @@ use std::{
 };
 
 use anyhow::Result;
+use rustix::process::{kill_process_group, Pid, Signal};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::{
@@ -829,7 +830,8 @@ pub(crate) async fn run_subprocess(
         .map_err(|e| RunError::Failed(format!("could not run {program}: {e}")))?;
     let pgid = child
         .id()
-        .and_then(|id| libc::pid_t::try_from(id).ok())
+        .and_then(|id| i32::try_from(id).ok())
+        .and_then(Pid::from_raw)
         .ok_or_else(|| RunError::Failed(format!("{program} has no pid")))?;
     let (stdin, stdout, stderr) = (child.stdin.take(), child.stdout.take(), child.stderr.take());
     let mut running = Running::new(child, pgid, slot);
@@ -902,12 +904,8 @@ async fn read_diagnostic(mut pipe: impl AsyncRead + Unpin) -> std::io::Result<Ve
 
 /// Send `signal` to every process in group `pgid`. A group that is already
 /// gone (`ESRCH`) is the outcome we want, so the result is ignored.
-pub(crate) fn signal_group(pgid: libc::pid_t, signal: libc::c_int) {
-    // SAFETY: `killpg` takes plain integers and has no memory-safety
-    // preconditions.
-    unsafe {
-        libc::killpg(pgid, signal);
-    }
+pub(crate) fn signal_group(pgid: Pid, signal: Signal) {
+    let _ = kill_process_group(pgid, signal);
 }
 
 /// A running transcriber, the leader of its own process group, and the
@@ -932,13 +930,13 @@ pub(crate) fn signal_group(pgid: libc::pid_t, signal: libc::c_int) {
 /// `piper | ffmpeg` wrapper pipeline has the same orphaned-children hazard.
 struct Running {
     child: Option<Child>,
-    pgid: libc::pid_t,
+    pgid: Pid,
     slot: Option<OwnedMutexGuard<()>>,
 }
 
 impl Running {
     /// A just-spawned leader (`child`, leading group `pgid`) holding `slot`.
-    fn new(child: Child, pgid: libc::pid_t, slot: OwnedMutexGuard<()>) -> Self {
+    fn new(child: Child, pgid: Pid, slot: OwnedMutexGuard<()>) -> Self {
         Self {
             child: Some(child),
             pgid,
@@ -966,29 +964,30 @@ impl Drop for Running {
         };
         let pgid = self.pgid;
         let slot = self.slot.take();
-        signal_group(pgid, libc::SIGTERM);
+        signal_group(pgid, Signal::TERM);
         match tokio::runtime::Handle::try_current() {
             Ok(runtime) => {
                 runtime.spawn(async move {
                     let _ = timeout(TERM_GRACE, child.wait()).await;
-                    signal_group(pgid, libc::SIGKILL);
+                    signal_group(pgid, Signal::KILL);
                     let _ = child.wait().await;
                     drop(slot);
                 });
             }
             // No runtime to wait on (shutdown): kill the group outright;
             // dropping `child` hands the leader to tokio's orphan reaping.
-            Err(_) => signal_group(pgid, libc::SIGKILL),
+            Err(_) => signal_group(pgid, Signal::KILL),
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use rustix::process::{kill_process, test_kill_process, test_kill_process_group};
     use serde_json::json;
 
     use super::*;
-    use crate::test_support::Scratch;
+    use crate::test_support::{parse_pid, Scratch};
 
     fn cfg(command: &[&str]) -> TranscribeConfig {
         TranscribeConfig {
@@ -1397,19 +1396,11 @@ mod tests {
         let script = "exec 3<&0; sleep 30 <&3 3<&- >/dev/null 2>&1 & echo $!";
         let input = vec![b'a'; 1024 * 1024];
         let output = run_sh(script, input.as_slice(), 2).await.unwrap();
-        let descendant: libc::pid_t = String::from_utf8_lossy(&output.stdout)
-            .trim()
-            .parse()
-            .unwrap();
-        assert!(descendant > 1, "not one process's id: {descendant}");
-        // SAFETY: `kill` takes plain integers; signal 0 only checks that the
-        // target exists, and the SIGKILL keeps the sleep from outliving the
-        // test.
-        let held_open = unsafe {
-            let alive = libc::kill(descendant, 0) == 0;
-            libc::kill(descendant, libc::SIGKILL);
-            alive
-        };
+        let descendant = parse_pid(&String::from_utf8_lossy(&output.stdout));
+        // Signal 0 only checks that the target exists, and the SIGKILL keeps
+        // the sleep from outliving the test.
+        let held_open = test_kill_process(descendant).is_ok();
+        let _ = kill_process(descendant, Signal::KILL);
         assert!(output.status.success(), "{}", output.status);
         assert!(held_open, "the descendant was gone before the run returned");
     }
@@ -1539,12 +1530,8 @@ mod tests {
             .expect("the fake transcriber never started");
         }
 
-        fn pid(&self, name: &str) -> libc::pid_t {
-            std::fs::read_to_string(self.path(name))
-                .unwrap()
-                .trim()
-                .parse()
-                .unwrap()
+        fn pid(&self, name: &str) -> Pid {
+            parse_pid(&std::fs::read_to_string(self.path(name)).unwrap())
         }
 
         /// Within a bound, every process in the group is gone (including the
@@ -1553,8 +1540,9 @@ mod tests {
         async fn assert_stopped(&self) {
             let pgid = self.pid("pgid");
             let grandchild = self.pid("child");
-            // SAFETY: signal 0 only checks that the target exists.
-            let alive = || unsafe { libc::killpg(pgid, 0) == 0 || libc::kill(grandchild, 0) == 0 };
+            // Signal 0 only checks that the target exists.
+            let alive =
+                || test_kill_process_group(pgid).is_ok() || test_kill_process(grandchild).is_ok();
             let gone = timeout(Duration::from_secs(5), async {
                 while alive() {
                     tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1563,7 +1551,7 @@ mod tests {
             .await;
             if gone.is_err() {
                 // Don't leak it past a failed assertion.
-                signal_group(pgid, libc::SIGKILL);
+                signal_group(pgid, Signal::KILL);
                 panic!("transcriber process group {pgid} (grandchild {grandchild}) survived");
             }
             assert!(

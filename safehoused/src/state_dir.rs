@@ -13,6 +13,7 @@
 //! everything else inside is covered by the directory's mode.
 
 use anyhow::{ensure, Context, Result};
+use rustix::fs::OFlags;
 use std::{
     fs,
     io::{self, Write},
@@ -52,7 +53,7 @@ pub fn prepare_session(
     // A FIFO must not block the open before we can check the file type.
     let file = match fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+        .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY).bits() as i32)
         .open(&path)
     {
         Ok(file) => file,
@@ -147,6 +148,7 @@ pub fn write_session(session_path: &Path, contents: &str) -> io::Result<()> {
 mod tests {
     use super::*;
     use crate::test_support::Scratch;
+    use rustix::{fs::Mode, process::umask};
     use std::{
         os::unix::{fs::PermissionsExt, net::UnixListener},
         sync::{Mutex, MutexGuard},
@@ -165,7 +167,7 @@ mod tests {
     /// a test elsewhere that creates a file meanwhile gets 022's ordinary
     /// modes, and none of them asserts a mode it did not set itself.
     struct Umask022 {
-        previous: libc::mode_t,
+        previous: Mode,
         _serial: MutexGuard<'static, ()>,
     }
 
@@ -175,9 +177,7 @@ mod tests {
             let serial = SERIAL
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            // SAFETY: `umask` only swaps the calling process's file mode
-            // creation mask; it cannot fail and touches no memory.
-            let previous = unsafe { libc::umask(0o022) };
+            let previous = umask(Mode::from_bits_retain(0o022));
             Self {
                 previous,
                 _serial: serial,
@@ -187,8 +187,7 @@ mod tests {
 
     impl Drop for Umask022 {
         fn drop(&mut self) {
-            // SAFETY: as in `pin`.
-            unsafe { libc::umask(self.previous) };
+            umask(self.previous);
         }
     }
 

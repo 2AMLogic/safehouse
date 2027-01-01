@@ -9,9 +9,24 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use rustix::process::Pid;
 use serde_json::{json, Map, Value};
 
 use crate::envelope::Envelope;
+
+/// The id of a process a test's script started, as the script printed it.
+///
+/// Refuses anything at or below 1. As a signal target those ids do not name
+/// one process: 0 is the caller's own process group, and a group signal to 1
+/// reaches every process the test is allowed to signal.
+pub(crate) fn parse_pid(text: &str) -> Pid {
+    let text = text.trim();
+    let id: i32 = text
+        .parse()
+        .unwrap_or_else(|err| panic!("not a process id ({err}): {text:?}"));
+    assert!(id > 1, "not one process's id: {id}");
+    Pid::from_raw(id).expect("checked to be above 1")
+}
 
 /// A unique scratch directory under the OS temp dir, cleaned up by the
 /// caller — or by a [`Scratch`], which does it on drop. Avoids pulling in a

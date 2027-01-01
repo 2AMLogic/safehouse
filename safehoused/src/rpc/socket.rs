@@ -170,8 +170,7 @@ fn open_private_dir(parent: &File, name: &OsStr, owner_mode: u32) -> io::Result<
     };
     let dir = File::from(opened?);
     let metadata = dir.metadata()?;
-    // SAFETY: geteuid takes no arguments and has no preconditions.
-    if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o077 != 0 {
+    if metadata.uid() != rustix::process::geteuid().as_raw() || metadata.mode() & 0o077 != 0 {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "RPC helper directory must be owner-only",
@@ -413,6 +412,7 @@ impl BoundListener {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustix::process::{setrlimit, Resource, Rlimit};
     use std::{fs, future::Future, time::Duration};
 
     async fn assert_accepts<T>(path: &Path, accept: impl Future<Output = io::Result<T>>) {
@@ -504,15 +504,17 @@ mod tests {
         const CHILD_DIR: &str = "SAFEHOUSE_TEST_STAGE_EMFILE";
         if let Some(dir) = std::env::var_os(CHILD_DIR) {
             let path = SocketPath::acquire(&Path::new(&dir).join("sock")).unwrap();
-            let limit = libc::rlimit {
-                rlim_cur: 0,
-                rlim_max: 0,
+            let limit = Rlimit {
+                current: Some(0),
+                maximum: Some(0),
             };
-            // SAFETY: limit is initialized and valid for the duration of the call.
-            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+            setrlimit(Resource::Nofile, limit).unwrap();
             for _ in 0..3 {
                 let result = Staging::create(&path);
-                assert!(matches!(result, Err(e) if e.raw_os_error() == Some(libc::EMFILE)));
+                assert!(matches!(
+                    result,
+                    Err(e) if e.raw_os_error() == Some(rustix::io::Errno::MFILE.raw_os_error())
+                ));
             }
             return;
         }
@@ -761,8 +763,8 @@ mod tests {
             return;
         };
         let mask = u32::from_str_radix(&mask, 8).unwrap();
-        // SAFETY: umask only changes file creation permissions in this child.
-        unsafe { libc::umask(mask) };
+        // This changes file creation permissions in this child only.
+        rustix::process::umask(Mode::from_bits_retain(mask));
 
         /// `system.posix_acl_default` in its on-disk form: version 2, then
         /// (tag, permissions, id) for owner, owning group and other.
