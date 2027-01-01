@@ -321,6 +321,59 @@ async fn notes_waiting_in_two_rooms_are_both_transcribed() {
 }
 
 #[tokio::test]
+async fn queued_audio_keeps_the_edit_and_rechecks_for_stored_transcripts() {
+    let (hs, dir, gate, mut daemon) = voice_daemon("safehoused-voice-edit").await;
+    let mut edit = note("$edit");
+    edit["content"]["m.relates_to"] = json!({"rel_type": "m.replace", "event_id": "$old"});
+    edit["content"]["m.new_content"] = json!({
+        "msgtype": "m.audio", "body": "corrected.ogg", "url": "mxc://example.org/a"
+    });
+    // The worker reports the filename it received when the file is too large.
+    edit["content"]["info"] = json!({"size": transcribe::DEFAULT_MAX_BYTES + 1});
+    hs.post(edit.clone());
+    hs.post(note("$saved"));
+    hs.post(human("$after", None, "after"));
+
+    // Stop between routing the response and pumping the queue.
+    let response = daemon
+        .client
+        .sync_once(SyncSettings::default())
+        .await
+        .expect("sync");
+    route_response(
+        &daemon.client,
+        &daemon.contexts,
+        response,
+        &mut daemon.rooms,
+        Pass::Live,
+    )
+    .await;
+    let mailbox = &daemon.contexts.registry.mailbox;
+    let head = mailbox.deferred_head(ROOM).await.unwrap().unwrap();
+    assert_eq!(head.event, edit.to_string());
+    assert!(mailbox.deferred_targets(ROOM, "$old").await.unwrap());
+    assert!(daemon.bodies().await.is_empty());
+
+    // A backfill completed while the second note waited. The gate stays shut.
+    let voice = daemon.contexts.transcriber.as_ref().unwrap();
+    let saved = Transcription::Transcribed {
+        body: "🎙 (audio) already done".into(),
+        transcript: "already done".into(),
+    };
+    assert!(voice.persist("$saved", &saved).await);
+    daemon.sync_until_mail(3).await;
+    let bodies = daemon.bodies().await;
+    assert_eq!(bodies[0].0, "$edit");
+    assert!(bodies[0].1.ends_with(") corrected.ogg"), "{bodies:?}");
+    assert_eq!(
+        bodies[1..],
+        pairs(&[("$saved", saved.body()), ("$after", "after")])
+    );
+    assert_eq!(hs.log.lock().unwrap().sends, 0);
+    finish(daemon, &gate, &dir);
+}
+
+#[tokio::test]
 async fn an_edit_and_a_redaction_of_a_waiting_note_follow_it() {
     let (hs, dir, gate, mut daemon) = voice_daemon("safehoused-voice-redacted").await;
     hs.post(note("$note"));
