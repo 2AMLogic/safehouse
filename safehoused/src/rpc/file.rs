@@ -50,10 +50,7 @@ fn too_large() -> String {
 }
 
 fn sha256_hex(data: &[u8]) -> String {
-    Sha256::digest(data)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    format!("{:x}", Sha256::digest(data))
 }
 
 #[derive(Debug)]
@@ -140,19 +137,20 @@ fn downloadable(msgtype: &MessageType) -> Result<(&FileMessageEventContent, u64)
     Ok((file, advertised))
 }
 
-/// The real bytes against the limit, the event's size and the caller's hash.
-fn verify(data: &[u8], advertised: u64, expected_sha256: &str) -> Result<()> {
+/// Check the byte limit, advertised size and expected hash, then return the lowercase digest.
+fn verify(data: &[u8], advertised: u64, expected_sha256: &str) -> Result<String> {
     anyhow::ensure!(data.len() <= MAX_FILE_BYTES, "{}", too_large());
     anyhow::ensure!(
         data.len() as u64 == advertised,
         "length mismatch: the event states {advertised} bytes, the file has {}",
         data.len()
     );
+    let sha256 = sha256_hex(data);
     anyhow::ensure!(
-        sha256_hex(data).eq_ignore_ascii_case(expected_sha256),
+        sha256.eq_ignore_ascii_case(expected_sha256),
         "sha256 mismatch: the file is not the one expected"
     );
-    Ok(())
+    Ok(sha256)
 }
 
 /// `{"op":"fetch_file","event_id":"$…","sha256":"…","room"?}`.
@@ -194,14 +192,14 @@ pub(super) async fn fetch_file(req: &Value, client: &Client) -> Result<Value> {
         .await
         .context("downloading the file")?
         .context("the event carries no media source")?;
-    verify(&data, advertised, expected)?;
+    let sha256 = verify(&data, advertised, expected)?;
     Ok(json!({
         "ok": true,
         "event_id": event_id.as_str(),
         "name": file.filename(),
         "mimetype": file.info.as_ref().and_then(|i| i.mimetype.as_deref()),
         "size": data.len(),
-        "sha256": sha256_hex(&data),
+        "sha256": sha256,
         "data_base64": base64::engine::general_purpose::STANDARD.encode(&data),
     }))
 }
@@ -255,9 +253,9 @@ mod tests {
             sha,
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
-        verify(b"abc", 3, &sha).unwrap();
-        verify(b"abc", 3, &sha.to_uppercase()).unwrap();
-        let err = |r: Result<()>| format!("{:#}", r.unwrap_err());
+        assert_eq!(verify(b"abc", 3, &sha).unwrap(), sha);
+        assert_eq!(verify(b"abc", 3, &sha.to_ascii_uppercase()).unwrap(), sha);
+        let err = |r: Result<String>| format!("{:#}", r.unwrap_err());
         assert!(err(verify(b"abc", 4, &sha)).contains("length mismatch"));
         assert!(err(verify(b"abd", 3, &sha)).contains("sha256 mismatch"));
         let big = vec![0; MAX_FILE_BYTES + 1];
