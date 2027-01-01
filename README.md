@@ -605,6 +605,15 @@ room, unknown event) is `{"ok": false, "error": "<reason>"}`.
 Run `safehouse-mcp --help` for the full flag list. With no subcommand (or on a bare TTY), the
 binary keeps its original behavior unchanged: a stdio MCP server for an MCP client to launch.
 
+**A flag's value can be any text except `--help`, `-h`, `--version` and `-V` (#648).** A value is
+taken as given even when it starts with a dash (`--body '--other'`). One of those four words in a
+value's place is an error that names the flag, and the command does not run:
+`safehouse-mcp leave --room fleet-ops --reason --help` neither prints the help nor leaves the room.
+It used to print the help and exit 0, which a script passing a variable as the value took for
+success. Where a flag may stand, including after a subcommand's other flags, the four words still
+print the help or the version and exit 0. To send a message that is exactly one of them, use the
+`safehouse_send` MCP tool.
+
 **Messages `read` can't decrypt (#252):** the `read` reply carries `undecryptable`, a count of
 events in the batch the daemon could not decrypt and so returned no row for (redacted events and
 reactions aside). A daemon older than the field omits it; treat that as unknown, not zero. See
@@ -874,7 +883,8 @@ it's safe to display embedded tokens.
 The firewall fails **closed** if an explicitly configured file is missing, the file doesn't parse,
 or a `remote` rule requires a repository config the shim can't read. With no deny file, behavior is
 unchanged. `--help` and `--version` still work from inside a denied repository because they reach
-no room.
+no room. Everything else is refused before the shim acts on an argument: it reports the firewall,
+not a mistake in the flags, and reads no `send-image` file.
 
 `path` rules match whole directory names. `path /` covers every working directory. `path ~` and
 `path ~/` cover `$HOME` and everything under it. If `HOME` is set to an empty string, `~` expands to

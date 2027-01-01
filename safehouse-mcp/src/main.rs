@@ -83,35 +83,39 @@ fn main() -> Result<()> {
         })
         .collect::<Result<Vec<_>>>()?;
 
+    // The command line is read once (#648), and reading it touches nothing.
+    // What it asks for is acted on below.
+    let line = parse_args(&raw_args);
+
     // Answer --help/--version before anything else so they work regardless of
     // whether stdin is a TTY, a pipe, or /dev/null (e.g. in CI).
-    for arg in &raw_args {
-        match arg.as_str() {
-            "--help" | "-h" => {
-                print_usage(&mut std::io::stdout());
-                return Ok(());
-            }
-            "--version" | "-V" => {
-                println!("safehouse-mcp {}", env!("CARGO_PKG_VERSION"));
-                return Ok(());
-            }
-            _ => {}
+    match line.request {
+        Some(Request::Help) => {
+            print_usage(&mut std::io::stdout());
+            return Ok(());
         }
+        Some(Request::Version) => {
+            println!("safehouse-mcp {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        None => {}
     }
 
     // Invention firewall (#181): refuse the whole invocation — MCP server mode
     // included — when this working directory or its git remote is on the
     // operator's deny list. Checked after --help/--version (which reach no
-    // room and leak nothing) and before any op is built, because the refusal
-    // is about *where this ran*, not about which op it was asked for.
+    // room and leak nothing) and before any op is built or any file it needs
+    // is read, because the refusal is about *where this ran*, not about which
+    // op it was asked for. A mistake in the arguments is reported after it
+    // for the same reason.
     guard::enforce_firewall()?;
 
     // One-shot operator CLI: `safehouse-mcp <subcommand> [flags...]`. Only
     // dispatches for a recognized subcommand name in first position, so a
     // bare invocation (no args) falls through unchanged to the stdio MCP
     // server below — see AC "no subcommand preserves existing behavior".
-    if let Some(sub) = raw_args.first() {
-        if let Some(command) = build_cli_op(sub, &raw_args[1..])? {
+    if let Some(sub) = line.sub {
+        if let Some(command) = build_cli_op(sub, line.flags)? {
             return run_cli(sub, command);
         }
         if !sub.starts_with('-') {
@@ -345,7 +349,7 @@ fn print_usage(out: &mut impl Write) {
     );
 }
 
-/// A CLI subcommand, parsed: the op the daemon will see, plus whatever only
+/// A CLI subcommand, built: the op the daemon will see, plus whatever only
 /// the shim does with the reply.
 #[derive(Debug)]
 struct CliCommand {
@@ -355,31 +359,22 @@ struct CliCommand {
     output: Option<PathBuf>,
 }
 
-impl CliCommand {
-    fn op(op: Value) -> Self {
-        Self { op, output: None }
-    }
+/// What this binary answers by itself, under two spellings each. Neither
+/// reaches a room, so `main` answers before it consults the firewall.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Request {
+    Help,
+    Version,
 }
 
-/// Builds a CLI subcommand from its arguments. Returns `Ok(None)` when `sub`
-/// isn't a recognized subcommand name, signaling the caller to fall through
-/// to stdio-MCP-server mode instead. Socket-free — the unit tests
-/// below exercise this directly, no daemon required.
-fn build_cli_op(sub: &str, args: &[String]) -> Result<Option<CliCommand>> {
-    let command = match sub {
-        "read" => CliCommand::op(build_read_op(args)?),
-        "send" => CliCommand::op(build_send_op(args)?),
-        "send-image" => CliCommand::op(build_send_image_op(args)?),
-        "check" => CliCommand::op(build_check_op(args)?),
-        "list-rooms" => CliCommand::op(build_list_rooms_op(args)?),
-        "status" => CliCommand::op(build_status_op(args)?),
-        "invite" => CliCommand::op(build_invite_op(args)?),
-        "leave" => CliCommand::op(build_leave_op(args)?),
-        "members" => CliCommand::op(build_members_op(args)?),
-        "fetch-media" => build_fetch_media_op(args)?,
-        _ => return Ok(None),
-    };
-    Ok(Some(command))
+impl Request {
+    fn named(word: &str) -> Option<Self> {
+        match word {
+            "--help" | "-h" => Some(Self::Help),
+            "--version" | "-V" => Some(Self::Version),
+            _ => None,
+        }
+    }
 }
 
 /// What one command-line flag does to the op being built.
@@ -396,188 +391,253 @@ enum Flag {
     Default,
 }
 
-/// The one argument loop behind every subcommand: fills `op` from `args`,
-/// accepting only the flags in `flags`. A repeated flag's last value wins,
-/// and every flag named in `required` must appear. Whatever else a subcommand
-/// checks, it checks on the op this returns.
-fn parse_flags(
-    sub: &str,
-    args: &[String],
-    mut op: Value,
-    flags: &[(&str, Flag)],
-    required: &[&str],
-) -> Result<Value> {
-    let mut seen = Vec::new();
-    let mut args = args.iter();
-    while let Some(arg) = args.next() {
-        let Some(&(flag, kind)) = flags.iter().find(|(flag, _)| flag == arg) else {
-            bail!("{sub}: unknown argument {arg:?}");
-        };
-        let mut value = || {
-            args.next()
-                .with_context(|| format!("{flag} requires a value"))
-        };
-        match kind {
-            Flag::Text(field) => op[field] = json!(value()?),
-            Flag::Count(field) => {
-                let raw = value()?;
-                let count: u64 = raw.parse().with_context(|| {
-                    format!("{flag} must be a non-negative integer, got {raw:?}")
-                })?;
-                op[field] = json!(count);
-            }
-            Flag::Set(field, on) => op[field] = json!(on),
-            Flag::Default => {}
-        }
-        seen.push(flag);
-    }
-    for flag in required {
-        anyhow::ensure!(seen.contains(flag), "{sub}: {flag} is required");
-    }
-    Ok(op)
-}
+/// What `flag` does for the subcommand `sub`, or `None` if `sub` does not
+/// take it. A word that is no subcommand takes no flag at all.
+fn flag_kind(sub: &str, flag: &str) -> Option<Flag> {
+    Some(match (sub, flag) {
+        ("read", "--room") => Flag::Text("room"),
+        ("read", "--limit") => Flag::Count("limit"),
 
-fn build_read_op(args: &[String]) -> Result<Value> {
-    let flags = [
-        ("--room", Flag::Text("room")),
-        ("--limit", Flag::Count("limit")),
-    ];
-    parse_flags("read", args, json!({"op": "read"}), &flags, &[])
-}
-
-fn build_send_op(args: &[String]) -> Result<Value> {
-    let flags = [
-        ("--to", Flag::Text("to")),
-        ("--body", Flag::Text("body")),
-        ("--type", Flag::Text("type")),
-        ("--task-id", Flag::Text("task_id")),
-        ("--thread-root", Flag::Text("thread_root")),
-        ("--room", Flag::Text("room")),
-        ("--wake", Flag::Set("wake", true)),
+        ("send", "--to") => Flag::Text("to"),
+        ("send", "--body") => Flag::Text("body"),
+        ("send", "--type") => Flag::Text("type"),
+        ("send", "--task-id") => Flag::Text("task_id"),
+        ("send", "--thread-root") => Flag::Text("thread_root"),
+        ("send", "--room") => Flag::Text("room"),
+        ("send", "--wake") => Flag::Set("wake", true),
         // #277: ask for, or decline, a spoken copy of this reply. Which
         // one the daemon does otherwise is `[tts].when` on its side.
-        ("--speak", Flag::Set("speak", true)),
-        ("--no-speak", Flag::Set("speak", false)),
-    ];
-    let required = ["--to", "--body"];
-    let op = parse_flags("send", args, json!({"op": "send"}), &flags, &required)?;
-    if let Some(kind) = op.get("type").and_then(Value::as_str) {
-        anyhow::ensure!(
-            KNOWN_MESSAGE_TYPES.contains(&kind),
-            "send: --type must be one of {KNOWN_MESSAGE_TYPES:?}, got {kind:?}"
-        );
-    }
-    Ok(op)
-}
+        ("send", "--speak") => Flag::Set("speak", true),
+        ("send", "--no-speak") => Flag::Set("speak", false),
 
-fn build_send_image_op(args: &[String]) -> Result<Value> {
-    let flags = [
-        ("--file", Flag::Text("file")),
-        ("--room", Flag::Text("room")),
-        ("--caption", Flag::Text("caption")),
-        ("--to", Flag::Text("to")),
-        ("--reply-to", Flag::Text("reply_to")),
-    ];
-    send_image::build_op(&parse_flags("send-image", args, json!({}), &flags, &[])?)
-}
+        ("send-image", "--file") => Flag::Text("file"),
+        ("send-image", "--room") => Flag::Text("room"),
+        ("send-image", "--caption") => Flag::Text("caption"),
+        ("send-image", "--to") => Flag::Text("to"),
+        ("send-image", "--reply-to") => Flag::Text("reply_to"),
 
-/// `check` inverts the MCP tool's default: run bare, this is always a
-/// stateless peek (no cursor advance). Advancing the persona's mailbox
-/// cursor requires the explicit `--consume` flag. This is the read-vs-check
-/// trap the issue calls out — the CLI makes the safe choice the default.
-fn build_check_op(args: &[String]) -> Result<Value> {
-    let flags = [
-        ("--consume", Flag::Set("peek", false)),
+        ("check", "--consume") => Flag::Set("peek", false),
         // Already the default; accepted so `--peek` is always valid to
         // write explicitly at the call site. It sets nothing, so beside a
         // `--consume` the check still consumes.
-        ("--peek", Flag::Default),
-        ("--limit", Flag::Count("limit")),
-    ];
-    let op = json!({"op": "check", "peek": true});
-    parse_flags("check", args, op, &flags, &[])
+        ("check", "--peek") => Flag::Default,
+        ("check", "--limit") => Flag::Count("limit"),
+
+        ("invite", "--room") => Flag::Text("room"),
+        ("invite", "--user") => Flag::Text("user"),
+
+        // `--reason` is recorded on the membership event the room's other
+        // members see.
+        ("leave", "--room") => Flag::Text("room"),
+        ("leave", "--reason") => Flag::Text("reason"),
+
+        ("members", "--room") => Flag::Text("room"),
+
+        // `--event-id` is the `event_id` of a `read` row or `check` entry
+        // that carries an `attachment`. `--output` never reaches the daemon:
+        // it only says where the shim writes the bytes (see `media.rs`).
+        ("fetch-media", "--event-id") => Flag::Text("event_id"),
+        ("fetch-media", "--room") => Flag::Text("room"),
+        ("fetch-media", "--output") => Flag::Text("output"),
+
+        // `list-rooms` and `status` take no flags.
+        _ => return None,
+    })
 }
 
-fn build_list_rooms_op(args: &[String]) -> Result<Value> {
-    parse_flags("list-rooms", args, json!({"op": "list_rooms"}), &[], &[])
+/// A `--limit`-style value as the number it must be.
+fn count(flag: &str, raw: &str) -> Result<u64> {
+    raw.parse()
+        .with_context(|| format!("{flag} must be a non-negative integer, got {raw:?}"))
 }
 
-/// Onboarding a new fleet host into an existing room (#94): sends the
-/// daemon's `invite` RPC op (`safehoused/src/rpc.rs`) from an
-/// already-onboarded host's socket — see README "Running it" step 4,
-/// "Onboarding a new fleet host into an existing room". The daemon on the
-/// *receiving* end auto-joins via `on_invite`; this CLI is only the sending
-/// half.
-fn build_invite_op(args: &[String]) -> Result<Value> {
-    let flags = [
-        ("--room", Flag::Text("room")),
-        ("--user", Flag::Text("user")),
-    ];
-    let required = ["--room", "--user"];
-    parse_flags("invite", args, json!({"op": "invite"}), &flags, &required)
+/// The flags of a command line in the order given: each one's name, what it
+/// does, and its value as borrowed from the command line (empty for a flag
+/// that takes none).
+type Flags<'a> = Vec<(&'a str, Flag, &'a str)>;
+
+/// A command line, as [`parse_args`] read it.
+struct Parsed<'a> {
+    /// The first word: a subcommand's name, if [`build_cli_op`] knows it.
+    sub: Option<&'a str>,
+    /// `--help` or `--version`, if the command line asks for one.
+    request: Option<Request>,
+    /// The flags after the first word, or what is wrong with them.
+    flags: Result<Flags<'a>>,
 }
 
-/// Getting the daemon out of a room (#201): sends the daemon's `leave` RPC op,
-/// which leaves *and* forgets it. Deliberately a CLI subcommand only and **not**
-/// an MCP tool, exactly as `invite` is: this is an operator action against the
-/// host's own socket, not something an agent should reach for mid-conversation.
+/// The one reading of the command line (#648), left to right. It touches
+/// nothing — no file, no socket — so `main` can act on what it found in the
+/// order that is safe: a request for help, the firewall, then the subcommand.
 ///
-/// `--room` is required — there is no "the only joined room" shorthand for a
-/// destructive op — and `--reason` is recorded on the membership event the
-/// room's other members see.
-fn build_leave_op(args: &[String]) -> Result<Value> {
-    let flags = [
-        ("--room", Flag::Text("room")),
-        ("--reason", Flag::Text("reason")),
-    ];
-    parse_flags("leave", args, json!({"op": "leave"}), &flags, &["--room"])
-}
-
-/// Who is in a room (#250): sends the daemon's `members` RPC op, which lists
-/// the joined and invited members. Read-only, so `--room` is optional like
-/// `read`'s: with one joined room the daemon's shorthand picks it.
-fn build_members_op(args: &[String]) -> Result<Value> {
-    let flags = [("--room", Flag::Text("room"))];
-    parse_flags("members", args, json!({"op": "members"}), &flags, &[])
-}
-
-/// Opening one attachment (#366): sends the daemon's `fetch_media` op, which
-/// downloads and decrypts that one event's image or file. `--event-id` is the
-/// `event_id` of a `read` row or `check` entry that carries an `attachment`;
-/// `--room` is optional like `read`'s. `--output` never reaches the daemon:
-/// it only says where the shim writes the bytes (see `media.rs`).
-fn build_fetch_media_op(args: &[String]) -> Result<CliCommand> {
-    let flags = [
-        ("--event-id", Flag::Text("event_id")),
-        ("--room", Flag::Text("room")),
-        ("--output", Flag::Text("output")),
-    ];
-    let op = json!({"op": "fetch_media"});
-    let mut op = parse_flags("fetch-media", args, op, &flags, &["--event-id"])?;
-    // Taken back out of the op: the path is the shim's, not the daemon's.
-    let output = match op.as_object_mut().and_then(|op| op.remove("output")) {
-        Some(Value::String(path)) => {
-            // Refused here, before the daemon downloads anything. The
-            // write itself is create-new too (`media.rs`), so a file that
-            // appears in between is still left alone.
-            anyhow::ensure!(
-                !Path::new(&path).exists(),
-                "fetch-media: refusing to overwrite {path}, which already exists"
-            );
-            Some(PathBuf::from(path))
+/// A word is a value only when it directly follows a flag that takes one;
+/// every other word stands where a flag may. That decides what `--help`,
+/// `-h`, `--version` and `-V` mean:
+///
+/// - Where a flag may stand, such a word is a request. The first one is
+///   answered, whatever else is wrong with the command line.
+/// - As a value it is an error that names the flag, and no request elsewhere
+///   on the line is answered. It may have been meant either way (`leave
+///   --room fleet --reason --help`), and both guesses are unsafe: answering
+///   skips the command and exits 0, which a script takes for success, and
+///   taking it literally runs the command that help was asked about.
+///
+/// Any other value is taken as given, leading dashes included. Of the other
+/// mistakes, the first from the left is the one reported.
+fn parse_args(args: &[String]) -> Parsed<'_> {
+    let mut args = args.iter().map(String::as_str);
+    let sub = args.next();
+    let sub_name = sub.unwrap_or_default();
+    let mut request = sub.and_then(Request::named);
+    let mut flags = Vec::new();
+    // Kept rather than returned: a later word can still be a request.
+    let mut mistake = None;
+    while let Some(arg) = args.next() {
+        if let Some(asked) = Request::named(arg) {
+            request.get_or_insert(asked);
+            continue;
         }
-        _ => None,
-    };
-    Ok(CliCommand { op, output })
+        let Some(kind) = flag_kind(sub_name, arg) else {
+            mistake.get_or_insert_with(|| anyhow::anyhow!("{sub_name}: unknown argument {arg:?}"));
+            continue;
+        };
+        let mut value = "";
+        if matches!(kind, Flag::Text(_) | Flag::Count(_)) {
+            let Some(given) = args.next() else {
+                mistake.get_or_insert_with(|| anyhow::anyhow!("{arg} requires a value"));
+                break;
+            };
+            if let Some(asked) = Request::named(given) {
+                let asked = match asked {
+                    Request::Help => "help",
+                    Request::Version => "the version",
+                };
+                let flags = Err(anyhow::anyhow!(
+                    "{sub_name}: {arg} cannot take {given:?} as its value, because that \
+                     word asks for {asked}; nothing was run"
+                ));
+                return Parsed {
+                    sub,
+                    request: None,
+                    flags,
+                };
+            }
+            value = given;
+        }
+        if let Flag::Count(_) = kind {
+            if let Err(err) = count(arg, value) {
+                mistake.get_or_insert(err);
+            }
+        }
+        flags.push((arg, kind, value));
+    }
+    let flags = mistake.map_or(Ok(flags), Err);
+    Parsed {
+        sub,
+        request,
+        flags,
+    }
 }
 
-/// #85 — the daemon's liveness/staleness one-liner: `last_event_received`
-/// vs. `last_sync_completed` (are they diverging?), connection state, and any
-/// in-progress retry/backoff attempt, so diagnosing "is this cut off" doesn't
-/// require reading a multi-MB log and running `lsof`. Takes no flags, same
-/// shape as `list-rooms`.
-fn build_status_op(args: &[String]) -> Result<Value> {
-    parse_flags("status", args, json!({"op": "status"}), &[], &[])
+/// Builds a CLI subcommand from its flags as [`parse_args`] read them.
+/// Returns `Ok(None)` when `sub` isn't a recognized subcommand name, signaling
+/// the caller to fall through to stdio-MCP-server mode instead. Never opens
+/// the socket — the unit tests below exercise this directly, no daemon
+/// required — but `send-image` reads its file and `fetch-media` looks at its
+/// `--output` path here, so `main` calls this only once the firewall has let
+/// the invocation through.
+fn build_cli_op(sub: &str, flags: Result<Flags<'_>>) -> Result<Option<CliCommand>> {
+    // The op before any flag is applied, and the flags it cannot go without.
+    let (mut op, required): (Value, &[&str]) = match sub {
+        "read" => (json!({"op": "read"}), &[]),
+        "send" => (json!({"op": "send"}), &["--to", "--body"]),
+        // The arguments `send_image::build_op` makes the op from, below.
+        "send-image" => (json!({}), &[]),
+        // `check` inverts the MCP tool's default: run bare, this is always a
+        // stateless peek (no cursor advance). Advancing the persona's mailbox
+        // cursor requires the explicit `--consume` flag. This is the
+        // read-vs-check trap the issue calls out — the CLI makes the safe
+        // choice the default.
+        "check" => (json!({"op": "check", "peek": true}), &[]),
+        "list-rooms" => (json!({"op": "list_rooms"}), &[]),
+        // #85 — the daemon's liveness/staleness one-liner:
+        // `last_event_received` vs. `last_sync_completed` (are they
+        // diverging?), connection state, and any in-progress retry/backoff
+        // attempt, so diagnosing "is this cut off" doesn't require reading a
+        // multi-MB log and running `lsof`.
+        "status" => (json!({"op": "status"}), &[]),
+        // Onboarding a new fleet host into an existing room (#94): sends the
+        // daemon's `invite` RPC op (`safehoused/src/rpc.rs`) from an
+        // already-onboarded host's socket — see README "Running it" step 4,
+        // "Onboarding a new fleet host into an existing room". The daemon on
+        // the *receiving* end auto-joins via `on_invite`; this CLI is only
+        // the sending half.
+        "invite" => (json!({"op": "invite"}), &["--room", "--user"]),
+        // Getting the daemon out of a room (#201): sends the daemon's `leave`
+        // RPC op, which leaves *and* forgets it. Deliberately a CLI
+        // subcommand only and **not** an MCP tool, exactly as `invite` is:
+        // this is an operator action against the host's own socket, not
+        // something an agent should reach for mid-conversation. `--room` is
+        // required — there is no "the only joined room" shorthand for a
+        // destructive op.
+        "leave" => (json!({"op": "leave"}), &["--room"]),
+        // Who is in a room (#250): sends the daemon's `members` RPC op, which
+        // lists the joined and invited members. Read-only, so `--room` is
+        // optional like `read`'s: with one joined room the daemon's shorthand
+        // picks it.
+        "members" => (json!({"op": "members"}), &[]),
+        // Opening one attachment (#366): sends the daemon's `fetch_media` op,
+        // which downloads and decrypts that one event's image or file.
+        // `--room` is optional like `read`'s.
+        "fetch-media" => (json!({"op": "fetch_media"}), &["--event-id"]),
+        _ => return Ok(None),
+    };
+    let flags = flags?;
+    // A repeated flag's last value wins.
+    for &(flag, kind, value) in &flags {
+        match kind {
+            Flag::Text(field) => op[field] = json!(value),
+            Flag::Count(field) => op[field] = json!(count(flag, value)?),
+            Flag::Set(field, on) => op[field] = json!(on),
+            Flag::Default => {}
+        }
+    }
+    for &needed in required {
+        anyhow::ensure!(
+            flags.iter().any(|&(flag, ..)| flag == needed),
+            "{sub}: {needed} is required"
+        );
+    }
+
+    // Whatever else a subcommand checks, it checks on the op as built.
+    let mut output = None;
+    match sub {
+        "send" => {
+            if let Some(kind) = op.get("type").and_then(Value::as_str) {
+                anyhow::ensure!(
+                    KNOWN_MESSAGE_TYPES.contains(&kind),
+                    "send: --type must be one of {KNOWN_MESSAGE_TYPES:?}, got {kind:?}"
+                );
+            }
+        }
+        "send-image" => op = send_image::build_op(&op)?,
+        "fetch-media" => {
+            // Taken back out of the op: the path is the shim's, not the daemon's.
+            if let Some(Value::String(path)) = op.as_object_mut().and_then(|op| op.remove("output"))
+            {
+                // Refused here, before the daemon downloads anything. The
+                // write itself is create-new too (`media.rs`), so a file that
+                // appears in between is still left alone.
+                anyhow::ensure!(
+                    !Path::new(&path).exists(),
+                    "fetch-media: refusing to overwrite {path}, which already exists"
+                );
+                output = Some(PathBuf::from(path));
+            }
+        }
+        _ => {}
+    }
+    Ok(Some(CliCommand { op, output }))
 }
 
 /// #364: tells the daemon that a `check` reply has been written out, so its
@@ -1038,42 +1098,54 @@ mod tests {
         v.iter().map(|s| s.to_string()).collect()
     }
 
+    /// Reads `sub` and `flags` as one command line and builds its command,
+    /// as `main` does either side of the firewall.
+    fn cli_command(sub: &str, flags: &[&str]) -> Result<Option<CliCommand>> {
+        let line = args(&[&[sub], flags].concat());
+        build_cli_op(sub, parse_args(&line).flags)
+    }
+
+    /// The op [`cli_command`] builds for a word that is a subcommand.
+    fn cli_op(sub: &str, flags: &[&str]) -> Result<Value> {
+        cli_command(sub, flags).map(|command| command.expect("a subcommand").op)
+    }
+
     #[test]
     fn unrecognized_subcommand_falls_through() {
         // `Ok(None)` is the signal main() uses to fall back to stdio-MCP-server
         // mode — a bare invocation (empty argv) must never be routed to the
         // CLI dispatcher at all, and any non-subcommand first word must not
         // be mistaken for one.
-        assert!(build_cli_op("not-a-subcommand", &[]).unwrap().is_none());
-        assert!(build_cli_op("--help", &[]).unwrap().is_none());
+        assert!(cli_command("not-a-subcommand", &[]).unwrap().is_none());
+        assert!(cli_command("--help", &[]).unwrap().is_none());
     }
 
     #[test]
     fn read_defaults_to_no_room_or_limit() {
-        let op = build_read_op(&[]).unwrap();
+        let op = cli_op("read", &[]).unwrap();
         assert_eq!(op, json!({"op": "read"}));
     }
 
     #[test]
     fn read_parses_room_and_limit() {
-        let op = build_read_op(&args(&["--room", "fleet-ops", "--limit", "5"])).unwrap();
+        let op = cli_op("read", &["--room", "fleet-ops", "--limit", "5"]).unwrap();
         assert_eq!(op, json!({"op": "read", "room": "fleet-ops", "limit": 5}));
     }
 
     #[test]
     fn read_rejects_unknown_flag() {
-        assert!(build_read_op(&args(&["--bogus"])).is_err());
+        assert!(cli_op("read", &["--bogus"]).is_err());
     }
 
     #[test]
     fn read_rejects_non_numeric_limit() {
-        assert!(build_read_op(&args(&["--limit", "not-a-number"])).is_err());
+        assert!(cli_op("read", &["--limit", "not-a-number"]).is_err());
     }
 
     #[test]
     fn limit_needs_a_value_and_it_cannot_be_negative() {
         for sub in ["read", "check"] {
-            let err = |flags: &[&str]| build_cli_op(sub, &args(flags)).unwrap_err().to_string();
+            let err = |flags: &[&str]| cli_command(sub, flags).unwrap_err().to_string();
             assert_eq!(err(&["--limit"]), "--limit requires a value");
             assert_eq!(
                 err(&["--limit", "-1"]),
@@ -1084,8 +1156,7 @@ mod tests {
 
     #[test]
     fn every_subcommand_words_a_flag_mistake_the_same_way() {
-        let err =
-            |sub: &str, flags: &[&str]| build_cli_op(sub, &args(flags)).unwrap_err().to_string();
+        let err = |sub: &str, flags: &[&str]| cli_command(sub, flags).unwrap_err().to_string();
         assert_eq!(
             err("members", &["--bogus"]),
             "members: unknown argument \"--bogus\""
@@ -1107,28 +1178,231 @@ mod tests {
         );
     }
 
+    // ---- `--help` and `--version` are read where they stand (#648) ---------
+
+    const SUBCOMMANDS: [&str; 10] = [
+        "read",
+        "send",
+        "send-image",
+        "check",
+        "list-rooms",
+        "status",
+        "invite",
+        "leave",
+        "members",
+        "fetch-media",
+    ];
+
+    const REQUESTS: [(&str, Request); 4] = [
+        ("--help", Request::Help),
+        ("-h", Request::Help),
+        ("--version", Request::Version),
+        ("-V", Request::Version),
+    ];
+
+    /// What [`parse_args`] makes of a command line: its request, and whether
+    /// its flags are in order (`Ok`) or what is wrong with them.
+    fn read(line: &[&str]) -> (Option<Request>, Result<(), String>) {
+        let line = args(line);
+        let parsed = parse_args(&line);
+        let flags = parsed.flags.map(drop).map_err(|err| err.to_string());
+        (parsed.request, flags)
+    }
+
+    /// Every subcommand paired with each of its flags that takes a value.
+    fn value_slots() -> Vec<(&'static str, &'static str)> {
+        let flags = [
+            "--room",
+            "--limit",
+            "--to",
+            "--body",
+            "--type",
+            "--task-id",
+            "--thread-root",
+            "--wake",
+            "--speak",
+            "--no-speak",
+            "--file",
+            "--caption",
+            "--reply-to",
+            "--consume",
+            "--peek",
+            "--user",
+            "--reason",
+            "--event-id",
+            "--output",
+        ];
+        let mut slots = Vec::new();
+        for sub in SUBCOMMANDS {
+            for flag in flags {
+                if let Some(Flag::Text(_) | Flag::Count(_)) = flag_kind(sub, flag) {
+                    slots.push((sub, flag));
+                }
+            }
+        }
+        slots
+    }
+
+    /// The reported case and every one like it: `send --body --version`
+    /// printed the version and exited 0, with nothing sent.
+    #[test]
+    fn a_request_word_in_a_value_slot_is_an_error_naming_the_flag() {
+        let slots = value_slots();
+        assert_eq!(slots.len(), 22, "{slots:?}");
+        for (sub, flag) in slots {
+            for (word, _) in REQUESTS {
+                let (request, flags) = read(&[sub, flag, word]);
+                assert_eq!(request, None, "{sub} {flag} {word}");
+                let err = flags.unwrap_err();
+                assert!(
+                    err.starts_with(&format!("{sub}: {flag} cannot take {word:?} as its value")),
+                    "{err}"
+                );
+                assert!(err.ends_with("nothing was run"), "{err}");
+                // The command is not built, whatever else is on the line.
+                assert!(
+                    cli_command(sub, &[flag, word]).is_err(),
+                    "{sub} {flag} {word}"
+                );
+                // A request made elsewhere on the line does not excuse it.
+                for line in [
+                    [sub, "--help", flag, word],
+                    [sub, flag, word, "--version"],
+                    [sub, "--bogus", flag, word],
+                ] {
+                    assert_eq!(read(&line), (None, Err(err.clone())), "{line:?}");
+                }
+            }
+        }
+        assert_eq!(
+            read(&["leave", "--room", "fleet", "--reason", "--help"]).1,
+            Err(
+                "leave: --reason cannot take \"--help\" as its value, because that word asks \
+                 for help; nothing was run"
+                    .to_owned()
+            )
+        );
+        assert_eq!(
+            read(&["send", "--to", "*", "--body", "-V"]).1,
+            Err(
+                "send: --body cannot take \"-V\" as its value, because that word asks for the \
+                 version; nothing was run"
+                    .to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn a_request_word_where_a_flag_may_stand_is_a_request() {
+        assert_eq!(read(&[]), (None, Ok(())));
+        for (word, request) in REQUESTS {
+            let asked = Some(request);
+            // Alone, before a subcommand, and after one.
+            assert_eq!(read(&[word]).0, asked);
+            assert_eq!(read(&[word, "send", "--body", "-h"]).0, asked);
+            for sub in SUBCOMMANDS {
+                assert_eq!(read(&[sub, word]).0, asked, "{sub} {word}");
+            }
+            // Trailing, after flags with and without a value.
+            assert_eq!(
+                read(&["send", "--to", "x", "--body", "hi", "--wake", word]).0,
+                asked
+            );
+            assert_eq!(read(&["check", "--consume", word]).0, asked);
+            // Whatever else is wrong with the line, as before: a missing
+            // flag, an unknown one, a bad number, or no subcommand at all.
+            assert_eq!(read(&["send", word]).0, asked);
+            assert_eq!(read(&["read", "--bogus", word]).0, asked);
+            assert_eq!(read(&["read", "--limit", "many", word]).0, asked);
+            // Only a subcommand's own flags take a value.
+            assert_eq!(read(&["status", "--room", word]).0, asked);
+            assert_eq!(read(&["not-a-subcommand", "--room", word]).0, asked);
+            assert_eq!(read(&["--room", word]).0, asked);
+        }
+        // The first of several is the one answered.
+        assert_eq!(read(&["read", "-V", "--help"]).0, Some(Request::Version));
+        assert_eq!(read(&["-h", "--version"]).0, Some(Request::Help));
+    }
+
+    /// Only the four words are held back. Anything else after a flag that
+    /// takes a value is that value, however much it looks like a flag.
+    #[test]
+    fn any_other_leading_dash_value_is_taken_as_given() {
+        for value in [
+            "--other",
+            "--helpful",
+            "--versions",
+            "--Help",
+            "-H",
+            "-v",
+            "-hh",
+            "--",
+            "-",
+            "",
+            "--body",
+        ] {
+            assert_eq!(
+                cli_op("send", &["--to", value, "--body", value]).unwrap(),
+                json!({"op": "send", "to": value, "body": value}),
+            );
+            assert_eq!(
+                cli_op("leave", &["--room", "fleet", "--reason", value]).unwrap(),
+                json!({"op": "leave", "room": "fleet", "reason": value}),
+            );
+            assert_eq!(read(&["read", "--room", value]), (None, Ok(())));
+        }
+    }
+
+    /// Reading the command line looks at no file, so it can come before the
+    /// firewall. The file checks belong to building the command, after it.
+    #[test]
+    fn only_building_the_command_looks_at_its_files() {
+        let scratch = tempfile::tempdir().unwrap();
+        let taken = scratch.path().join("keep.png");
+        std::fs::write(&taken, b"original").unwrap();
+        let missing = scratch.path().join("missing.png");
+        let lines = [
+            ["send-image", "--file", missing.to_str().unwrap(), "", ""],
+            [
+                "fetch-media",
+                "--event-id",
+                "$e:x",
+                "--output",
+                taken.to_str().unwrap(),
+            ],
+        ];
+        for line in lines {
+            let line: Vec<&str> = line.into_iter().filter(|word| !word.is_empty()).collect();
+            assert_eq!(read(&line), (None, Ok(())), "{line:?}");
+            assert!(cli_command(line[0], &line[1..]).is_err(), "{line:?}");
+        }
+    }
+
     #[test]
     fn send_requires_to_and_body() {
-        assert!(build_send_op(&[]).is_err());
-        assert!(build_send_op(&args(&["--to", "research_agent"])).is_err());
-        assert!(build_send_op(&args(&["--body", "hi"])).is_err());
+        assert!(cli_op("send", &[]).is_err());
+        assert!(cli_op("send", &["--to", "research_agent"]).is_err());
+        assert!(cli_op("send", &["--body", "hi"]).is_err());
     }
 
     #[test]
     fn send_builds_full_op() {
-        let op = build_send_op(&args(&[
-            "--to",
-            "research_agent",
-            "--body",
-            "status?",
-            "--type",
-            "task",
-            "--task-id",
-            "abc123",
-            "--room",
-            "fleet-ops",
-            "--wake",
-        ]))
+        let op = cli_op(
+            "send",
+            &[
+                "--to",
+                "research_agent",
+                "--body",
+                "status?",
+                "--type",
+                "task",
+                "--task-id",
+                "abc123",
+                "--room",
+                "fleet-ops",
+                "--wake",
+            ],
+        )
         .unwrap();
         assert_eq!(
             op,
@@ -1146,14 +1420,10 @@ mod tests {
 
     #[test]
     fn send_rejects_unknown_message_type() {
-        let err = build_send_op(&args(&[
-            "--to",
-            "x",
-            "--body",
-            "hi",
-            "--type",
-            "not-a-real-type",
-        ]))
+        let err = cli_op(
+            "send",
+            &["--to", "x", "--body", "hi", "--type", "not-a-real-type"],
+        )
         .unwrap_err();
         assert!(err.to_string().contains("--type"));
     }
@@ -1162,7 +1432,7 @@ mod tests {
     fn send_checks_only_the_last_of_a_repeated_type() {
         let send = |first: &str, last: &str| {
             let flags = ["--to", "x", "--body", "hi", "--type", first, "--type", last];
-            build_send_op(&args(&flags))
+            cli_op("send", &flags)
         };
         assert_eq!(send("not-a-real-type", "task").unwrap()["type"], "task");
         let err = send("task", "not-a-real-type").unwrap_err().to_string();
@@ -1174,7 +1444,7 @@ mod tests {
     fn send_takes_a_thread_root_and_the_help_lists_it() {
         let flags = ["--to", "x", "--body", "hi", "--thread-root", "$root:x"];
         assert_eq!(
-            build_send_op(&args(&flags)).unwrap(),
+            cli_op("send", &flags).unwrap(),
             json!({"op": "send", "to": "x", "body": "hi", "thread_root": "$root:x"})
         );
         let mut help = Vec::new();
@@ -1188,25 +1458,21 @@ mod tests {
     #[test]
     fn send_defaults_to_no_speak_field_so_the_daemons_policy_decides() {
         // Omitted is not the same as false: the daemon follows `[tts].when`.
-        let op = build_send_op(&args(&["--to", "x", "--body", "hi"])).unwrap();
+        let op = cli_op("send", &["--to", "x", "--body", "hi"]).unwrap();
         assert!(op.get("speak").is_none(), "{op}");
     }
 
     #[test]
     fn send_forwards_speak_and_no_speak_as_booleans() {
-        let op = build_send_op(&args(&["--to", "x", "--body", "hi", "--speak"])).unwrap();
+        let op = cli_op("send", &["--to", "x", "--body", "hi", "--speak"]).unwrap();
         assert_eq!(op["speak"], json!(true));
-        let op = build_send_op(&args(&["--to", "x", "--body", "hi", "--no-speak"])).unwrap();
+        let op = cli_op("send", &["--to", "x", "--body", "hi", "--no-speak"]).unwrap();
         assert_eq!(op["speak"], json!(false));
         // Last one wins, like any repeated flag.
-        let op = build_send_op(&args(&[
-            "--to",
-            "x",
-            "--body",
-            "hi",
-            "--speak",
-            "--no-speak",
-        ]))
+        let op = cli_op(
+            "send",
+            &["--to", "x", "--body", "hi", "--speak", "--no-speak"],
+        )
         .unwrap();
         assert_eq!(op["speak"], json!(false));
     }
@@ -1241,19 +1507,19 @@ mod tests {
     fn check_defaults_to_peek_true() {
         // The read-vs-check trap the issue names: a bare `check` must never
         // advance a persona's mailbox cursor.
-        let op = build_check_op(&[]).unwrap();
+        let op = cli_op("check", &[]).unwrap();
         assert_eq!(op, json!({"op": "check", "peek": true}));
     }
 
     #[test]
     fn check_consume_flips_peek_false() {
-        let op = build_check_op(&args(&["--consume"])).unwrap();
+        let op = cli_op("check", &["--consume"]).unwrap();
         assert_eq!(op, json!({"op": "check", "peek": false}));
     }
 
     #[test]
     fn check_explicit_peek_flag_stays_peek_true() {
-        let op = build_check_op(&args(&["--peek"])).unwrap();
+        let op = cli_op("check", &["--peek"]).unwrap();
         assert_eq!(op, json!({"op": "check", "peek": true}));
     }
 
@@ -1261,7 +1527,7 @@ mod tests {
     fn check_consume_beside_an_explicit_peek_still_consumes() {
         // `--peek` names the default and sets nothing, whichever comes first.
         for flags in [["--consume", "--peek"], ["--peek", "--consume"]] {
-            let op = build_check_op(&args(&flags)).unwrap();
+            let op = cli_op("check", &flags).unwrap();
             assert_eq!(op, json!({"op": "check", "peek": false}), "{flags:?}");
         }
     }
@@ -1391,7 +1657,7 @@ mod tests {
 
     #[test]
     fn check_parses_limit() {
-        let op = build_check_op(&args(&["--limit", "10"])).unwrap();
+        let op = cli_op("check", &["--limit", "10"]).unwrap();
         assert_eq!(op, json!({"op": "check", "peek": true, "limit": 10}));
     }
 
@@ -1508,22 +1774,22 @@ mod tests {
     #[test]
     fn list_rooms_takes_no_arguments() {
         assert_eq!(
-            build_list_rooms_op(&[]).unwrap(),
+            cli_op("list-rooms", &[]).unwrap(),
             json!({"op": "list_rooms"})
         );
-        assert!(build_list_rooms_op(&args(&["--room", "x"])).is_err());
+        assert!(cli_op("list-rooms", &["--room", "x"]).is_err());
     }
 
     #[test]
     fn members_takes_an_optional_room() {
-        assert_eq!(build_members_op(&[]).unwrap(), json!({"op": "members"}));
+        assert_eq!(cli_op("members", &[]).unwrap(), json!({"op": "members"}));
         assert_eq!(
-            build_members_op(&args(&["--room", "operator"])).unwrap(),
+            cli_op("members", &["--room", "operator"]).unwrap(),
             json!({"op": "members", "room": "operator"})
         );
-        assert!(build_members_op(&args(&["--limit", "3"])).is_err());
+        assert!(cli_op("members", &["--limit", "3"]).is_err());
         assert_eq!(
-            build_cli_op("members", &args(&["--room", "!r:x"]))
+            cli_command("members", &["--room", "!r:x"])
                 .unwrap()
                 .unwrap()
                 .op,
@@ -1535,8 +1801,8 @@ mod tests {
 
     #[test]
     fn status_takes_no_arguments() {
-        assert_eq!(build_status_op(&[]).unwrap(), json!({"op": "status"}));
-        assert!(build_status_op(&args(&["--bogus"])).is_err());
+        assert_eq!(cli_op("status", &[]).unwrap(), json!({"op": "status"}));
+        assert!(cli_op("status", &["--bogus"]).is_err());
     }
 
     // ---- `status` needs no persona (#300) ---------------------------------
@@ -1900,12 +2166,8 @@ mod tests {
     }
 
     fn cli_check(flags: &[&str], output: &mut impl Write) -> Result<bool> {
-        run_cli_to(
-            "check",
-            CliCommand::op(build_check_op(&args(flags)).unwrap()),
-            output,
-            &env::temp_dir(),
-        )
+        let command = cli_command("check", flags).unwrap().unwrap();
+        run_cli_to("check", command, output, &env::temp_dir())
     }
 
     #[test]
@@ -2039,8 +2301,7 @@ mod tests {
 
     #[test]
     fn build_cli_op_dispatches_by_subcommand() {
-        let built =
-            |sub: &str, flags: &[&str]| build_cli_op(sub, &args(flags)).unwrap().unwrap().op;
+        let built = |sub: &str, flags: &[&str]| cli_command(sub, flags).unwrap().unwrap().op;
         assert_eq!(built("list-rooms", &[]), json!({"op": "list_rooms"}));
         assert_eq!(
             built("read", &["--room", "x"]),
@@ -2058,18 +2319,18 @@ mod tests {
     }
 
     #[test]
-    fn build_invite_op_requires_room_and_user() {
-        assert!(build_invite_op(&args(&["--user", "@bot:example.com"])).is_err());
-        assert!(build_invite_op(&args(&["--room", "x"])).is_err());
+    fn invite_requires_room_and_user() {
+        assert!(cli_op("invite", &["--user", "@bot:example.com"]).is_err());
+        assert!(cli_op("invite", &["--room", "x"]).is_err());
     }
 
     #[test]
-    fn build_leave_op_requires_room_and_passes_a_reason_through() {
+    fn leave_requires_room_and_passes_a_reason_through() {
         // #201: no "the only joined room" shorthand for a destructive op.
-        assert!(build_leave_op(&args(&["--reason", "done"])).is_err());
-        assert!(build_leave_op(&args(&["--bogus"])).is_err());
+        assert!(cli_op("leave", &["--reason", "done"]).is_err());
+        assert!(cli_op("leave", &["--bogus"]).is_err());
         assert_eq!(
-            build_leave_op(&args(&["--room", "!r:x", "--reason", "project finished"])).unwrap(),
+            cli_op("leave", &["--room", "!r:x", "--reason", "project finished"]).unwrap(),
             json!({"op": "leave", "room": "!r:x", "reason": "project finished"})
         );
     }
@@ -2123,29 +2384,26 @@ mod tests {
 
     #[test]
     fn fetch_media_takes_an_event_id_and_an_optional_room() {
-        let command = build_cli_op(
-            "fetch-media",
-            &args(&["--event-id", "$e:x", "--room", "ops"]),
-        )
-        .unwrap()
-        .unwrap();
+        let command = cli_command("fetch-media", &["--event-id", "$e:x", "--room", "ops"])
+            .unwrap()
+            .unwrap();
         assert_eq!(
             command.op,
             json!({"op": "fetch_media", "event_id": "$e:x", "room": "ops"})
         );
         assert_eq!(command.output, None);
-        assert!(build_fetch_media_op(&[]).is_err());
-        assert!(build_fetch_media_op(&args(&["--room", "ops"])).is_err());
-        assert!(build_fetch_media_op(&args(&["--event-id", "$e:x", "--bogus"])).is_err());
+        assert!(cli_command("fetch-media", &[]).is_err());
+        assert!(cli_command("fetch-media", &["--room", "ops"]).is_err());
+        assert!(cli_command("fetch-media", &["--event-id", "$e:x", "--bogus"]).is_err());
     }
 
     #[test]
     fn fetch_media_output_is_the_shims_business_and_never_reaches_the_daemon() {
         let scratch = tempfile::tempdir().unwrap();
         let output = scratch.path().join("new.png");
-        let command = build_cli_op(
+        let command = cli_command(
             "fetch-media",
-            &args(&["--event-id", "$e:x", "--output", output.to_str().unwrap()]),
+            &["--event-id", "$e:x", "--output", output.to_str().unwrap()],
         )
         .unwrap()
         .unwrap();
@@ -2161,9 +2419,9 @@ mod tests {
         let output = scratch.path().join("keep.png");
         std::fs::write(&output, b"original").unwrap();
 
-        let err = build_cli_op(
+        let err = cli_command(
             "fetch-media",
-            &args(&["--event-id", "$x:e", "--output", output.to_str().unwrap()]),
+            &["--event-id", "$x:e", "--output", output.to_str().unwrap()],
         )
         .unwrap_err()
         .to_string();
@@ -2185,7 +2443,7 @@ mod tests {
         let build = |first: &Path, last: &Path| {
             let (first, last) = (first.to_str().unwrap(), last.to_str().unwrap());
             let flags = ["--event-id", "$e:x", "--output", first, "--output", last];
-            build_cli_op("fetch-media", &args(&flags))
+            cli_command("fetch-media", &flags)
         };
 
         let command = build(&taken, &free).unwrap().unwrap();
@@ -2299,8 +2557,9 @@ mod tests {
                 );
                 let mut closed = Closed { accepts_writes };
                 let err = if cli {
-                    let command =
-                        build_fetch_media_op(&args(&["--event-id", "$shot:example.org"])).unwrap();
+                    let command = cli_command("fetch-media", &["--event-id", "$shot:example.org"])
+                        .unwrap()
+                        .unwrap();
                     run_cli_to("fetch-media", command, &mut closed, scratch.path()).unwrap_err()
                 } else {
                     serve_stdio(frame.as_bytes(), &mut closed, scratch.path()).unwrap_err()
@@ -2360,14 +2619,14 @@ mod tests {
         let scratch = tempfile::tempdir().unwrap();
         let output = scratch.path().join("report.pdf");
 
-        let command = build_cli_op(
+        let command = cli_command(
             "fetch-media",
-            &args(&[
+            &[
                 "--event-id",
                 "$r:example.org",
                 "--output",
                 output.to_str().unwrap(),
-            ]),
+            ],
         )
         .unwrap()
         .unwrap();
@@ -2454,14 +2713,14 @@ mod tests {
             );
             let scratch = tempfile::tempdir().unwrap();
             let output = scratch.path().join("out.bin");
-            let command = build_cli_op(
+            let command = cli_command(
                 "fetch-media",
-                &args(&[
+                &[
                     "--event-id",
                     "$x:example.org",
                     "--output",
                     output.to_str().unwrap(),
-                ]),
+                ],
             )
             .unwrap()
             .unwrap();
