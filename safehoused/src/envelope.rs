@@ -146,7 +146,10 @@ pub enum CompletionResult {
 /// `Err` — and a `completion` envelope with no `meta` at all — as
 /// non-feed-eligible and never publish it.
 pub fn validate_completion_meta(meta: &Value) -> Result<CompletionMeta, String> {
-    let parsed: CompletionMeta = serde_json::from_value(meta.clone())
+    // Read `meta` where it is (#479). The typed payload owns its fields
+    // either way, and whatever else `meta` carries (`visibility`, extension
+    // fields) is skipped instead of being copied first.
+    let parsed = CompletionMeta::deserialize(meta)
         .map_err(|e| format!("not a valid completion-v1 object: {e}"))?;
     if parsed.schema != COMPLETION_SCHEMA {
         return Err(format!(
@@ -427,8 +430,12 @@ pub fn render(env: &Envelope) -> (String, String) {
 /// built from a URL that can carry anything an agent read from anywhere.
 /// Matrix clients are expected to sanitize `formatted_body` against an
 /// allowed-scheme list, but the daemon must not depend on every client doing
-/// that — [`sanitize_link_events`] applies the same allowlist here, at the
+/// that — [`sanitize_link_event`] applies the same allowlist here, at the
 /// only place that renders.
+///
+/// The parsed events are collected once, because a colour opener can only be
+/// accepted after its closer has been seen ([`pair_color_tags`]). Everything
+/// after that is one lazy pass straight into the HTML writer.
 fn render_body(body: &str) -> (String, String) {
     use pulldown_cmark::{html, CowStr, Event, Options, Parser};
     let parsed: Vec<(Event<'_>, std::ops::Range<usize>)> =
@@ -439,25 +446,26 @@ fn render_body(body: &str) -> (String, String) {
 
     let mut plain = String::with_capacity(body.len());
     let mut copied_to = 0;
-    let mut events = Vec::with_capacity(parsed.len());
-    for ((event, range), color) in parsed.into_iter().zip(colors) {
-        match (event, color) {
+    let mut open_links = Vec::new();
+    let events = parsed
+        .into_iter()
+        .zip(colors)
+        .filter_map(|((event, range), color)| match (event, color) {
             (Event::InlineHtml(_), Some(markup)) => {
                 // Validated colour wrapper: drop its source from the plain
                 // fallback, and emit the freshly built markup for the HTML.
                 plain.push_str(&body[copied_to..range.start]);
                 copied_to = range.end;
-                events.push(Event::InlineHtml(CowStr::from(markup)));
+                Some(Event::InlineHtml(CowStr::from(markup)))
             }
-            (Event::Html(raw) | Event::InlineHtml(raw), _) => events.push(Event::Text(raw)),
-            (other, _) => events.push(other),
-        }
-    }
-    plain.push_str(&body[copied_to..]);
-
-    let events = sanitize_link_events(events);
+            (Event::Html(raw) | Event::InlineHtml(raw), _) => Some(Event::Text(raw)),
+            (other, _) => sanitize_link_event(&mut open_links, other),
+        });
     let mut out = String::new();
-    html::push_html(&mut out, events.into_iter());
+    html::push_html(&mut out, events);
+    // The closure above fills `plain` as the writer pulls events, so the text
+    // after the last colour wrapper can only be added once the writer is done.
+    plain.push_str(&body[copied_to..]);
     (plain, out.trim_end().to_owned())
 }
 
@@ -610,7 +618,7 @@ fn pair_color_tags(
 
 /// The URL schemes a rendered `<a href>` / image-turned-link may carry
 /// (case-insensitive). Deny-by-default: anything not on this list is dropped
-/// to plain text by [`sanitize_link_events`] rather than guessed at — the
+/// to plain text by [`sanitize_link_event`] rather than guessed at — the
 /// safe failure mode for untrusted, agent-sourced URLs.
 ///
 /// `matrix` covers the `matrix:` URI scheme (MSC2312); ordinary
@@ -655,25 +663,13 @@ fn scheme_allowed(url: &str) -> bool {
     url_scheme(url).is_some_and(|scheme| ALLOWED_URL_SCHEMES.contains(&scheme.as_str()))
 }
 
-/// What to do with a `Start(Tag::Link)` / `Start(Tag::Image)` once its URL has
-/// been judged, carried forward so the matching `End` event is handled the
-/// same way.
-enum LinkDecision {
-    /// Scheme allowed: pass the link through unchanged.
-    Keep,
-    /// Scheme not allowed: drop the wrapping tag; inner content (link text /
-    /// image alt text) still passes through as plain inline text.
-    Drop,
-    /// An `![alt](url)` whose scheme *is* allowed: rendered as `<a
-    /// href="url">alt</a>` rather than `<img>` (#212's "turn image tags into
-    /// a link, or into their alt text").
-    ImageToLink,
-}
-
-/// Rewrite a Markdown event stream so every `Tag::Link` / `Tag::Image` only
-/// becomes live markup when its destination URL's scheme is on
-/// [`ALLOWED_URL_SCHEMES`] — otherwise the tag is dropped and its inner
-/// content (link text, or an image's alt text) passes through as plain text.
+/// Filter one Markdown event so a `Tag::Link` / `Tag::Image` only becomes
+/// live markup when its destination URL's scheme is on
+/// [`ALLOWED_URL_SCHEMES`]. Otherwise the tag is dropped (`None`) and its
+/// inner content (link text, or an image's alt text) passes through as plain
+/// text. An image with an allowed scheme is rendered as `<a href="url">alt</a>`
+/// rather than `<img>` (#212's "turn image tags into a link, or into their
+/// alt text").
 ///
 /// An email autolink (`<user@example.com>`, `LinkType::Email`) is always
 /// kept: pulldown-cmark's own grammar already restricts its `dest_url` to a
@@ -681,81 +677,55 @@ enum LinkDecision {
 /// prepends `mailto:` at render time, see its `Tag::Link` match arm), so
 /// there is no attacker-controlled scheme to judge.
 ///
-/// `Start`/`End` pairs are balanced per pulldown-cmark's grammar (a proper
-/// tree), so tracking only the `Link`/`Image` opens on a stack — ignoring
-/// every other tag type in between — still pairs each `End` with the correct
-/// `Start`, even when an image appears inside a link's label.
-fn sanitize_link_events(events: Vec<pulldown_cmark::Event<'_>>) -> Vec<pulldown_cmark::Event<'_>> {
+/// `open` holds one entry per link or image that is still open: whether its
+/// `Start` was emitted as a link. `Start`/`End` pairs are balanced per
+/// pulldown-cmark's grammar (a proper tree), so each `End` pops the entry its
+/// own `Start` pushed, and a kept link and a converted image both close with
+/// `TagEnd::Link`. A dropped tag pushes an entry too. Without it, the `End`
+/// of a dropped image inside a link's label would close the outer link.
+fn sanitize_link_event<'a>(
+    open: &mut Vec<bool>,
+    event: pulldown_cmark::Event<'a>,
+) -> Option<pulldown_cmark::Event<'a>> {
     use pulldown_cmark::{Event, LinkType, Tag, TagEnd};
 
-    let mut stack: Vec<LinkDecision> = Vec::new();
-    let mut out = Vec::with_capacity(events.len());
-    for event in events {
-        match event {
-            Event::Start(Tag::Link {
-                link_type: LinkType::Email,
-                dest_url,
-                title,
-                id,
-            }) => {
-                stack.push(LinkDecision::Keep);
-                out.push(Event::Start(Tag::Link {
-                    link_type: LinkType::Email,
-                    dest_url,
-                    title,
-                    id,
-                }));
-            }
-            Event::Start(Tag::Link {
+    match event {
+        Event::Start(Tag::Link {
+            link_type,
+            dest_url,
+            title,
+            id,
+        }) => {
+            let emit = link_type == LinkType::Email || scheme_allowed(&dest_url);
+            open.push(emit);
+            emit.then_some(Event::Start(Tag::Link {
                 link_type,
                 dest_url,
                 title,
                 id,
-            }) => {
-                if scheme_allowed(&dest_url) {
-                    stack.push(LinkDecision::Keep);
-                    out.push(Event::Start(Tag::Link {
-                        link_type,
-                        dest_url,
-                        title,
-                        id,
-                    }));
-                } else {
-                    stack.push(LinkDecision::Drop);
-                }
-            }
-            Event::End(TagEnd::Link) => {
-                if let Some(LinkDecision::Keep) = stack.pop() {
-                    out.push(Event::End(TagEnd::Link));
-                }
-            }
-            Event::Start(Tag::Image {
-                link_type,
-                dest_url,
-                title,
-                id,
-            }) => {
-                if scheme_allowed(&dest_url) {
-                    stack.push(LinkDecision::ImageToLink);
-                    out.push(Event::Start(Tag::Link {
-                        link_type,
-                        dest_url,
-                        title,
-                        id,
-                    }));
-                } else {
-                    stack.push(LinkDecision::Drop);
-                }
-            }
-            Event::End(TagEnd::Image) => {
-                if let Some(LinkDecision::ImageToLink) = stack.pop() {
-                    out.push(Event::End(TagEnd::Link));
-                }
-            }
-            other => out.push(other),
+            }))
         }
+        Event::Start(Tag::Image {
+            link_type,
+            dest_url,
+            title,
+            id,
+        }) => {
+            let emit = scheme_allowed(&dest_url);
+            open.push(emit);
+            emit.then_some(Event::Start(Tag::Link {
+                link_type,
+                dest_url,
+                title,
+                id,
+            }))
+        }
+        Event::End(TagEnd::Link | TagEnd::Image) => open
+            .pop()
+            .unwrap_or(false)
+            .then_some(Event::End(TagEnd::Link)),
+        other => Some(other),
     }
-    out
 }
 
 /// D4 attribution for `send_image`: the image event carries no envelope, so
@@ -1132,7 +1102,9 @@ pub(crate) fn from_event_json_with_addressing(
         // Supported version (or a malformed envelope with no integer `v`):
         // best-effort parse. A well-formed v1 envelope returns here; anything
         // else falls through to human synthesis, preserving prior behavior.
-        if let Ok(mut env) = serde_json::from_value::<Envelope>(raw.clone()) {
+        // Read from `raw` where it is (#479): the envelope owns everything
+        // it keeps, so a clone of the tree would only be made to be consumed.
+        if let Ok(mut env) = Envelope::deserialize(raw) {
             // §9: a `type` this build doesn't know is a version skew, not a
             // protocol violation — degrade it to `chat` (#95) so the message
             // still reaches the mailbox. `meta` goes with it: `meta` is only
@@ -1930,6 +1902,42 @@ mod tests {
             html_ok.contains("<a href=\"HTTPS://example.com\">a</a>"),
             "{html_ok}"
         );
+    }
+
+    #[test]
+    fn render_nested_link_and_image_close_only_their_own_tag() {
+        // #471: the link filter sees one event at a time. The end of a dropped
+        // image must not close the kept link around it, and an image that
+        // became a link still closes inside a dropped link. The colour wrapper
+        // and the text after it reach both outputs.
+        for (body, plain_body, html_body) in [
+            (
+                // Relative image inside an HTTPS link.
+                "[<span data-mx-color=\"#21918c\">![logo](img/logo.png)</span> docs](https://example.org/docs) then more",
+                "[![logo](img/logo.png) docs](https://example.org/docs) then more",
+                "<p><a href=\"https://example.org/docs\"><span data-mx-color=\"#21918c\">logo</span> docs</a> then more</p>",
+            ),
+            (
+                // HTTPS image inside a relative link.
+                "[<span data-mx-color=\"#21918c\">![logo](https://example.org/logo.png)</span> docs](docs/index.md) then more",
+                "[![logo](https://example.org/logo.png) docs](docs/index.md) then more",
+                "<p><span data-mx-color=\"#21918c\"><a href=\"https://example.org/logo.png\">logo</a></span> docs then more</p>",
+            ),
+        ] {
+            let e = env("bot", "@a:x", "chat", body);
+            let (plain, html) = render(&e);
+            assert_eq!(plain, format!("bot → @a:x\n{plain_body}"), "{body}");
+            assert_eq!(
+                html,
+                format!("<b>bot → @a:x</b><br/>{html_body}"),
+                "{body}"
+            );
+            // The structured payload keeps the original source.
+            let content = to_event_content(&e, None);
+            assert_eq!(content["org.safehouse.envelope"]["body"], body);
+            assert_eq!(content["body"], plain);
+            assert_eq!(content["formatted_body"], html);
+        }
     }
 
     #[test]
@@ -2964,6 +2972,115 @@ mod tests {
                 }
                 other => panic!("expected Envelope, got {other:?}"),
             }
+        }
+    }
+
+    /// #479: `completion-v1` validation reads `meta` where it is and takes
+    /// only its own seven fields. Whatever else the sender put there —
+    /// `visibility`, nested fields of every JSON shape — neither fails it
+    /// nor is lost: the envelope keeps the `meta` it was sent, whole.
+    #[test]
+    fn completion_keeps_meta_fields_validation_does_not_read() {
+        let mut meta = valid_completion_meta();
+        meta["visibility"] = json!("public");
+        meta["x_trace"] = json!({
+            "parent": {"id": 7, "label": "nested"},
+            "tags": ["a", "b"],
+            "ok": true,
+            "none": null,
+            "ratio": 1.5,
+            "big": u64::MAX,
+        });
+        let typed = validate_completion_meta(&meta).expect("extra fields are not an error");
+        assert_eq!(
+            serde_json::to_value(&typed).unwrap(),
+            valid_completion_meta(),
+            "the typed payload is the seven completion-v1 fields and nothing else"
+        );
+
+        let content = completion_content(meta.clone());
+        let raw = content[ENVELOPE_KEY].clone();
+        match from_event_json(&content, "@safehoused-hosta:server", &personas(), None) {
+            Inbound::Envelope(env, unknown) => {
+                assert!(unknown.is_none());
+                assert_eq!(env.kind, "completion");
+                assert_eq!(env.meta.as_ref(), Some(&meta));
+                assert_eq!(serde_json::to_value(&env).unwrap(), raw);
+                assert_eq!(to_event_content(&env, None)[ENVELOPE_KEY], raw);
+            }
+            other => panic!("expected Envelope, got {other:?}"),
+        }
+    }
+
+    /// The reason `validate_completion_meta` gives is the tail of the error
+    /// an agent reads when its `send` is refused (`invalid completion-v1
+    /// meta: …`). Each one is pinned word for word — the shapes serde
+    /// refuses as well as the checks made after it.
+    #[test]
+    fn validate_completion_meta_states_the_reason() {
+        let with = |key: &str, value: Value| {
+            let mut meta = valid_completion_meta();
+            meta[key] = value;
+            meta
+        };
+        let mut incomplete = valid_completion_meta();
+        incomplete.as_object_mut().unwrap().remove("completed_at");
+        let serde_refuses = "not a valid completion-v1 object: ";
+        let cases = [
+            (
+                json!("just a string"),
+                format!(
+                    "{serde_refuses}invalid type: string \"just a string\", \
+                     expected struct CompletionMeta"
+                ),
+            ),
+            (
+                json!(null),
+                format!("{serde_refuses}invalid type: null, expected struct CompletionMeta"),
+            ),
+            (
+                incomplete,
+                format!("{serde_refuses}missing field `completed_at`"),
+            ),
+            (
+                with("result", json!("maybe")),
+                format!("{serde_refuses}unknown variant `maybe`, expected `success` or `failure`"),
+            ),
+            (
+                with("agent", json!(7)),
+                format!("{serde_refuses}invalid type: integer `7`, expected a string"),
+            ),
+            (
+                with("schema", json!("v2")),
+                "meta.schema must be \"completion-v1\", got \"v2\"".to_owned(),
+            ),
+            (
+                with("agent", json!("")),
+                "meta.agent must be non-empty".to_owned(),
+            ),
+            (
+                with("repo", json!("")),
+                "meta.repo must be non-empty".to_owned(),
+            ),
+            (
+                with("ref", json!("")),
+                "meta.ref must be non-empty".to_owned(),
+            ),
+            (
+                with("started_at", json!("yesterday")),
+                "meta.started_at is not an RFC3339 timestamp: \"yesterday\"".to_owned(),
+            ),
+            (
+                with("completed_at", json!("soon")),
+                "meta.completed_at is not an RFC3339 timestamp: \"soon\"".to_owned(),
+            ),
+        ];
+        for (meta, reason) in cases {
+            assert_eq!(
+                validate_completion_meta(&meta).expect_err("must be refused"),
+                reason,
+                "meta {meta}"
+            );
         }
     }
 
