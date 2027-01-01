@@ -988,6 +988,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::test_support::Scratch;
 
     fn cfg(command: &[&str]) -> TranscribeConfig {
         TranscribeConfig {
@@ -1312,17 +1313,12 @@ mod tests {
         // The single-flight criterion: two voice notes arriving together must
         // not put two transcriber processes on the host at once. The fake
         // transcriber brackets its run in a shared log, so interleaving would
-        // show up as "start,start,end,end".
-        let log = std::env::temp_dir().join(format!(
-            "safehoused-transcribe-single-flight-{}.log",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_file(&log);
-        let script = format!(
-            "cat >/dev/null; echo start >>{0}; sleep 0.3; echo end >>{0}; echo ok",
-            log.display()
-        );
-        let t = Transcriber::open(cfg(&["/bin/sh", "-c", &script])).unwrap();
+        // show up as "start,start,end,end". The log is the script's `$1`.
+        let scratch = Scratch::new("safehoused-transcribe-single-flight");
+        let log = scratch.join("log");
+        let script = "cat >/dev/null; echo start >>\"$1\"; sleep 0.3; echo end >>\"$1\"; echo ok";
+        let t = Transcriber::open(cfg(&["/bin/sh", "-c", script, "sh", log.to_str().unwrap()]))
+            .unwrap();
 
         let note = voice_note(Some(1_000), None);
         let (a, b) = tokio::join!(
@@ -1333,7 +1329,6 @@ mod tests {
         assert!(matches!(b, Transcription::Transcribed { .. }), "{b:?}");
 
         let observed = std::fs::read_to_string(&log).unwrap();
-        let _ = std::fs::remove_file(&log);
         assert_eq!(
             observed.split_whitespace().collect::<Vec<_>>(),
             vec!["start", "end", "start", "end"],
@@ -1499,30 +1494,33 @@ mod tests {
     /// group id (`$$`: it leads its own group) and the child's pid, then
     /// creates `started`. Fed anything else it prints `live text`.
     struct FakeWrapper {
-        dir: std::path::PathBuf,
+        dir: Scratch,
     }
 
     impl FakeWrapper {
+        /// The scratch dir is the script's `$1`, never spliced into its text.
+        const SCRIPT: &'static str = "if [ \"$(cat)\" = slow ]; then \
+               trap 'rm -f \"$1/audio.tmp\"; exit 143' TERM; \
+               echo $$ >\"$1/pgid\"; touch \"$1/audio.tmp\"; \
+               (trap '' TERM; exec sleep 30) & echo $! >\"$1/child\"; \
+               touch \"$1/started\"; wait; \
+             fi; echo live text";
+
         fn new(name: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!(
-                "safehoused-transcribe-{name}-{}",
-                std::process::id()
-            ));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
-            Self { dir }
+            Self {
+                dir: Scratch::new(&format!("safehoused-transcribe-{name}")),
+            }
         }
 
-        fn script(&self) -> String {
-            format!(
-                "if [ \"$(cat)\" = slow ]; then \
-                   trap 'rm -f {d}/audio.tmp; exit 143' TERM; \
-                   echo $$ >{d}/pgid; touch {d}/audio.tmp; \
-                   (trap '' TERM; exec sleep 30) & echo $! >{d}/child; \
-                   touch {d}/started; wait; \
-                 fi; echo live text",
-                d = self.dir.display()
-            )
+        /// A config that runs the wrapper: `sh -c SCRIPT sh <scratch dir>`.
+        fn cfg(&self) -> TranscribeConfig {
+            cfg(&[
+                "/bin/sh",
+                "-c",
+                Self::SCRIPT,
+                "sh",
+                self.dir.path().to_str().unwrap(),
+            ])
         }
 
         fn path(&self, name: &str) -> std::path::PathBuf {
@@ -1575,16 +1573,10 @@ mod tests {
         }
     }
 
-    impl Drop for FakeWrapper {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.dir);
-        }
-    }
-
     #[tokio::test]
     async fn a_timed_out_transcriber_is_stopped_with_its_whole_process_group() {
         let fake = FakeWrapper::new("timeout-group");
-        let mut config = cfg(&["/bin/sh", "-c", &fake.script()]);
+        let mut config = fake.cfg();
         config.timeout_seconds = 1;
         let t = Transcriber::open(config).unwrap();
         let out = t
@@ -1602,7 +1594,7 @@ mod tests {
         // note must not wait for it (timeout 5s, which a wait would exceed).
         // Stopping it stops its whole process group, not just the shell.
         let fake = FakeWrapper::new("preempt");
-        let mut config = cfg(&["/bin/sh", "-c", &fake.script()]);
+        let mut config = fake.cfg();
         config.timeout_seconds = 5;
         let t = Transcriber::open(config).unwrap();
         let note = voice_note(Some(1_000), None);

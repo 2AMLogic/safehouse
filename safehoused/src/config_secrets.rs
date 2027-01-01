@@ -469,7 +469,7 @@ fn line_column(raw: &str, offset: usize) -> (usize, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
+    use crate::test_support::Scratch;
 
     #[test]
     fn key_name_rule_matches_passphrase_not_just_password() {
@@ -636,42 +636,12 @@ mod tests {
 
     // ---- *_file ------------------------------------------------------------
 
-    fn secret_file(contents: &[u8], mode: u32) -> (tempdir::Dir, PathBuf) {
-        let dir = tempdir::Dir::new();
-        let path = dir.path().join("secret");
-        let mut f = fs::File::create(&path).unwrap();
-        f.write_all(contents).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+    /// `contents` at `secret` in a scratch directory of its own, which is
+    /// removed when the returned guard drops.
+    fn secret_file(contents: &[u8], mode: u32) -> (Scratch, PathBuf) {
+        let dir = Scratch::new("safehoused-secrets-test");
+        let path = dir.write("secret", contents, mode);
         (dir, path)
-    }
-
-    /// A tiny self-cleaning temp dir — no new dev-dependency for it.
-    mod tempdir {
-        use std::path::{Path, PathBuf};
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        pub struct Dir(PathBuf);
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-
-        impl Dir {
-            pub fn new() -> Self {
-                let path = std::env::temp_dir().join(format!(
-                    "safehoused-secrets-test-{}-{}",
-                    std::process::id(),
-                    NEXT.fetch_add(1, Ordering::SeqCst)
-                ));
-                std::fs::create_dir_all(&path).unwrap();
-                Dir(path)
-            }
-            pub fn path(&self) -> &Path {
-                &self.0
-            }
-        }
-        impl Drop for Dir {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
     }
 
     #[test]
