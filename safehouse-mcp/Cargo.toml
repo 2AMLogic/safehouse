@@ -13,3 +13,6 @@ serde_json = { workspace = true }
 # Stage private attachments before publishing their paths without replacement.
 tempfile = { version = "3", default-features = false }
 rustix = { version = "1", features = ["fs", "process"] }
+
+[dev-dependencies]
+rustix = { version = "1", features = ["net"] }
