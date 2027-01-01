@@ -458,15 +458,13 @@ pub struct DeferredEvent {
     pub deliver: bool,
 }
 
-/// The route saved for an event by the thread-target record or a mailbox
-/// delivery. A delivery predating Matrix metadata has only its recipient.
+/// The original recipient of an event, including `*` for a broadcast.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreadTarget {
-    pub thread_root: Option<String>,
     pub persona: String,
-    /// Only the thread_targets row can restore §5.2 routing after redaction.
-    /// A mailbox row records who received this event, including an implicit reply.
-    pub from_thread_targets: bool,
+    /// Only a `thread_targets` row can restore §5.2 routing after redaction.
+    /// A retained delivery may be an implicit reply to a previous address.
+    pub addressed_root: Option<String>,
 }
 
 impl Mailbox {
@@ -969,10 +967,9 @@ impl Mailbox {
 
     /// #302: the thread targets recorded for `room_id`, keyed by the id of
     /// the event that set each one (see [`Self::record_thread_target`]).
-    /// For the bounded set of events being replayed, a retained delivery
-    /// also records the original recipient and root, even after the thread
-    /// was handed off again. Read the envelope's `to` so a broadcast stays
-    /// a broadcast regardless of which persona's mailbox still holds it.
+    /// For replayed events without a saved target, recover only the original
+    /// recipient from a retained delivery. Read the envelope's `to` so a
+    /// broadcast stays a broadcast regardless of which mailbox still holds it.
     pub async fn thread_targets(
         &self,
         room_id: &str,
@@ -987,9 +984,8 @@ impl Mailbox {
                 Ok((
                     row.get::<_, String>(0)?,
                     ThreadTarget {
-                        thread_root: row.get(1)?,
+                        addressed_root: Some(row.get(1)?),
                         persona: row.get(2)?,
-                        from_thread_targets: true,
                     },
                 ))
             })
@@ -998,9 +994,7 @@ impl Mailbox {
             .collect::<rusqlite::Result<std::collections::HashMap<_, _>>>()
             .context("reading thread target row")?;
         let mut delivery = conn.prepare(
-            "SELECT CASE WHEN matrix IS NOT NULL THEN \
-                        COALESCE(json_extract(matrix, '$.thread_root'), event_id) END, \
-                    json_extract(envelope, '$.to') FROM messages \
+            "SELECT json_extract(envelope, '$.to') FROM messages \
              WHERE room_id = ?1 AND event_id = ?2 AND redacts IS NULL \
              ORDER BY seq LIMIT 1",
         )?;
@@ -1011,9 +1005,8 @@ impl Mailbox {
             if let Some(target) = delivery
                 .query_row(params![room_id, id], |row| {
                     Ok(ThreadTarget {
-                        thread_root: row.get(0)?,
-                        persona: row.get(1)?,
-                        from_thread_targets: false,
+                        persona: row.get(0)?,
+                        addressed_root: None,
                     })
                 })
                 .optional()
@@ -2391,9 +2384,8 @@ mod tests {
         }
         let reopened = Mailbox::open(&db_path).unwrap();
         let target = |root: &str, persona: &str| ThreadTarget {
-            thread_root: Some(root.to_owned()),
             persona: persona.to_owned(),
-            from_thread_targets: true,
+            addressed_root: Some(root.to_owned()),
         };
         assert_eq!(
             reopened.thread_targets("!room:x", &[]).await.unwrap(),
@@ -2415,7 +2407,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn replay_recovers_a_broadcast_from_a_retained_delivery_without_matrix_metadata() {
+    async fn replay_recovers_only_the_recipient_from_retained_deliveries() {
         let mailbox = Mailbox::open_in_memory().unwrap();
         mailbox
             .deliver(
@@ -2427,17 +2419,38 @@ mod tests {
             )
             .await
             .unwrap();
+        let matrix = MatrixMeta {
+            thread_root: Some("$event".to_owned()),
+            ..Default::default()
+        };
+        mailbox
+            .deliver_with_matrix(
+                &["writer_agent"],
+                "!room:x",
+                "$reply",
+                "@human:x",
+                &env("@human:x", "writer_agent", "follow up"),
+                std::future::ready(matrix.clone()),
+            )
+            .await
+            .unwrap();
         let routes = mailbox
-            .thread_targets("!room:x", &["$event"])
+            .thread_targets("!room:x", &["$event", "$reply"])
             .await
             .unwrap();
         assert_eq!(routes["$event"].persona, "*");
-        assert_eq!(routes["$event"].thread_root, None);
+        assert_eq!(routes["$event"].addressed_root, None);
+        assert_eq!(routes["$reply"].persona, "writer_agent");
+        assert_eq!(routes["$reply"].addressed_root, None);
         assert!(mailbox
-            .thread_targets("!other:x", &["$event"])
+            .thread_targets("!other:x", &["$event", "$reply"])
             .await
             .unwrap()
             .is_empty());
+
+        let mail = mailbox.check("writer_agent", false, None).await.unwrap();
+        assert_eq!(mail[1].event_id, "$reply");
+        assert_eq!(mail[1].matrix.as_ref(), Some(&matrix));
     }
 
     #[tokio::test]

@@ -1239,7 +1239,8 @@ async fn collect_recent_events(
 /// in its encrypted wire form.
 ///
 /// A redacted event can lose both its address and its thread relation.
-/// Recover them from a saved thread target or mailbox delivery when possible.
+/// Only a saved thread target can restore both. A retained mailbox delivery
+/// can still identify the recipient of that event.
 /// Intact events rebuild ordinary thread routing using today's personas.
 /// For later edits, record only recipients recoverable from the original
 /// event itself or its saved delivery.
@@ -1297,11 +1298,12 @@ fn replay_thread_events(
         // A retained mailbox recipient can be an implicit reply to an old
         // address. Only the thread-target record restores ordinary routing.
         let observed_root = match delivery {
-            Some(target)
-                if redacted && target.from_thread_targets && personas.contains(&target.persona) =>
-            {
-                env.to.clone_from(&target.persona);
-                target.thread_root.as_deref().unwrap_or(thread_root)
+            Some(mailbox::ThreadTarget {
+                addressed_root: Some(root),
+                persona,
+            }) if redacted && personas.contains(persona) => {
+                env.to.clone_from(persona);
+                root.as_str()
             }
             _ => thread_root,
         };
@@ -3022,9 +3024,8 @@ mod replay_tests {
                 (
                     (*event_id).to_owned(),
                     mailbox::ThreadTarget {
-                        thread_root: Some((*thread_root).to_owned()),
                         persona: (*persona).to_owned(),
-                        from_thread_targets: true,
+                        addressed_root: Some((*thread_root).to_owned()),
                     },
                 )
             })
@@ -3490,9 +3491,8 @@ mod replay_tests {
         recorded.insert(
             "$broadcast".to_owned(),
             mailbox::ThreadTarget {
-                thread_root: Some("$broadcast".to_owned()),
                 persona: "*".to_owned(),
-                from_thread_targets: false,
+                addressed_root: None,
             },
         );
         super::replay_thread_events(
@@ -6057,7 +6057,7 @@ mod catch_up_tests {
             .await
             .unwrap();
         assert_eq!(recorded["$original"].persona, "writer_agent");
-        assert!(!recorded["$original"].from_thread_targets);
+        assert_eq!(recorded["$original"].addressed_root, None);
         let edit = json!({
             "type": "m.room.message", "event_id": "$edit", "sender": HUMAN,
             "origin_server_ts": 5,
