@@ -1954,7 +1954,7 @@ async fn transcribe_audio_body(
         }
     };
 
-    transcribe::apply_to_content(content, &outcome);
+    transcribe::apply_body(content, outcome.body());
     voice.persist(event_id, &outcome).await;
 
     match outcome {
@@ -4838,7 +4838,9 @@ mod catch_up_tests {
                         .await
                         .expect("transcript store");
                     let transcriber = Transcriber::open(gate.config()).expect("transcriber");
-                    Some(VoiceNotes::new(transcriber, store).0)
+                    let (voice, _) = VoiceNotes::new(transcriber, store);
+                    registry.set_voice_notes(voice.clone());
+                    Some(voice)
                 }
                 None => None,
             };
