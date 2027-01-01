@@ -2074,7 +2074,7 @@ fn redaction_target(raw: &str) -> Option<String> {
 ///
 /// 1. **Durable mailbox notification** — always attempted for a valid
 ///    target, regardless of egress configuration or room allowlists. Fanned
-///    out to every local persona by [`Registry::mailbox_deliver_redaction`].
+///    out to every local persona by [`Mailbox::deliver_redaction`].
 /// 2. **Egress retraction** (#30) — the pre-#229 behavior, guards unchanged:
 ///    only when egress is configured *and* the room is opted in.
 ///
@@ -2092,7 +2092,8 @@ async fn handle_redaction(
         return;
     };
     if let Err(err) = registry
-        .mailbox_deliver_redaction(room_id, event_id, sender, &redacts)
+        .mailbox
+        .deliver_redaction(&registry.personas, room_id, event_id, sender, &redacts)
         .await
     {
         eprintln!(
