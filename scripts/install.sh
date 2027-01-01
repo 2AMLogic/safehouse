@@ -238,33 +238,6 @@ toml_escape() {
 	printf '%s' "$s"
 }
 
-# JSON string-body escaper (RFC 8259 §7): backslash, double-quote and every
-# C0 control. Same shape as toml_escape — pure bash, no subprocess.
-json_escape() {
-	local s=$1 i raw esc
-	s=${s//\\/\\\\}
-	s=${s//\"/\\\"}
-	s=${s//$'\n'/\\n}
-	s=${s//$'\r'/\\r}
-	s=${s//$'\t'/\\t}
-	for ((i = 1; i < 32; i++)); do
-		case $i in 9 | 10 | 13) continue ;; esac
-		printf -v raw '\\x%02x' "$i"
-		printf -v raw '%b' "$raw"
-		printf -v esc '\\u%04x' "$i"
-		s=${s//"$raw"/$esc}
-	done
-	printf '%s' "$s"
-}
-
-# POSIX single-quote escaper for a shell value: ' becomes '\'' and the whole
-# is wrapped in '...'. Evaluates back to the exact string in sh, bash and zsh.
-shell_quote() {
-	local s=$1
-	s=${s//\'/\'\\\'\'}
-	printf "'%s'" "$s"
-}
-
 gen_passphrase() {
 	if command -v openssl >/dev/null 2>&1; then
 		openssl rand -hex 32
@@ -626,20 +599,16 @@ FLEET_ROOM=${FLEET_ROOM:-"!your-fleet-room:your-server"}
 printf '\n%s================= safehoused is up — loom handoff =================%s\n\n' "$C_BOLD" "$C_RESET"
 
 printf 'Wire loom-daemon at this host by adding to its .loom/config.json:\n\n'
-cat <<-JSON
-	  "safehouse": {
-	    "enabled": true,
-	    "socket": "$(json_escape "$SOCKET_PATH")",
-	    "room": "$FLEET_ROOM",
-	    "persona": "loom_daemon"
-	  }
-JSON
+# Drop the outer braces so the fragment fits inside an existing config.
+jq -n --arg socket "$SOCKET_PATH" --arg room "$FLEET_ROOM" '{
+	safehouse: {enabled: true, socket: $socket, room: $room, persona: "loom_daemon"}
+}' | sed '1d;$d'
 
 printf '\nEquivalently, loom resolves the socket from (first match wins):\n'
 # shellcheck disable=SC2016  # literal env-var names, must not expand
 printf '    config safehouse.socket  ->  $LOOM_SAFEHOUSE_SOCKET  ->  $SAFEHOUSED_SOCKET\n'
 printf 'so you can instead export:\n\n'
-printf '    export SAFEHOUSED_SOCKET=%s\n' "$(shell_quote "$SOCKET_PATH")"
+jq -rn --arg socket "$SOCKET_PATH" '"    export SAFEHOUSED_SOCKET=\($socket | @sh)"'
 
 printf '\n%sBefore it works end-to-end:%s\n' "$C_BOLD" "$C_RESET"
 printf '  1. The persona allowlist already includes "loom_daemon" in your\n'

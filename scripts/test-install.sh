@@ -2,7 +2,8 @@
 # Tests for scripts/install.sh's loom handoff (issue #304): the installer must
 # hand clients the socket the DAEMON reported for the config it just verified —
 # never a path derived from the installer's own defaults — rendered as a JSON
-# string in the loom block and as a shell-quoted export.
+# string in the loom block and as a shell-quoted export. The block must also
+# preserve the fleet room entered at the prompt.
 #
 # Hermetic: a temp HOME, a temp fake checkout, stub
 # cargo/systemctl/launchctl/loginctl/curl on PATH and a stub daemon standing in
@@ -121,13 +122,12 @@ run_installer() {
 	cat "$T/out"
 }
 
-# json_socket <installer stdout> — the loom block's safehouse.socket, parsed
-json_socket() {
+# json_handoff <installer stdout> — wrap the loom fragment as a JSON object
+json_handoff() {
 	local frag
 	frag=$(sed -n '/^  "safehouse": {/,/^  }$/p' <<<"$1")
 	[ -n "$frag" ] || fail "no loom JSON block in the handoff"
-	printf '{%s}\n' "$frag" | jq -e -j '.safehouse.socket' 2>/dev/null ||
-		fail "the loom block is not valid JSON with a safehouse.socket: $frag"
+	printf '{%s}\n' "$frag"
 }
 
 # export_socket <shell> <installer stdout> — SAFEHOUSED_SOCKET after the printed
@@ -145,7 +145,7 @@ printf '%s' \"\$SAFEHOUSED_SOCKET\"")
 # check_handoff <label> <expected socket> <installer stdout>
 check_handoff() {
 	local sh
-	json_socket "$3" >"$T/json-path" || fail "$1: invalid JSON handoff"
+	json_handoff "$3" | jq -e -j '.safehouse.socket' >"$T/json-path" || fail "$1: invalid JSON handoff"
 	printf '%s' "$2" >"$T/expected"
 	cmp "$T/expected" "$T/json-path" || fail "$1: JSON socket path differs"
 	for sh in /bin/sh bash; do
@@ -244,5 +244,12 @@ expect_rejected "relative state_dir" "absolute path"
 cp "$T/state-config" "$CONFIG"
 expect_rejected "empty report" "empty rpc socket" empty
 expect_rejected "unterminated report" "never reported its rpc socket" partial
+
+# With an existing config the only prompt is for the fleet room.
+room='#ops"a\b:example.com'
+out=$(STDIN="$room" run_installer) || fail "fleet room: installer run failed"
+json_handoff "$out" | jq -e --arg room "$room" '.safehouse.room == $room' >/dev/null ||
+	fail "the loom block did not preserve the fleet room"
+pass "the JSON room preserves a double quote and a literal backslash"
 
 echo "all install.sh handoff tests passed"
