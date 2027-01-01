@@ -814,11 +814,13 @@ pub fn to_event_content(env: &Envelope, relates_to: Option<Value>) -> Value {
     let (plain, html) = render(env);
     let mut content = json!({
         "msgtype": msgtype_for(env, envelope_msgtype()),
-        "body": plain,
         "format": "org.matrix.custom.html",
-        "formatted_body": html,
         ENVELOPE_KEY: env,
     });
+    // Move the rendered strings into the event. Interpolating them in json!
+    // copies each one.
+    content["body"] = Value::String(plain);
+    content["formatted_body"] = Value::String(html);
     if let Some(relates_to) = relates_to {
         content["m.relates_to"] = relates_to;
     }
@@ -1735,6 +1737,7 @@ mod tests {
         let content = to_event_content(&e, None);
         assert_eq!(content["org.safehouse.envelope"]["body"], body);
         assert_eq!(content["body"], plain);
+        assert_eq!(content["formatted_body"], html);
     }
 
     #[test]
