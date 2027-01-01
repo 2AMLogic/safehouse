@@ -866,10 +866,15 @@ doesn't parse, or remote rules whose repository config can't be read are all ref
 firewall couldn't tell" must never read as "the firewall said yes". With no deny file, behavior is
 unchanged. `--help`/`--version` still work from inside a denied repository; they reach no room.
 
-`path` rules are compared on both the literal and the resolved spelling of each side, so a rule
-written through a symlink (`~/work` → another mount) still fires from the resolved directory and
-vice versa; a rule path that cannot be resolved is matched verbatim rather than dropped. `remote`
-rules read only the invoking repository's own git config — `insteadOf` rewrites, `[include]`
+`path` rules match whole directory names. `path /` covers every working directory. `path ~` and
+`path ~/` cover `$HOME` and everything under it. If `HOME` is set to an empty string, `~` expands to
+`/`. If `HOME` is unset, `~` stays literal.
+
+The shim checks both the literal and resolved paths on each side, so a rule written through a
+symlink (`~/work` → another mount) still fires from the resolved directory and vice versa. If a
+rule path cannot be resolved, the shim still checks its literal path.
+
+`remote` rules read only the invoking repository's own git config — `insteadOf` rewrites, `[include]`
 directives, and remotes defined in `~/.gitconfig` are *not* followed, so name the URL substring as
 it appears in the repo's `.git/config`.
 

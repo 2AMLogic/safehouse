@@ -730,41 +730,14 @@ pub fn parse_firewall(text: &str) -> Result<Vec<Rule>> {
 /// Every spelling of `path` worth comparing on: the literal path, plus its
 /// canonical form when it resolves.
 ///
-/// Both sides of a `path` comparison go through this, because a prefix test on
-/// strings is only meaningful when the two sides are spelled the same way. If
-/// the rule says `~/work/notebook` and `~/work` is a symlink to another mount,
-/// the canonicalized working directory the shim computes for itself never
-/// starts with the rule's literal text, and the rule silently never fires —
-/// the exact fail-*open* the firewall exists to prevent.
-///
-/// A rule path that does **not** resolve (it names a directory that doesn't
-/// exist yet, or one this process can't stat) keeps only its literal spelling
-/// rather than being dropped: a rule that cannot be canonicalized still gets
-/// enforced verbatim. That is the closed choice — the alternative, skipping the
-/// rule, would let an unreadable path disarm it. In practice a `path` rule that
-/// can match at all names an ancestor of the working directory, which must
-/// exist for the process to be running there, so the fallback is a safety net
-/// rather than the normal case.
-///
-/// Matching on *any* candidate pair denies, which is likewise the closed
-/// direction: extra spellings can only add refusals, never remove them.
-fn path_candidates(path: &Path) -> Vec<String> {
-    let mut out = Vec::new();
-    let literal = path.to_string_lossy().trim_end_matches('/').to_owned();
-    if !literal.is_empty() {
-        out.push(literal.clone());
+/// Keep the literal spelling even when the directory is missing or unreadable.
+/// A match on any pair of spellings denies, so resolving symlinks can only add
+/// refusals. `Path::starts_with` handles trailing separators and preserves `/`.
+fn path_candidates(path: &Path) -> Vec<PathBuf> {
+    match fs::canonicalize(path) {
+        Ok(resolved) if resolved != path => vec![path.to_owned(), resolved],
+        _ => vec![path.to_owned()],
     }
-    if let Ok(resolved) = fs::canonicalize(path) {
-        let resolved = resolved.to_string_lossy().trim_end_matches('/').to_owned();
-        if !resolved.is_empty() && resolved != literal {
-            out.push(resolved);
-        }
-    }
-    out
-}
-
-fn is_at_or_under(cwd: &str, prefix: &str) -> bool {
-    cwd == prefix || cwd.starts_with(&format!("{prefix}/"))
 }
 
 /// Matcher: does this working directory / remote set hit a deny rule?
@@ -783,11 +756,11 @@ pub fn match_firewall(
         match rule {
             Rule::Path(p) => {
                 let expanded = expand_tilde(p, home);
-                for prefix in path_candidates(Path::new(&expanded)) {
-                    if let Some(hit) = cwds.iter().find(|c| is_at_or_under(c, &prefix)) {
+                for prefix in path_candidates(&expanded) {
+                    if let Some(hit) = cwds.iter().find(|c| c.starts_with(&prefix)) {
                         return Some(DenyMatch {
                             rule: rule.clone(),
-                            evidence: format!("working directory {hit}"),
+                            evidence: format!("working directory {}", hit.display()),
                         });
                     }
                 }
@@ -807,10 +780,12 @@ pub fn match_firewall(
     None
 }
 
-fn expand_tilde(path: &str, home: Option<&str>) -> String {
-    match (path.strip_prefix("~/"), home) {
-        (Some(rest), Some(home)) => format!("{}/{rest}", home.trim_end_matches('/')),
-        _ => path.to_owned(),
+fn expand_tilde(path: &str, home: Option<&str>) -> PathBuf {
+    match (Path::new(path).strip_prefix("~"), home) {
+        // Preserve the absolute expansion of `~/dir` to `/dir` for an empty HOME.
+        (Ok(rest), Some("")) => Path::new("/").join(rest),
+        (Ok(rest), Some(home)) => Path::new(home).join(rest),
+        _ => PathBuf::from(path),
     }
 }
 
@@ -1777,6 +1752,34 @@ mod tests {
         )
         .is_none());
         assert!(match_firewall(&rules, Path::new("/home/robb/safehouse"), &[], None).is_none());
+    }
+
+    #[test]
+    fn path_rules_match_root_and_home_by_component() {
+        let cwd = Path::new("/home/robb/src");
+        for (prefix, denied) in [
+            ("/", true),
+            ("//", true),
+            ("~", true),
+            ("~/", true),
+            ("/home//robb/", true),
+            ("~robb", false),
+            ("/home/rob", false),
+            ("~/src/deeper", false),
+        ] {
+            let rules = [Rule::Path(prefix.into())];
+            assert_eq!(
+                match_firewall(&rules, cwd, &[], Some("/home/robb")).is_some(),
+                denied,
+                "path {prefix}"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_home_keeps_tilde_rules_rooted() {
+        assert_eq!(expand_tilde("~", Some("")), Path::new("/"));
+        assert_eq!(expand_tilde("~/dir", Some("")), Path::new("/dir"));
     }
 
     #[test]
