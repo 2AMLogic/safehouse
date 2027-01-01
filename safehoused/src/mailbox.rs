@@ -468,18 +468,12 @@ struct MailboxRow<'a> {
 /// never consults [`is_ephemeral_body`], so the #60 ephemeral filter cannot
 /// discard it.
 fn redaction_envelope(sender: &str, room_id: &str, redacts: &str) -> Envelope {
-    Envelope {
-        v: crate::envelope::SUPPORTED_VERSION,
-        from: crate::envelope::DAEMON_PERSONA.to_owned(),
-        to: "*".to_owned(),
-        kind: "chat".to_owned(),
-        task_id: None,
-        body: format!("redaction: {sender} redacted {redacts} in {room_id}"),
-        wake: None,
-        meta: None,
-        in_reply_to: None,
-        extra: serde_json::Map::new(),
-    }
+    Envelope::new(
+        crate::envelope::DAEMON_PERSONA,
+        "*",
+        "chat",
+        format!("redaction: {sender} redacted {redacts} in {room_id}"),
+    )
 }
 
 /// Cap on the thread targets kept per room (#302). The boot thread replay

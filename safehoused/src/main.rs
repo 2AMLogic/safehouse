@@ -1875,18 +1875,12 @@ async fn post_transcript_notice(
     event_id: &str,
     transcript: &str,
 ) {
-    let env = envelope::Envelope {
-        v: envelope::SUPPORTED_VERSION,
-        from: envelope::DAEMON_PERSONA.to_owned(),
-        to: sender.to_owned(),
-        kind: "ack".to_owned(),
-        task_id: None,
-        body: format!("🎙 transcript: {transcript}"),
-        wake: None,
-        meta: None,
-        in_reply_to: None,
-        extra: serde_json::Map::new(),
-    };
+    let env = envelope::Envelope::new(
+        envelope::DAEMON_PERSONA,
+        sender,
+        "ack",
+        format!("🎙 transcript: {transcript}"),
+    );
     let mut content =
         envelope::to_event_content(&env, Some(envelope::thread_relation(thread_root, event_id)));
     content["msgtype"] = Value::String("m.notice".to_owned());
@@ -2071,22 +2065,16 @@ async fn surface_unsupported_version(room: &Room, client: &Client, sender: &str,
         .user_id()
         .map(|u| u.to_string())
         .unwrap_or_else(|| "safehoused".to_owned());
-    let env = envelope::Envelope {
-        v: envelope::SUPPORTED_VERSION,
+    let env = envelope::Envelope::new(
         from,
-        to: "*".to_owned(),
-        kind: "ack".to_owned(),
-        task_id: None,
-        body: format!(
+        "*",
+        "ack",
+        format!(
             "Ignored a message from {sender} using unsupported safehouse envelope version {v} \
              (this daemon speaks v{}). It was not delivered to any agent.",
             envelope::SUPPORTED_VERSION
         ),
-        wake: None,
-        meta: None,
-        in_reply_to: None,
-        extra: serde_json::Map::new(),
-    };
+    );
     let content = envelope::to_event_content(&env, None);
     if let Err(err) = room.send_raw("m.room.message", content).await {
         eprintln!("safehoused: failed to surface unsupported-version notice for {sender}: {err:#}");
