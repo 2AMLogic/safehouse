@@ -993,7 +993,12 @@ async fn handle_conn(stream: UnixStream, client: Client, registry: Arc<Registry>
             line = lines.next_line() => {
                 let Some(line) = line? else { break };
                 if line.trim().is_empty() { continue; }
-                let req: Value = match serde_json::from_str(&line) {
+                let parsed = serde_json::from_str::<Value>(&line);
+                // #443: the parsed request owns its strings, so the line is
+                // not held while the op runs. For an upload it is the
+                // largest buffer there is.
+                drop(line);
+                let req = match parsed {
                     Ok(v) => v,
                     Err(e) => {
                         let reply = json!({"ok": false, "error": format!("bad json: {e}")});
@@ -1054,7 +1059,7 @@ async fn handle_conn(stream: UnixStream, client: Client, registry: Arc<Registry>
                     status["rooms"] = rooms_json(&summaries);
                     status
                 } else if let Some(conn) = &registration {
-                    match handle_op(op, &req, conn.persona, &client, &registry).await {
+                    match handle_op(req, conn.persona, &client, &registry).await {
                         Ok(v) => v,
                         Err(e) => json!({"ok": false, "error": format!("{e:#}")}),
                     }
@@ -1072,20 +1077,21 @@ async fn handle_conn(stream: UnixStream, client: Client, registry: Arc<Registry>
     Ok(())
 }
 
+/// One op from a connection past `hello`. It owns the request (#443) so an
+/// upload can drop it, and the Base64 payload in it, before waiting on Matrix.
 async fn handle_op(
-    op: &str,
-    req: &Value,
+    req: Value,
     persona: &str,
     client: &Client,
     registry: &Registry,
 ) -> Result<Value> {
-    match op {
+    match req["op"].as_str().unwrap_or("") {
         "send" => {
             let OutboundSend {
                 env,
                 degraded_from,
                 speak,
-            } = build_send_envelope(persona, req)?;
+            } = build_send_envelope(persona, &req)?;
             let room = resolve_room(client, req.get("room").and_then(Value::as_str))?;
             // D6, before any root claim, so a refusal holds nothing. Covers
             // the voice reply too.
@@ -1111,7 +1117,7 @@ async fn handle_op(
             let (known_root, relates_to, should_speak, root_claim) = loop {
                 let in_flight = {
                     let threads = registry.threads.lock().await;
-                    let (root, relation) = resolve_send_thread(&threads, room_id, req, &env);
+                    let (root, relation) = resolve_send_thread(&threads, room_id, &req, &env);
                     // No root with a `task_id` means no explicit `thread_root`
                     // either: that would have been the root (#194).
                     let claim = match (&root, &env.task_id) {
@@ -1198,8 +1204,11 @@ async fn handle_op(
             Ok(reply)
         }
         "send_image" => {
-            let img = parse_send_image(req)?;
+            let img = parse_send_image(&req)?;
             let room = resolve_room(client, req.get("room").and_then(Value::as_str))?;
+            // #443: `img` and `room` are owned, and the request still holds
+            // the image as Base64.
+            drop(req);
             // D6, before the upload, so a refusal leaves nothing behind.
             ensure_encrypted("send_image", &room).await?;
             let mut config = AttachmentConfig::new().info(AttachmentInfo::Image(BaseImageInfo {
@@ -1288,7 +1297,7 @@ async fn handle_op(
             Ok(reply)
         }
         "send_file" => file::send_file(req, persona, client).await,
-        "fetch_file" => file::fetch_file(req, client).await,
+        "fetch_file" => file::fetch_file(&req, client).await,
         "react" => {
             // #220: an `m.annotation` reaction, sent as the daemon's own
             // account (D4 — one Matrix account speaks for every persona; the
@@ -1298,8 +1307,8 @@ async fn handle_op(
             // guard below only keeps them out of unencrypted rooms (D6). The
             // request is validated before the room is resolved, so a bad key
             // is reported on its own terms.
-            let target = parse_react(req)?;
-            let room = resolve_room(client, Some(required_room("react", req)?))?;
+            let target = parse_react(&req)?;
+            let room = resolve_room(client, Some(required_room("react", &req)?))?;
             ensure_encrypted("react", &room).await?;
             let content = ReactionEventContent::new(Annotation::new(target.event_id, target.key));
             let response = room.send(content).await.context("sending reaction")?;
@@ -1323,8 +1332,8 @@ async fn handle_op(
             // in an encrypted room; `Room::event` decrypts the target, so an
             // encrypted reaction is checked by its real type, and one it
             // cannot decrypt stays `m.room.encrypted` and is refused.
-            let target = parse_redact(req)?;
-            let room = resolve_room(client, Some(required_room("redact", req)?))?;
+            let target = parse_redact(&req)?;
+            let room = resolve_room(client, Some(required_room("redact", &req)?))?;
             let event = room
                 .event(&target.event_id, None)
                 .await
@@ -1354,8 +1363,8 @@ async fn handle_op(
             // homeserver files it under the target. `Room::relations`
             // decrypts each one; one that stays encrypted is counted in
             // `undecryptable`, never dropped silently (`reaction_rows`).
-            let target = parse_reactions(req)?;
-            let room = resolve_room(client, Some(required_room("reactions", req)?))?;
+            let target = parse_reactions(&req)?;
+            let room = resolve_room(client, Some(required_room("reactions", &req)?))?;
             let mut events: Vec<Value> = Vec::new();
             let mut from: Option<String> = None;
             let mut unscanned = true;
@@ -1649,7 +1658,7 @@ async fn handle_op(
             // by `DEFAULT_CHECK_BYTE_BUDGET` (#190), so large envelopes may
             // come back in fewer rows than `limit` — reported via
             // `more_available`/`remaining` like any other truncation.
-            let check = parse_check(req)?;
+            let check = parse_check(&req)?;
             let result = registry.check(persona, !check.peek, check.limit).await?;
             let more_available = result.more_available;
             let remaining = result.remaining;
@@ -7735,7 +7744,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_file_round_trips_encrypted() {
+    async fn a_file_and_an_image_round_trip_encrypted() {
         let hs = FakeHomeserver::with_files().await;
         let (mut write, mut read) = spawn_live_conn(&hs).await;
         for data in [random_bytes(4096), Vec::new()] {
@@ -7772,6 +7781,37 @@ mod tests {
             assert_eq!(got["name"], "s.tar");
             assert_eq!(got["mimetype"], "application/octet-stream");
         }
+
+        // #443: an image, on the connection that has already carried the
+        // uploads above.
+        let mut image = b"\x89PNG\r\n\x1a\n".to_vec();
+        image.extend(random_bytes(4096));
+        let sent = ask(
+            &mut write,
+            &mut read,
+            json!({"op": "send_image", "id": 9, "content_type": "image/png",
+                   "image_base64": b64(&image), "filename": "s.png"}),
+        )
+        .await;
+        assert_eq!(sent["ok"], true, "{sent}");
+        assert_eq!(sent["id"], 9);
+        {
+            let files = hs.files.lock().unwrap();
+            let files = files.as_ref().unwrap();
+            assert_eq!(files.events.last().unwrap().1, "m.room.encrypted");
+            assert_ne!(files.media.last().unwrap(), &image);
+        }
+        let got = ask(
+            &mut write,
+            &mut read,
+            json!({"op": "fetch_media", "room": FAKE_ROOM, "event_id": sent["event_id"]}),
+        )
+        .await;
+        assert_eq!(got["ok"], true, "{got}");
+        assert_eq!(got["data_base64"], b64(&image));
+        assert_eq!(got["size"], image.len());
+        assert_eq!(got["content_type"], "image/png");
+        assert_eq!(got["name"], "s.png");
     }
 
     #[tokio::test]
