@@ -7576,7 +7576,7 @@ mod tests {
                 &mut write,
                 &mut read,
                 json!({"op": "fetch_file", "room": FAKE_ROOM,
-                       "event_id": sent["event_id"], "sha256": sha}),
+                       "event_id": sent["event_id"], "sha256": sha.to_ascii_uppercase()}),
             )
             .await;
             assert_eq!(got["ok"], true, "{got}");
