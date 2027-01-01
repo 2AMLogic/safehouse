@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Tests for the boot-verification step of scripts/install.sh (issue #311): a
 # host is reported ready only when the daemon reaches the sync loop AND then
-# exits cleanly after the installer asks it to stop.
+# exits cleanly after the installer asks it to stop. A host that is ready is
+# then told to invite the account the daemon reported, never one the installer
+# guessed (issue #488).
 #
 # Hermetic: each case runs a copy of the installer from a throwaway checkout
 # with a temp HOME, a stub `cargo` that "builds" a stand-in daemon, and stub
@@ -29,9 +31,9 @@ command -v jq >/dev/null 2>&1 || fail "jq not found (the installer and the stub 
 # The leading ./ exercises the same path normalization as TMPDIR=/tmp/.
 CHECKOUT='./checkout "A"'
 
-# setup_case NAME — a throwaway checkout + HOME for one installer run. The
-# config already exists, so the installer takes its no-prompt re-run path and
-# goes straight from the "build" to boot verification.
+# setup_case NAME [ROOM] — a throwaway checkout + HOME for one installer run.
+# The config already exists, so the installer takes its no-prompt re-run path
+# and goes straight from the "build" to boot verification.
 setup_case() {
 	local dir="$T/$1"
 	mkdir -p "$dir/$CHECKOUT/scripts" "$dir/$CHECKOUT/safehoused" "$dir/stubs" "$dir/tmp" \
@@ -41,7 +43,8 @@ setup_case() {
 	: >"$dir/$CHECKOUT/safehoused/Cargo.toml"
 	printf 'schema_version = 1\n' >"$dir/home/.config/safehoused/config.toml"
 	# The one prompt on this path: the optional fleet room, asked at the handoff.
-	printf '\n' >"$dir/stdin"
+	# ROOM answers it; without one the answer is blank.
+	printf '%s\n' "${2:-}" >"$dir/stdin"
 
 	# Stand-in daemon: prints the real boot lines, waits for the installer's
 	# SIGINT, then exits STANDIN_SHUTDOWN_RC — with the daemon's fatal-error
@@ -116,7 +119,7 @@ STUB
 # the installer asking it to stop. That gap is a few shell statements wide, so
 # it is hooked rather than timed: the file replaces `kill` in the installer's
 # own shell, and the stand-in is ended just before the shutdown request is
-# forwarded. run_case hands the file to the installer through BASH_ENV.
+# forwarded. The case passes the file to run_case as BASH_ENV.
 exit_before_shutdown_request() {
 	cat >"$T/$1/bash-env" <<'HOOK'
 # Read once, by the installer's bash: unset first, so the installer's child
@@ -145,21 +148,21 @@ kill() {
 HOOK
 }
 
-# run_case NAME SHUTDOWN_RC [BASH_ENV_FILE] — run the case's installer against
-# a stand-in that exits SHUTDOWN_RC when asked to stop. BASH_ENV_FILE, when
-# given, is sourced by the installer's own shell. Sets RC, OUT, ERR, CALLS,
+# run_case NAME SHUTDOWN_RC [VAR=VALUE...] — run the case's installer against a
+# stand-in that exits SHUTDOWN_RC when asked to stop. Each VAR=VALUE is added to
+# the installer's environment. USERNAME is there only when given that way,
+# whatever the caller of this suite exports. Sets RC, OUT, ERR, CALLS,
 # CASE_HOME.
 run_case() {
-	local dir="$T/$1"
+	local dir="$T/$1" shutdown_rc="$2"
+	shift 2
 	OUT="$dir/stdout" ERR="$dir/stderr" CALLS="$dir/service-calls.log" CASE_HOME="$dir/home"
 	: >"$CALLS"
 	RC=0
-	(
-		[ -z "${3:-}" ] || export BASH_ENV="$3"
-		STANDIN_SHUTDOWN_RC="$2" STANDIN_PIDFILE="$dir/standin.pid" \
-			STUB_DAEMON="$dir/standin-daemon" HOME="$CASE_HOME" TMPDIR="$dir/tmp" PATH="$dir/stubs:$PATH" \
-			"$dir/$CHECKOUT/scripts/install.sh" <"$dir/stdin" >"$OUT" 2>"$ERR"
-	) || RC=$?
+	env -u USERNAME \
+		STANDIN_SHUTDOWN_RC="$shutdown_rc" STANDIN_PIDFILE="$dir/standin.pid" \
+		STUB_DAEMON="$dir/standin-daemon" HOME="$CASE_HOME" TMPDIR="$dir/tmp" PATH="$dir/stubs:$PATH" \
+		"$@" "$dir/$CHECKOUT/scripts/install.sh" <"$dir/stdin" >"$OUT" 2>"$ERR" || RC=$?
 	# Every exit path must remove the private directories the installer made.
 	[ -z "$(ls -A "$dir/tmp")" ] ||
 		fail "the installer left temporary files behind: $(ls -A "$dir/tmp")$(transcript)"
@@ -232,7 +235,7 @@ pass "no service is registered and no handoff is printed after a failed shutdown
 # --- the daemon boots, then exits cleanly before it is asked to stop ----------
 setup_case early-clean-exit
 exit_before_shutdown_request early-clean-exit
-run_case early-clean-exit 0 "$T/early-clean-exit/bash-env"
+run_case early-clean-exit 0 "BASH_ENV=$T/early-clean-exit/bash-env"
 # Guard the case itself: without this the stand-in would simply take the SIGINT
 # and the run would be a second clean-shutdown case.
 [ -e "$T/early-clean-exit/standin-gone" ] ||
@@ -261,24 +264,53 @@ assert_not_installed
 pass "no service is registered and no handoff is printed after an exit that was not requested"
 
 # --- the daemon boots, then shuts down cleanly --------------------------------
-setup_case clean-shutdown
-run_case clean-shutdown 0
-[ "$RC" -eq 0 ] || fail "installer failed (exit $RC) although the daemon shut down cleanly$(transcript)"
-grep -q "boot verified" "$OUT" || fail "installer did not report the boot verified$(transcript)"
-case "$(uname -s)" in
-Darwin)
-	[ -f "$CASE_HOME/Library/LaunchAgents/com.safehouse.safehoused.plist" ] ||
-		fail "launchd agent was not written$(transcript)"
-	grep -q '^launchctl bootstrap ' "$CALLS" || fail "launchd agent was not bootstrapped: $(cat "$CALLS")"
-	;;
-*)
-	[ -f "$CASE_HOME/.config/systemd/user/safehoused.service" ] ||
-		fail "systemd unit was not written$(transcript)"
-	grep -qxF 'systemctl --user enable --now safehoused.service' "$CALLS" ||
-		fail "systemd unit was not enabled: $(cat "$CALLS")"
-	;;
-esac
-grep -q "loom handoff" "$OUT" || fail "the loom handoff was not printed$(transcript)"
-pass "a daemon that shuts down cleanly is verified, registered as a service, and handed off"
+# Run twice: with no USERNAME, and with the unrelated one that a desktop session
+# exports for the person logged in. Both are re-runs — the config already
+# exists — so the installer never asked for the bot's login name, and the only
+# account it can send the operator to is the one the daemon reported at boot.
+ROOM='#fleet:example.org'
+VERIFIED_ID='@bot:example.org'
+for login in "" workstation; do
+	name="clean-shutdown${login:+-as-$login}"
+	label=${login:+USERNAME=$login}
+	label=${label:-no USERNAME}
+
+	setup_case "$name" "$ROOM"
+	run_case "$name" 0 ${login:+"USERNAME=$login"}
+	[ "$RC" -eq 0 ] || fail "installer failed (exit $RC) although the daemon shut down cleanly$(transcript)"
+	grep -q "boot verified" "$OUT" || fail "installer did not report the boot verified$(transcript)"
+	case "$(uname -s)" in
+	Darwin)
+		[ -f "$CASE_HOME/Library/LaunchAgents/com.safehouse.safehoused.plist" ] ||
+			fail "launchd agent was not written$(transcript)"
+		grep -q '^launchctl bootstrap ' "$CALLS" || fail "launchd agent was not bootstrapped: $(cat "$CALLS")"
+		;;
+	*)
+		[ -f "$CASE_HOME/.config/systemd/user/safehoused.service" ] ||
+			fail "systemd unit was not written$(transcript)"
+		grep -qxF 'systemctl --user enable --now safehoused.service' "$CALLS" ||
+			fail "systemd unit was not enabled: $(cat "$CALLS")"
+		;;
+	esac
+	grep -q "loom handoff" "$OUT" || fail "the loom handoff was not printed$(transcript)"
+	pass "a daemon that shuts down cleanly is verified, registered as a service, and handed off ($label)"
+
+	# The handoff's invite step runs up to the step after it.
+	invite=$(sed -n '/^  2\. /,/^  3\. /{ /^  3\. /d; p; }' "$OUT")
+	[ -n "$invite" ] || fail "the handoff has no invite step$(transcript)"
+	grep -qF -- "$ROOM" <<<"$invite" ||
+		fail "the invite step does not name the fleet room $ROOM$(transcript)"
+	grep -q 'Matrix ID from the cross-signed device line above' <<<"$invite" ||
+		fail "the invite step does not say where the bot's Matrix ID is$(transcript)"
+	# The account to invite is the daemon's, and it is on screen by then.
+	before_invite=$(sed '/^  2\. /,$d' "$OUT")
+	grep -qxF "    safehoused: $VERIFIED_ID device STANDIN cross-signed; backup Enabled" <<<"$before_invite" ||
+		fail "the Matrix ID the daemon reported is not shown above the invite step$(transcript)"
+	# Nothing the installer prints may name any other account.
+	ids=$(grep -oE '@[^[:space:]:]+:[^[:space:]]+' "$OUT" | sort -u) || true
+	[ "$ids" = "$VERIFIED_ID" ] ||
+		fail "the installer names an account the daemon did not report: $(tr '\n' ' ' <<<"$ids")$(transcript)"
+	pass "the invite step names the room and no account but the one the daemon reported ($label)"
+done
 
 echo "all passed"
