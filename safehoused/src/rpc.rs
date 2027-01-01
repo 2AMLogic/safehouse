@@ -108,12 +108,9 @@ const MAX_REACTIONS_LIMIT: u64 = 100;
 /// unset `limit` is bounded by `mailbox::DEFAULT_CHECK_LIMIT` instead (#188).
 const MAX_CHECK_LIMIT: u64 = 1000;
 
-/// The relations API page size the `reactions` op asks for, and the most
-/// annotations it reads for one call before it stops and reports
-/// `truncated` (#252). The ceiling keeps one request from walking an unbounded
-/// pile of reactions; the page size is the largest a homeserver is likely to
-/// honour.
-const REACTIONS_PAGE: u32 = 100;
+/// Maximum relations API page size and total annotations examined per
+/// `reactions` call (#252, #588), independent of the output limit.
+const REACTIONS_PAGE: usize = 100;
 const MAX_REACTIONS_SCANNED: usize = 1000;
 
 /// The `error` a `redact` gets for any target that is not one of this
@@ -1321,17 +1318,17 @@ async fn handle_op(
             // with its `m.relates_to` in the clear, which is how the
             // homeserver files it under the target. `Room::relations`
             // decrypts each one; one that stays encrypted is counted in
-            // `undecryptable`, never dropped silently (`reaction_rows`).
+            // `undecryptable`, never dropped silently (`ReactionScan`).
             let target = parse_reactions(&req)?;
             let room = resolve_room(client, Some(required_room("reactions", &req)?))?;
-            let mut events: Vec<Value> = Vec::new();
-            let mut from: Option<String> = None;
-            let mut unscanned = true;
-            while events.len() < MAX_REACTIONS_SCANNED {
+            let mut scan = ReactionScan::default();
+            let mut remaining = MAX_REACTIONS_SCANNED;
+            let mut from = None;
+            let unscanned = loop {
                 let options = RelationsOptions {
-                    from: from.take(),
+                    from,
                     dir: Direction::Forward,
-                    limit: Some(UInt::from(REACTIONS_PAGE)),
+                    limit: Some(UInt::from(remaining.min(REACTIONS_PAGE) as u32)),
                     include_relations: IncludeRelations::RelationsOfType(RelationType::Annotation),
                     recurse: false,
                 };
@@ -1339,26 +1336,26 @@ async fn handle_op(
                     .relations(target.event_id.clone(), options)
                     .await
                     .context("reading the event's reactions")?;
+                // Charge every SDK entry before parsing or filtering. A
+                // homeserver can return more than the requested limit.
                 let fetched = page.chunk.len();
-                events.extend(page.chunk.iter().filter_map(|event| {
-                    serde_json::from_str::<Value>(event.raw().json().get()).ok()
-                }));
-                match page.next_batch_token {
-                    // An empty page with a token would loop; treat it as the end.
-                    Some(token) if fetched > 0 => from = Some(token),
-                    _ => {
-                        unscanned = false;
-                        break;
+                let count = fetched.min(remaining);
+                remaining -= count;
+                for event in page.chunk.into_iter().take(count) {
+                    if let Ok(parsed) = serde_json::from_str(event.raw().json().get()) {
+                        scan.record(parsed, target.event_id.as_str(), target.key.as_deref());
                     }
                 }
-            }
-            let found = reaction_rows(
-                &events,
-                target.event_id.as_str(),
-                target.key.as_deref(),
-                target.limit,
-                unscanned,
-            );
+                from = page.next_batch_token;
+                if remaining == 0 {
+                    break fetched > count || from.is_some();
+                }
+                // An empty page with a token would loop. Treat it as the end.
+                if fetched == 0 || from.is_none() {
+                    break false;
+                }
+            };
+            let found = scan.finish(target.limit, unscanned);
             let mut reply = json!({
                 "ok": true,
                 "room_id": room.room_id().as_str(),
@@ -2288,7 +2285,7 @@ fn parse_reactions(req: &Value) -> Result<ReactionsRequest> {
         None | Some(Value::Null) => None,
         Some(Value::String(key)) => {
             // The same rule `react` applies: a key no `react` could send is
-            // one no row can carry (`reaction_rows`), so refuse it up front.
+            // one no row can carry (`ReactionScan`), so refuse it up front.
             validate_reaction_key(key)?;
             Some(key.clone())
         }
@@ -2308,7 +2305,7 @@ fn parse_reactions(req: &Value) -> Result<ReactionsRequest> {
     })
 }
 
-/// What `reaction_rows` makes of a relations-API result.
+/// The result of one live relations scan.
 #[derive(Debug)]
 struct FoundReactions {
     rows: Vec<Value>,
@@ -2316,94 +2313,94 @@ struct FoundReactions {
     truncated: bool,
 }
 
-/// The `reactions` op's rows (#252), from the annotation events the relations
-/// API returned for `target` (decrypted where the daemon could). Split out of
-/// `handle_op` so it is testable without a homeserver.
-///
-/// - A redacted reaction (`unsigned.redacted_because`) is no reaction and is
-///   skipped, counted nowhere.
-/// - An event still `m.room.encrypted` after the decryption attempt is
-///   counted in `undecryptable`. Its key is unknown, so it is counted whether
-///   or not the request filtered on a `key`.
-/// - Otherwise a row needs an `m.reaction` whose `m.relates_to` is an
-///   `m.annotation` of `target` with a key `react` would accept (1–16 bytes,
-///   no control characters): this op is no side door for long text. A
-///   decrypted relation pointing anywhere else is not a reaction on `target`.
-/// - Rows are deduplicated by event id, sorted by `ts` then event id, and cut
-///   to `limit`. `truncated` says more rows exist than were returned, or that
-///   the scan stopped (`unscanned`) before the relations ran out.
-///
-/// The sort runs over fields borrowed from `events`; only the rows that
-/// survive the cut become JSON (#460). Every event is still examined whatever
-/// the `limit`: a row past a full page can sort first, and `undecryptable`
-/// counts them all.
-fn reaction_rows(
-    events: &[Value],
-    target: &str,
-    key: Option<&str>,
-    limit: usize,
-    unscanned: bool,
-) -> FoundReactions {
-    let mut seen = HashSet::new();
-    let mut rows: Vec<(u64, &str, &str, &str)> = Vec::new();
-    let mut undecryptable = 0u64;
-    for event in events {
-        let redacted = event
+struct Reaction {
+    ts: u64,
+    sender: String,
+    key: String,
+}
+
+/// Retain only the first non-redacted occurrence of each id across pages.
+/// `None` reserves an id even when the event was filtered out or encrypted.
+#[derive(Default)]
+struct ReactionScan {
+    by_id: HashMap<String, Option<Reaction>>,
+    undecryptable: u64,
+}
+
+impl ReactionScan {
+    fn record(&mut self, mut event: Value, target: &str, key: Option<&str>) {
+        fn take_string(object: &mut Value, name: &str) -> Option<String> {
+            match object.get_mut(name)?.take() {
+                Value::String(s) => Some(s),
+                _ => None,
+            }
+        }
+
+        if event
             .get("unsigned")
             .and_then(|u| u.get("redacted_because"))
-            .is_some();
-        if redacted {
-            continue;
+            .is_some()
+        {
+            return;
         }
-        let Some(event_id) = event.get("event_id").and_then(Value::as_str) else {
-            continue;
+        let Some(event_id) = take_string(&mut event, "event_id") else {
+            return;
         };
-        if !seen.insert(event_id) {
-            continue;
-        }
-        match event.get("type").and_then(Value::as_str) {
-            Some("m.room.encrypted") => {
-                undecryptable += 1;
-                continue;
+        self.by_id.entry(event_id).or_insert_with(|| {
+            match event.get("type")?.as_str()? {
+                "m.room.encrypted" => {
+                    // The key is unknown, so count this id under any filter.
+                    self.undecryptable += 1;
+                    return None;
+                }
+                "m.reaction" => {}
+                _ => return None,
             }
-            Some("m.reaction") => {}
-            _ => continue,
-        }
-        let Some(relation) = event.get("content").and_then(|c| c.get("m.relates_to")) else {
-            continue;
-        };
-        let field = |name: &str| relation.get(name).and_then(Value::as_str);
-        if field("rel_type") != Some("m.annotation") || field("event_id") != Some(target) {
-            continue;
-        }
-        let Some(found_key) = field("key") else {
-            continue;
-        };
-        if validate_reaction_key(found_key).is_err() || key.is_some_and(|k| k != found_key) {
-            continue;
-        }
-        let (Some(sender), Some(ts)) = (
-            event.get("sender").and_then(Value::as_str),
-            event.get("origin_server_ts").and_then(Value::as_u64),
-        ) else {
-            continue;
-        };
-        rows.push((ts, event_id, sender, found_key));
-    }
-    // `seen` leaves one row per event id, so `(ts, event_id)` is a total
-    // order and an unstable sort gives the same answer as a stable one.
-    rows.sort_unstable_by_key(|&(ts, event_id, ..)| (ts, event_id));
-    let truncated = unscanned || rows.len() > limit;
-    FoundReactions {
-        rows: rows
-            .into_iter()
-            .take(limit)
-            .map(|(ts, event_id, sender, key)| {
-                json!({"event_id": event_id, "sender": sender, "key": key, "ts": ts})
+            let relation = event.get_mut("content")?.get_mut("m.relates_to")?;
+            if relation.get("rel_type")?.as_str()? != "m.annotation"
+                || relation.get("event_id")?.as_str()? != target
+            {
+                return None;
+            }
+            // Enforce the same key rules as `react` so a row cannot carry long text.
+            let found_key = take_string(relation, "key")?;
+            if validate_reaction_key(&found_key).is_err() || key.is_some_and(|k| k != found_key) {
+                return None;
+            }
+            Some(Reaction {
+                ts: event.get("origin_server_ts")?.as_u64()?,
+                sender: take_string(&mut event, "sender")?,
+                key: found_key,
             })
-            .collect(),
-        undecryptable,
-        truncated,
+        });
+    }
+
+    /// A late page can change who claimed first. Sort all matches before
+    /// applying even a zero limit, and build JSON only for returning rows (#460).
+    fn finish(self, limit: usize, unscanned: bool) -> FoundReactions {
+        let mut rows: Vec<_> = self
+            .by_id
+            .into_iter()
+            .filter_map(|(id, row)| row.map(|row| (id, row)))
+            .collect();
+        rows.sort_unstable_by(|(id_a, a), (id_b, b)| (a.ts, id_a).cmp(&(b.ts, id_b)));
+        let truncated = unscanned || rows.len() > limit;
+        FoundReactions {
+            rows: rows
+                .into_iter()
+                .take(limit)
+                .map(|(id, row)| {
+                    Value::from_iter([
+                        ("event_id", Value::String(id)),
+                        ("sender", Value::String(row.sender)),
+                        ("key", Value::String(row.key)),
+                        ("ts", Value::from(row.ts)),
+                    ])
+                })
+                .collect(),
+            undecryptable: self.undecryptable,
+            truncated,
+        }
     }
 }
 
@@ -6016,6 +6013,14 @@ mod tests {
         })
     }
 
+    fn scan_reactions(events: impl IntoIterator<Item = Value>, key: Option<&str>) -> ReactionScan {
+        let mut scan = ReactionScan::default();
+        for event in events {
+            scan.record(event, "$t", key);
+        }
+        scan
+    }
+
     #[test]
     fn reaction_rows_keeps_only_live_annotations_of_the_target() {
         let mut redacted = reaction("$redacted", "$t", "🤖", 1);
@@ -6042,7 +6047,7 @@ mod tests {
             json!({"type": "m.room.encrypted", "event_id": "$sealed2", "content": {}}),
             json!({"type": "m.room.encrypted", "event_id": "$sealed2", "content": {}}),
         ];
-        let found = reaction_rows(&events, "$t", None, 50, false);
+        let found = scan_reactions(events, None).finish(50, false);
         let ids: Vec<&str> = found
             .rows
             .iter()
@@ -6059,6 +6064,31 @@ mod tests {
     }
 
     #[test]
+    fn reaction_rows_first_non_redacted_occurrence_wins() {
+        let mut redacted = reaction("$live", "$t", "🤖", 1);
+        redacted["unsigned"] = json!({"redacted_because": {}});
+        let sealed = |id: &str| json!({"type": "m.room.encrypted", "event_id": id});
+        let events = [
+            redacted,
+            reaction("$live", "$t", "🤖", 20),
+            reaction("$live", "$t", "🤖", 10),
+            sealed("$live"),
+            reaction("$filtered", "$t", "👍", 1),
+            reaction("$filtered", "$t", "🤖", 2),
+            sealed("$filtered"),
+            sealed("$sealed"),
+            sealed("$sealed"),
+            reaction("$sealed", "$t", "🤖", 1),
+        ];
+        let found = scan_reactions(events, Some("🤖")).finish(50, false);
+        assert_eq!(found.rows.len(), 1);
+        assert_eq!(found.rows[0]["event_id"], "$live");
+        assert_eq!(found.rows[0]["ts"], 20);
+        assert_eq!(found.undecryptable, 1);
+        assert!(!found.truncated);
+    }
+
+    #[test]
     fn reaction_rows_filters_by_key_and_truncates() {
         let events = [
             reaction("$c", "$t", "🤖", 3),
@@ -6066,7 +6096,8 @@ mod tests {
             reaction("$b", "$t", "🤖", 2),
             reaction("$a", "$t", "🤖", 2),
         ];
-        let found = reaction_rows(&events, "$t", Some("🤖"), 2, false);
+        let scan = || scan_reactions(events.clone(), Some("🤖"));
+        let found = scan().finish(2, false);
         let ids: Vec<&str> = found
             .rows
             .iter()
@@ -6074,12 +6105,12 @@ mod tests {
             .collect();
         assert_eq!(ids, ["$a", "$b"]);
         assert!(found.truncated);
-        let all = reaction_rows(&events, "$t", Some("🤖"), 3, false);
+        let all = scan().finish(3, false);
         assert_eq!((all.rows.len(), all.truncated), (3, false));
         // A scan that stopped before the relations ran out is truncated even
         // when every row it found fits.
-        assert!(reaction_rows(&events, "$t", Some("🤖"), 3, true).truncated);
-        let none = reaction_rows(&events, "$t", Some("🤖"), 0, false);
+        assert!(scan().finish(3, true).truncated);
+        let none = scan().finish(0, false);
         assert!(none.rows.is_empty() && none.truncated);
     }
 
@@ -6782,6 +6813,43 @@ mod tests {
         })
     }
 
+    /// Ten 99-entry pages leave room for ten more annotations. The only
+    /// claims are #1000 and (if present) #1001, which would sort first.
+    fn many_annotations(target: &str, query: &str) -> Value {
+        let number = |prefix: &str| {
+            query
+                .split('&')
+                .find_map(|kv| kv.strip_prefix(prefix))?
+                .parse::<usize>()
+                .ok()
+        };
+        let start = number("from=").unwrap_or(0);
+        let total = if target == "$exact" { 1000 } else { 1001 };
+        let count = if target == "$oversized" {
+            99 // Ignore the requested limit, even on the last page.
+        } else {
+            number("limit=").unwrap().min(99)
+        };
+        let end = (start + count).min(total);
+        let chunk: Vec<_> = (start + 1..=end)
+            .map(|n| {
+                let (key, ts) = match n {
+                    1000 => ("🤖", 20),
+                    1001 => ("🤖", 10),
+                    _ => ("👍", 1),
+                };
+                let mut event = reaction(&format!("$r{n}"), target, key, ts);
+                event["room_id"] = json!(FAKE_ROOM);
+                event
+            })
+            .collect();
+        let mut page = json!({"chunk": chunk});
+        if end < total {
+            page["next_batch"] = json!(end.to_string());
+        }
+        page
+    }
+
     fn percent_decode(s: &str) -> String {
         let bytes = s.as_bytes();
         let mut out = Vec::with_capacity(bytes.len());
@@ -6817,11 +6885,17 @@ mod tests {
             .map(|room| format!("/_matrix/client/v3/rooms/{room}/"))
             .find(|prefix| path.starts_with(prefix))
             .unwrap_or_default();
-        let relations = format!(
-            "/_matrix/client/v1/rooms/{FAKE_ROOM}/relations/{FAKE_OTHER_EVENT}/m.annotation"
-        );
+        let target = path
+            .strip_prefix(&format!("/_matrix/client/v1/rooms/{FAKE_ROOM}/relations/"))
+            .and_then(|rest| rest.strip_suffix("/m.annotation"));
+        match (method, target) {
+            ("GET", Some(FAKE_OTHER_EVENT)) => return (200, fake_annotations(query)),
+            ("GET", Some(id @ ("$more" | "$exact" | "$oversized"))) => {
+                return (200, many_annotations(id, query));
+            }
+            _ => {}
+        }
         match (method, path) {
-            ("GET", p) if p == relations => (200, fake_annotations(query)),
             ("GET", "/_matrix/client/versions") => (
                 200,
                 json!({"versions": ["v1.1", "v1.11"], "unstable_features": {}}),
@@ -7681,6 +7755,47 @@ mod tests {
         }
         assert!(pages[1].query.split('&').any(|kv| kv == "from=page2"));
         assert!(hs.requests_matching("GET", "/event/").is_empty());
+    }
+
+    #[tokio::test]
+    async fn reactions_stops_at_1000_annotations_across_uneven_pages() {
+        for (target, limit, truncated) in [
+            ("$more", 50, true),
+            ("$exact", 50, false),
+            ("$oversized", 50, true),
+            ("$exact", 0, true),
+        ] {
+            let hs = FakeHomeserver::start().await;
+            let (mut write, mut read) = spawn_live_conn(&hs).await;
+            send(
+                &mut write,
+                json!({"op": "reactions", "room": FAKE_ROOM, "event_id": target, "key": "🤖", "limit": limit}),
+            )
+            .await;
+            let reply = recv(&mut read).await;
+            let expected = if limit == 0 {
+                json!([])
+            } else {
+                json!([{"event_id": "$r1000", "sender": "@a:example.org", "key": "🤖", "ts": 20}])
+            };
+            assert_eq!(
+                reply["reactions"], expected,
+                "{target} limit={limit}: {reply}"
+            );
+            assert_eq!(reply["truncated"], truncated, "{target} limit={limit}");
+            assert_eq!(reply["undecryptable"], 0);
+            let pages = hs.requests_matching("GET", "/relations/");
+            assert_eq!(pages.len(), 11, "{pages:?}");
+            for page in &pages[..10] {
+                assert!(
+                    page.query.split('&').any(|kv| kv == "limit=100"),
+                    "{page:?}"
+                );
+            }
+            let last = &pages[10].query;
+            assert!(last.split('&').any(|kv| kv == "from=990"), "{last}");
+            assert!(last.split('&').any(|kv| kv == "limit=10"), "{last}");
+        }
     }
 
     #[tokio::test]
