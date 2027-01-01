@@ -1273,19 +1273,10 @@ async fn handle_op(
                 .and_then(Value::as_str)
                 .unwrap_or("");
             let content_type = fetch_media_type(claimed, &data)?;
-            let name = attachment
-                .get("name")
-                .cloned()
-                .unwrap_or(json!("attachment"));
-            use base64::Engine as _;
-            Ok(json!({
-                "ok": true,
-                "event_id": event_id.as_str(),
-                "content_type": content_type,
-                "name": name,
-                "size": data.len(),
-                "data_base64": base64::engine::general_purpose::STANDARD.encode(&data),
-            }))
+            let name = attachment["name"].as_str().unwrap_or("attachment");
+            let mut reply = download_reply(event_id.as_str(), name, &data);
+            reply["content_type"] = json!(content_type);
+            Ok(reply)
         }
         "send_file" => file::send_file(req, persona, client).await,
         "fetch_file" => file::fetch_file(req, client).await,
@@ -2070,6 +2061,20 @@ fn build_send_envelope(persona: &str, req: &Value) -> Result<OutboundSend> {
         degraded_from,
         speak,
     })
+}
+
+/// Shared success fields after `fetch_media` or `fetch_file` validates the download.
+fn download_reply(event_id: &str, name: &str, data: &[u8]) -> Value {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    let mut reply = json!({
+        "ok": true,
+        "event_id": event_id,
+        "name": name,
+        "size": data.len(),
+    });
+    // Move the encoded string into the reply. Interpolating it in json! copies it.
+    reply["data_base64"] = Value::String(STANDARD.encode(data));
+    reply
 }
 
 /// Largest attachment `fetch_media` returns. matrix-sdk 0.18 buffers the
@@ -7723,6 +7728,38 @@ mod tests {
             assert_eq!(got["name"], "s.tar");
             assert_eq!(got["mimetype"], "application/octet-stream");
         }
+    }
+
+    #[tokio::test]
+    async fn fetch_media_round_trips_an_image() {
+        let hs = FakeHomeserver::with_files().await;
+        let (mut write, mut read) = spawn_live_conn(&hs).await;
+        let data = b"\x89PNG\r\n\x1a\n\xff\xff";
+        let encoded = b64(data);
+        // Put a multibyte character at the 200-character media name limit.
+        let name = format!("{}é", "a".repeat(199));
+        let sent = ask(
+            &mut write,
+            &mut read,
+            json!({"op": "send_image", "content_type": "image/png",
+                   "image_base64": encoded, "filename": format!("{name}.png")}),
+        )
+        .await;
+        assert_eq!(sent["ok"], true, "{sent}");
+        let got = ask(
+            &mut write,
+            &mut read,
+            json!({"op": "fetch_media", "id": 7, "event_id": sent["event_id"]}),
+        )
+        .await;
+        assert_eq!(
+            got,
+            json!({
+                "ok": true, "id": 7, "event_id": sent["event_id"],
+                "content_type": "image/png", "name": name,
+                "size": data.len(), "data_base64": encoded,
+            })
+        );
     }
 
     #[tokio::test]
