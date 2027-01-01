@@ -130,7 +130,7 @@ const ROUTING_UNRESOLVED: &str = "unresolved";
 
 use crate::{
     envelope::{self, Envelope},
-    mailbox::{Mailbox, MailboxCheckResult},
+    mailbox::Mailbox,
     transcribe,
     transcripts::VoiceNotes,
     tts::{self, Synthesizer},
@@ -818,20 +818,6 @@ impl Registry {
         }
     }
 
-    /// #302: durably note that `event_id` addressed the thread rooted at
-    /// `thread_root` to `persona` — see [`Mailbox::record_thread_target`].
-    pub async fn record_thread_target(
-        &self,
-        room_id: &str,
-        thread_root: &str,
-        persona: &str,
-        event_id: &str,
-    ) -> anyhow::Result<()> {
-        self.mailbox
-            .record_thread_target(room_id, thread_root, persona, event_id)
-            .await
-    }
-
     /// Best-effort recovery of saved routes for a page of room history.
     pub async fn recorded_thread_targets<'a>(
         &self,
@@ -849,22 +835,6 @@ impl Registry {
                 eprintln!("safehoused: reading the recorded routes of {room_id} failed: {err:#}");
                 HashMap::new()
             })
-    }
-
-    /// Unread mailbox envelopes for `persona` — the `check` op / MCP tool.
-    /// See [`Mailbox::check`] for the peek/limit/cursor/default-cap semantics.
-    pub async fn check(
-        &self,
-        persona: &str,
-        advance: bool,
-        limit: Option<u32>,
-    ) -> anyhow::Result<MailboxCheckResult> {
-        self.mailbox.check(persona, advance, limit).await
-    }
-
-    /// Acknowledge a `check` reply — the `ack` op. See [`Mailbox::ack`].
-    pub async fn ack(&self, persona: &str, token: &str) -> anyhow::Result<bool> {
-        self.mailbox.ack(persona, token).await
     }
 }
 
@@ -1657,7 +1627,10 @@ async fn handle_op(
             // come back in fewer rows than `limit` — reported via
             // `more_available`/`remaining` like any other truncation.
             let check = parse_check(&req)?;
-            let result = registry.check(persona, !check.peek, check.limit).await?;
+            let result = registry
+                .mailbox
+                .check(persona, !check.peek, check.limit)
+                .await?;
             let mut reply = json!({
                 "ok": true,
                 "advanced": !check.peek,
@@ -1696,7 +1669,7 @@ async fn handle_op(
                 .get("token")
                 .and_then(Value::as_str)
                 .context("ack `token` must be a string")?;
-            let advanced = registry.ack(persona, token).await?;
+            let advanced = registry.mailbox.ack(persona, token).await?;
             Ok(json!({"ok": true, "advanced": advanced}))
         }
         other => anyhow::bail!("unknown op {other:?}"),
@@ -4382,6 +4355,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             registry
+                .mailbox
                 .check("research_agent", true, None)
                 .await
                 .unwrap()
@@ -4389,6 +4363,7 @@ mod tests {
             1
         );
         assert!(registry
+            .mailbox
             .check("writer_agent", true, None)
             .await
             .unwrap()
@@ -4407,6 +4382,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             registry
+                .mailbox
                 .check("writer_agent", true, None)
                 .await
                 .unwrap()
@@ -4415,6 +4391,7 @@ mod tests {
         );
         assert_eq!(
             registry
+                .mailbox
                 .check("research_agent", true, None)
                 .await
                 .unwrap()
@@ -4685,12 +4662,14 @@ mod tests {
             .await
             .unwrap();
         assert!(registry
+            .mailbox
             .check("writer_agent", true, None)
             .await
             .unwrap()
             .is_empty());
         assert_eq!(
             registry
+                .mailbox
                 .check("research_agent", true, None)
                 .await
                 .unwrap()
@@ -4716,6 +4695,7 @@ mod tests {
             .await
             .unwrap();
         assert!(registry
+            .mailbox
             .check("writer_agent", true, None)
             .await
             .unwrap()
@@ -5114,7 +5094,11 @@ mod tests {
 
         // The recipient consumes the reply, and its next delivery collects
         // the row: nothing on record places the reply any more.
-        registry.check("research_agent", true, None).await.unwrap();
+        registry
+            .mailbox
+            .check("research_agent", true, None)
+            .await
+            .unwrap();
         registry
             .mailbox_deliver(
                 false,
@@ -5210,7 +5194,11 @@ mod tests {
         }
         // What the reply is built from: the two blobs that decode come back
         // as metadata with no field set, not as `None`.
-        let stored = registry.check("writer_agent", false, None).await.unwrap();
+        let stored = registry
+            .mailbox
+            .check("writer_agent", false, None)
+            .await
+            .unwrap();
         let empty = Some(crate::envelope::MatrixMeta::default());
         assert_eq!(
             stored.iter().map(|e| &e.matrix).collect::<Vec<_>>(),
@@ -5317,7 +5305,7 @@ mod tests {
             .await
             .unwrap();
         for persona in ["writer_agent", "research_agent"] {
-            let got = registry.check(persona, true, None).await.unwrap();
+            let got = registry.mailbox.check(persona, true, None).await.unwrap();
             assert_eq!(got.len(), 1, "{persona} must be notified");
             assert_eq!(got[0].event_id, "$redaction1");
             assert_eq!(got[0].sender, "@safehoused:x");
@@ -5344,7 +5332,11 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let got = registry.check("writer_agent", true, None).await.unwrap();
+        let got = registry
+            .mailbox
+            .check("writer_agent", true, None)
+            .await
+            .unwrap();
         assert_eq!(got.len(), 1);
     }
 
@@ -5771,12 +5763,14 @@ mod tests {
         deliver(&registry, "writer_agent", "$w1").await;
         deliver(&registry, "writer_agent", "$w2").await;
         let older = registry
+            .mailbox
             .check("writer_agent", false, Some(1))
             .await
             .unwrap()
             .ack_token
             .unwrap();
         let newer = registry
+            .mailbox
             .check("writer_agent", false, None)
             .await
             .unwrap()
@@ -5790,7 +5784,7 @@ mod tests {
         let reply = call(&mut write, &mut read, json!({"op": "ack", "token": newer})).await;
         assert_eq!(reply["ok"], false, "{reply}");
         for persona in ["writer_agent", "research_agent"] {
-            let unread = registry.check(persona, false, None).await.unwrap();
+            let unread = registry.mailbox.check(persona, false, None).await.unwrap();
             assert!(!unread.entries.is_empty(), "{persona}");
         }
 
@@ -5809,7 +5803,7 @@ mod tests {
             json!(foreign_store),
         ] {
             let err = match token.as_str() {
-                Some(t) => registry.ack("writer_agent", t).await.is_err(),
+                Some(t) => registry.mailbox.ack("writer_agent", t).await.is_err(),
                 None => {
                     let req = json!({"op": "ack", "token": token});
                     call(&mut write, &mut read, req).await["ok"] == false
@@ -5817,12 +5811,20 @@ mod tests {
             };
             assert!(err, "{token} must be refused");
         }
-        let unread = registry.check("writer_agent", false, None).await.unwrap();
+        let unread = registry
+            .mailbox
+            .check("writer_agent", false, None)
+            .await
+            .unwrap();
         assert_eq!(unread.entries.len(), 2);
 
-        assert!(registry.ack("writer_agent", &newer).await.unwrap());
-        assert!(!registry.ack("writer_agent", &older).await.unwrap());
-        let unread = registry.check("writer_agent", false, None).await.unwrap();
+        assert!(registry.mailbox.ack("writer_agent", &newer).await.unwrap());
+        assert!(!registry.mailbox.ack("writer_agent", &older).await.unwrap());
+        let unread = registry
+            .mailbox
+            .check("writer_agent", false, None)
+            .await
+            .unwrap();
         assert!(unread.entries.is_empty());
     }
 
@@ -5832,6 +5834,7 @@ mod tests {
         let (_write, _read, registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
         let pending = || async {
             registry
+                .mailbox
                 .check("writer_agent", false, None)
                 .await
                 .unwrap()
@@ -5842,7 +5845,11 @@ mod tests {
         }
         let gc = || registry.mailbox.gc_with_cap("writer_agent", 3);
         gc().await.unwrap();
-        let reply = registry.check("writer_agent", false, None).await.unwrap();
+        let reply = registry
+            .mailbox
+            .check("writer_agent", false, None)
+            .await
+            .unwrap();
         assert_eq!(reply.evicted_unread, 2);
         let token = reply.ack_token.unwrap();
 
@@ -5852,13 +5859,17 @@ mod tests {
         gc().await.unwrap();
         assert_eq!(pending().await, 4);
 
-        registry.ack("writer_agent", &token).await.unwrap();
+        registry.mailbox.ack("writer_agent", &token).await.unwrap();
         assert_eq!(pending().await, 2);
-        registry.ack("writer_agent", &token).await.unwrap();
+        registry.mailbox.ack("writer_agent", &token).await.unwrap();
         assert_eq!(pending().await, 2);
 
         // The consuming check still clears what it reports.
-        let reply = registry.check("writer_agent", true, None).await.unwrap();
+        let reply = registry
+            .mailbox
+            .check("writer_agent", true, None)
+            .await
+            .unwrap();
         assert_eq!(reply.evicted_unread, 2);
         assert_eq!(pending().await, 0);
     }
