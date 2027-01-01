@@ -809,11 +809,18 @@ fn handle_tool_call(msg: &Value, temp_dir: &Path) -> Result<Response> {
     }
 }
 
+fn tool_text(text: String, is_error: bool) -> Value {
+    let mut result = json!({
+        "content": [{"type": "text"}],
+        "isError": is_error,
+    });
+    // Interpolating the finished text in json! would copy the whole reply.
+    result["content"][0]["text"] = Value::String(text);
+    result
+}
+
 fn tool_error(err: anyhow::Error) -> Response {
-    Response::plain(json!({
-        "content": [{"type": "text", "text": format!("{err:#}")}],
-        "isError": true,
-    }))
+    Response::plain(tool_text(format!("{err:#}"), true))
 }
 
 /// The MCP tool result for a daemon reply. The text is the whole reply, also
@@ -830,10 +837,7 @@ fn tool_result(op_name: &str, reply: Value) -> Result<Value> {
     } else {
         text
     };
-    Ok(json!({
-        "content": [{"type": "text", "text": text}],
-        "isError": !ok,
-    }))
+    Ok(tool_text(text, !ok))
 }
 
 /// One connection per call: hello, op, first non-push reply, close. Push
@@ -1249,6 +1253,23 @@ mod tests {
     fn check_explicit_peek_flag_stays_peek_true() {
         let op = build_check_op(&args(&["--peek"])).unwrap();
         assert_eq!(op, json!({"op": "check", "peek": true}));
+    }
+
+    #[test]
+    fn tool_text_reuses_the_string_buffer_for_success_and_error() {
+        for is_error in [false, true] {
+            let text = String::from("tool reply");
+            let original = text.as_ptr();
+            let result = tool_text(text, is_error);
+            assert_eq!(
+                result["content"][0]["text"].as_str().unwrap().as_ptr(),
+                original
+            );
+            assert_eq!(
+                result,
+                json!({"content": [{"type": "text", "text": "tool reply"}], "isError": is_error})
+            );
+        }
     }
 
     /// #303: a create that made the room but could not link it is an error to
