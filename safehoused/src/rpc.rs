@@ -1704,25 +1704,10 @@ pub(super) async fn read_messages(
         .iter()
         .filter(|parsed| parsed.get("type").and_then(Value::as_str) == Some("m.room.message"))
         .collect();
+    // #414: the lookup borrows the page as it is, so a page with no audio on
+    // it (most pages) is not copied body by body to find that out.
     let transcripts = match registry.voice.get() {
-        Some(voice) => {
-            let rows: Vec<(String, Value)> = parsed_messages
-                .iter()
-                .rev()
-                .filter_map(|parsed| {
-                    let event_id = parsed.get("event_id").and_then(Value::as_str)?;
-                    let content = parsed.get("content")?;
-                    // #277: a TTS voice reply is this daemon's own output (or
-                    // a peer daemon's), a copy of text that was already
-                    // delivered — never something to transcribe back.
-                    if tts::is_tts_event(content) {
-                        return None;
-                    }
-                    Some((event_id.to_owned(), content.clone()))
-                })
-                .collect();
-            voice.bodies_for_read(&rows).await
-        }
+        Some(voice) => voice.bodies_for_read(&parsed_messages).await,
         None => HashMap::new(),
     };
     let mut messages = Vec::new();

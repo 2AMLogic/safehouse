@@ -53,7 +53,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::mpsc;
 
-use crate::transcribe::{self, FailureKind, Transcriber, Transcription};
+use crate::{
+    transcribe::{self, FailureKind, Transcriber, Transcription},
+    tts,
+};
 
 /// State-store custom key holding the passphrase-exported [`StoreCipher`].
 const CIPHER_KEY: &[u8] = b"safehoused.transcripts.cipher.v1";
@@ -229,21 +232,39 @@ impl VoiceNotes {
         true
     }
 
-    /// The `read` op's lookup. `rows` are `(event_id, content)` pairs,
-    /// **newest first**, so the backfill budget goes to the most recent notes.
-    /// Returns the stored body of every `m.audio` row that has one. Each
-    /// `m.audio` row without one is queued for backfill, up to
-    /// `backfill_per_read` per call. Never transcribes inline, so it never
-    /// stalls the read.
-    pub async fn bodies_for_read(&self, rows: &[(String, Value)]) -> HashMap<String, String> {
+    /// The `read` op's lookup. `events` are the page's timeline events in
+    /// **chronological** order, as `read` holds them. They are walked newest
+    /// first, so the backfill budget goes to the most recent notes.
+    /// Returns the stored body of every `m.audio` event that has one, keyed
+    /// by event id. Each `m.audio` event without one is queued for backfill,
+    /// up to `backfill_per_read` per call. Never transcribes inline, so it
+    /// never stalls the read.
+    ///
+    /// The events are only borrowed (#414): a page with no audio on it, which
+    /// is most pages, is skimmed without copying anything. Content is cloned
+    /// for a [`BackfillJob`] alone, which outlives the read. An event with no
+    /// string `event_id` or no `content` is passed over.
+    pub async fn bodies_for_read(&self, events: &[&Value]) -> HashMap<String, String> {
         let mut bodies = HashMap::new();
         let mut budget = self.transcriber.backfill_per_read();
-        for (event_id, content) in rows {
+        for event in events.iter().rev() {
+            let Some(event_id) = event.get("event_id").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(content) = event.get("content") else {
+                continue;
+            };
+            // #277: a TTS voice reply is this daemon's own output (or a peer
+            // daemon's), a copy of text that was already delivered — never
+            // something to transcribe back.
+            if tts::is_tts_event(content) {
+                continue;
+            }
             if transcribe::audio_note_from_content(content).is_none() {
                 continue;
             }
             if let Some(body) = self.stored(event_id).await {
-                bodies.insert(event_id.clone(), body);
+                bodies.insert(event_id.to_owned(), body);
                 continue;
             }
             if budget == 0 {
@@ -257,15 +278,15 @@ impl VoiceNotes {
                 continue;
             }
             let job = BackfillJob {
-                event_id: event_id.clone(),
+                event_id: event_id.to_owned(),
                 content: content.clone(),
             };
             if self.queue.try_send(job).is_ok() {
-                pending.insert(event_id.clone());
+                pending.insert(event_id.to_owned());
                 budget -= 1;
             } else {
                 // Full: the worker is behind. Stop queueing, but keep looking
-                // up stored bodies for the remaining rows.
+                // up stored bodies for the remaining events.
                 budget = 0;
             }
         }
@@ -399,6 +420,22 @@ mod tests {
         })
     }
 
+    /// A timeline event as `read` holds it. The lookup reads only its
+    /// `event_id` and `content`.
+    fn event(event_id: &str, content: Value) -> Value {
+        json!({
+            "type": "m.room.message",
+            "event_id": event_id,
+            "content": content,
+        })
+    }
+
+    /// `bodies_for_read` over `events`, a page in chronological order.
+    async fn lookup(voice: &VoiceNotes, events: &[Value]) -> HashMap<String, String> {
+        let page: Vec<&Value> = events.iter().collect();
+        voice.bodies_for_read(&page).await
+    }
+
     #[tokio::test]
     async fn a_stored_body_round_trips_and_is_encrypted_at_rest() {
         let client = offline_client().await;
@@ -441,34 +478,34 @@ mod tests {
     #[tokio::test]
     async fn read_queues_at_most_n_and_newest_first() {
         let (voice, mut rx) = voice_notes(&["/bin/cat"], 2).await;
-        let rows: Vec<(String, Value)> = (0..5)
-            .map(|i| (format!("$new{i}"), audio("Voice message.ogg")))
+        // Oldest first, as `read` holds the page: `$note4` is the newest.
+        let events: Vec<Value> = (0..5)
+            .map(|i| event(&format!("$note{i}"), audio("Voice message.ogg")))
             .collect();
-        let bodies = voice.bodies_for_read(&rows).await;
+        let bodies = lookup(&voice, &events).await;
         assert!(bodies.is_empty(), "nothing is transcribed inline");
         let queued: Vec<String> = std::iter::from_fn(|| rx.try_recv().ok())
             .map(|j| j.event_id)
             .collect();
-        assert_eq!(queued, vec!["$new0", "$new1"]);
+        assert_eq!(queued, vec!["$note4", "$note3"]);
     }
 
     #[tokio::test]
     async fn a_full_queue_still_returns_stored_bodies_for_older_rows() {
         let (voice, mut rx) = voice_notes(&["/bin/cat"], 2).await;
-        voice
-            .bodies_for_read(&[
-                ("$p0".to_owned(), audio("p0.ogg")),
-                ("$p1".to_owned(), audio("p1.ogg")),
-            ])
-            .await;
+        lookup(
+            &voice,
+            &[event("$p0", audio("p0.ogg")), event("$p1", audio("p1.ogg"))],
+        )
+        .await;
         voice.store.put("$old", "stored transcript").await.unwrap();
-        // The queue is full: the uncached newer row fails to enqueue, but the
-        // older stored row must still come back.
-        let rows = vec![
-            ("$new".to_owned(), audio("new.ogg")),
-            ("$old".to_owned(), audio("old.ogg")),
+        // The queue is full: the uncached newer event, met first, fails to
+        // enqueue, but the older stored one must still come back.
+        let events = vec![
+            event("$old", audio("old.ogg")),
+            event("$new", audio("new.ogg")),
         ];
-        let bodies = voice.bodies_for_read(&rows).await;
+        let bodies = lookup(&voice, &events).await;
         assert_eq!(
             bodies.get("$old").map(String::as_str),
             Some("stored transcript")
@@ -476,15 +513,15 @@ mod tests {
         let queued: Vec<String> = std::iter::from_fn(|| rx.try_recv().ok())
             .map(|j| j.event_id)
             .collect();
-        assert_eq!(queued, vec!["$p0", "$p1"], "$new must not be queued");
+        assert_eq!(queued, vec!["$p1", "$p0"], "$new must not be queued");
     }
 
     #[tokio::test]
     async fn a_note_already_queued_is_not_queued_again() {
         let (voice, mut rx) = voice_notes(&["/bin/cat"], 3).await;
-        let rows = vec![("$a".to_owned(), audio("a.ogg"))];
-        voice.bodies_for_read(&rows).await;
-        voice.bodies_for_read(&rows).await;
+        let events = vec![event("$a", audio("a.ogg"))];
+        lookup(&voice, &events).await;
+        lookup(&voice, &events).await;
         assert!(rx.try_recv().is_ok());
         assert!(rx.try_recv().is_err(), "queued twice");
     }
@@ -492,28 +529,68 @@ mod tests {
     #[tokio::test]
     async fn zero_backfill_queues_nothing() {
         let (voice, mut rx) = voice_notes(&["/bin/cat"], 0).await;
-        voice
-            .bodies_for_read(&[("$a".to_owned(), audio("a.ogg"))])
-            .await;
+        lookup(&voice, &[event("$a", audio("a.ogg"))]).await;
         assert!(rx.try_recv().is_err());
     }
 
     #[tokio::test]
     async fn non_audio_rows_are_never_looked_up_or_queued() {
         let (voice, mut rx) = voice_notes(&["/bin/cat"], 2).await;
-        let rows = vec![(
-            "$t".to_owned(),
-            json!({ "msgtype": "m.text", "body": "hi" }),
-        )];
-        assert!(voice.bodies_for_read(&rows).await.is_empty());
+        let events = vec![event("$t", json!({ "msgtype": "m.text", "body": "hi" }))];
+        assert!(lookup(&voice, &events).await.is_empty());
         assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn events_without_an_id_or_content_are_passed_over() {
+        // One slot: anything newer than `$ok` that took it would keep `$ok`
+        // out of the queue.
+        let (voice, mut rx) = voice_notes(&["/bin/cat"], 1).await;
+        let events = vec![
+            event("$ok", audio("ok.ogg")),
+            json!({ "content": audio("no-id.ogg") }),
+            json!({ "event_id": 7, "content": audio("numeric-id.ogg") }),
+            json!({ "event_id": "$no-content" }),
+        ];
+        assert!(lookup(&voice, &events).await.is_empty());
+        let queued: Vec<String> = std::iter::from_fn(|| rx.try_recv().ok())
+            .map(|j| j.event_id)
+            .collect();
+        assert_eq!(queued, vec!["$ok"]);
+    }
+
+    #[tokio::test]
+    async fn a_tts_voice_reply_is_neither_looked_up_nor_queued() {
+        // #277: the marker is checked here, before the audio check, so the
+        // newer voice reply neither takes the one slot nor reads the store.
+        let (voice, mut rx) = voice_notes(&["/bin/cat"], 1).await;
+        let mut reply = audio("reply.ogg");
+        reply[tts::TTS_KEY] = json!({ "v": 1, "from": "writer_agent" });
+        voice.store.put("$reply", "never folded in").await.unwrap();
+        let events = vec![event("$human", audio("human.ogg")), event("$reply", reply)];
+        assert!(lookup(&voice, &events).await.is_empty());
+        let queued: Vec<String> = std::iter::from_fn(|| rx.try_recv().ok())
+            .map(|j| j.event_id)
+            .collect();
+        assert_eq!(queued, vec!["$human"]);
+    }
+
+    #[tokio::test]
+    async fn a_queued_job_carries_the_events_content() {
+        // The event's `content`, not the event around it: that is what the
+        // worker reads the audio's metadata and media source from.
+        let (voice, mut rx) = voice_notes(&["/bin/cat"], 1).await;
+        lookup(&voice, &[event("$a", audio("a.ogg"))]).await;
+        let job = rx.try_recv().expect("queued");
+        assert_eq!(job.event_id, "$a");
+        assert_eq!(job.content, audio("a.ogg"));
     }
 
     #[tokio::test]
     async fn backfill_transcribes_once_and_stores_the_outcome() {
         let (voice, mut rx) = voice_notes(&["/bin/cat"], 2).await;
-        let rows = vec![("$old".to_owned(), audio("Voice message.ogg"))];
-        voice.bodies_for_read(&rows).await;
+        let events = vec![event("$old", audio("Voice message.ogg"))];
+        lookup(&voice, &events).await;
         let fetches = AtomicUsize::new(0);
         let fetch = |_content: Value| {
             fetches.fetch_add(1, Ordering::SeqCst);
@@ -521,7 +598,7 @@ mod tests {
         };
         voice.backfill_one(rx.try_recv().unwrap(), &fetch).await;
 
-        let bodies = voice.bodies_for_read(&rows).await;
+        let bodies = lookup(&voice, &events).await;
         assert_eq!(
             bodies.get("$old").map(String::as_str),
             Some("🎙 (voice note, 0:42) from the archive")
@@ -543,8 +620,8 @@ mod tests {
     #[tokio::test]
     async fn a_transient_backfill_failure_is_not_stored_and_is_retried() {
         let (voice, mut rx) = voice_notes(&["/bin/cat"], 2).await;
-        let rows = vec![("$old".to_owned(), audio("Voice message.ogg"))];
-        voice.bodies_for_read(&rows).await;
+        let events = vec![event("$old", audio("Voice message.ogg"))];
+        lookup(&voice, &events).await;
         // A homeserver hiccup: nothing is stored...
         voice
             .backfill_one(rx.try_recv().unwrap(), |_| async {
@@ -553,15 +630,14 @@ mod tests {
             .await;
         assert_eq!(voice.stored("$old").await, None);
         // ...so the next read queues the note again, and that run succeeds.
-        assert!(voice.bodies_for_read(&rows).await.is_empty());
+        assert!(lookup(&voice, &events).await.is_empty());
         voice
             .backfill_one(rx.try_recv().expect("re-queued"), |_| async {
                 Ok(b"second time lucky".to_vec())
             })
             .await;
         assert_eq!(
-            voice
-                .bodies_for_read(&rows)
+            lookup(&voice, &events)
                 .await
                 .get("$old")
                 .map(String::as_str),
@@ -573,12 +649,12 @@ mod tests {
     async fn a_missing_transcriber_is_not_stored_as_the_notes_outcome() {
         // An operator-fixable condition, not a fact about the note.
         let (voice, mut rx) = voice_notes(&["/nonexistent/whisper-cli"], 2).await;
-        let rows = vec![("$old".to_owned(), audio("Voice message.ogg"))];
-        voice.bodies_for_read(&rows).await;
+        let events = vec![event("$old", audio("Voice message.ogg"))];
+        lookup(&voice, &events).await;
         voice
             .backfill_one(rx.try_recv().unwrap(), |_| async { Ok(b"audio".to_vec()) })
             .await;
-        assert!(voice.bodies_for_read(&rows).await.is_empty());
+        assert!(lookup(&voice, &events).await.is_empty());
         assert!(rx.try_recv().is_ok(), "queued again for a later run");
     }
 
@@ -588,12 +664,12 @@ mod tests {
         // Twenty minutes, over the 600s cap with no placeholder to trim with.
         let mut long = audio("Voice message.ogg");
         long["info"]["duration"] = json!(20 * 60 * 1000);
-        let rows = vec![("$long".to_owned(), long)];
-        voice.bodies_for_read(&rows).await;
+        let events = vec![event("$long", long)];
+        lookup(&voice, &events).await;
         voice
             .backfill_one(rx.try_recv().unwrap(), |_| async { Ok(b"audio".to_vec()) })
             .await;
-        let body = voice.bodies_for_read(&rows).await.remove("$long").unwrap();
+        let body = lookup(&voice, &events).await.remove("$long").unwrap();
         assert!(body.contains("Voice message.ogg"), "{body}");
         assert!(body.contains("max_seconds"), "{body}");
         assert!(rx.try_recv().is_err(), "a final outcome is not retried");
@@ -602,16 +678,16 @@ mod tests {
     #[tokio::test]
     async fn a_note_that_keeps_failing_stops_being_queued() {
         let (voice, mut rx) = voice_notes(&["/bin/cat"], 2).await;
-        let rows = vec![("$gone".to_owned(), audio("Voice message.ogg"))];
+        let events = vec![event("$gone", audio("Voice message.ogg"))];
         for _ in 0..MAX_BACKFILL_ATTEMPTS {
-            voice.bodies_for_read(&rows).await;
+            lookup(&voice, &events).await;
             voice
                 .backfill_one(rx.try_recv().expect("queued"), |_| async {
                     Err("M_NOT_FOUND".to_owned())
                 })
                 .await;
         }
-        voice.bodies_for_read(&rows).await;
+        lookup(&voice, &events).await;
         assert!(rx.try_recv().is_err(), "retried past the attempt bound");
         assert_eq!(voice.stored("$gone").await, None, "still not stored");
     }
@@ -638,8 +714,8 @@ mod tests {
         cfg.timeout_seconds = 5;
         let (voice, mut rx) = VoiceNotes::new(Transcriber::open(cfg).unwrap(), store);
 
-        let rows = vec![("$old".to_owned(), audio("Voice message.ogg"))];
-        voice.bodies_for_read(&rows).await;
+        let events = vec![event("$old", audio("Voice message.ogg"))];
+        lookup(&voice, &events).await;
         let job = rx.try_recv().unwrap();
         let backfill = {
             let voice = voice.clone();
@@ -671,7 +747,7 @@ mod tests {
 
         backfill.await.unwrap();
         assert_eq!(voice.stored("$old").await, None);
-        voice.bodies_for_read(&rows).await;
+        lookup(&voice, &events).await;
         assert!(rx.try_recv().is_ok(), "the preempted note is queued again");
         let _ = std::fs::remove_dir_all(&dir);
     }
