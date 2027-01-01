@@ -180,16 +180,24 @@ step "Building safehoused + safehouse-mcp (cargo build --release)"
 # So ask Cargo rather than assume: its JSON messages (stdout, one object per
 # line) name each binary's "executable", rebuilt or already fresh. Progress and
 # compiler diagnostics still render on stderr.
-BUILD_MESSAGES=$(cd "$REPO_ROOT" && cargo build --release -p safehoused -p safehouse-mcp \
-	--message-format=json-render-diagnostics)
+#
+# Under bash -a the full stream can exceed Linux's size limit for a single
+# environment variable. Filter before capture and keep one record per
+# artifact so duplicate reports can't overwrite each other.
+binary_artifacts() {
+	jq -c '
+		select(.reason == "compiler-artifact" and .target.kind == ["bin"])
+		| {(.target.name | strings): .executable}
+	' || die "could not decode Cargo build messages."
+}
+BINARY_ARTIFACTS=$(cd "$REPO_ROOT" && cargo build --release -p safehoused -p safehouse-mcp \
+	--message-format=json-render-diagnostics | binary_artifacts)
 
 # Print the decoded path from the requested binary's compiler-artifact message.
 built_executable() {
 	local exe
-	exe=$(jq -r --arg bin "$1" '
-		select(.reason == "compiler-artifact" and .target.kind == ["bin"] and .target.name == $bin)
-		| .executable | strings
-	' <<<"$BUILD_MESSAGES") || die "could not decode Cargo build messages."
+	exe=$(jq -r --arg bin "$1" '.[$bin] | strings' <<<"$BINARY_ARTIFACTS") ||
+		die "could not decode Cargo build messages."
 	if [ -z "$exe" ] || [ ! -f "$exe" ]; then
 		die "cargo build did not report a usable path for the $1 executable — nothing installed for it."
 	fi
