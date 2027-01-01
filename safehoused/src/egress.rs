@@ -539,8 +539,8 @@ impl Egress {
     /// taken off it is still pending, and `publish_due` will still send it.
     ///
     /// The row stays as the `(room_id, event_id)` dedup key, but the withdrawn
-    /// payload does not stay with it (#585). That covers every unpublished
-    /// row, so a `failed` one whose source is redacted later is cleared too.
+    /// payload does not stay with it (#585). That covers every unpublished row,
+    /// so a `failed` one whose source is edited or redacted later is cleared too.
     pub async fn retract(&self, room_id: &str, event_id: &str) -> Result<()> {
         let conn = self.conn.lock().await;
         conn.execute(
