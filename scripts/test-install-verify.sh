@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Tests for the boot-verification step of scripts/install.sh (issue #311): a
+# Tests for provisioning and boot verification in scripts/install.sh. A
 # host is reported ready only when the daemon reaches the sync loop AND then
 # exits cleanly after the installer asks it to stop.
 #
@@ -29,9 +29,8 @@ command -v jq >/dev/null 2>&1 || fail "jq not found (the installer and the stub 
 # The leading ./ exercises the same path normalization as TMPDIR=/tmp/.
 CHECKOUT='./checkout "A"'
 
-# setup_case NAME — a throwaway checkout + HOME for one installer run. The
-# config already exists, so the installer takes its no-prompt re-run path and
-# goes straight from the "build" to boot verification.
+# setup_case NAME [fresh] — a throwaway checkout + HOME for one installer run.
+# By default an existing config takes us straight to boot verification.
 setup_case() {
 	local dir="$T/$1"
 	mkdir -p "$dir/$CHECKOUT/scripts" "$dir/$CHECKOUT/safehoused" "$dir/stubs" "$dir/tmp" \
@@ -39,8 +38,10 @@ setup_case() {
 	cp "$INSTALL" "$dir/$CHECKOUT/scripts/install.sh"
 	: >"$dir/$CHECKOUT/Cargo.toml"
 	: >"$dir/$CHECKOUT/safehoused/Cargo.toml"
-	printf 'schema_version = 1\n' >"$dir/home/.config/safehoused/config.toml"
-	# The one prompt on this path: the optional fleet room, asked at the handoff.
+	if [ "${2:-}" != fresh ]; then
+		printf 'schema_version = 1\n' >"$dir/home/.config/safehoused/config.toml"
+	fi
+	# The only prompt on a rerun is the optional fleet room at the handoff.
 	printf '\n' >"$dir/stdin"
 
 	# Stand-in daemon: prints the real boot lines, waits for the installer's
@@ -145,11 +146,11 @@ kill() {
 HOOK
 }
 
-# run_case NAME SHUTDOWN_RC [BASH_ENV_FILE] — run the case's installer against
+# run_installer NAME SHUTDOWN_RC [BASH_ENV_FILE] — run the case's installer against
 # a stand-in that exits SHUTDOWN_RC when asked to stop. BASH_ENV_FILE, when
 # given, is sourced by the installer's own shell. Sets RC, OUT, ERR, CALLS,
 # CASE_HOME.
-run_case() {
+run_installer() {
 	local dir="$T/$1"
 	OUT="$dir/stdout" ERR="$dir/stderr" CALLS="$dir/service-calls.log" CASE_HOME="$dir/home"
 	: >"$CALLS"
@@ -160,15 +161,19 @@ run_case() {
 			STUB_DAEMON="$dir/standin-daemon" HOME="$CASE_HOME" TMPDIR="$dir/tmp" PATH="$dir/stubs:$PATH" \
 			"$dir/$CHECKOUT/scripts/install.sh" <"$dir/stdin" >"$OUT" 2>"$ERR"
 	) || RC=$?
-	# Every exit path must remove the private directories the installer made.
-	[ -z "$(ls -A "$dir/tmp")" ] ||
-		fail "the installer left temporary files behind: $(ls -A "$dir/tmp")$(transcript)"
+}
+
+# Only a failure before the minted password reaches the config keeps a handoff.
+run_case() {
+	run_installer "$@"
+	[ -z "$(ls -A "$T/$1/tmp")" ] ||
+		fail "the installer left temporary files behind: $(ls -A "$T/$1/tmp")$(transcript)"
 }
 
 # What the run printed, for a failure message.
 transcript() { printf '\n--- stdout ---\n%s\n--- stderr ---\n%s\n' "$(cat "$OUT")" "$(cat "$ERR")"; }
 
-# The last run stopped at verification: no service registration, no handoff.
+# The last run stopped before service registration and the loom handoff.
 assert_not_installed() {
 	if grep -q "Installing supervised service" "$OUT" || grep -q "loom handoff" "$OUT"; then
 		fail "installer went on to service registration or the loom handoff$(transcript)"
@@ -280,5 +285,82 @@ Darwin)
 esac
 grep -q "loom handoff" "$OUT" || fail "the loom handoff was not printed$(transcript)"
 pass "a daemon that shuts down cleanly is verified, registered as a service, and handed off"
+
+# --- fresh install through the real provisioning wrapper (issue #560) ---------
+setup_provisioning() {
+	local dir="$T/$1"
+	setup_case "$1" fresh
+	cp "$HERE/provision-host.sh" "$dir/$CHECKOUT/scripts/"
+	mkdir -p "$dir/$CHECKOUT/spikes/provision-host"
+	: >"$dir/$CHECKOUT/spikes/provision-host/Cargo.toml"
+	printf '\nfixture-recovery\n\n' >"$dir/stdin"
+	printf '#!/bin/sh\nexit 0\n' >"$dir/stubs/curl"
+
+	# Delegate the build to the shared stub. For cargo run, record each
+	# operation and stand in for the provisioner and the invite CLI.
+	mv "$dir/stubs/cargo" "$dir/stubs/build"
+	cat >"$dir/stubs/cargo" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+if [ "$1" = build ]; then exec "${0%/*}/build" "$@"; fi
+shift 5 # run --quiet -p PACKAGE --
+printf '%s\n' "$*" >>"$HOME/operations"
+case "$1" in
+create)
+	if [ "$STUB_REJECT_CREATE" = 1 ]; then
+		echo "provision-host: account already exists" >&2
+		exit 1
+	fi
+	(umask 077 && set -C && printf 'fixture-password' >"$PROVISION_PASSWORD_FILE")
+	printf 'USERNAME=bot\nUSER_ID=@bot:example.test\nPASSWORD_FILE=%s\n' "$PROVISION_PASSWORD_FILE"
+	;;
+invite)
+	printf '%s\n' "$DEADLINE_ERROR" >&2
+	exit 1
+	;;
+*) exit 64 ;;
+esac
+STUB
+	chmod +x "$dir/stubs/cargo" "$dir/stubs/curl"
+}
+
+export SAFEHOUSE_ADMIN_HOMESERVER=https://matrix.example.test SAFEHOUSE_ADMIN_USERNAME=admin
+export SAFEHOUSE_ADMIN_PASSWORD=fixture-admin SAFEHOUSE_ADMIN_ROOM='!admins:example.test'
+export SAFEHOUSE_INVITE_SOCKET="$T/socket" SAFEHOUSE_FLEET_ROOM='!fleet:example.test'
+export DEADLINE_ERROR="Error: safehouse-mcp invite
+
+Caused by:
+    timed out talking to safehoused. The result is unknown: \`invite\` may have happened."
+
+setup_provisioning invite-timeout
+STUB_REJECT_CREATE=0 run_case invite-timeout 0
+[ "$RC" -eq 0 ] || fail "an invite timeout stopped setup$(transcript)"
+grep -q 'loom handoff' "$OUT" || fail "the loom handoff was not printed$(transcript)"
+grep -qxF 'username = "bot"' "$CASE_HOME/.config/safehoused/config.toml" ||
+	fail "the provisioned username did not reach the config"
+[ "$(cat "$CASE_HOME/operations")" = 'create
+invite --room !fleet:example.test --user @bot:example.test' ] ||
+	fail "expected one invite to the new account: $(cat "$CASE_HOME/operations")"
+[ "$(grep -F -A3 'Error: safehouse-mcp invite' "$ERR")" = "$DEADLINE_ERROR" ] ||
+	fail "expected the complete invite diagnostic exactly once on stderr$(transcript)"
+grep -qF 'check membership' "$ERR" || fail "missing membership advice$(transcript)"
+if grep -qF 'Error: safehouse-mcp invite' "$OUT"; then fail "invite error reached stdout"; fi
+if grep -qF 'fixture-password' "$OUT" "$ERR"; then fail "the password reached a stream"; fi
+pass "a single invite timeout reaches stderr intact and setup completes"
+
+setup_provisioning rejected
+STUB_REJECT_CREATE=1 run_installer rejected 0
+[ "$RC" -ne 0 ] || fail "setup succeeded despite a rejected account$(transcript)"
+[ "$(cat "$CASE_HOME/operations")" = create ] || fail "unexpected invite after rejection$(transcript)"
+[ "$(grep -cxF 'provision-host: account already exists' "$ERR")" = 1 ] ||
+	fail "expected the account rejection once on stderr$(transcript)"
+# The installer keeps the handoff on this path. Only stdout belongs in it.
+captured=("$T/rejected/tmp"/safehoused-provision.*/output)
+[ -s "${captured[0]}" ] || fail "missing provisioning output after rejection"
+if grep -qF 'account already exists' "${captured[0]}"; then fail "stderr was saved with stdout"; fi
+[ ! -e "$CASE_HOME/.config/safehoused/config.toml" ] || fail "config written after rejection"
+[ ! -s "$CALLS" ] || fail "service manager called after rejection"
+assert_not_installed
+pass "a rejected account stops setup before the invite, config and service"
 
 echo "all passed"

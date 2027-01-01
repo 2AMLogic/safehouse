@@ -310,14 +310,15 @@ else
 		# The minted password travels by 0600 file, never by a stream or a
 		# captured log (issue #274). The handoff lives in an installer-owned
 		# private directory (never a caller-supplied path), so cleanup can only
-		# ever remove what this run created. The captured provisioner output
-		# holds no credential, so `cat`-ing it on failure is safe.
+		# ever remove what this run created. Capture only credential-free
+		# stdout. Keep stderr live even when an optional invite times out
+		# and provisioning still succeeds.
 		PROV_DIR=$(mktemp -d "${TMPDIR:-/tmp}/safehoused-provision.XXXXXX")
 		PROV_PENDING=1
 		PASSWORD_FILE="$PROV_DIR/password"
 		export PROVISION_PASSWORD_FILE="$PASSWORD_FILE"
 		PROV_OUT="$PROV_DIR/output"
-		if "$SCRIPT_DIR/provision-host.sh" --host "$HOST_LABEL" >"$PROV_OUT" 2>&1; then
+		if "$SCRIPT_DIR/provision-host.sh" --host "$HOST_LABEL" >"$PROV_OUT"; then
 			USERNAME=$(grep -E '^USERNAME=' "$PROV_OUT" | tail -1 | cut -d= -f2- || true)
 			[ -n "$USERNAME" ] || die "provision-host.sh did not print USERNAME — see $PROV_OUT (handoff kept in $PROV_DIR)."
 			[ -f "$PASSWORD_FILE" ] || die "provision-host.sh did not write the password file $PASSWORD_FILE — see $PROV_OUT."
@@ -325,9 +326,6 @@ else
 			PASSWORD=$(cat "$PASSWORD_FILE")
 			ok "minted bot account $USERNAME via admin-room automation"
 			info "(password came in via a 0600 file; it is kept until the config below is written)"
-			# Surface what the wrapper reported on success: unconfirmed-ack
-			# warnings and the manual invite instructions (credential-free).
-			grep -E '^warn ' "$PROV_OUT" >&2 || true
 		else
 			cat "$PROV_OUT" >&2
 			die "admin-room account creation failed — see output above. If the account may have been
@@ -644,8 +642,8 @@ printf '    export SAFEHOUSED_SOCKET=%s\n' "$(shell_quote "$SOCKET_PATH")"
 printf '\n%sBefore it works end-to-end:%s\n' "$C_BOLD" "$C_RESET"
 printf '  1. The persona allowlist already includes "loom_daemon" in your\n'
 printf '     config (it is read once at boot — do not add it after start).\n'
-printf '  2. Invite the bot to the fleet room from a human Element session:\n'
-printf '     invite  @%s:<your-server>  to  %s\n' "${USERNAME:-safehouse-bot}" "$FLEET_ROOM"
+printf '  2. Check fleet room membership and pending invites in Element.\n'
+printf '     If needed, invite  @%s:<your-server>  to  %s\n' "${USERNAME:-safehouse-bot}" "$FLEET_ROOM"
 printf '     (the daemon auto-joins invites; it never provisions rooms itself).\n'
 printf '  3. Restart loom-daemon so it picks up the new config.\n'
 printf '  4. Verify: send a message to the fleet room and watch it arrive on\n'

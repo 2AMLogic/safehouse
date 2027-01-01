@@ -312,8 +312,8 @@ label="invite refused by the daemon"
 run_case refused FIXTURE_INVITE=refuse
 minted "$label" safehoused-t
 invited "$label" '@safehoused-t:example.test'
-grep -qF 'invite failed — invite @safehoused-t:example.test to the fleet room manually' "$CASE/stderr" ||
-	{ show; fail "$label: the failed invite does not name the account"; }
+grep -qF "check membership and pending invites in $FLEET_ROOM before inviting @safehoused-t:example.test manually" "$CASE/stderr" ||
+	{ show; fail "$label: missing membership advice for the new account"; }
 pass "$label: the account is still minted and the warning names it"
 
 label="no invite socket, trailing slash on the URL"
