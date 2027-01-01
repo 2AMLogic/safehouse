@@ -778,10 +778,14 @@ impl Mailbox {
             )?;
         }
         // Nothing up to the new position is routed again, except what is
-        // still queued and may be part way through routing.
+        // still queued and may be part way through routing. Look up each
+        // delivery by key to avoid listing the whole queue on every save.
         tx.execute(
-            "DELETE FROM filed WHERE room_id = ?1 AND event_id NOT IN \
-                 (SELECT event_id FROM deferred WHERE room_id = ?1)",
+            "DELETE FROM filed WHERE room_id = ?1 AND NOT EXISTS ( \
+                 SELECT 1 FROM deferred \
+                 WHERE deferred.room_id = filed.room_id \
+                   AND deferred.event_id = filed.event_id \
+             )",
             [room_id],
         )?;
         tx.commit()?;
@@ -1657,6 +1661,69 @@ mod tests {
         route().await;
         let repeat = mailbox.check("writer_agent", true, None).await.unwrap();
         assert!(repeat.is_empty());
+    }
+
+    /// #586: after a restart, moving or clearing a room's position must
+    /// preserve every recipient's delivery for events still in its queue.
+    #[tokio::test]
+    async fn position_changes_forget_only_unqueued_deliveries_in_that_room() {
+        async fn route(mailbox: &Mailbox, persona: &str) -> Vec<MailboxEntry> {
+            let mail = env("@robb:x", "*", "hi");
+            for (room, event) in [
+                ("!room", "$queued"),
+                ("!room", "$history"),
+                ("!room", "$elsewhere"),
+                ("!other", "$queued"),
+            ] {
+                mailbox
+                    .deliver(persona, room, event, "@robb:x", &mail)
+                    .await
+                    .unwrap();
+            }
+            mailbox.check(persona, true, None).await.unwrap().entries
+        }
+
+        let dir = crate::test_support::tempdir("safehoused-mailbox-test");
+        let path = dir.join("mailbox.sqlite3");
+        let mb = Mailbox::open(&path).unwrap();
+        mb.set_routing_position("!other", Some("$saved"))
+            .await
+            .unwrap();
+        for (room, event, deliver) in [
+            ("!room", "$queued", true),
+            ("!room", "$history", false),
+            ("!other", "$elsewhere", true),
+        ] {
+            mb.defer(room, event, "{}", deliver, None).await.unwrap();
+        }
+        let personas = ["writer_agent", "reviewer_agent"];
+        for persona in personas {
+            assert_eq!(route(&mb, persona).await.len(), 4);
+        }
+        drop(mb);
+
+        let mb = Mailbox::open(&path).unwrap();
+        for position in [Some("$next"), None] {
+            mb.set_routing_position("!room", position).await.unwrap();
+            assert_eq!(
+                mb.routing_position("!room").await.unwrap().as_deref(),
+                position
+            );
+            assert_eq!(
+                mb.routing_position("!other").await.unwrap().as_deref(),
+                Some("$saved")
+            );
+            // Only the event queued exclusively in the other room can be
+            // filed again here. Replaying it also sets up the next pass.
+            for persona in personas {
+                let got = route(&mb, persona).await;
+                assert_eq!(got.len(), 1, "{persona}: {got:?}");
+                assert_eq!(got[0].room_id, "!room");
+                assert_eq!(got[0].event_id, "$elsewhere");
+            }
+        }
+        drop(mb);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// The fleet's documented allowlist: five personas on one host.
