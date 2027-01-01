@@ -867,18 +867,6 @@ impl Registry {
     }
 }
 
-/// Serialize `(room_id, joined_member_count)` pairs as the `status` reply's
-/// additive `rooms` array. Counts are the SDK's cached values and may be 0
-/// when no room summary has been populated yet.
-fn rooms_json(rooms: &[(String, u64)]) -> Value {
-    Value::Array(
-        rooms
-            .iter()
-            .map(|(id, n)| json!({"room_id": id, "joined_member_count": n}))
-            .collect(),
-    )
-}
-
 fn bind_listener(socket_path: &Path, install_report: Option<&Path>) -> Result<BoundListener> {
     let listener = BoundListener::bind(socket_path)
         .with_context(|| format!("binding {}", socket_path.display()))?;
@@ -1031,14 +1019,22 @@ async fn handle_conn(stream: UnixStream, client: Client, registry: Arc<Registry>
                     // that can open the unix socket at all.
                     //
                     // `rooms` is read from the SDK's local cache only — no
-                    // network request, no wait for a sync.
+                    // network request, no wait for a sync. The counts are the
+                    // SDK's cached values and may be 0 when no room summary
+                    // has been populated yet.
                     let mut status = registry.status();
-                    let summaries: Vec<(String, u64)> = client
-                        .joined_rooms()
-                        .iter()
-                        .map(|r| (r.room_id().to_string(), r.joined_members_count()))
-                        .collect();
-                    status["rooms"] = rooms_json(&summaries);
+                    status["rooms"] = Value::Array(
+                        client
+                            .joined_rooms()
+                            .iter()
+                            .map(|room| {
+                                json!({
+                                    "room_id": room.room_id().as_str(),
+                                    "joined_member_count": room.joined_members_count(),
+                                })
+                            })
+                            .collect(),
+                    );
                     status
                 } else if let Some(conn) = &registration {
                     match handle_op(req, conn.persona, &client, &registry).await {
@@ -3175,20 +3171,58 @@ mod tests {
         assert_eq!(reply["rooms"], json!([]));
     }
 
-    #[test]
-    fn rooms_json_serializes_ids_and_counts_including_zero() {
-        assert_eq!(rooms_json(&[]), json!([]));
-        let v = rooms_json(&[
-            ("!a:example.org".to_owned(), 3),
-            ("!b:example.org".to_owned(), 0),
-        ]);
-        assert_eq!(
-            v,
-            json!([
-                {"room_id": "!a:example.org", "joined_member_count": 3},
-                {"room_id": "!b:example.org", "joined_member_count": 0},
-            ])
+    #[tokio::test]
+    async fn status_reports_each_joined_room_with_its_cached_member_count() {
+        // The fake sync summarises `FAKE_OTHER_ROOM` as three joined members
+        // and sends no summary for `FAKE_ROOM`, whose count stays zero.
+        let hs = FakeHomeserver::serving(&[FAKE_ROOM, FAKE_OTHER_ROOM], None, None, None).await;
+        let client = hs.logged_in_client().await;
+        // The SDK's own startup requests are over, so any request from here
+        // on would be one `status` made.
+        client
+            .encryption()
+            .wait_for_e2ee_initialization_tasks()
+            .await;
+        let requests_before = hs.requests.lock().unwrap().len();
+        let registry = Registry::new(
+            vec!["writer_agent".to_owned()],
+            Mailbox::open_in_memory().expect("in-memory mailbox for tests"),
         );
+        let (server, client_side) = UnixStream::pair().expect("socketpair");
+        tokio::spawn(async move {
+            let _ = handle_conn(server, client, registry).await;
+        });
+        let (read_half, mut write) = client_side.into_split();
+        let mut read = BufReader::new(read_half);
+
+        // Asked before `hello`, as the health check does.
+        send(&mut write, json!({"op": "status"})).await;
+        let before_hello = recv(&mut read).await;
+        assert_eq!(before_hello["ok"], true, "{before_hello}");
+        let mut rooms = before_hello["rooms"]
+            .as_array()
+            .expect("rooms array")
+            .clone();
+        rooms.sort_by_key(|room| room["room_id"].as_str().map(str::to_owned));
+        assert_eq!(
+            rooms,
+            [
+                json!({"room_id": FAKE_OTHER_ROOM, "joined_member_count": 3}),
+                json!({"room_id": FAKE_ROOM, "joined_member_count": 0}),
+            ]
+        );
+
+        // The handshake changes nothing about it.
+        send(
+            &mut write,
+            json!({"op": "hello", "persona": "writer_agent"}),
+        )
+        .await;
+        assert_eq!(recv(&mut read).await["ok"], true);
+        send(&mut write, json!({"op": "status"})).await;
+        assert_eq!(recv(&mut read).await["rooms"], before_hello["rooms"]);
+
+        assert_eq!(hs.requests.lock().unwrap().len(), requests_before);
     }
 
     #[tokio::test]
@@ -6749,6 +6783,11 @@ mod tests {
                                 "origin_server_ts": 2,
                                 "content": {"algorithm": "m.megolm.v1.aes-sha2"},
                             }));
+                    }
+                    // #524: only this room gets a summary, so `status` has one
+                    // cached member count to report and one room without any.
+                    if *room == FAKE_OTHER_ROOM {
+                        entry["summary"] = json!({"m.joined_member_count": 3});
                     }
                     join.insert((*room).to_owned(), entry);
                 }
