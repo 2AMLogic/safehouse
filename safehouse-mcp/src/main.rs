@@ -834,7 +834,15 @@ fn daemon_call(mut op: Value) -> Result<(Value, Option<String>)> {
         .context("op must be an object")?
         .insert("id".into(), json!(1));
     let mut reply = send_line(&mut writer, &op)
-        .and_then(|()| read_reply(&mut reader))
+        .and_then(|()| {
+            // #530: the whole request is written, and the reply can be minutes
+            // away. Give up the image, up to 14 MB of Base64, before waiting.
+            // What is left of `op` is all that a timeout message reads.
+            if let Some(image) = op.get_mut("image_base64") {
+                image.take();
+            }
+            read_reply(&mut reader)
+        })
         .map_err(|err| deadline.explain(err, &op, &socket, deadline::Phase::Request))?;
 
     // The token is between this shim and the daemon, never part of the output.
@@ -2088,39 +2096,13 @@ mod tests {
         .to_string()
     }
 
-    /// A directory of the test's own, for `fetch-media --output`, removed on
-    /// drop.
-    struct Scratch(PathBuf);
-
-    impl Scratch {
-        fn new(tag: &str) -> Self {
-            let path = std::env::temp_dir().join(format!(
-                "safehouse-mcp-scratch-{tag}-{}",
-                std::process::id()
-            ));
-            let _ = std::fs::remove_dir_all(&path);
-            std::fs::create_dir_all(&path).unwrap();
-            Self(path)
-        }
-
-        fn output(&self, name: &str) -> PathBuf {
-            self.0.join(name)
-        }
-
-        fn entries(&self) -> Vec<String> {
-            let mut names: Vec<String> = std::fs::read_dir(&self.0)
-                .unwrap()
-                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-                .collect();
-            names.sort();
-            names
-        }
-    }
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
+    fn entries(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
     }
 
     #[test]
@@ -2143,8 +2125,8 @@ mod tests {
 
     #[test]
     fn fetch_media_output_is_the_shims_business_and_never_reaches_the_daemon() {
-        let scratch = Scratch::new("fetch-output-flag");
-        let output = scratch.output("new.png");
+        let scratch = tempfile::tempdir().unwrap();
+        let output = scratch.path().join("new.png");
         let command = build_cli_op(
             "fetch-media",
             &args(&["--event-id", "$e:x", "--output", output.to_str().unwrap()]),
@@ -2159,8 +2141,8 @@ mod tests {
     /// daemon never downloads an attachment that cannot be written.
     #[test]
     fn fetch_media_cli_refuses_to_overwrite_before_calling_the_daemon() {
-        let scratch = Scratch::new("fetch-overwrite");
-        let output = scratch.output("keep.png");
+        let scratch = tempfile::tempdir().unwrap();
+        let output = scratch.path().join("keep.png");
         std::fs::write(&output, b"original").unwrap();
 
         let err = build_cli_op(
@@ -2178,8 +2160,11 @@ mod tests {
     /// neither value stays in the op.
     #[test]
     fn fetch_media_checks_only_the_last_output_and_sends_neither() {
-        let scratch = Scratch::new("fetch-output-repeated");
-        let (taken, free) = (scratch.output("keep.png"), scratch.output("new.png"));
+        let scratch = tempfile::tempdir().unwrap();
+        let (taken, free) = (
+            scratch.path().join("keep.png"),
+            scratch.path().join("new.png"),
+        );
         std::fs::write(&taken, b"original").unwrap();
         let build = |first: &Path, last: &Path| {
             let (first, last) = (first.to_str().unwrap(), last.to_str().unwrap());
@@ -2281,7 +2266,7 @@ mod tests {
 
     #[test]
     fn undelivered_fetch_media_removes_automatic_files() {
-        let scratch = Scratch::new("fetch-undelivered");
+        let scratch = tempfile::tempdir().unwrap();
         let frame = fetch_media_frame(1, json!({"event_id": "$shot:example.org"}));
         let pdf = media_reply("application/pdf", "report.pdf", b"%PDF-1.7");
         let long = media_reply(
@@ -2300,16 +2285,16 @@ mod tests {
                 let err = if cli {
                     let command =
                         build_fetch_media_op(&args(&["--event-id", "$shot:example.org"])).unwrap();
-                    run_cli_to("fetch-media", command, &mut closed, &scratch.0).unwrap_err()
+                    run_cli_to("fetch-media", command, &mut closed, scratch.path()).unwrap_err()
                 } else {
-                    serve_stdio(frame.as_bytes(), &mut closed, &scratch.0).unwrap_err()
+                    serve_stdio(frame.as_bytes(), &mut closed, scratch.path()).unwrap_err()
                 };
                 assert_eq!(daemon.join().unwrap().len(), 2);
                 assert_eq!(
                     err.downcast_ref::<std::io::Error>().unwrap().kind(),
                     std::io::ErrorKind::BrokenPipe
                 );
-                assert!(scratch.entries().is_empty());
+                assert!(entries(scratch.path()).is_empty());
             }
         }
     }
@@ -2356,8 +2341,8 @@ mod tests {
                 media_reply("application/pdf", "../../report.pdf", pdf),
             ],
         );
-        let scratch = Scratch::new("fetch-cli");
-        let output = scratch.output("report.pdf");
+        let scratch = tempfile::tempdir().unwrap();
+        let output = scratch.path().join("report.pdf");
 
         let command = build_cli_op(
             "fetch-media",
@@ -2371,7 +2356,7 @@ mod tests {
         .unwrap()
         .unwrap();
         let mut out = Vec::new();
-        assert!(run_cli_to("fetch-media", command, &mut out, &scratch.0).unwrap());
+        assert!(run_cli_to("fetch-media", command, &mut out, scratch.path()).unwrap());
 
         let seen = daemon.join().unwrap();
         assert_eq!(seen[1]["op"], json!("fetch_media"));
@@ -2393,7 +2378,7 @@ mod tests {
             std::fs::metadata(&output).unwrap().permissions().mode() & 0o777,
             0o600
         );
-        assert_eq!(scratch.entries(), ["report.pdf"]);
+        assert_eq!(entries(scratch.path()), ["report.pdf"]);
     }
 
     /// A daemon error, base64 that does not decode, or a size that disagrees
@@ -2451,8 +2436,8 @@ mod tests {
                 &env.socket,
                 vec![json!({"ok": true, "ops": ["fetch_media"]}), reply],
             );
-            let scratch = Scratch::new(&tag);
-            let output = scratch.output("out.bin");
+            let scratch = tempfile::tempdir().unwrap();
+            let output = scratch.path().join("out.bin");
             let command = build_cli_op(
                 "fetch-media",
                 &args(&[
@@ -2465,7 +2450,7 @@ mod tests {
             .unwrap()
             .unwrap();
             let mut out = Vec::new();
-            let outcome = run_cli_to("fetch-media", command, &mut out, &scratch.0);
+            let outcome = run_cli_to("fetch-media", command, &mut out, scratch.path());
             daemon.join().unwrap();
             if daemon_error {
                 assert!(!outcome.unwrap(), "{expected}");
@@ -2486,9 +2471,9 @@ mod tests {
                 );
             }
             assert!(
-                scratch.entries().is_empty(),
+                entries(scratch.path()).is_empty(),
                 "{expected}: {:?}",
-                scratch.entries()
+                entries(scratch.path())
             );
         }
     }
@@ -2629,8 +2614,8 @@ mod tests {
     fn each_tool_forwards_only_its_own_arguments() {
         let env = SocketEnv::new("tool-args", Some("reader_agent"));
         let requests = record_daemon_requests(&env.socket);
-        let scratch = Scratch::new("tool-args");
-        let image = scratch.output("shot.gif");
+        let scratch = tempfile::tempdir().unwrap();
+        let image = scratch.path().join("shot.gif");
         std::fs::write(&image, b"GIF89a").unwrap();
 
         // A tool, its `arguments` (`None`: the key is absent), and the request

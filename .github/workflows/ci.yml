@@ -83,6 +83,8 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: RPC socket ownership and ACL inheritance
         run: cargo test --locked -p safehoused --bin safehoused rpc::socket
+      - name: MCP status with a full Unix socket backlog
+        run: cargo test --locked -p safehouse-mcp --test deadline a_full_listen_backlog_does_not_block_connect_for_ever -- --exact
 
   room-cutover-dry-run:
     name: room-cutover.sh --dry-run
