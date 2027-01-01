@@ -34,11 +34,12 @@ use matrix_sdk::{
         api::Direction,
         events::reaction::ReactionEventContent,
         events::relation::{Annotation, RelationType},
+        events::room::encryption::RoomEncryptionEventContent,
         events::room::member::MembershipState,
         events::room::message::{AddMentions, TextMessageEventContent},
         events::{
             space::{child::SpaceChildEventContent, parent::SpaceParentEventContent},
-            SyncStateEvent,
+            InitialStateEvent, SyncStateEvent,
         },
         room::RoomType,
         serde::Raw,
@@ -1396,7 +1397,8 @@ async fn handle_op(
                 .get("name")
                 .and_then(Value::as_str)
                 .context("create_room requires `name`")?;
-            // A Space (`m.space`) is a container of rooms, not a message room.
+            // We use Spaces for `m.space.child`/`m.space.parent` links.
+            // They carry no messages, so we leave them unencrypted (#27, D6).
             let is_space = req.get("space").and_then(Value::as_bool).unwrap_or(false);
             // Optionally create the room already linked under an existing space,
             // resolved through the same id/name/alias path as everything else.
@@ -1424,6 +1426,15 @@ async fn handle_op(
                 creation.room_type = Some(RoomType::Space);
                 request.creation_content =
                     Some(Raw::new(&creation).context("serializing creation_content")?);
+            } else {
+                // A separate encryption write can fail after invites go out,
+                // leaving an unencrypted room and no room ID in the reply (#521).
+                request.initial_state.push(
+                    InitialStateEvent::with_empty_state_key(
+                        RoomEncryptionEventContent::with_recommended_defaults(),
+                    )
+                    .to_raw_any(),
+                );
             }
             if let Some(invites) = req.get("invite").and_then(Value::as_array) {
                 for user in invites {
@@ -1436,14 +1447,6 @@ async fn handle_op(
                 }
             }
             let room = client.create_room(request).await?;
-            // Encryption decision (see issue #27 / D5): a Space carries no
-            // messages — only `m.space.child`/`m.space.parent` state — so D5's
-            // "every meaningful message goes through the encrypted room"
-            // rationale does not apply, and Element's own convention leaves
-            // Spaces unencrypted. Only message rooms get encryption enabled.
-            if !is_space {
-                room.enable_encryption().await?;
-            }
             let reply = json!({
                 "ok": true,
                 "room_id": room.room_id(),
@@ -6919,6 +6922,16 @@ mod tests {
                         FAKE_BOT,
                         json!({"membership": "join"}),
                     );
+                    if let Some(events) = body["initial_state"].as_array() {
+                        for event in events {
+                            self.put(
+                                FAKE_CHILD,
+                                event["type"].as_str().expect("initial state event type"),
+                                event["state_key"].as_str().unwrap_or_default(),
+                                event["content"].clone(),
+                            );
+                        }
+                    }
                     self.put(FAKE_CHILD, "m.room.name", "", json!({"name": body["name"]}));
                     Some((200, json!({"room_id": FAKE_CHILD})))
                 }
@@ -7173,9 +7186,8 @@ mod tests {
         ///
         /// Against a `with_space` homeserver (#303) the joined room is
         /// `FAKE_SPACE` instead, and the client keeps syncing in the
-        /// background as the daemon's sync loop does: `create_room` waits on
-        /// a sync twice (the SDK's `enable_encryption`, and #58's wait for the
-        /// new room's name), and would sit out both timeouts without one.
+        /// background as the daemon's sync loop does. `create_room` waits
+        /// for the new room's name to arrive via sync (#58).
         async fn logged_in_client(&self) -> Client {
             let client = Client::builder()
                 .homeserver_url(&self.url)
@@ -7819,6 +7831,36 @@ mod tests {
         assert_eq!(rows[2]["envelope"]["body"], "hi");
         assert_eq!(rows[3]["replaces"], "$orig");
         assert_eq!(rows[3]["envelope"]["body"], "corrected");
+    }
+
+    /// #521: encryption must be part of creation. A later state write can
+    /// fail after the room exists and its invites have gone out.
+    #[tokio::test]
+    async fn create_room_encrypts_only_message_rooms_in_the_create_request() {
+        for (space, kind) in [(false, "room"), (true, "space")] {
+            let hs = FakeHomeserver::with_space(FakeSpaceState::new()).await;
+            let (mut write, mut read) = spawn_live_conn(&hs).await;
+            let reply = ask(
+                &mut write,
+                &mut read,
+                json!({"op": "create_room", "name": "ops", "space": space}),
+            )
+            .await;
+            assert_eq!(reply["ok"], true, "{reply}");
+            assert_eq!(reply["type"], kind);
+            let creates = hs.requests_matching("POST", "/createRoom");
+            assert_eq!(creates.len(), 1, "{creates:?}");
+            assert!(hs
+                .requests_matching("PUT", "/state/m.room.encryption")
+                .is_empty());
+
+            let encryption = hs.space_state(FAKE_CHILD, "m.room.encryption", "");
+            if space {
+                assert!(encryption.is_none());
+            } else {
+                assert_eq!(encryption.unwrap()["algorithm"], "m.megolm.v1.aes-sha2");
+            }
+        }
     }
 
     /// `create_room` for a message room under `FAKE_SPACE` (#303).

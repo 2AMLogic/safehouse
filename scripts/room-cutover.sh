@@ -12,8 +12,8 @@
 # the wire format `safehouse-mcp` implements.
 #
 # What it does, against ONE already-onboarded host's daemon socket:
-#   1. create_room — creates the replacement room (always encrypted) and
-#      invites every publisher/consumer identity you pass, in the same call
+#   1. create_room — requests encryption for the replacement room and
+#      invites every publisher/consumer identity you pass in the same call
 #      (safehoused's create_room op takes an `invite` array — the same
 #      mechanism #169's incident response used). Every invited bot's own
 #      daemon auto-joins on its next sync.
