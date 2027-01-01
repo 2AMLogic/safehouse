@@ -143,29 +143,31 @@ through the usual `resolve_room` path and is gated by the one persona `hello` ga
 `status` passes (there is no per-op allowlist in this protocol — "gated like `invite`" means that
 gate). `room` is mandatory: the "sole joined room" shorthand is not offered for a destructive op.
 Mirrored as the operator CLI `safehouse-mcp leave --room … [--reason …]` and, like `invite`,
-deliberately **not** an MCP tool. **`leave_when_alone`** (config, default `false` — unchanged
-behavior) adds the automatic half: a sweep (`sweep_alone_rooms`) that runs once at boot, before the
-thread replay, and then every 60s, and leaves rooms the daemon has been the only member of for a
-10-minute grace period, logging `safehoused: leaving <room> (alone since <ts>)`. The sweep keeps no
-record of when a room emptied (#445). Each pass reads it from the store (`alone_since`): nothing if
-anyone else is joined or invited, otherwise the newest `origin_server_ts` among the daemon's own
-join and the members who left or were banned. The store holds only each member's latest event, and
-that is what makes a leave-and-rejoin safe however the events arrive. The `m.room.member` handler
-that used to stamp the start could not do it: handlers run after the store holds the whole sync
-response, so the first of several departures in one response already looked final, and its older
-stamp stuck and cut the grace period short. `on_member_change` now only feeds `status`. Two things
-follow from timing by the room: a room nobody else ever joined is timed from the daemon's own join,
-and a change to the daemon's own profile in a room restarts that room's clock. A room that emptied
-while the daemon was down is left at boot instead of waiting the window out from startup. Never
-auto-left: a room with a pending invite (the operator is mid-setup), a Space, and a server-notices
-room — detected by the spec's `m.server_notice` room tag, with a failed tag read deliberately
-answering "yes, it might be" (the notices room is the account's only admin channel; the cost of
-being wrong the other way is one `leave` op). Each kept Space or notices room is logged once per
-process. The grace arithmetic, the vetoes and the tag test are unit-tested in `leave.rs`; who is in
-a room and since when is tested against the loopback homeserver fixture in `main.rs`
-(`catch_up_tests`), including the #445 sequence, a withdrawn invite, a restart, and the setting
-being off. The live behaviors listed as manual verification on #201 have not been re-run against a
-real homeserver since #445.
+deliberately **not** an MCP tool.
+
+**`leave_when_alone`** (default `false`) runs `sweep_alone_rooms` at boot before thread replay and
+then every 60s. After ten minutes alone, the daemon leaves and forgets the room, logging
+`safehoused: leaving <room> (alone since <ts>)`. Each sweep derives the time from the latest
+membership event for each user (#445). The old handler could count an earlier departure in a
+leave/rejoin/leave batch because the SDK applies the whole batch before calling handlers.
+`on_member_change` now only feeds `status`.
+
+`alone_since` requires the daemon's own join and no other joins or pending invites. It uses the
+newest `origin_server_ts` across that join, leaves, bans and knocks. Redacted events retain their
+timestamps. A knock can replace a recent leave, so the daemon waits ten minutes from the knock.
+An unknown state or missing timestamp keeps the room. The daemon's own join sets the clock in a
+room nobody else joined, and changing its room profile resets it. A restart preserves the clock.
+
+When the member list is incomplete, `sync_members_for_sweep` checks the sync token on either side
+of the full `/members` fetch. If sync advanced, the SDK may have overwritten a rejoin with an older
+departure (matrix-rust-sdk#1205). The sweep skips the room and marks the list incomplete in memory
+and on disk so the next sweep fetches it again, even after a restart.
+
+Spaces and server-notices rooms are always kept and logged once per process. A failed read of the
+`m.server_notice` tag also keeps the room to protect the account's admin channel. Unit tests in
+`leave.rs` cover the grace period and exclusions. The loopback tests in `main.rs` (`catch_up_tests`)
+exercise membership changes, overlapping sync and restart. The live checks on #201 have not been
+repeated against a real homeserver since #445.
 
 **Forward-compatible envelope types (#95, D19).** An envelope `type` this build doesn't know is
 **degraded to `chat` and delivered**, on ingest *and* on an agent's own `send` — the send path used

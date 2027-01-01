@@ -23,6 +23,7 @@ use std::{
 
 use anyhow::{Context, Result};
 use matrix_sdk::{
+    deserialized_responses::MemberEvent,
     ruma::{
         api::client::membership::leave_room,
         events::{
@@ -31,6 +32,7 @@ use matrix_sdk::{
         },
         OwnedRoomId, UserId,
     },
+    store::StateStoreDataKey,
     Client, Room, RoomMemberships, RoomState,
 };
 
@@ -132,50 +134,78 @@ pub async fn leave_and_forget(client: &Client, room: &Room, reason: Option<&str>
         .with_context(|| format!("forgetting {}", room.room_id()))
 }
 
-/// When the daemon became `room`'s only member, or `None` if it is not: someone
-/// else is joined or has an invite outstanding, or the daemon itself is not
-/// joined.
-///
-/// The pending-invite clause is load-bearing: `create_room` can leave the
-/// daemon alone in a room it just made for someone who has not accepted yet
-/// (and `invite` can produce the same shape in an existing room). Leaving
-/// *that* room would delete the thing the operator was in the middle of
-/// setting up.
-///
-/// The answer is the newest membership event among the daemon's own join and
-/// the users who are gone (left or banned) — the last thing that happened to
-/// the room's membership, by the homeserver's clock. Each member's event is
-/// read from the store once and is both what says whether they are here and
-/// what is timed, so a rejoin landing during that read can never be timed as an
-/// older departure. `None` too when none of those events carries a timestamp:
-/// with nothing to measure the grace period from, the room is kept.
-///
-/// Members are fetched once per room if the store's list is incomplete
-/// (`Room::members` is a no-op once synced), so this cannot answer "alone"
-/// merely because the member list had not arrived yet. That fetch runs
-/// alongside the sync loop, and the SDK writes its response over whatever sync
-/// stored meanwhile (matrix-rust-sdk#1205): a join that syncs while the request
-/// is in flight can be replaced by the older departure, and the store then
-/// shows that member as gone until their next membership event.
-pub async fn alone_since(room: &Room, own_user: &UserId) -> Result<Option<SystemTime>> {
-    let members = room
-        .members(RoomMemberships::all())
-        .await
-        .with_context(|| format!("reading members of {}", room.room_id()))?;
-    let mut joined = false;
-    let mut newest = None;
-    for member in &members {
-        match (member.membership(), member.user_id() == own_user) {
-            (MembershipState::Join, true) => joined = true,
-            (MembershipState::Join | MembershipState::Invite, false) => return Ok(None),
-            (MembershipState::Leave | MembershipState::Ban, false) => {}
-            _ => continue,
-        }
-        newest = newest.max(member.event().timestamp());
+async fn sync_token(client: &Client) -> Result<String> {
+    client
+        .state_store()
+        .get_kv_data(StateStoreDataKey::SyncToken)
+        .await?
+        .and_then(|value| value.into_sync_token())
+        .context("missing sync token")
+}
+
+/// The SDK can overwrite a newer synced join with an older `/members` reply
+/// (matrix-rust-sdk#1205). Only trust a full fetch if the store's sync token
+/// was unchanged while the SDK fetched and saved the list.
+async fn sync_members_for_sweep(room: &Room) -> Result<bool> {
+    if room.are_members_synced() {
+        return Ok(true);
     }
-    Ok(newest
-        .filter(|_| joined)
-        .map(|ms| UNIX_EPOCH + Duration::from_millis(ms.into())))
+    let client = room.client();
+    let before = sync_token(&client).await?;
+    // The SDK can fail after saving the list, so check even on error.
+    let fetched = room.sync_members().await;
+    let unchanged = sync_token(&client).await.map(|after| after == before);
+    if !matches!(unchanged, Ok(true)) {
+        // Require a fresh fetch even if the daemon restarts before the next
+        // sweep. Invalidate in memory first in case the store write fails.
+        room.mark_members_missing();
+        room.update_and_save_room_info(|mut info| {
+            info.mark_members_missing();
+            (info, Default::default())
+        })
+        .await?;
+    }
+    fetched?;
+    unchanged
+}
+
+/// When the daemon became the only member, if the full list establishes it.
+pub async fn alone_since(room: &Room, own_user: &UserId) -> Result<Option<SystemTime>> {
+    if !sync_members_for_sweep(room).await? {
+        return Ok(None);
+    }
+    // No implicit fetch outside the token check. An empty filter includes
+    // unknown membership states so those, too, can veto leaving.
+    let members = room.members_no_sync(RoomMemberships::empty()).await?;
+    if !room.are_members_synced() {
+        return Ok(None); // a limited sync invalidated the list during the read
+    }
+    Ok(alone_since_events(
+        members.iter().map(|member| member.event().as_ref()),
+        own_user,
+    ))
+}
+
+/// The store keeps one event per user. A knock can replace a recent leave,
+/// so use the knock as the conservative start of the grace period.
+fn alone_since_events<'a>(
+    events: impl Iterator<Item = &'a MemberEvent>,
+    own_user: &UserId,
+) -> Option<SystemTime> {
+    let mut joined = false;
+    let mut newest = UNIX_EPOCH;
+    for event in events {
+        match (event.membership(), event.user_id() == own_user) {
+            (MembershipState::Join, true) => joined = true,
+            (MembershipState::Leave | MembershipState::Ban | MembershipState::Knock, false) => {}
+            // A pending invite also keeps the room while the operator sets it up.
+            _ => return None,
+        }
+        // Redactions preserve origin_server_ts. A stripped event has no
+        // timestamp, so we cannot establish the grace period at all.
+        newest = newest.max(event.origin_server_ts()?.to_system_time()?);
+    }
+    joined.then_some(newest)
 }
 
 /// Why a room that is otherwise due to be left must be kept anyway, as a phrase
@@ -315,7 +345,11 @@ pub async fn watch_alone_rooms(client: Client, mut declined: HashSet<OwnedRoomId
 /// when, is tested against the homeserver fixture in `main.rs`.
 #[cfg(test)]
 mod tests {
-    use matrix_sdk::ruma::events::tag::{TagInfo, Tags};
+    use matrix_sdk::ruma::{
+        events::tag::{TagInfo, Tags},
+        user_id,
+    };
+    use serde_json::json;
 
     use super::*;
 
@@ -324,6 +358,27 @@ mod tests {
     }
 
     const GRACE: Duration = Duration::from_secs(600);
+
+    #[test]
+    fn an_untimed_departure_cannot_fall_back_to_the_daemons_join() {
+        let bot = user_id!("@safehoused:x");
+        let join = MemberEvent::Sync(
+            serde_json::from_value(json!({
+                "type": "m.room.member", "state_key": bot, "sender": bot,
+                "event_id": "$join", "origin_server_ts": 1000, "content": {"membership": "join"},
+            }))
+            .unwrap(),
+        );
+        let leave = MemberEvent::Stripped(
+            serde_json::from_value(json!({
+                "type": "m.room.member", "state_key": "@human:x", "sender": "@human:x",
+                "content": {"membership": "leave"},
+            }))
+            .unwrap(),
+        );
+        assert_eq!(alone_since_events([&join].into_iter(), bot), Some(at(1)));
+        assert_eq!(alone_since_events([&join, &leave].into_iter(), bot), None);
+    }
 
     #[test]
     fn the_grace_period_elapses_at_its_full_length_and_not_before() {

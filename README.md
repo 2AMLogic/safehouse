@@ -321,17 +321,15 @@ same class of invisible-until-it-bites-you problem, just for the binary instead 
    inline — as the path of a private file. The CLI always writes a file and prints its path. See
    [Opening an attachment](#opening-an-attachment-366) below for the limits and the guards.
 
-   **Leaving automatically when nobody else is left** is opt-in: `leave_when_alone = true`
-   (default `false`). The daemon checks who is in each room once a minute, and a room that has been
-   down to just this daemon for 10 minutes — measured from the event that emptied it, so a quick
-   leave-and-rejoin never pushes the bot out behind someone — is left and forgotten, logged as
-   `safehoused: leaving <room> (alone since <ts>)`. It checks once at startup too, so a room that
-   emptied while the daemon was down is left on the next boot rather than being re-synced and
-   re-replayed forever. Two rooms are never auto-left: one with a pending invite (something the
-   operator is still setting up) and a server-notices room (tagged `m.server_notice` — the
-   homeserver owns it, and it is the only channel an admin has to reach the bot account). Deciding
-   when a room that still *has* other members is finished is deliberately not here: that's an
-   agent or operator policy question, not a membership fact.
+   **Leaving automatically when nobody else is left** is opt-in. Set `leave_when_alone = true`
+   (default `false`) to check each room at startup and once a minute thereafter. After at least
+   10 minutes alone, the daemon leaves and forgets the room and logs
+   `safehoused: leaving <room> (alone since <ts>)`. A quick rejoin cancels the countdown. If
+   someone knocks to rejoin, the daemon waits at least 10 minutes from that request because it can
+   replace the record of their departure. Restarting the daemon preserves the countdown.
+   The daemon keeps Spaces, rooms with pending invites and server-notices rooms (tagged
+   `m.server_notice`, the homeserver's admin channel to the bot account). An agent or operator
+   decides when to leave a room that still has other members.
 
 ## Unattended host onboarding (issue #94)
 
