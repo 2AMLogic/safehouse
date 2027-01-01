@@ -145,14 +145,18 @@ pub async fn leave_and_forget(client: &Client, room: &Room, reason: Option<&str>
 /// The answer is the newest membership event among the daemon's own join and
 /// the users who are gone (left or banned) — the last thing that happened to
 /// the room's membership, by the homeserver's clock. Each member's event is
-/// read once and is both what says whether they are here and what is timed, so
-/// a rejoin landing mid-read can never be timed as an older departure. `None`
-/// too when none of those events carries a timestamp: with nothing to measure
-/// the grace period from, the room is kept.
+/// read from the store once and is both what says whether they are here and
+/// what is timed, so a rejoin landing during that read can never be timed as an
+/// older departure. `None` too when none of those events carries a timestamp:
+/// with nothing to measure the grace period from, the room is kept.
 ///
 /// Members are fetched once per room if the store's list is incomplete
 /// (`Room::members` is a no-op once synced), so this cannot answer "alone"
-/// merely because the member list had not arrived yet.
+/// merely because the member list had not arrived yet. That fetch runs
+/// alongside the sync loop, and the SDK writes its response over whatever sync
+/// stored meanwhile (matrix-rust-sdk#1205): a join that syncs while the request
+/// is in flight can be replaced by the older departure, and the store then
+/// shows that member as gone until their next membership event.
 pub async fn alone_since(room: &Room, own_user: &UserId) -> Result<Option<SystemTime>> {
     let members = room
         .members(RoomMemberships::all())

@@ -9155,7 +9155,7 @@ mod tests {
                 unknown_persona_ack: true,
                 egress: None,
                 transcriber: None,
-                alone_watch: None,
+                leave_when_alone: false,
             };
             let room = client
                 .get_room(<&RoomId>::try_from(FAKE_ROOM).unwrap())

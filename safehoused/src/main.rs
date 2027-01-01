@@ -6726,7 +6726,8 @@ mod catch_up_tests {
             sink_url_file: None,
         };
         let egress = Egress::open(config, &dir.join("egress.sqlite3")).expect("egress");
-        let mut daemon = Daemon::start_with(&hs, &dir, Vec::new(), Some(egress), None, None).await;
+        let mut daemon =
+            Daemon::start_with(&hs, &dir, Vec::new(), Some(egress), None, None, false).await;
 
         let mut completion = handoff("$done", "*", "done");
         let mut meta = test_support::completion_meta();
