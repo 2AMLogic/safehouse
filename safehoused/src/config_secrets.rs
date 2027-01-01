@@ -322,19 +322,21 @@ fn redact_node(node: &mut Value, under_sensitive_key: bool, secrets: &[String]) 
     }
 }
 
+/// A string under a non-sensitive key: hidden whole if it *is* a secret or
+/// contains one (long enough to check), otherwise returned with only its URL
+/// secrets removed.
+///
+/// Whole rather than the secret swapped out — the swap runs one secret at a
+/// time over the previous one's output, so with overlapping secrets (`pw` and
+/// `pw-recovery`) the shorter went first and left the rest of the longer one
+/// in the output (#689). One membership test per value cannot do that, and
+/// the text around a repeated secret is not worth the risk.
 fn redact_string(s: &str, secrets: &[String]) -> String {
-    if secrets.iter().any(|secret| secret == s) {
+    let out = redact_url(s);
+    if secrets.iter().any(|secret| {
+        secret == s || (secret.len() >= MIN_SUBSTRING_SECRET_LEN && out.contains(secret.as_str()))
+    }) {
         return REDACTED.to_owned();
-    }
-    let mut out = if s.contains("://") {
-        redact_url(s)
-    } else {
-        s.to_owned()
-    };
-    for secret in secrets {
-        if secret.len() >= MIN_SUBSTRING_SECRET_LEN && out.contains(secret.as_str()) {
-            out = out.replace(secret.as_str(), REDACTED);
-        }
     }
     out
 }
@@ -568,8 +570,70 @@ mod tests {
         assert!(!out.contains("hunter2-long"), "{out}");
         assert!(!out.contains("ingest-secret-1"), "{out}");
         assert!(out.contains("motd = \"REDACTED\""), "{out}");
-        assert!(out.contains("prefix REDACTED suffix"), "{out}");
+        assert!(out.contains("note = \"REDACTED\""), "{out}");
         assert!(out.contains("https://h/ingest?key=REDACTED&x=1"), "{out}");
+    }
+
+    #[test]
+    fn a_secret_that_starts_with_another_secret_leaves_no_remainder() {
+        // #689: the secrets are sorted, so `fleet-demo` was replaced first and
+        // `--unlock=REDACTED-recovery-7742` was printed.
+        let doc: Value = toml::from_str(
+            "password = \"fleet-demo\"\n\
+             recovery_passphrase = \"fleet-demo-recovery-7742\"\n\
+             arg = \"--unlock=fleet-demo-recovery-7742\"\n\
+             echo = \"fleet-demo\"\n",
+        )
+        .unwrap();
+        let fields = vec![
+            SecretField {
+                path: "password",
+                kind: SecretKind::Whole,
+            },
+            SecretField {
+                path: "recovery_passphrase",
+                kind: SecretKind::Whole,
+            },
+        ];
+        let out = render_document(doc, &fields, true).unwrap();
+        assert!(!out.contains("fleet-demo"), "{out}");
+        assert!(!out.contains("recovery-7742"), "{out}");
+        assert!(out.contains("arg = \"REDACTED\""), "{out}");
+        assert!(out.contains("echo = \"REDACTED\""), "{out}");
+    }
+
+    #[test]
+    fn overlapping_secrets_that_do_not_contain_each_other_are_each_hidden() {
+        // #689: the two share `bravo-charlie`; neither is a substring of the
+        // other, so no sort order can make one replacement spoil the next.
+        // A value carrying either one is still hidden whole.
+        let doc: Value = toml::from_str(
+            "store_passphrase = \"alpha-bravo-charlie\"\n\
+             recovery_passphrase = \"bravo-charlie-delta\"\n\
+             a = \"x alpha-bravo-charlie y\"\n\
+             b = \"x bravo-charlie-delta y\"\n\
+             both = \"alpha-bravo-charlie bravo-charlie-delta\"\n\
+             shared = \"x bravo-charlie y\"\n",
+        )
+        .unwrap();
+        let fields = vec![
+            SecretField {
+                path: "store_passphrase",
+                kind: SecretKind::Whole,
+            },
+            SecretField {
+                path: "recovery_passphrase",
+                kind: SecretKind::Whole,
+            },
+        ];
+        let out = render_document(doc, &fields, true).unwrap();
+        assert!(!out.contains("alpha-bravo"), "{out}");
+        assert!(!out.contains("charlie-delta"), "{out}");
+        assert!(out.contains("a = \"REDACTED\""), "{out}");
+        assert!(out.contains("b = \"REDACTED\""), "{out}");
+        assert!(out.contains("both = \"REDACTED\""), "{out}");
+        // The shared fragment is not itself a configured secret and stays.
+        assert!(out.contains("shared = \"x bravo-charlie y\""), "{out}");
     }
 
     #[test]
