@@ -1,29 +1,23 @@
 //! Leaving rooms (#201): the `leave` RPC op's shared leave+forget path, and
-//! the optional `leave_when_alone` watcher.
+//! the optional `leave_when_alone` sweep.
 //!
 //! Two callers, one exit path. [`leave_and_forget`] is what the `leave` socket
-//! op (`rpc.rs`) and the watcher below both use, so an operator-driven leave
+//! op (`rpc.rs`) and the sweep below both use, so an operator-driven leave
 //! and an automatic one leave the daemon in exactly the same state: not in the
 //! room, and not carrying it in the store either (a left-but-remembered room is
 //! the #57 stale-entry hazard all over again — it keeps being replayed at boot
 //! and stays addressable over RPC).
 //!
-//! The watcher is deliberately split into a cheap observer and a periodic
-//! enforcer:
-//!
-//! * [`AloneWatch::observe`] only *records* when the daemon first became the
-//!   room's last joined member. `main.rs`'s `m.room.member` handler calls it on
-//!   every live membership change, and the boot-time pass calls it once per
-//!   joined room.
-//! * [`sweep_alone_rooms`] is the enforcer, run on a timer. It re-derives
-//!   membership from the store before acting, which is what makes the grace
-//!   period meaningful: a leave-and-rejoin inside the window clears the
-//!   recorded start, so the bot never bounces out behind someone who stepped
-//!   away for a minute.
+//! The sweep ([`sweep_alone_rooms`], once at boot and then on a timer) keeps
+//! no record of when a room emptied. Every pass asks the room itself
+//! ([`alone_since`]), and the store holds only each member's *latest* event —
+//! so someone who left, came back and left again is timed from the last
+//! departure, however those events arrived. A start time remembered from an
+//! earlier look could outlive the rejoin that should have reset it, and did
+//! (#445): that is what made the grace period skippable.
 
 use std::{
-    collections::{HashMap, HashSet},
-    sync::Mutex,
+    collections::HashSet,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -31,8 +25,11 @@ use anyhow::{Context, Result};
 use matrix_sdk::{
     ruma::{
         api::client::membership::leave_room,
-        events::tag::{TagName, Tags},
-        MilliSecondsSinceUnixEpoch, OwnedUserId, UserId,
+        events::{
+            room::member::MembershipState,
+            tag::{TagName, Tags},
+        },
+        OwnedRoomId, UserId,
     },
     Client, Room, RoomMemberships, RoomState,
 };
@@ -43,109 +40,15 @@ use matrix_sdk::{
 /// does not push the bot out behind them.
 pub const ALONE_GRACE: Duration = Duration::from_secs(600);
 
-/// How often the enforcer re-checks the rooms it is watching. Membership
-/// changes are observed live (`main.rs`'s member handler), so this interval
-/// only bounds how late a *due* leave happens, not how late it is noticed.
+/// How often the sweep runs. This only bounds how late a *due* leave happens:
+/// when a room emptied is read from the room, never from when a sweep first
+/// saw it empty.
 pub const ALONE_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 
 /// The leave reason recorded on the daemon's own `m.room.member` event when the
-/// watcher — not an operator — is what left the room. Anyone who returns to the
+/// sweep — not an operator — is what left the room. Anyone who returns to the
 /// room's history sees why the bot is gone.
 pub const ALONE_LEAVE_REASON: &str = "no other members remained (safehoused leave_when_alone)";
-
-/// Per-room bookkeeping for `leave_when_alone`.
-///
-/// `since` holds, for each room the daemon is currently alone in, the moment
-/// that run of aloneness *started* — not the moment it was noticed. A live
-/// membership event contributes its own `origin_server_ts`, and the boot pass
-/// contributes the newest leave event in the room, so a daemon restarting into
-/// a long-empty room does not restart the grace period from zero.
-#[derive(Debug)]
-pub struct AloneWatch {
-    grace: Duration,
-    since: Mutex<HashMap<String, SystemTime>>,
-    /// Rooms whose automatic leave was declined (server notices). Tracked only
-    /// to log the decision once per room per process instead of every sweep —
-    /// the same warn-once shape `Registry::mark_unsupported_surfaced` uses.
-    declined: Mutex<HashSet<String>>,
-}
-
-impl AloneWatch {
-    /// A watcher with the default [`ALONE_GRACE`] window.
-    pub fn new() -> Self {
-        Self::with_grace(ALONE_GRACE)
-    }
-
-    pub fn with_grace(grace: Duration) -> Self {
-        Self {
-            grace,
-            since: Mutex::new(HashMap::new()),
-            declined: Mutex::new(HashSet::new()),
-        }
-    }
-
-    pub fn grace(&self) -> Duration {
-        self.grace
-    }
-
-    /// Record what is currently true of `room_id`.
-    ///
-    /// `alone_since` is `Some(t)` when the daemon is the room's last joined
-    /// member, where `t` is the best available estimate of when that became
-    /// true; `None` when it is not alone. Returns the *stored* start of the
-    /// current run — the first estimate seen wins, so repeated observations
-    /// never push the deadline out, and a `None` in between resets it.
-    pub fn observe(&self, room_id: &str, alone_since: Option<SystemTime>) -> Option<SystemTime> {
-        let mut since = self.since.lock().expect("alone-watch mutex poisoned");
-        match alone_since {
-            Some(candidate) => Some(*since.entry(room_id.to_owned()).or_insert(candidate)),
-            None => {
-                since.remove(room_id);
-                None
-            }
-        }
-    }
-
-    /// The recorded start of `room_id`'s current alone run, if any.
-    pub fn alone_since(&self, room_id: &str) -> Option<SystemTime> {
-        self.since
-            .lock()
-            .expect("alone-watch mutex poisoned")
-            .get(room_id)
-            .copied()
-    }
-
-    /// Stop tracking `room_id` (it was left, or is no longer joined).
-    pub fn clear(&self, room_id: &str) {
-        self.since
-            .lock()
-            .expect("alone-watch mutex poisoned")
-            .remove(room_id);
-    }
-
-    /// `true` the first time an automatic leave is declined for `room_id`, so
-    /// the reason is logged once rather than once per sweep.
-    pub fn mark_declined(&self, room_id: &str) -> bool {
-        self.declined
-            .lock()
-            .expect("alone-watch mutex poisoned")
-            .insert(room_id.to_owned())
-    }
-
-    /// The recorded alone-run start for `room_id`, but only once it has
-    /// outlived the grace period as of `now`. `None` means "not alone, or not
-    /// yet due" — the only two states in which the watcher must do nothing.
-    pub fn due(&self, room_id: &str, now: SystemTime) -> Option<SystemTime> {
-        self.alone_since(room_id)
-            .filter(|since| grace_elapsed(*since, now, self.grace))
-    }
-}
-
-impl Default for AloneWatch {
-    fn default() -> Self {
-        Self::new()
-    }
-}
 
 /// Whether an alone run that started at `since` has outlived `grace` as of
 /// `now`. A `since` in the future (clock skew between this host and the
@@ -155,18 +58,6 @@ impl Default for AloneWatch {
 pub fn grace_elapsed(since: SystemTime, now: SystemTime, grace: Duration) -> bool {
     now.duration_since(since)
         .is_ok_and(|elapsed| elapsed >= grace)
-}
-
-/// Whether the daemon is the room's last member: it is the only joined user and
-/// nobody has an invite outstanding.
-///
-/// The pending-invite clause is not in the issue's wording but is load-bearing:
-/// `create_room` can leave the daemon alone in a room it just made for someone
-/// who has not accepted yet (and `invite` can produce the same shape in an
-/// existing room). Leaving *that* room would delete the thing the operator was
-/// in the middle of setting up.
-pub fn is_last_member(own_user: &UserId, joined: &[OwnedUserId], pending_invites: usize) -> bool {
-    pending_invites == 0 && joined.len() == 1 && joined[0] == own_user
 }
 
 /// Whether `tags` carry the spec's `m.server_notice` tag — the mechanism a
@@ -210,13 +101,6 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
-/// A Matrix `origin_server_ts` as a `SystemTime`. The homeserver's clock, not
-/// this host's — which is the point: a membership event's own timestamp says
-/// when the room emptied, whereas "now" only says when this daemon looked.
-pub fn systime_from_ms(ts: MilliSecondsSinceUnixEpoch) -> SystemTime {
-    UNIX_EPOCH + Duration::from_millis(u64::from(ts.0))
-}
-
 /// Leave `room` and then forget it, optionally recording `reason` on the
 /// membership event.
 ///
@@ -248,44 +132,46 @@ pub async fn leave_and_forget(client: &Client, room: &Room, reason: Option<&str>
         .with_context(|| format!("forgetting {}", room.room_id()))
 }
 
-/// When the daemon's current run of aloneness in `room` started, as best the
-/// room itself can say: the newest membership event among the users who are
-/// *gone* (left or banned). That is the moment the last of them walked out.
+/// When the daemon became `room`'s only member, or `None` if it is not: someone
+/// else is joined or has an invite outstanding, or the daemon itself is not
+/// joined.
 ///
-/// `None` when the room offers no such timestamp (no departed members, or only
-/// stripped/invite-state events, which carry none) — the caller then falls back
-/// to "now", which merely starts the grace period from this observation.
-pub async fn alone_since_from_room(room: &Room) -> Option<SystemTime> {
-    let departed = room
-        .members_no_sync(RoomMemberships::LEAVE | RoomMemberships::BAN)
+/// The pending-invite clause is load-bearing: `create_room` can leave the
+/// daemon alone in a room it just made for someone who has not accepted yet
+/// (and `invite` can produce the same shape in an existing room). Leaving
+/// *that* room would delete the thing the operator was in the middle of
+/// setting up.
+///
+/// The answer is the newest membership event among the daemon's own join and
+/// the users who are gone (left or banned) — the last thing that happened to
+/// the room's membership, by the homeserver's clock. Each member's event is
+/// read once and is both what says whether they are here and what is timed, so
+/// a rejoin landing mid-read can never be timed as an older departure. `None`
+/// too when none of those events carries a timestamp: with nothing to measure
+/// the grace period from, the room is kept.
+///
+/// Members are fetched once per room if the store's list is incomplete
+/// (`Room::members` is a no-op once synced), so this cannot answer "alone"
+/// merely because the member list had not arrived yet.
+pub async fn alone_since(room: &Room, own_user: &UserId) -> Result<Option<SystemTime>> {
+    let members = room
+        .members(RoomMemberships::all())
         .await
-        .ok()?;
-    departed
-        .iter()
-        .filter_map(|member| member.event().timestamp())
-        .map(u64::from)
-        .max()
-        .map(|ms| UNIX_EPOCH + Duration::from_millis(ms))
-}
-
-/// Whether the daemon is `room`'s last joined member right now, read from the
-/// store. Members are fetched once per room if lazy loading left the list
-/// incomplete (`Room::members` is a no-op once synced), so this cannot answer
-/// "alone" merely because the member list had not arrived yet.
-pub async fn daemon_is_alone(room: &Room, own_user: &UserId) -> Result<bool> {
-    let joined: Vec<OwnedUserId> = room
-        .members(RoomMemberships::JOIN)
-        .await
-        .with_context(|| format!("reading joined members of {}", room.room_id()))?
-        .iter()
-        .map(|member| member.user_id().to_owned())
-        .collect();
-    let pending_invites = room
-        .members_no_sync(RoomMemberships::INVITE)
-        .await
-        .with_context(|| format!("reading invited members of {}", room.room_id()))?
-        .len();
-    Ok(is_last_member(own_user, &joined, pending_invites))
+        .with_context(|| format!("reading members of {}", room.room_id()))?;
+    let mut joined = false;
+    let mut newest = None;
+    for member in &members {
+        match (member.membership(), member.user_id() == own_user) {
+            (MembershipState::Join, true) => joined = true,
+            (MembershipState::Join | MembershipState::Invite, false) => return Ok(None),
+            (MembershipState::Leave | MembershipState::Ban, false) => {}
+            _ => continue,
+        }
+        newest = newest.max(member.event().timestamp());
+    }
+    Ok(newest
+        .filter(|_| joined)
+        .map(|ms| UNIX_EPOCH + Duration::from_millis(ms.into())))
 }
 
 /// Why a room that is otherwise due to be left must be kept anyway, as a phrase
@@ -320,7 +206,7 @@ pub fn auto_leave_veto(is_space: bool, is_server_notice: bool) -> Option<&'stati
 /// configuration, not a well-known localpart.
 ///
 /// The usual shape of a notices room (the daemon plus the notices account, both
-/// joined) is already excluded by [`is_last_member`] — two joined members is
+/// joined) is already excluded by [`alone_since`] — two joined members is
 /// not alone. The tag covers the case that *is* reachable: a notices account
 /// that has left, leaving the daemon alone in a room the server still owns.
 ///
@@ -341,40 +227,49 @@ pub async fn is_server_notice_room(room: &Room) -> bool {
     }
 }
 
-/// One pass of the `leave_when_alone` enforcer over every joined room: refresh
-/// each room's observation, then leave+forget the ones whose alone run has
-/// outlived the grace period.
+/// One pass of the `leave_when_alone` sweep over every joined room, as of now:
+/// leave+forget the ones the daemon has been alone in for the whole grace
+/// period.
+///
+/// `declined` is all a sweep carries over to the next: the rooms it has
+/// already said it will not leave (a Space, server notices), so each is
+/// reported once per process rather than once a minute.
+///
+/// Also the boot-time pass (`main.rs` calls it once before the sync loop), so a
+/// daemon restarting into a room that emptied while it was down acts on the
+/// room's own last departure rather than starting the clock over.
+pub async fn sweep_alone_rooms(client: &Client, declined: &mut HashSet<OwnedRoomId>) {
+    let mut print = |line| println!("{line}");
+    sweep_at(client, SystemTime::now(), declined, &mut print).await;
+}
+
+/// [`sweep_alone_rooms`] with the clock and the log handed in, so the
+/// homeserver-fixture tests in `main.rs` can place `now` exactly and read what
+/// was logged.
 ///
 /// Best-effort per room, like `reconcile_left_rooms` and
 /// `replay_thread_history`: a membership read or a leave that fails is logged
 /// and skipped, never fatal and never retried in a tight loop (the next sweep
 /// is the retry).
-///
-/// Also the boot-time pass (`main.rs` calls it once before the sync loop), so a
-/// daemon restarting into a room that emptied while it was down acts on the
-/// room's own last-leave timestamp rather than starting the clock over.
-pub async fn sweep_alone_rooms(client: &Client, watch: &AloneWatch) {
+pub async fn sweep_at(
+    client: &Client,
+    now: SystemTime,
+    declined: &mut HashSet<OwnedRoomId>,
+    log: &mut impl FnMut(String),
+) {
     let Some(own_user) = client.user_id() else {
         return;
     };
-    let now = SystemTime::now();
     for room in client.joined_rooms() {
-        let room_id = room.room_id().to_string();
-        let alone = match daemon_is_alone(&room, own_user).await {
-            Ok(alone) => alone,
+        let room_id = room.room_id();
+        let since = match alone_since(&room, own_user).await {
+            Ok(Some(since)) if grace_elapsed(since, now, ALONE_GRACE) => since,
+            // Not alone, or not for long enough yet.
+            Ok(_) => continue,
             Err(err) => {
                 eprintln!("safehoused: alone-check for {room_id} skipped: {err:#}");
                 continue;
             }
-        };
-        let observation = if alone {
-            Some(alone_since_from_room(&room).await.unwrap_or(now))
-        } else {
-            None
-        };
-        watch.observe(&room_id, observation);
-        let Some(since) = watch.due(&room_id, now) else {
-            continue;
         };
         // Short-circuited rather than evaluating both: a Space needs no tag
         // read (and must not produce that read's failure log).
@@ -384,45 +279,39 @@ pub async fn sweep_alone_rooms(client: &Client, watch: &AloneWatch) {
             auto_leave_veto(false, is_server_notice_room(&room).await)
         };
         if let Some(veto) = veto {
-            if watch.mark_declined(&room_id) {
-                println!(
+            if declined.insert(room_id.to_owned()) {
+                log(format!(
                     "safehoused: not leaving {room_id} despite being its only member ({veto})"
-                );
+                ));
             }
             continue;
         }
-        println!(
+        log(format!(
             "safehoused: leaving {room_id} (alone since {})",
             rfc3339_utc(since)
-        );
-        match leave_and_forget(client, &room, Some(ALONE_LEAVE_REASON)).await {
-            Ok(()) => watch.clear(&room_id),
-            Err(err) => eprintln!("safehoused: leaving {room_id} failed: {err:#}"),
+        ));
+        if let Err(err) = leave_and_forget(client, &room, Some(ALONE_LEAVE_REASON)).await {
+            eprintln!("safehoused: leaving {room_id} failed: {err:#}");
         }
     }
 }
 
-/// The enforcer task: [`sweep_alone_rooms`] on a timer, for the life of the
-/// daemon. Spawned only when `leave_when_alone` is on, so with the default
-/// config not one line of this module's watching half ever runs.
-pub async fn watch_alone_rooms(client: Client, watch: std::sync::Arc<AloneWatch>) {
+/// [`sweep_alone_rooms`] on a timer, for the life of the daemon. Spawned only
+/// when `leave_when_alone` is on, so with the default config no sweep ever
+/// runs.
+pub async fn watch_alone_rooms(client: Client, mut declined: HashSet<OwnedRoomId>) {
     loop {
         tokio::time::sleep(ALONE_SWEEP_INTERVAL).await;
-        sweep_alone_rooms(&client, &watch).await;
+        sweep_alone_rooms(&client, &mut declined).await;
     }
 }
 
-/// The `leave_when_alone` decision core (#201). Every one of these exercises
-/// the logic that decides *whether* to leave — the grace period, the
-/// leave-and-rejoin reset, the last-member test, and the server-notice
-/// exclusion — without a live homeserver, which is the whole reason that logic
-/// is factored out of the room-walking sweep.
+/// The parts of the `leave_when_alone` decision that need no room: the grace
+/// arithmetic, the vetoes and the log timestamp. Who is in a room, and since
+/// when, is tested against the homeserver fixture in `main.rs`.
 #[cfg(test)]
 mod tests {
-    use matrix_sdk::ruma::{
-        events::tag::{TagInfo, Tags},
-        user_id,
-    };
+    use matrix_sdk::ruma::events::tag::{TagInfo, Tags};
 
     use super::*;
 
@@ -433,63 +322,13 @@ mod tests {
     const GRACE: Duration = Duration::from_secs(600);
 
     #[test]
-    fn an_alone_run_keeps_the_first_timestamp_it_was_given() {
-        // The deadline must be anchored to when the room emptied, not to the
-        // last time anything happened to look at it — otherwise a room that is
-        // observed every sweep never becomes due.
-        let watch = AloneWatch::with_grace(GRACE);
-        assert_eq!(watch.observe("!r:x", Some(at(1_000))), Some(at(1_000)));
-        assert_eq!(watch.observe("!r:x", Some(at(1_300))), Some(at(1_000)));
-        assert_eq!(watch.alone_since("!r:x"), Some(at(1_000)));
-    }
-
-    #[test]
-    fn leaving_only_becomes_due_once_the_grace_period_has_elapsed() {
-        let watch = AloneWatch::with_grace(GRACE);
-        watch.observe("!r:x", Some(at(1_000)));
-        assert_eq!(watch.due("!r:x", at(1_000)), None);
-        assert_eq!(watch.due("!r:x", at(1_599)), None, "one second short");
-        assert_eq!(watch.due("!r:x", at(1_600)), Some(at(1_000)));
-    }
-
-    #[test]
-    fn a_rejoin_inside_the_grace_period_resets_the_clock() {
-        // The issue's explicit requirement: a quick leave-and-rejoin must not
-        // trigger a leave. Total elapsed time since the *first* departure is
-        // well past the grace period by the end of this test; what matters is
-        // that the run was interrupted.
-        let watch = AloneWatch::with_grace(GRACE);
-        watch.observe("!r:x", Some(at(1_000)));
-        watch.observe("!r:x", None); // they came back
-        assert_eq!(watch.alone_since("!r:x"), None);
-        assert_eq!(watch.due("!r:x", at(2_000)), None);
-
-        // ...and they leave again. The clock starts from the second departure.
-        watch.observe("!r:x", Some(at(1_900)));
-        assert_eq!(watch.due("!r:x", at(2_000)), None, "only 100s into the run");
-        assert_eq!(watch.due("!r:x", at(2_500)), Some(at(1_900)));
-    }
-
-    #[test]
-    fn an_un_tracked_room_is_never_due() {
-        let watch = AloneWatch::with_grace(GRACE);
-        assert_eq!(watch.due("!never-seen:x", at(9_999)), None);
-    }
-
-    #[test]
-    fn clearing_a_room_stops_it_from_coming_due() {
-        let watch = AloneWatch::with_grace(GRACE);
-        watch.observe("!r:x", Some(at(1_000)));
-        watch.clear("!r:x");
-        assert_eq!(watch.due("!r:x", at(5_000)), None);
-    }
-
-    #[test]
-    fn a_declined_room_is_only_reported_once() {
-        let watch = AloneWatch::with_grace(GRACE);
-        assert!(watch.mark_declined("!notices:x"));
-        assert!(!watch.mark_declined("!notices:x"));
-        assert!(watch.mark_declined("!other:x"));
+    fn the_grace_period_elapses_at_its_full_length_and_not_before() {
+        assert!(!grace_elapsed(at(1_000), at(1_000), GRACE));
+        assert!(
+            !grace_elapsed(at(1_000), at(1_599), GRACE),
+            "one second short"
+        );
+        assert!(grace_elapsed(at(1_000), at(1_600), GRACE));
     }
 
     #[test]
@@ -497,39 +336,6 @@ mod tests {
         // Clock skew between this host and the homeserver that stamped the
         // membership event must not read as "elapsed long ago".
         assert!(!grace_elapsed(at(2_000), at(1_000), GRACE));
-    }
-
-    #[test]
-    fn only_the_daemon_joined_is_alone() {
-        let own = user_id!("@safehoused:x");
-        assert!(is_last_member(own, &[own.to_owned()], 0));
-    }
-
-    #[test]
-    fn another_joined_member_is_not_alone() {
-        let own = user_id!("@safehoused:x");
-        assert!(!is_last_member(
-            own,
-            &[own.to_owned(), user_id!("@robb:x").to_owned()],
-            0
-        ));
-    }
-
-    #[test]
-    fn a_pending_invite_is_not_alone() {
-        // A room the operator just created and invited someone into must not be
-        // auto-left out from under them.
-        let own = user_id!("@safehoused:x");
-        assert!(!is_last_member(own, &[own.to_owned()], 1));
-    }
-
-    #[test]
-    fn a_room_the_daemon_is_not_joined_to_is_not_alone() {
-        // Defensive: whatever this is, it is not "the daemon is the last one
-        // here", so it must never be a leave trigger.
-        let own = user_id!("@safehoused:x");
-        assert!(!is_last_member(own, &[user_id!("@robb:x").to_owned()], 0));
-        assert!(!is_last_member(own, &[], 0));
     }
 
     #[test]

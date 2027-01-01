@@ -322,8 +322,8 @@ same class of invisible-until-it-bites-you problem, just for the binary instead 
    [Opening an attachment](#opening-an-attachment-366) below for the limits and the guards.
 
    **Leaving automatically when nobody else is left** is opt-in: `leave_when_alone = true`
-   (default `false`). The daemon watches `m.room.member` changes, and a room that has been down to
-   just this daemon for 10 minutes — measured from the event that emptied it, so a quick
+   (default `false`). The daemon checks who is in each room once a minute, and a room that has been
+   down to just this daemon for 10 minutes — measured from the event that emptied it, so a quick
    leave-and-rejoin never pushes the bot out behind someone — is left and forgotten, logged as
    `safehoused: leaving <room> (alone since <ts>)`. It checks once at startup too, so a room that
    emptied while the daemon was down is left on the next boot rather than being re-synced and

@@ -144,18 +144,28 @@ through the usual `resolve_room` path and is gated by the one persona `hello` ga
 gate). `room` is mandatory: the "sole joined room" shorthand is not offered for a destructive op.
 Mirrored as the operator CLI `safehouse-mcp leave --room … [--reason …]` and, like `invite`,
 deliberately **not** an MCP tool. **`leave_when_alone`** (config, default `false` — unchanged
-behavior) adds the automatic half: an `m.room.member` handler records when the daemon becomes a
-room's last joined member, stamped with the *event's* `origin_server_ts`, and a 60s enforcer leaves
-rooms whose alone run has outlived a 10-minute grace period, logging `safehoused: leaving <room>
-(alone since <ts>)`. The grace is what makes a leave-and-rejoin safe; the enforcer re-derives
-membership before acting rather than trusting the stamp. It also runs once at boot (before the
-thread replay), reading the room's own newest leave event, so a room that emptied while the daemon
-was down is left immediately instead of waiting the window out from startup. Never auto-left: a room
-with a pending invite (the operator is mid-setup) and a server-notices room — detected by the spec's
-`m.server_notice` room tag, with a failed tag read deliberately answering "yes, it might be" (the
-notices room is the account's only admin channel; the cost of being wrong the other way is one
-`leave` op). The decision core (grace, reset, last-member test, tag test) is unit-tested without a
-homeserver; the live behaviors are listed as manual verification on #201.
+behavior) adds the automatic half: a sweep (`sweep_alone_rooms`) that runs once at boot, before the
+thread replay, and then every 60s, and leaves rooms the daemon has been the only member of for a
+10-minute grace period, logging `safehoused: leaving <room> (alone since <ts>)`. The sweep keeps no
+record of when a room emptied (#445). Each pass reads it from the store (`alone_since`): nothing if
+anyone else is joined or invited, otherwise the newest `origin_server_ts` among the daemon's own
+join and the members who left or were banned. The store holds only each member's latest event, and
+that is what makes a leave-and-rejoin safe however the events arrive. The `m.room.member` handler
+that used to stamp the start could not do it: handlers run after the store holds the whole sync
+response, so the first of several departures in one response already looked final, and its older
+stamp stuck and cut the grace period short. `on_member_change` now only feeds `status`. Two things
+follow from timing by the room: a room nobody else ever joined is timed from the daemon's own join,
+and a change to the daemon's own profile in a room restarts that room's clock. A room that emptied
+while the daemon was down is left at boot instead of waiting the window out from startup. Never
+auto-left: a room with a pending invite (the operator is mid-setup), a Space, and a server-notices
+room — detected by the spec's `m.server_notice` room tag, with a failed tag read deliberately
+answering "yes, it might be" (the notices room is the account's only admin channel; the cost of
+being wrong the other way is one `leave` op). Each kept Space or notices room is logged once per
+process. The grace arithmetic, the vetoes and the tag test are unit-tested in `leave.rs`; who is in
+a room and since when is tested against the loopback homeserver fixture in `main.rs`
+(`catch_up_tests`), including the #445 sequence, a withdrawn invite, a restart, and the setting
+being off. The live behaviors listed as manual verification on #201 have not been re-run against a
+real homeserver since #445.
 
 **Forward-compatible envelope types (#95, D19).** An envelope `type` this build doesn't know is
 **degraded to `chat` and delivered**, on ingest *and* on an agent's own `send` — the send path used
