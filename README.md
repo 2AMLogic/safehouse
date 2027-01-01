@@ -859,12 +859,18 @@ path ~/2am/notebook                  # this directory and everything under it
 remote 2AMLogic/notebook             # any git remote of the invoking repo containing this
 ```
 
-Matched, the whole invocation is refused (MCP server mode included) with an error naming the rule
-and what it matched — not one op at a time, since the point is that this *host location* must not
-reach a room. It fails **closed**: an explicitly-configured file that is missing, a file that
-doesn't parse, or remote rules whose repository config can't be read are all refusals, because "the
-firewall couldn't tell" must never read as "the firewall said yes". With no deny file, behavior is
-unchanged. `--help`/`--version` still work from inside a denied repository; they reach no room.
+If a rule matches, the shim refuses the whole invocation, including MCP server mode. The error
+names the working directory and identifies the matching `path` or `remote` rule.
+
+The shim omits the remote URL from the error (#592) because it can contain a token. **The rule
+text still appears in the error**, so use a credential-free substring such as `2AMLogic/notebook`
+in a `remote` rule. To identify the remote, run `git remote -v` in that directory only where
+it's safe to display embedded tokens.
+
+The firewall fails **closed** if an explicitly configured file is missing, the file doesn't parse,
+or a `remote` rule requires a repository config the shim can't read. With no deny file, behavior is
+unchanged. `--help` and `--version` still work from inside a denied repository because they reach
+no room.
 
 `path` rules match whole directory names. `path /` covers every working directory. `path ~` and
 `path ~/` cover `$HOME` and everything under it. If `HOME` is set to an empty string, `~` expands to

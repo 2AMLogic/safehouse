@@ -679,13 +679,6 @@ pub enum Rule {
     Remote(String),
 }
 
-/// A rule that fired, plus what it fired on.
-#[derive(Debug, PartialEq, Eq)]
-pub struct DenyMatch {
-    pub rule: Rule,
-    pub evidence: String,
-}
-
 impl Rule {
     fn render(&self) -> String {
         match self {
@@ -740,44 +733,31 @@ fn path_candidates(path: &Path) -> Vec<PathBuf> {
     }
 }
 
-/// Matcher: does this working directory / remote set hit a deny rule?
+/// Matcher: the first deny rule this working directory / remote set hits.
 ///
 /// Path comparison canonicalizes both sides (see [`path_candidates`]) so a
 /// symlinked rule path or a symlinked working directory cannot walk past a rule
 /// that was meant to cover it.
-pub fn match_firewall(
-    rules: &[Rule],
+///
+/// Returns the rule alone, not the remote it fired on (#592). A remote URL can
+/// carry a credential (`https://user:token@host/…`), and the refusal this
+/// feeds is printed where [`SecretFinding`]'s is: to a terminal, and from
+/// there into a transcript or a CI log.
+pub fn match_firewall<'a>(
+    rules: &'a [Rule],
     cwd: &Path,
     remotes: &[String],
     home: Option<&str>,
-) -> Option<DenyMatch> {
+) -> Option<&'a Rule> {
     let cwds = path_candidates(cwd);
-    for rule in rules {
-        match rule {
-            Rule::Path(p) => {
-                let expanded = expand_tilde(p, home);
-                for prefix in path_candidates(&expanded) {
-                    if let Some(hit) = cwds.iter().find(|c| c.starts_with(&prefix)) {
-                        return Some(DenyMatch {
-                            rule: rule.clone(),
-                            evidence: format!("working directory {}", hit.display()),
-                        });
-                    }
-                }
-            }
-            Rule::Remote(needle) => {
-                for remote in remotes {
-                    if remote.to_ascii_lowercase().contains(needle) {
-                        return Some(DenyMatch {
-                            rule: rule.clone(),
-                            evidence: format!("git remote {remote}"),
-                        });
-                    }
-                }
-            }
-        }
-    }
-    None
+    rules.iter().find(|rule| match rule {
+        Rule::Path(p) => path_candidates(&expand_tilde(p, home))
+            .iter()
+            .any(|prefix| cwds.iter().any(|c| c.starts_with(prefix))),
+        Rule::Remote(needle) => remotes
+            .iter()
+            .any(|remote| remote.to_ascii_lowercase().contains(needle)),
+    })
 }
 
 fn expand_tilde(path: &str, home: Option<&str>) -> PathBuf {
@@ -935,13 +915,19 @@ pub fn enforce_firewall() -> Result<()> {
         }
     }
 
-    if let Some(hit) = match_firewall(&rules, &cwd, &remotes, home.as_deref()) {
+    if let Some(rule) = match_firewall(&rules, &cwd, &remotes, home.as_deref()) {
+        // Names the kind of thing that matched, never the remote itself —
+        // see `match_firewall`.
+        let matched = match rule {
+            Rule::Path(_) => "This working directory",
+            Rule::Remote(_) => "A git remote of this repository",
+        };
         bail!(
-            "invention firewall: refusing to run here. {} matches the deny rule `{}` in {}. \
-             A safehouse room is an outward surface, and this repository is marked as one whose \
-             material must not leave the session. Run from outside it, or remove the rule.",
-            hit.evidence,
-            hit.rule.render(),
+            "invention firewall: refusing to run in {}. {matched} matches the deny rule `{}` in \
+             {}. A safehouse room is an outward surface, and this repository is marked as one \
+             whose material must not leave the session. Run from outside it, or remove the rule.",
+            cwd.display(),
+            rule.render(),
             path.display()
         );
     }
@@ -1737,10 +1723,10 @@ mod tests {
     #[test]
     fn path_rule_matches_the_directory_and_everything_under_it() {
         let rules = vec![Rule::Path("/home/robb/2am/notebook".into())];
-        let hit =
-            match_firewall(&rules, Path::new("/home/robb/2am/notebook/src"), &[], None).unwrap();
-        assert_eq!(hit.rule, rules[0]);
-        assert!(hit.evidence.contains("/home/robb/2am/notebook/src"));
+        assert_eq!(
+            match_firewall(&rules, Path::new("/home/robb/2am/notebook/src"), &[], None),
+            Some(&rules[0])
+        );
         assert!(match_firewall(&rules, Path::new("/home/robb/2am/notebook"), &[], None).is_some());
         // A sibling whose name merely starts with the same characters is not
         // "under" the denied directory.
@@ -1860,8 +1846,10 @@ mod tests {
             "https://github.com/rjwalters/safehouse.git".to_owned(),
             "git@github.com:2amlogic/Notebook.git".to_owned(),
         ];
-        let hit = match_firewall(&rules, Path::new("/tmp/x"), &remotes, None).unwrap();
-        assert!(hit.evidence.contains("2amlogic/Notebook"));
+        assert_eq!(
+            match_firewall(&rules, Path::new("/tmp/x"), &remotes, None),
+            Some(&rules[0])
+        );
         let unrelated = vec!["https://github.com/rjwalters/safehouse.git".to_owned()];
         assert!(match_firewall(&rules, Path::new("/tmp/x"), &unrelated, None).is_none());
     }
