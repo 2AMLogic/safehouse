@@ -1202,7 +1202,7 @@ async fn handle_op(
             // D4: one Matrix account speaks for every persona, so the caption
             // always names the sender, as send's header does over a body.
             let (plain, html) =
-                envelope::image_caption(persona, img.to.as_deref(), img.caption.as_deref());
+                envelope::render_parts(persona, img.to.as_deref(), "image", img.caption.as_deref());
             config = config.caption(Some(TextMessageEventContent::html(plain, html)));
             if let Some(event_id) = img.reply_to {
                 // Follow the original's thread if it had one, as a text reply would.
@@ -8127,6 +8127,66 @@ mod tests {
         assert_eq!(got["size"], image.len());
         assert_eq!(got["content_type"], "image/png");
         assert_eq!(got["name"], "s.png");
+
+        // #533: the caption is the sender's header, with the caption under it
+        // when there is one. `""` is no caption; whitespace is one.
+        let colored = "<span data-mx-color=\"#21918c\">●</span> [log](javascript:alert(1))";
+        for (kind, msgtype, filename, upload) in [
+            (
+                "file",
+                "m.file",
+                "s.tar",
+                json!({"op": "send_file", "file_base64": b64(b"x"), "filename": "s.tar"}),
+            ),
+            (
+                "image",
+                "m.image",
+                "s.png",
+                json!({"op": "send_image", "content_type": "image/png",
+                       "image_base64": b64(b"\x89PNG\r\n\x1a\nx"), "filename": "s.png"}),
+            ),
+        ] {
+            // (request fields, `to` as shown, plain and HTML after the header)
+            for (fields, to, plain, html) in [
+                (json!({}), "everyone", "", ""),
+                (json!({"caption": ""}), "everyone", "", ""),
+                (json!({"caption": " "}), "everyone", "\n ", "<br/>"),
+                (
+                    json!({"caption": "**done**", "to": "research_agent"}),
+                    "research-agent",
+                    "\n**done**",
+                    "<br/><p><strong>done</strong></p>",
+                ),
+                (
+                    json!({"caption": colored, "to": "@alice:example.org"}),
+                    "@alice:example.org",
+                    "\n● [log](javascript:alert(1))",
+                    "<br/><p><span data-mx-color=\"#21918c\">●</span> log</p>",
+                ),
+            ] {
+                let mut req = upload.clone();
+                let fields = fields.as_object().unwrap().clone();
+                req.as_object_mut().unwrap().extend(fields);
+                let sent = ask(&mut write, &mut read, req.clone()).await;
+                assert_eq!(sent["ok"], true, "{sent}");
+                let events = hs.requests_matching("PUT", "/send/m.room.message/");
+                let event = events.last().expect("the upload's event");
+                assert!(event.encrypted, "{event:?}");
+                assert_eq!(
+                    event.body["body"],
+                    format!("writer-agent → {to} · {kind}{plain}"),
+                    "{req}"
+                );
+                assert_eq!(
+                    event.body["formatted_body"],
+                    format!("<b>writer-agent → {to}</b> · <i>{kind}</i>{html}"),
+                    "{req}"
+                );
+                assert_eq!(event.body["format"], "org.matrix.custom.html");
+                assert_eq!(event.body["msgtype"], msgtype);
+                assert_eq!(event.body["filename"], filename);
+            }
+        }
     }
 
     #[tokio::test]
