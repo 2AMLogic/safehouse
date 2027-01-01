@@ -89,10 +89,10 @@ impl Daemon {
         Self::start_with(hs, dir, personas(), egress, None, Some(gate)).await
     }
 
-    /// Run the sync loop until `writer_agent` has `count` unread entries.
-    async fn sync_until_mail(&mut self, count: usize) {
+    /// Wait for `writer_agent` to have `count` unread entries.
+    fn mail_arrives(&self, count: usize) -> impl Future<Output = ()> {
         let registry = self.contexts.registry.clone();
-        let arrived = async {
+        async move {
             tokio::time::timeout(Duration::from_secs(30), async {
                 while registry
                     .check("writer_agent", false, None)
@@ -107,7 +107,12 @@ impl Daemon {
             })
             .await
             .expect("the mail never arrived")
-        };
+        }
+    }
+
+    /// Run the sync loop until `writer_agent` has `count` unread entries.
+    async fn sync_until_mail(&mut self, count: usize) {
+        let arrived = self.mail_arrives(count);
         tokio::select! {
             result = resilient_sync(&self.client, &self.contexts, &mut self.rooms) => {
                 panic!("the sync loop exited: {result:?}")
@@ -174,6 +179,28 @@ async fn a_note_holds_up_its_own_room_only() {
     finish(daemon, &gate, &dir);
 }
 
+/// The wait after a failed sync is far longer than the test, so the note can
+/// only arrive during it.
+#[tokio::test]
+async fn a_note_that_finishes_during_a_backoff_is_delivered_before_it_ends() {
+    let (hs, dir, gate, mut daemon) = voice_daemon("safehoused-voice-backoff").await;
+    hs.post(note("$note"));
+    daemon.sync_until_caught_up(&hs).await;
+    assert!(daemon.bodies().await.is_empty());
+
+    gate.release();
+    let arrived = daemon.mail_arrives(1);
+    let wait = Duration::from_secs(3600);
+    tokio::select! {
+        () = back_off(&daemon.client, &daemon.contexts, &mut daemon.rooms, wait) => {
+            panic!("the wait ended")
+        }
+        () = arrived => {}
+    }
+    assert_eq!(daemon.bodies().await, pairs(&[("$note", HEARD)]));
+    finish(daemon, &gate, &dir);
+}
+
 #[tokio::test]
 async fn waiting_events_survive_a_stop_and_do_not_delay_the_next_start() {
     let (hs, dir, gate, mut daemon) = voice_daemon("safehoused-voice-restart").await;
@@ -210,6 +237,36 @@ async fn waiting_events_survive_a_stop_and_do_not_delay_the_next_start() {
             ("$down", "while down"),
             ("$up", "up again"),
         ])
+    );
+    finish(daemon, &gate, &dir);
+}
+
+/// #442: the thread replay at a restart stops before what is still queued,
+/// so a handoff waiting there cannot claim the reply queued ahead of it.
+#[tokio::test]
+async fn a_queued_handoff_does_not_redirect_the_reply_queued_before_it() {
+    let (hs, dir, gate, mut daemon) = voice_daemon("safehoused-voice-replay").await;
+    hs.post(human("$root", None, "@reviewer_agent please review"));
+    daemon.sync_until_caught_up(&hs).await;
+    hs.post(note("$note"));
+    hs.post(human("$first", Some("$root"), "one more thing"));
+    hs.post(human("$handoff", Some("$root"), "@writer_agent your turn"));
+    daemon.sync_until_caught_up(&hs).await;
+    assert!(daemon.bodies().await.is_empty());
+    drop(daemon);
+    gate.idle().await;
+
+    hs.post(human("$second", Some("$root"), "go ahead"));
+    let mut daemon = Daemon::start_voice(&hs, &dir, &gate, None).await;
+    gate.release();
+    daemon.sync_until_mail(3).await;
+    assert_eq!(
+        event_ids(&daemon.check("reviewer_agent").await),
+        ["$root", "$note", "$first"]
+    );
+    assert_eq!(
+        event_ids(&daemon.check("writer_agent").await),
+        ["$note", "$handoff", "$second"]
     );
     finish(daemon, &gate, &dir);
 }
@@ -509,5 +566,29 @@ async fn a_redaction_behind_a_note_retracts_egress_at_once() {
     assert_eq!(event_ids(&mail), ["$note", "$redaction"]);
     assert_eq!(mail[0].2, HEARD);
     assert_eq!(mail[1].3.as_deref(), Some("$nested"));
+    finish(daemon, &gate, &dir);
+}
+
+#[tokio::test]
+async fn a_redaction_behind_a_note_retracts_a_room_taken_off_the_list() {
+    let hs = Homeserver::start().await;
+    let dir = test_support::tempdir("safehoused-voice-egress-unlisted");
+    let gate = Gate::new(&dir);
+    // #535: queued while the room was listed, then the restart that applies
+    // a list without it. The rows are still there and would still publish.
+    drop(pending_completions(&dir, "egress.sqlite3").await);
+    let egress = delay_buffer(&dir, "egress.sqlite3", OTHER_ROOM);
+    hs.post(human("$old", None, "before startup"));
+    let mut daemon = Daemon::start_voice(&hs, &dir, &gate, Some(egress)).await;
+
+    hs.post(note("$note"));
+    hs.post(redaction("$redaction", "$nested"));
+    daemon.sync_until_caught_up(&hs).await;
+    // The redaction is still waiting behind the note; its retraction is not.
+    assert!(daemon.bodies().await.is_empty());
+    let egress = daemon.contexts.egress.as_ref().unwrap();
+    let published = egress.publish_due(i64::MAX).await.unwrap();
+    assert_eq!(published.len(), 1);
+    assert_eq!(published[0].event_id, "$top");
     finish(daemon, &gate, &dir);
 }

@@ -116,7 +116,7 @@ pub async fn route_response(
             if pass == Pass::WarmBoot && rooms.joined.contains(id) {
                 omitted.push((id.to_owned(), Timeline::default(), true));
             } else {
-                replay_room_history(&room, &contexts.registry, None, &[]).await;
+                replay_room_history(&room, &contexts.registry, None, &HashSet::new()).await;
             }
         }
     }
@@ -178,14 +178,11 @@ pub async fn route_response(
         // A room first seen now has no thread state yet.
         if (at_boot || !previously_joined) && room.state() == RoomState::Joined {
             // What is still queued is routed later, like this batch.
-            let mut unrouted: Vec<Event> = mailbox
-                .deferred_events(id.as_str())
+            let mut unrouted = mailbox
+                .deferred_event_ids(id.as_str())
                 .await
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|json| Event::from_json_string(json).ok())
-                .collect();
-            unrouted.extend(batch.events.iter().cloned());
+                .unwrap_or_default();
+            unrouted.extend(batch.events.iter().filter_map(event_id));
             replay_room_history(&room, &contexts.registry, batch.before.clone(), &unrouted).await;
         }
         let deliverable = if pass == Pass::ColdBoot {
@@ -270,7 +267,7 @@ pub async fn observe_thread(
         &contexts.registry.personas,
         room.client().user_id().map(|id| id.as_str()),
         room.room_id().as_str(),
-        &[parsed],
+        [parsed],
         recorded,
     );
 }

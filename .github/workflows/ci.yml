@@ -64,6 +64,11 @@ jobs:
           # Keep --workspace to reuse the test binary built above.
           # -p safehoused would drop the rustix process feature enabled by safehouse-mcp.
           cargo test --locked --workspace --bin safehoused rpc::tests::installer_report_names_bound_socket_byte_for_byte -- --exact
+      - name: shellcheck (provisioning wrapper)
+        run: shellcheck scripts/provision-host.sh scripts/test-provision-host.sh
+      # The real provisioner and shim, reused from the workspace build above.
+      - name: provision-host.sh invites the account the homeserver created
+        run: scripts/test-provision-host.sh
 
   macos:
     name: macOS / clippy / RPC socket tests
@@ -78,6 +83,8 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: RPC socket ownership and ACL inheritance
         run: cargo test --locked -p safehoused --bin safehoused rpc::socket
+      - name: MCP status with a full Unix socket backlog
+        run: cargo test --locked -p safehouse-mcp --test deadline a_full_listen_backlog_does_not_block_connect_for_ever -- --exact
 
   room-cutover-dry-run:
     name: room-cutover.sh --dry-run

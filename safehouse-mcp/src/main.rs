@@ -850,7 +850,15 @@ fn daemon_call(mut op: Value) -> Result<(Value, Option<String>)> {
         .context("op must be an object")?
         .insert("id".into(), json!(1));
     let mut reply = send_line(&mut writer, &op)
-        .and_then(|()| read_reply(&mut reader))
+        .and_then(|()| {
+            // #530: the whole request is written, and the reply can be minutes
+            // away. Give up the image, up to 14 MB of Base64, before waiting.
+            // What is left of `op` is all that a timeout message reads.
+            if let Some(image) = op.get_mut("image_base64") {
+                image.take();
+            }
+            read_reply(&mut reader)
+        })
         .map_err(|err| deadline.explain(err, &op, &socket, deadline::Phase::Request))?;
 
     // The token is between this shim and the daemon, never part of the output.

@@ -57,7 +57,8 @@
 //!    (`Registry::dispatch`) is unaffected — this only changes what gets
 //!    durably stored for later pickup.
 //! 2. **Per-persona retention is capped** (see [`gc_persona`]): every
-//!    `deliver()` also (a) drops rows the persona has already consumed
+//!    `deliver()` also, in the transaction that files the row (#538),
+//!    (a) drops rows the persona has already consumed
 //!    (`seq <= cursor` — dead weight, `check` never returns them again
 //!    regardless of retention) and (b) caps the remaining unconsumed backlog
 //!    at [`MAX_UNCONSUMED_PER_PERSONA`], dropping the oldest excess. A
@@ -81,14 +82,17 @@
 //! [`Mailbox::deliver_redaction`]). A missing or undecryptable message is
 //! never a deletion signal — only these explicit rows are.
 
-use std::path::Path;
+use std::{collections::HashSet, path::Path};
 
 use anyhow::{Context, Result};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
-use crate::envelope::{Envelope, MatrixMeta};
+use crate::{
+    envelope::{Envelope, MatrixMeta},
+    sqlite::add_column_if_missing,
+};
 
 /// JSON object key that marks a `body` payload as an ephemeral coordination
 /// broadcast rather than agent-facing content — e.g. loom-daemon's
@@ -178,7 +182,9 @@ fn is_ephemeral_body(body: &str) -> bool {
     )
 }
 
-/// Bound `persona`'s mailbox in `conn`, run after every delivery (#60):
+/// Bound `persona`'s mailbox (#60) and commit `tx`, the transaction that has
+/// just filed a row for it — one commit for a delivery and its cleanup, not
+/// a second one to drop mail the persona has read (#538):
 ///
 /// 1. Delete rows already covered by `persona`'s read cursor (`seq <=
 ///    cursor`) — `check` never returns them again regardless of retention,
@@ -197,11 +203,16 @@ fn is_ephemeral_body(body: &str) -> bool {
 /// until a consuming check or an `ack` acknowledges it. Rows dropped by step 1 were
 /// already read and are not a loss.
 ///
+/// On an error `tx` is rolled back, with everything else in it: no part of a
+/// cleanup is committed without the rest. [`Mailbox::file_row`] covers for
+/// the delivery that goes with it.
+///
 /// Any rows actually dropped are logged (`safehoused: mailbox GC …`) so the
 /// bounded-retention behavior is observable in operation, not just inferred
-/// from a static row count.
-fn gc_persona(conn: &Connection, persona: &str, cap: i64) -> Result<()> {
-    let cursor: i64 = conn
+/// from a static row count — once the commit has gone through, and not
+/// before.
+fn gc_persona(tx: Transaction<'_>, persona: &str, cap: i64) -> Result<()> {
+    let cursor: i64 = tx
         .query_row(
             "SELECT seq FROM cursors WHERE persona = ?1",
             params![persona],
@@ -211,9 +222,6 @@ fn gc_persona(conn: &Connection, persona: &str, cap: i64) -> Result<()> {
         .context("reading mailbox cursor for gc")?
         .unwrap_or(0);
 
-    let tx = conn
-        .unchecked_transaction()
-        .context("beginning mailbox gc transaction")?;
     let consumed_dropped = tx
         .execute(
             "DELETE FROM messages WHERE persona = ?1 AND seq <= ?2",
@@ -242,7 +250,8 @@ fn gc_persona(conn: &Connection, persona: &str, cap: i64) -> Result<()> {
         )
         .context("counting evicted unread mailbox rows")?;
     }
-    tx.commit().context("committing mailbox gc")?;
+    tx.commit()
+        .context("committing mailbox delivery with its gc")?;
 
     if consumed_dropped > 0 || capped_dropped > 0 {
         println!(
@@ -263,6 +272,40 @@ fn mark_filed(conn: &Connection, persona: &str, room_id: &str, event_id: &str) -
         )
         .context("recording mailbox delivery")?;
     Ok(added > 0)
+}
+
+/// Begin filing `row` for `persona`: its delivery record and the row, in a
+/// transaction the caller commits. `None`, with nothing written, if the
+/// event was already filed for `persona`. Once the room advances and clears
+/// `filed`, the partial unique index still suppresses duplicate redactions.
+/// Other insert errors must reach the caller.
+fn begin_delivery<'conn>(
+    conn: &'conn Connection,
+    persona: &str,
+    row: &MailboxRow<'_>,
+) -> Result<Option<Transaction<'conn>>> {
+    let tx = conn
+        .unchecked_transaction()
+        .context("beginning mailbox delivery transaction")?;
+    if !mark_filed(&tx, persona, row.room_id, row.event_id)? {
+        return Ok(None);
+    }
+    tx.execute(
+        "INSERT INTO messages (persona, room_id, event_id, sender, envelope, matrix, redacts) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+         ON CONFLICT(persona, event_id) WHERE redacts IS NOT NULL DO NOTHING",
+        params![
+            persona,
+            row.room_id,
+            row.event_id,
+            row.sender,
+            row.envelope,
+            row.matrix,
+            row.redacts
+        ],
+    )
+    .context("inserting mailbox row")?;
+    Ok(Some(tx))
 }
 
 /// Move `persona`'s cursor up to `seq` and clear evictions up to the running
@@ -577,41 +620,11 @@ impl Mailbox {
         // #364: `acked` is the running total of evictions already acknowledged,
         // so `acked + unread` only ever grows and an `ack` token can name the
         // point it covers. `unread` keeps its meaning.
-        let has_acked: bool = conn
-            .prepare("SELECT 1 FROM pragma_table_info('evicted') WHERE name = 'acked'")
-            .and_then(|mut s| s.exists([]))
-            .context("inspecting mailbox schema")?;
-        if !has_acked {
-            conn.execute(
-                "ALTER TABLE evicted ADD COLUMN acked INTEGER NOT NULL DEFAULT 0",
-                [],
-            )
-            .context("adding acked column to mailbox schema")?;
-        }
-        // #194: `CREATE TABLE IF NOT EXISTS` won't add a column to a mailbox
-        // store created before it existed, so add the nullable `matrix`
-        // column explicitly when missing. Old rows read back as NULL.
-        let has_matrix: bool = conn
-            .prepare("SELECT 1 FROM pragma_table_info('messages') WHERE name = 'matrix'")
-            .and_then(|mut s| s.exists([]))
-            .context("inspecting mailbox schema")?;
-        if !has_matrix {
-            conn.execute("ALTER TABLE messages ADD COLUMN matrix TEXT", [])
-                .context("adding matrix column to mailbox schema")?;
-        }
-        // #229: same guarded-ALTER treatment for the nullable `redacts`
-        // column (JSON [`RedactionMeta`]). Must run *before* the idempotency
-        // index below, which names the column — a partial index on a missing
-        // column is a schema error, so on a pre-#229 store the index has to
-        // wait for the ALTER.
-        let has_redacts: bool = conn
-            .prepare("SELECT 1 FROM pragma_table_info('messages') WHERE name = 'redacts'")
-            .and_then(|mut s| s.exists([]))
-            .context("inspecting mailbox schema")?;
-        if !has_redacts {
-            conn.execute("ALTER TABLE messages ADD COLUMN redacts TEXT", [])
-                .context("adding redacts column to mailbox schema")?;
-        }
+        add_column_if_missing(&conn, "evicted", "acked", "INTEGER NOT NULL DEFAULT 0")?;
+        // #194 and #229: old rows have NULL metadata. Add `redacts` before
+        // creating the partial index below, which references it.
+        add_column_if_missing(&conn, "messages", "matrix", "TEXT")?;
+        add_column_if_missing(&conn, "messages", "redacts", "TEXT")?;
         // #229: per-persona idempotency for redaction notifications —
         // re-observing the same redaction (sync replay overlap) must not file
         // a second row for a persona. Scoped to redaction rows (`WHERE redacts
@@ -668,8 +681,8 @@ impl Mailbox {
     /// exactly what a directly-addressed one would.
     ///
     /// What the recipients share is prepared once (#438). Each persona's row
-    /// is still committed on its own, together with its delivery record, and
-    /// followed by [`gc_persona`] to keep that mailbox bounded. A persona the
+    /// is still committed on its own, together with its delivery record and
+    /// the [`gc_persona`] pass that keeps that mailbox bounded. A persona the
     /// event was already filed for is skipped, not an end to the delivery: a
     /// stop part way through a broadcast leaves the later personas without
     /// it, and routing the event again files it for exactly those. The first
@@ -707,35 +720,31 @@ impl Mailbox {
         Ok(())
     }
 
-    /// Commit one persona's delivery record and row together. Once the room
-    /// advances and clears `filed`, the partial unique index still suppresses
-    /// duplicate redactions. Other insert errors must reach the caller.
+    /// Commit one persona's delivery record and row together, and in the
+    /// same transaction the cleanup of its mailbox ([`gc_persona`], #538).
+    ///
+    /// A cleanup that fails must not cost the message. The callers log a
+    /// delivery error and carry on, and the room's routing position then
+    /// passes the event, so nothing would file it again. When the cleanup or
+    /// the shared commit fails, that transaction is gone — SQLite itself
+    /// rolls all of it back on an error such as a full disk — and the
+    /// delivery is committed again on its own. The cleanup's error is still
+    /// returned, and a later delivery cleans up.
     async fn file_row(&self, persona: &str, row: &MailboxRow<'_>) -> Result<()> {
         let conn = self.conn.lock().await;
-        let tx = conn
-            .unchecked_transaction()
-            .context("beginning mailbox delivery transaction")?;
-        if !mark_filed(&tx, persona, row.room_id, row.event_id)? {
+        let Some(tx) = begin_delivery(&conn, persona, row)? else {
             return Ok(());
+        };
+        let Err(cleanup) = gc_persona(tx, persona, MAX_UNCONSUMED_PER_PERSONA) else {
+            return Ok(());
+        };
+        let again = || format!("filing mailbox row again after its gc failed ({cleanup:#})");
+        if let Some(tx) = begin_delivery(&conn, persona, row).with_context(again)? {
+            tx.commit()
+                .context("committing mailbox delivery")
+                .with_context(again)?;
         }
-        tx.execute(
-            "INSERT INTO messages (persona, room_id, event_id, sender, envelope, matrix, redacts) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
-             ON CONFLICT(persona, event_id) WHERE redacts IS NOT NULL DO NOTHING",
-            params![
-                persona,
-                row.room_id,
-                row.event_id,
-                row.sender,
-                row.envelope,
-                row.matrix,
-                row.redacts
-            ],
-        )
-        .context("inserting mailbox row")?;
-        tx.commit().context("committing mailbox delivery")?;
-        gc_persona(&conn, persona, MAX_UNCONSUMED_PER_PERSONA)
-            .context("garbage-collecting mailbox after delivery")
+        Err(cleanup.context("mailbox gc failed, delivery committed without it"))
     }
 
     /// Last timeline event processed in this room, including non-mail events.
@@ -835,17 +844,18 @@ impl Mailbox {
             .context("reading the next queued event")
     }
 
-    /// The queued events of a room as JSON, oldest first.
-    pub async fn deferred_events(&self, room_id: &str) -> Result<Vec<String>> {
+    /// The IDs of a room's queued events, mail and history alike. Answered
+    /// from the `(room_id, event_id)` index, so no event body is read.
+    pub async fn deferred_event_ids(&self, room_id: &str) -> Result<HashSet<String>> {
         let conn = self.conn.lock().await;
         let mut stmt = conn
-            .prepare("SELECT event FROM deferred WHERE room_id = ?1 ORDER BY seq")
-            .context("preparing queued events query")?;
+            .prepare("SELECT event_id FROM deferred WHERE room_id = ?1")
+            .context("preparing queued event IDs query")?;
         let rows = stmt
             .query_map([room_id], |row| row.get(0))
-            .context("reading queued events")?;
+            .context("reading queued event IDs")?;
         rows.collect::<rusqlite::Result<_>>()
-            .context("reading queued event row")
+            .context("reading queued event ID row")
     }
 
     /// Whether more than `limit` events are queued in `room_id`, history rows
@@ -1317,14 +1327,18 @@ impl Mailbox {
         acknowledge(&conn, persona, seq, evicted)
     }
 
-    /// [`gc_persona`] at an arbitrary cap — tests only. The production path
-    /// always runs it from `deliver*` at [`MAX_UNCONSUMED_PER_PERSONA`],
-    /// which is far too large to reach from a unit test, so this is how the
-    /// retention and eviction-count tests exercise the mechanism itself.
+    /// [`gc_persona`] at an arbitrary cap, in a transaction of its own —
+    /// tests only. The production path always runs it from `deliver*` at
+    /// [`MAX_UNCONSUMED_PER_PERSONA`], which is far too large to reach from
+    /// most unit tests, so this is how the retention and eviction-count
+    /// tests exercise the mechanism itself.
     #[cfg(test)]
     pub(crate) async fn gc_with_cap(&self, persona: &str, cap: i64) -> Result<()> {
         let conn = self.conn.lock().await;
-        gc_persona(&conn, persona, cap)
+        let tx = conn
+            .unchecked_transaction()
+            .context("beginning mailbox gc transaction")?;
+        gc_persona(tx, persona, cap)
     }
 
     /// Overwrite one stored row's `matrix` blob verbatim — tests only.
@@ -1413,6 +1427,20 @@ mod tests {
         assert_eq!(kept.len() as i64, MAX_UNDECRYPTABLE);
         assert_eq!(kept[0], waiting("!b", "$e1"));
         assert_eq!(kept.last(), Some(&waiting("!b", "$new")));
+    }
+
+    /// #442: thread replay stops at whatever is queued, mail or history.
+    #[tokio::test]
+    async fn deferred_event_ids_cover_one_room_and_both_kinds_of_event() {
+        let mb = Mailbox::open_in_memory().unwrap();
+        mb.defer("!r", "$mail", "{}", true, None).await.unwrap();
+        mb.defer("!r", "$history", "{}", false, None).await.unwrap();
+        mb.defer("!other", "$elsewhere", "{}", true, None)
+            .await
+            .unwrap();
+        let ids = mb.deferred_event_ids("!r").await.unwrap();
+        assert_eq!(ids, HashSet::from(["$mail", "$history"].map(String::from)));
+        assert!(mb.deferred_event_ids("!quiet").await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -2162,7 +2190,7 @@ mod tests {
     async fn bounded_retention_caps_an_unconsumed_backlog() {
         // A persona that never calls `check` (the exact #60 scenario: 8
         // loom_builder_N personas, an empty `cursors` table) must not
-        // accumulate an unbounded backlog. Exercise `gc_persona` directly
+        // accumulate an unbounded backlog. Exercise `gc_persona` on its own
         // with a small cap — the mechanism, not the production constant.
         let mailbox = Mailbox::open_in_memory().unwrap();
         for i in 0..10 {
@@ -2177,10 +2205,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        {
-            let conn = mailbox.conn.lock().await;
-            gc_persona(&conn, "loom_builder_1", 3).unwrap();
-        }
+        mailbox.gc_with_cap("loom_builder_1", 3).await.unwrap();
 
         let remaining = mailbox.check("loom_builder_1", false, None).await.unwrap();
         let bodies: Vec<_> = remaining.iter().map(|e| e.envelope.body.clone()).collect();
@@ -2247,6 +2272,27 @@ mod tests {
         assert_eq!((other.len(), other.evicted_unread), (4, 0));
     }
 
+    /// Fill each of `personas`' mailboxes exactly, in one commit; `deliver`
+    /// would take one for every row. Each round goes in against the delivery
+    /// order, so the persona collected first always has an older row of
+    /// another's below its cutoff.
+    async fn fill_to_the_cap(mailbox: &Mailbox, personas: &[&str]) {
+        let conn = mailbox.conn.lock().await;
+        let tx = conn.unchecked_transaction().unwrap();
+        for i in 0..MAX_UNCONSUMED_PER_PERSONA {
+            let payload = serde_json::to_string(&env("@robb:x", "*", &format!("msg {i}"))).unwrap();
+            for persona in personas.iter().rev() {
+                tx.execute(
+                    "INSERT INTO messages (persona, room_id, event_id, sender, envelope) \
+                     VALUES (?1, '!room:x', ?2, '@robb:x', ?3)",
+                    params![persona, format!("$seed{i}"), payload],
+                )
+                .unwrap();
+            }
+        }
+        tx.commit().unwrap();
+    }
+
     /// #434: the cap as `deliver*` applies it, at the production limit. Two
     /// personas' rows alternate, so each cutoff must count its own persona's
     /// rows across the gaps the other leaves in `seq`, and drop only those.
@@ -2257,27 +2303,7 @@ mod tests {
         let db_path = dir.join("mailbox.sqlite3");
         {
             let mailbox = Mailbox::open(&db_path).unwrap();
-            {
-                // Fill both mailboxes exactly, in one commit; `deliver`
-                // would take one for every row. Each pair goes in against
-                // the delivery order, so the persona collected first always
-                // has an older row of the other's below its cutoff.
-                let conn = mailbox.conn.lock().await;
-                let tx = conn.unchecked_transaction().unwrap();
-                for i in 0..MAX_UNCONSUMED_PER_PERSONA {
-                    let payload =
-                        serde_json::to_string(&env("@robb:x", "*", &format!("msg {i}"))).unwrap();
-                    for persona in PERSONAS.iter().rev() {
-                        tx.execute(
-                            "INSERT INTO messages (persona, room_id, event_id, sender, envelope) \
-                             VALUES (?1, '!room:x', ?2, '@robb:x', ?3)",
-                            params![persona, format!("$seed{i}"), payload],
-                        )
-                        .unwrap();
-                    }
-                }
-                tx.commit().unwrap();
-            }
+            fill_to_the_cap(&mailbox, &PERSONAS).await;
             // `research_agent` has read its oldest row, `writer_agent` none.
             let read = mailbox
                 .check("research_agent", true, Some(1))
@@ -2351,6 +2377,187 @@ mod tests {
         assert_eq!(other.evicted_unread, 1);
 
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    // ---- #538: the cleanup shares the delivery's transaction ---------------
+
+    /// The change counter in the database file's header, which SQLite raises
+    /// by one for each write transaction it commits.
+    fn change_counter(db_path: &Path) -> u32 {
+        let file = std::fs::read(db_path).unwrap();
+        u32::from_be_bytes(file[24..28].try_into().unwrap())
+    }
+
+    /// The events `writer_agent` has a row for in `table`, oldest first: in
+    /// `messages` its stored mail, read or not, and in `filed` its delivery
+    /// records.
+    async fn events_in(mailbox: &Mailbox, table: &str) -> Vec<String> {
+        let conn = mailbox.conn.lock().await;
+        let mut rows = conn
+            .prepare(&format!(
+                "SELECT event_id FROM {table} WHERE persona = 'writer_agent' ORDER BY rowid"
+            ))
+            .unwrap();
+        let events = rows.query_map([], |row| row.get(0)).unwrap();
+        events.collect::<rusqlite::Result<_>>().unwrap()
+    }
+
+    /// A mailbox whose one row, `$read`, `writer_agent` has read: the next
+    /// delivery has it to collect.
+    async fn with_read_mail(mailbox: Mailbox) -> Mailbox {
+        deliver_event(&mailbox, "$read").await.unwrap();
+        let read = mailbox.check("writer_agent", true, None).await.unwrap();
+        assert_eq!(read.len(), 1);
+        mailbox
+    }
+
+    async fn deliver_event(mailbox: &Mailbox, event_id: &str) -> Result<()> {
+        let mail = env("@robb:x", "writer_agent", event_id);
+        mailbox
+            .deliver("writer_agent", "!room:x", event_id, "@robb:x", &mail)
+            .await
+    }
+
+    /// Run `sql` on the mailbox's own connection, as a fault has to be
+    /// planted in an in-memory store.
+    async fn run_sql(mailbox: &Mailbox, sql: &str) {
+        mailbox.conn.lock().await.execute_batch(sql).unwrap();
+    }
+
+    /// #538: mail the persona has read is dropped by the transaction that
+    /// files its new row, not by a second one after it.
+    #[tokio::test]
+    async fn a_delivery_and_its_cleanup_are_one_commit() {
+        let dir = crate::test_support::tempdir("safehoused-mailbox-test");
+        let db_path = dir.join("mailbox.sqlite3");
+        let mailbox = with_read_mail(Mailbox::open(&db_path).unwrap()).await;
+
+        let before = change_counter(&db_path);
+        deliver_event(&mailbox, "$mail").await.unwrap();
+        assert_eq!(change_counter(&db_path) - before, 1);
+        assert_eq!(events_in(&mailbox, "messages").await, ["$mail"]);
+        drop(mailbox);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #538: a cleanup that fails costs only the cleanup. `ROLLBACK` undoes
+    /// the whole transaction, delivery included, as SQLite itself does on a
+    /// full disk or an I/O error; the other two leave it open.
+    #[tokio::test]
+    async fn a_failed_cleanup_keeps_the_delivery_and_its_record() {
+        for raise in ["ABORT", "FAIL", "ROLLBACK"] {
+            let mailbox = with_read_mail(Mailbox::open_in_memory().unwrap()).await;
+            let refuse = format!(
+                "CREATE TEMP TRIGGER refuse BEFORE DELETE ON messages \
+                 BEGIN SELECT RAISE({raise}, 'injected'); END"
+            );
+            run_sql(&mailbox, &refuse).await;
+
+            // The error is the cleanup's, and is still returned.
+            let err = deliver_event(&mailbox, "$mail").await.unwrap_err();
+            assert!(format!("{err:#}").contains("injected"), "{raise}: {err:#}");
+            let err = deliver_one_redaction(&mailbox, "writer_agent", "$gone", "$mail")
+                .await
+                .unwrap_err();
+            assert!(format!("{err:#}").contains("injected"), "{raise}: {err:#}");
+            // Nothing was collected, and both are stored and on record.
+            for table in ["messages", "filed"] {
+                let events = events_in(&mailbox, table).await;
+                assert_eq!(events, ["$read", "$mail", "$gone"], "{raise}: {table}");
+            }
+
+            // Routed again, each finds its delivery record and files nothing.
+            deliver_event(&mailbox, "$mail").await.unwrap();
+            deliver_one_redaction(&mailbox, "writer_agent", "$gone", "$mail")
+                .await
+                .unwrap();
+
+            // A later delivery cleans up.
+            run_sql(&mailbox, "DROP TRIGGER refuse").await;
+            deliver_event(&mailbox, "$next").await.unwrap();
+            let kept = ["$mail", "$gone", "$next"];
+            assert_eq!(events_in(&mailbox, "messages").await, kept, "{raise}");
+            let unread = mailbox.check("writer_agent", true, None).await.unwrap();
+            let unread: Vec<_> = unread.iter().map(|e| e.event_id.as_str()).collect();
+            assert_eq!(unread, kept, "{raise}");
+        }
+    }
+
+    /// #538: inside the delivery's transaction, rows dropped at the retention
+    /// cap and their `evicted` count are still committed together or not at
+    /// all. Where the count cannot be written nothing is dropped, and the new
+    /// row is filed over the cap until a later delivery enforces it.
+    #[tokio::test]
+    async fn an_eviction_that_cannot_be_counted_is_not_committed() {
+        let mailbox = Mailbox::open_in_memory().unwrap();
+        fill_to_the_cap(&mailbox, &["writer_agent"]).await;
+        // `FAIL` keeps what the transaction did before it: the new row and
+        // the delete of the oldest one.
+        let refuse = "CREATE TEMP TRIGGER refuse BEFORE INSERT ON evicted \
+                      BEGIN SELECT RAISE(FAIL, 'injected'); END";
+        run_sql(&mailbox, refuse).await;
+
+        let err = deliver_event(&mailbox, "$mail").await.unwrap_err();
+        assert!(format!("{err:#}").contains("injected"), "{err:#}");
+        let peek = mailbox.check("writer_agent", false, Some(1)).await.unwrap();
+        assert_eq!(peek[0].event_id, "$seed0");
+        assert_eq!(
+            (peek.remaining, peek.evicted_unread),
+            (MAX_UNCONSUMED_PER_PERSONA, 0)
+        );
+
+        run_sql(&mailbox, "DROP TRIGGER refuse").await;
+        deliver_event(&mailbox, "$next").await.unwrap();
+        let peek = mailbox.check("writer_agent", false, Some(1)).await.unwrap();
+        assert_eq!(peek[0].event_id, "$seed2");
+        assert_eq!(
+            (peek.remaining, peek.evicted_unread),
+            (MAX_UNCONSUMED_PER_PERSONA - 1, 2)
+        );
+        let newest = events_in(&mailbox, "messages").await;
+        assert_eq!(newest[newest.len() - 2..], ["$mail", "$next"]);
+    }
+
+    /// #538: the `mailbox GC` line reports deletions that are committed. A
+    /// cleanup whose deletes ran and whose commit was then refused prints
+    /// nothing, and its delivery is kept all the same. Run again in a child
+    /// process, whose output can be read.
+    #[tokio::test]
+    async fn the_gc_line_is_printed_only_for_a_committed_cleanup() {
+        const CHILD: &str = "SAFEHOUSED_TEST_GC_LINE_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let mailbox = with_read_mail(Mailbox::open_in_memory().unwrap()).await;
+            // A deferred foreign key lets the delete run and fails the commit.
+            let pin = "PRAGMA foreign_keys = ON;
+                       CREATE TABLE pin (seq INTEGER REFERENCES messages(seq)
+                           DEFERRABLE INITIALLY DEFERRED);
+                       INSERT INTO pin SELECT seq FROM messages;";
+            run_sql(&mailbox, pin).await;
+            let err = deliver_event(&mailbox, "$mail").await.unwrap_err();
+            assert!(format!("{err:#}").contains("FOREIGN KEY"), "{err:#}");
+            assert_eq!(events_in(&mailbox, "messages").await, ["$read", "$mail"]);
+
+            run_sql(&mailbox, "DELETE FROM pin").await;
+            deliver_event(&mailbox, "$next").await.unwrap();
+            assert_eq!(events_in(&mailbox, "messages").await, ["$mail", "$next"]);
+            return;
+        }
+
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "mailbox::tests::the_gc_line_is_printed_only_for_a_committed_cleanup",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        assert!(child.status.success(), "{stdout}");
+        assert!(stdout.contains("1 passed"), "{stdout}");
+        assert_eq!(stdout.matches("mailbox GC").count(), 1, "{stdout}");
+        let line = "mailbox GC for persona \"writer_agent\": dropped 1 consumed row(s), 0 over-cap";
+        assert!(stdout.contains(line), "{stdout}");
     }
 
     // ---- #321: reporting unread rows lost to the retention cap -------------

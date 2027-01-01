@@ -14,6 +14,7 @@ mod envelope;
 mod leave;
 mod mailbox;
 mod rpc;
+mod sqlite;
 mod state_dir;
 mod state_lock;
 #[cfg(test)]
@@ -927,56 +928,78 @@ fn disposition_for_http_status(status: Option<u16>) -> SyncDisposition {
     }
 }
 
-/// Drive a fallible async sync attempt with bounded exponential backoff, exiting
-/// only on a [`SyncDisposition::Fatal`] error. Generic over the attempt, its
-/// error, and the sleeper so the retry policy is unit-testable without a live
-/// `Client` (see `sync_retry_tests`); the live daemon instantiates it via
-/// [`resilient_sync`] with `client.sync(...)`, [`classify_sync_error`], and
-/// `tokio::time::sleep`.
-async fn retry_sync_attempts<A, E, S, SFut>(
-    mut attempt: A,
-    classify: impl Fn(&E) -> SyncDisposition,
-    describe: impl Fn(&E) -> String,
-    mut sleep: S,
-    // #85: called with (attempt, backoff_secs) right alongside the
-    // "retrying in Ns" log line below, so `Registry::retry_state` (exposed
-    // over the `status` RPC op) never drifts from what the log already says.
-    // A plain sync closure — `Registry`'s bookkeeping methods are
-    // synchronous (std::sync::Mutex, no `.await` inside), so no extra
-    // `Future` plumbing is needed here the way `sleep` needs one.
-    mut on_retry: impl FnMut(u32, u64),
-) -> std::result::Result<(), E>
-where
-    A: AsyncFnMut() -> std::result::Result<(), E>,
-    S: FnMut(u64) -> SFut,
-    SFut: std::future::Future<Output = ()>,
-{
-    let mut consecutive: u32 = 0;
-    let mut last_failure: Option<Instant> = None;
+/// Consecutive recoverable sync failures, and the backoff each one earns.
+#[derive(Default)]
+struct FailureStreak {
+    consecutive: u32,
+    last_failure: Option<Instant>,
+}
+
+impl FailureStreak {
+    /// Count a failure at `now`: its attempt number, and the seconds to wait
+    /// before trying again.
+    fn record(&mut self, now: Instant) -> (u32, u64) {
+        if self
+            .last_failure
+            .is_some_and(|prev| now.duration_since(prev) > SYNC_STREAK_RESET)
+        {
+            self.consecutive = 0;
+        }
+        self.consecutive = self.consecutive.saturating_add(1);
+        self.last_failure = Some(now);
+        let backoff = crate::backoff::exponential_backoff_secs(self.consecutive);
+        (self.consecutive, backoff)
+    }
+}
+
+/// Route sync responses as they arrive, until one fails. The SDK's stream
+/// never ends, so `Ok` is not expected.
+///
+/// Record a completed sync only after its room timelines have been routed.
+///
+/// Finished transcriptions are delivered between sync responses (#389).
+async fn sync_until_error(
+    client: &Client,
+    contexts: &HandlerContexts,
+    rooms: &mut RoomTracking,
+) -> std::result::Result<(), MatrixError> {
+    use futures_util::StreamExt;
+    rooms.deferred.pump(client, contexts).await;
+    let mut stream = Box::pin(client.sync_stream(SyncSettings::default()).await);
     loop {
-        match attempt().await {
-            // `client.sync` only returns `Ok` when its callback asks it to stop;
-            // with the daemon's default callback that never happens, but honor it.
-            Ok(()) => return Ok(()),
-            Err(err) => match classify(&err) {
-                SyncDisposition::Fatal => return Err(err),
-                SyncDisposition::Recoverable => {
-                    let now = Instant::now();
-                    if last_failure.is_some_and(|prev| now.duration_since(prev) > SYNC_STREAK_RESET)
-                    {
-                        consecutive = 0;
-                    }
-                    consecutive = consecutive.saturating_add(1);
-                    last_failure = Some(now);
-                    let backoff = crate::backoff::exponential_backoff_secs(consecutive);
-                    eprintln!(
-                        "safehoused: sync error (attempt {consecutive}), retrying in {backoff}s: {}",
-                        describe(&err)
-                    );
-                    on_retry(consecutive, backoff);
-                    sleep(backoff).await;
-                }
-            },
+        tokio::select! {
+            response = stream.next() => {
+                let Some(response) = response else { break };
+                route_response(client, contexts, response?, rooms, Pass::Live).await;
+                // A late room key comes in a sync response of its own.
+                retry_undecryptable(client, contexts, rooms).await;
+                rooms.deferred.pump(client, contexts).await;
+                contexts.registry.record_sync_completed();
+            }
+            () = rooms.deferred.finished() => {
+                rooms.deferred.pump(client, contexts).await;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Wait before the next sync attempt, delivering the transcriptions that
+/// finish meanwhile (#389).
+async fn back_off(
+    client: &Client,
+    contexts: &HandlerContexts,
+    rooms: &mut RoomTracking,
+    wait: Duration,
+) {
+    let sleep = tokio::time::sleep(wait);
+    tokio::pin!(sleep);
+    loop {
+        tokio::select! {
+            () = &mut sleep => break,
+            () = rooms.deferred.finished() => {
+                rooms.deferred.pump(client, contexts).await;
+            }
         }
     }
 }
@@ -984,66 +1007,27 @@ where
 /// The daemon's live sync loop (#52): retries transient failures with bounded
 /// backoff, returning `Err` only for genuinely unrecoverable errors so the
 /// existing fatal-exit path still fires for those. Resuming after backoff just
-/// re-enters `client.sync`, which reuses the persisted sync token internally, so
-/// no bespoke checkpointing is needed.
-///
-/// Record a completed sync only after its room timelines have been routed.
-///
-/// Finished transcriptions are delivered between sync responses, and while
-/// backing off from a failed one (#389).
+/// re-enters `client.sync_stream`, which reuses the persisted sync token
+/// internally, so no bespoke checkpointing is needed.
 async fn resilient_sync(
     client: &Client,
     contexts: &HandlerContexts,
     rooms: &mut RoomTracking,
 ) -> Result<()> {
-    use futures_util::StreamExt;
-    let registry = &contexts.registry;
-    // Never contended: the attempt and the backoff sleep take turns.
-    let rooms = tokio::sync::Mutex::new(rooms);
-    retry_sync_attempts(
-        async || {
-            let mut rooms = rooms.lock().await;
-            rooms.deferred.pump(client, contexts).await;
-            let mut stream = Box::pin(client.sync_stream(SyncSettings::default()).await);
-            loop {
-                tokio::select! {
-                    response = stream.next() => {
-                        let Some(response) = response else { break };
-                        route_response(client, contexts, response?, &mut rooms, Pass::Live).await;
-                        // A late room key comes in a sync response of its own.
-                        retry_undecryptable(client, contexts, &mut rooms).await;
-                        rooms.deferred.pump(client, contexts).await;
-                        registry.record_sync_completed();
-                    }
-                    () = rooms.deferred.finished() => {
-                        rooms.deferred.pump(client, contexts).await;
-                    }
-                }
-            }
-            Ok(())
-        },
-        classify_sync_error,
-        |err| format!("{err:#}"),
-        |secs| {
-            let rooms = &rooms;
-            async move {
-                let mut rooms = rooms.lock().await;
-                let sleep = tokio::time::sleep(Duration::from_secs(secs));
-                tokio::pin!(sleep);
-                loop {
-                    tokio::select! {
-                        () = &mut sleep => break,
-                        () = rooms.deferred.finished() => {
-                            rooms.deferred.pump(client, contexts).await;
-                        }
-                    }
-                }
-            }
-        },
-        |attempt, backoff| registry.record_retry_attempt(attempt, backoff),
-    )
-    .await
-    .map_err(|err| anyhow::Error::new(err).context("sync loop exited (unrecoverable)"))
+    let mut failures = FailureStreak::default();
+    loop {
+        let Err(err) = sync_until_error(client, contexts, rooms).await else {
+            return Ok(());
+        };
+        if classify_sync_error(&err) == SyncDisposition::Fatal {
+            return Err(anyhow::Error::new(err).context("sync loop exited (unrecoverable)"));
+        }
+        let (attempt, backoff) = failures.record(Instant::now());
+        eprintln!("safehoused: sync error (attempt {attempt}), retrying in {backoff}s: {err:#}");
+        // #85: recorded with the log line, so `status` never drifts from it.
+        contexts.registry.record_retry_attempt(attempt, backoff);
+        back_off(client, contexts, rooms, Duration::from_secs(backoff)).await;
+    }
 }
 
 /// Drop store rooms the server says we are not in (#57). A `/leave` performed
@@ -1118,20 +1102,17 @@ const THREAD_REPLAY_MAX_EVENTS: usize = 500;
 // event went, or a restart would forget the oldest of it as it replayed.
 const _: () = assert!(THREAD_REPLAY_MAX_EVENTS <= rpc::RECIPIENTS_PER_ROOM);
 
-/// Seed thread routing from history preceding this room's delivery batch.
+/// Seed thread routing from history preceding this room's delivery batch,
+/// given as the IDs of its events.
 async fn replay_room_history(
     room: &Room,
     registry: &Registry,
     from: Option<String>,
-    batch: &[Raw<AnySyncTimelineEvent>],
+    batch: &std::collections::HashSet<String>,
 ) {
     match collect_recent_events(room, THREAD_REPLAY_MAX_EVENTS, from).await {
         Ok(mut events) => {
-            let batch = batch
-                .iter()
-                .filter_map(|raw| raw.get_field::<String>("event_id").ok().flatten())
-                .collect();
-            events.truncate(history_before_catch_up(&events, &batch));
+            events.truncate(history_before_catch_up(&events, batch));
             if !events.is_empty() {
                 // Recover saved routing evidence for events in this replay,
                 // including original recipients that history cannot establish.
@@ -1139,17 +1120,18 @@ async fn replay_room_history(
                 let recorded = registry
                     .recorded_thread_targets(room.room_id().as_str(), replay_ids)
                     .await;
+                let replayed = events.len();
                 replay_thread_events(
                     &mut *registry.threads.lock().await,
                     &registry.personas,
                     room.client().user_id().map(|id| id.as_str()),
                     room.room_id().as_str(),
-                    &events,
+                    events,
                     &recorded,
                 );
                 println!(
                     "safehoused: replayed {} event(s) of {} history to rebuild thread state",
-                    events.len(),
+                    replayed,
                     room.room_id()
                 );
             }
@@ -1236,20 +1218,32 @@ async fn collect_recent_events(
 /// Intact events rebuild ordinary thread routing using today's personas.
 /// For later edits, record only recipients recoverable from the original
 /// event itself or its saved delivery.
+///
+/// Each event is consumed (#537). Applying an edit rewrites the content, and
+/// callers hold the thread-state lock here, so the content is taken out of
+/// the event instead of being copied.
 fn replay_thread_events(
     threads: &mut rpc::ThreadState,
     personas: &[String],
     own: Option<&str>,
     room_id: &str,
-    events: &[Value],
+    events: impl IntoIterator<Item = Value>,
     recorded: &std::collections::HashMap<String, mailbox::ThreadTarget>,
 ) {
-    for parsed in events {
+    for mut parsed in events {
+        // Read before the content is taken below: taking it leaves null,
+        // which `is_redacted` reads as a redaction.
+        let redacted = is_redacted(&parsed);
+        let mut content = parsed
+            .get_mut("content")
+            .map(Value::take)
+            .unwrap_or_default();
+        // The event is only read from here on.
+        let parsed: &Value = &parsed;
         let Some(event_id) = parsed.get("event_id").and_then(Value::as_str) else {
             continue;
         };
         let delivery = recorded.get(event_id);
-        let redacted = is_redacted(parsed);
         let encrypted = match parsed["type"].as_str() {
             Some("m.room.message") => false,
             Some("m.room.encrypted") if redacted => true,
@@ -1263,7 +1257,6 @@ fn replay_thread_events(
             }
             _ => continue,
         };
-        let mut content = parsed["content"].clone();
         if tts::is_tts_event(&content) {
             continue;
         }
@@ -2026,7 +2019,8 @@ fn redaction_target(raw: &str) -> Option<String> {
 
 /// Resolve the target once for key cancellation, mailbox delivery and feed
 /// retraction. Every persona gets the deletion signal before and independently
-/// of any retraction from an opted-in room's feed (envelope-v1 §7b).
+/// of the retraction (envelope-v1 §7b), which is tried in every room: a
+/// completion queued before its room left `[egress].rooms` still publishes.
 async fn on_redaction(registry: &Registry, egress: Option<&Egress>, room_id: &str, raw: &str) {
     let Ok(OriginalSyncRoomRedactionEvent {
         event_id, sender, ..
@@ -2059,12 +2053,10 @@ async fn on_redaction(registry: &Registry, egress: Option<&Egress>, room_id: &st
         );
     }
     if let Some(egress) = egress {
-        if egress.is_egress_room(room_id) {
-            if let Err(err) = egress.retract(room_id, &redacts).await {
-                eprintln!(
-                    "safehoused: egress retract (redaction of {redacts}) in {room_id} failed: {err:#}"
-                );
-            }
+        if let Err(err) = egress.retract(room_id, &redacts).await {
+            eprintln!(
+                "safehoused: egress retract (redaction of {redacts}) in {room_id} failed: {err:#}"
+            );
         }
     }
 }
@@ -2955,7 +2947,7 @@ mod replay_tests {
         personas: &[String],
         own: Option<&str>,
         room_id: &str,
-        events: &[Value],
+        events: impl IntoIterator<Item = Value>,
     ) {
         super::replay_thread_events(threads, personas, own, room_id, events, &HashMap::new());
     }
@@ -2992,7 +2984,7 @@ mod replay_tests {
     /// place in the order. Explicit addresses in intact events still win.
     #[test]
     fn replay_restores_the_target_a_redacted_event_set() {
-        let target_after = |events: &[Value], record: &[(&str, &str, &str)]| {
+        let replayed = |events: Vec<Value>, record: &[(&str, &str, &str)]| {
             let mut threads = rpc::ThreadState::default();
             super::replay_thread_events(
                 &mut threads,
@@ -3002,15 +2994,22 @@ mod replay_tests {
                 events,
                 &recorded(record),
             );
-            threads.target_for_thread("$root")
+            threads
+        };
+        let target_after = |events: Vec<Value>, record: &[(&str, &str, &str)]| {
+            replayed(events, record).target_for_thread("$root")
         };
         let root = || agent_event("$root", None, "research_agent", None);
         let hand_over = || agent_event("$reply", Some("$root"), "writer_agent", None);
 
         // A redacted root: without the record its thread addresses nobody.
-        assert_eq!(target_after(&[redacted(root())], &[]), None);
+        assert_eq!(target_after(vec![redacted(root())], &[]), None);
         assert_eq!(
-            target_after(&[redacted(root())], &[("$root", "$root", "research_agent")]).as_deref(),
+            target_after(
+                vec![redacted(root())],
+                &[("$root", "$root", "research_agent")]
+            )
+            .as_deref(),
             Some("research_agent")
         );
         // A redacted reply has lost its thread relation too: the record says
@@ -3019,7 +3018,8 @@ mod replay_tests {
             let mut reply = redacted(hand_over());
             reply["type"] = json!(event_type);
             assert_eq!(
-                target_after(&[root(), reply], &[("$reply", "$root", "writer_agent")]).as_deref(),
+                target_after(vec![root(), reply], &[("$reply", "$root", "writer_agent")])
+                    .as_deref(),
                 Some("writer_agent")
             );
         }
@@ -3027,19 +3027,19 @@ mod replay_tests {
         // or a conflicting record for the event itself.
         assert_eq!(
             target_after(
-                &[redacted(root()), hand_over()],
+                vec![redacted(root()), hand_over()],
                 &[("$root", "$root", "research_agent")]
             )
             .as_deref(),
             Some("writer_agent")
         );
         assert_eq!(
-            target_after(&[root()], &[("$root", "$root", "writer_agent")]).as_deref(),
+            target_after(vec![root()], &[("$root", "$root", "writer_agent")]).as_deref(),
             Some("research_agent")
         );
         assert_eq!(
             target_after(
-                &[human_thread_reply(
+                vec![human_thread_reply(
                     "$reply",
                     "$root",
                     "@research-agent review this"
@@ -3049,9 +3049,33 @@ mod replay_tests {
             .as_deref(),
             Some("research_agent")
         );
+        // #537: where an intact address and the delivery saved for that same
+        // event disagree, each still answers its own question. The thread's
+        // next reply follows the address. An edit of the event that names
+        // nobody follows the delivery.
+        for addressed in [
+            hand_over(),
+            human_thread_reply("$reply", "$root", "@writer-agent start the draft"),
+        ] {
+            let threads = replayed(
+                vec![root(), addressed],
+                &[("$reply", "$root", "research_agent")],
+            );
+            assert_eq!(
+                threads.route_for(ROOM, "$root", None).as_deref(),
+                Some("writer_agent")
+            );
+            assert_eq!(
+                threads.route_for(ROOM, "$root", Some("$reply")).as_deref(),
+                Some("research_agent")
+            );
+        }
         // A persona no longer in the config is not a target.
         assert_eq!(
-            target_after(&[redacted(root())], &[("$root", "$root", "retired_agent")]),
+            target_after(
+                vec![redacted(root())],
+                &[("$root", "$root", "retired_agent")]
+            ),
             None
         );
     }
@@ -3104,7 +3128,7 @@ mod replay_tests {
         // thread: the task's root, the latest event, and who's addressed.
         let mut threads = rpc::ThreadState::default();
         let events = vec![agent_event("$root", None, "research_agent", Some("t"))];
-        replay_thread_events(&mut threads, &personas(), None, ROOM, &events);
+        replay_thread_events(&mut threads, &personas(), None, ROOM, events);
 
         assert_eq!(threads.root_for_task(ROOM, "t").as_deref(), Some("$root"));
         assert_eq!(
@@ -3128,7 +3152,7 @@ mod replay_tests {
                 ]
             })
             .collect();
-        replay_thread_events(&mut threads, &personas(), None, ROOM, &standalone);
+        replay_thread_events(&mut threads, &personas(), None, ROOM, standalone);
         assert_eq!(threads.threads_with_replies(), 0);
         assert_eq!(threads.latest_in_thread("$human0"), "$human0");
         assert_eq!(threads.latest_in_thread("$agent249"), "$agent249");
@@ -3138,7 +3162,7 @@ mod replay_tests {
             agent_event("$reply2", Some("$agent0"), "writer_agent", None),
             human_thread_reply("$reply3", "$agent0", "three"),
         ];
-        replay_thread_events(&mut threads, &personas(), None, ROOM, &replies);
+        replay_thread_events(&mut threads, &personas(), None, ROOM, replies);
         assert_eq!(threads.threads_with_replies(), 1);
         assert_eq!(threads.latest_in_thread("$agent0"), "$reply3");
     }
@@ -3158,7 +3182,7 @@ mod replay_tests {
             agent_event("$reply1", Some("$root"), "writer_agent", Some("t")),
             human_thread_reply("$reply2", "$root", "and one more thing"),
         ];
-        replay_thread_events(&mut threads, &personas(), None, ROOM, &events);
+        replay_thread_events(&mut threads, &personas(), None, ROOM, events);
 
         // Was empty before replay (the bug) — now resolves the last agent
         // addressed, so the un-tokened reply above routed to it, not "*".
@@ -3206,7 +3230,7 @@ mod replay_tests {
             &personas(),
             None,
             ROOM,
-            &[agent_event("$rootA", None, "research_agent", Some("t"))],
+            [agent_event("$rootA", None, "research_agent", Some("t"))],
         );
         assert!(
             threads.root_for_task(OTHER_ROOM, "t").is_none(),
@@ -3217,7 +3241,7 @@ mod replay_tests {
             &personas(),
             None,
             OTHER_ROOM,
-            &[agent_event("$rootB", None, "research_agent", Some("t"))],
+            [agent_event("$rootB", None, "research_agent", Some("t"))],
         );
         assert_eq!(threads.root_for_task(ROOM, "t").as_deref(), Some("$rootA"));
         assert_eq!(
@@ -3235,7 +3259,7 @@ mod replay_tests {
         let mut root = agent_event("$root", None, "research_agent", Some("t"));
         root["content"]["msgtype"] = json!("m.notice");
         let reply = agent_event("$reply", Some("$root"), "writer_agent", Some("t"));
-        replay_thread_events(&mut threads, &personas(), None, ROOM, &[root, reply]);
+        replay_thread_events(&mut threads, &personas(), None, ROOM, [root, reply]);
         assert_eq!(threads.root_for_task(ROOM, "t").as_deref(), Some("$root"));
         assert_eq!(
             threads.target_for_thread("$root").as_deref(),
@@ -3323,7 +3347,7 @@ mod replay_tests {
             &personas(),
             None,
             ROOM,
-            &[unsupported, reaction],
+            [unsupported, reaction],
         );
 
         // Neither event contributed to the index.
@@ -3341,7 +3365,7 @@ mod replay_tests {
             "sender": "@robb:x",
             "content": { "body": "no event id here" },
         });
-        replay_thread_events(&mut threads, &personas(), None, ROOM, &[malformed]);
+        replay_thread_events(&mut threads, &personas(), None, ROOM, [malformed]);
         assert!(threads.target_for_thread("$anything").is_none());
     }
 
@@ -3370,7 +3394,7 @@ mod replay_tests {
             &personas(),
             Some("@safehoused:x"),
             ROOM,
-            &[
+            [
                 human_event("$v1", "@alice:x", true, None),
                 human_event("$t1", "@bob:x", false, None),
                 human_event("$v2", "@alice:x", true, Some("$t1")),
@@ -3391,7 +3415,7 @@ mod replay_tests {
             &personas(),
             None,
             ROOM,
-            &[human_event("$v3", "@bob:x", true, None)],
+            [human_event("$v3", "@bob:x", true, None)],
         );
         assert!(threads.inbound_was_voice(ROOM, None, "@bob:x"));
         assert!(!threads.inbound_was_voice(OTHER_ROOM, None, "@bob:x"));
@@ -3410,7 +3434,7 @@ mod replay_tests {
             &personas(),
             Some("@safehoused:x"),
             ROOM,
-            &[
+            [
                 human_event("$v", "@alice:x", true, None),
                 own_reply,
                 agent_event("$text", Some("$v"), "research_agent", None),
@@ -3455,7 +3479,7 @@ mod replay_tests {
             &personas(),
             None,
             ROOM,
-            &[
+            [
                 root,
                 sealed("$sealed"),
                 human_thread_reply("$reply", "$root", "next reply"),
@@ -3515,7 +3539,7 @@ mod replay_tests {
                 &personas(),
                 None,
                 ROOM,
-                &events,
+                events.clone(),
                 &recorded(&[(saved, "$root", "research_agent")]),
             );
 
@@ -3875,6 +3899,37 @@ mod redaction_tests {
     }
 
     #[tokio::test]
+    async fn redaction_retracts_a_completion_whose_room_left_the_list() {
+        // #535: a pending row outlives the restart that takes its room off
+        // `[egress].rooms`, and `publish_due` does not ask which rooms are
+        // listed. The redaction has to reach it all the same.
+        let dir = crate::test_support::tempdir("safehoused-redaction-test");
+        let (db, sink) = (dir.join("egress.sqlite3"), dir.join("sink.jsonl"));
+        let egress = Egress::open(egress_config(&["!egressroom:x"], sink.clone()), &db).unwrap();
+        queued_egress(egress.as_ref(), "$target1").await;
+        drop(egress);
+        let egress = Egress::open(egress_config(&["!otherroom:x"], sink.clone()), &db).unwrap();
+
+        let registry = test_registry(&["writer_agent"]);
+        on_redaction(
+            registry.as_ref(),
+            Some(&egress),
+            "!egressroom:x",
+            &v11_redaction("$redaction1", "@robb:x", "$target1"),
+        )
+        .await;
+
+        let published = egress.publish_due(4_000_000_000_000).await.unwrap();
+        assert!(
+            published.is_empty(),
+            "a completion redacted inside its delay window must not publish, \
+             whether or not its room is still listed"
+        );
+        assert!(!sink.exists(), "nothing may reach the public feed");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
     async fn mailbox_failure_does_not_suppress_egress_retraction() {
         // Independence in the other direction: sabotage the mailbox store
         // (drop its table from a second connection), then verify the
@@ -4018,17 +4073,11 @@ mod shutdown_tests {
     }
 }
 
-/// Sync-loop resilience (#52). The retry policy is factored out of the live
-/// `client.sync` call into [`retry_sync_attempts`] (generic over the attempt,
-/// its error, and the sleeper) precisely so it can be exercised here without a
-/// homeserver: a fake attempt closure feeds it synthetic recoverable/fatal
-/// errors and a recording sleeper captures the backoff schedule instead of
-/// actually waiting. The error *classification* is covered directly via the pure
-/// [`disposition_for_http_status`] core.
+/// Sync-loop resilience (#52): which failures are retried, and how long each
+/// retry waits. [`resilient_sync`] itself runs against a homeserver in
+/// `catch_up_tests`.
 #[cfg(test)]
 mod sync_retry_tests {
-    use std::cell::RefCell;
-
     use super::*;
 
     #[test]
@@ -4057,108 +4106,20 @@ mod sync_retry_tests {
         }
     }
 
-    /// A synthetic sync error for driving [`retry_sync_attempts`] without a
-    /// `Client` or a hand-built `matrix_sdk::Error`.
-    #[derive(Debug, PartialEq, Eq)]
-    struct FakeSyncError {
-        fatal: bool,
-        label: &'static str,
-    }
-
-    fn classify_fake(err: &FakeSyncError) -> SyncDisposition {
-        if err.fatal {
-            SyncDisposition::Fatal
-        } else {
-            SyncDisposition::Recoverable
-        }
-    }
-
-    #[tokio::test]
-    async fn retries_transient_errors_then_succeeds() {
-        // The core #52 guarantee: three transient failures in a row, then a
-        // success — the loop must retry each with increasing backoff and return
-        // Ok, never propagating an error (which would exit the daemon).
-        let backoffs = RefCell::new(Vec::new());
-        let attempts = RefCell::new(0u32);
-        let retries_seen: RefCell<Vec<(u32, u64)>> = RefCell::new(Vec::new());
-        let result = retry_sync_attempts(
-            || {
-                let n = {
-                    let mut a = attempts.borrow_mut();
-                    *a += 1;
-                    *a
-                };
-                std::future::ready(if n <= 3 {
-                    Err(FakeSyncError {
-                        fatal: false,
-                        label: "operation timed out",
-                    })
-                } else {
-                    Ok(())
-                })
-            },
-            classify_fake,
-            |e| e.label.to_owned(),
-            |secs| {
-                backoffs.borrow_mut().push(secs);
-                std::future::ready(())
-            },
-            |attempt, backoff| retries_seen.borrow_mut().push((attempt, backoff)),
-        )
-        .await;
-
-        assert!(result.is_ok(), "transient errors must not exit the loop");
-        assert_eq!(*attempts.borrow(), 4, "3 failures then 1 success");
-        assert_eq!(
-            *backoffs.borrow(),
-            vec![2, 4, 8],
-            "each retry backs off longer than the last"
-        );
-        // #85: `on_retry` (the Registry-bookkeeping hook) must be called with
-        // exactly the same (attempt, backoff) pairs the log line reports —
-        // one call per retry, never per success.
-        assert_eq!(*retries_seen.borrow(), vec![(1, 2), (2, 4), (3, 8)]);
-    }
-
-    #[tokio::test]
-    async fn fatal_error_stops_the_loop_without_backoff() {
-        // Regression guard for the other half of the acceptance criteria: a
-        // non-recoverable (auth) error must propagate out so the daemon still
-        // exits fatally for genuine failures — and must not waste a backoff.
-        let backoffs = RefCell::new(Vec::new());
-        let retries_seen: RefCell<Vec<(u32, u64)>> = RefCell::new(Vec::new());
-        let result = retry_sync_attempts(
-            || {
-                std::future::ready(Err(FakeSyncError {
-                    fatal: true,
-                    label: "M_UNKNOWN_TOKEN",
-                }))
-            },
-            classify_fake,
-            |e| e.label.to_owned(),
-            |secs| {
-                backoffs.borrow_mut().push(secs);
-                std::future::ready(())
-            },
-            |attempt, backoff| retries_seen.borrow_mut().push((attempt, backoff)),
-        )
-        .await;
-
-        assert_eq!(
-            result.unwrap_err(),
-            FakeSyncError {
-                fatal: true,
-                label: "M_UNKNOWN_TOKEN"
-            }
-        );
-        assert!(
-            backoffs.borrow().is_empty(),
-            "a fatal error must exit immediately, never backing off"
-        );
-        assert!(
-            retries_seen.borrow().is_empty(),
-            "a fatal error must never invoke the retry-state hook"
-        );
+    #[test]
+    fn backoff_grows_through_an_outage_and_restarts_after_a_quiet_gap() {
+        let mut failures = FailureStreak::default();
+        let mut now = Instant::now();
+        assert_eq!(failures.record(now), (1, 2));
+        now += Duration::from_secs(2);
+        assert_eq!(failures.record(now), (2, 4));
+        now += Duration::from_secs(4);
+        assert_eq!(failures.record(now), (3, 8));
+        // A gap of exactly the reset window is still the same outage.
+        now += SYNC_STREAK_RESET;
+        assert_eq!(failures.record(now), (4, 16));
+        now += SYNC_STREAK_RESET + Duration::from_secs(1);
+        assert_eq!(failures.record(now), (1, 2));
     }
 }
 
@@ -4346,12 +4307,14 @@ mod catch_up_tests {
         syncs: Vec<Option<String>>,
         /// The `timeout` of every `/sync` request, in the same order.
         sync_timeouts: Vec<Duration>,
+        /// Position of the held long poll, consumed by `wait_until_caught_up`.
+        held_at: Option<usize>,
         /// Serve redacted events in their original encrypted wire form in history.
         encrypted_redactions: bool,
         /// How long `/messages` takes to answer.
         history_delay: Duration,
-        /// Set to return one transient /sync failure before the next batch.
-        fail_next_sync: bool,
+        /// Set to refuse the next /sync with this status before the next batch.
+        fail_next_sync: Option<u16>,
         /// Optional server-side cap on /messages pages.
         history_page_size: Option<usize>,
         history_requests: usize,
@@ -4432,9 +4395,8 @@ mod catch_up_tests {
     /// client talking to its homeserver — the agent socket stays AF_UNIX,
     /// D8) that keeps receiving messages and invites whether or not a daemon
     /// is running, and answers `/sync` the way a real one does: everything
-    /// after `since`, one empty reply when there is nothing new, then a long
-    /// poll held for the request's `timeout`. A `/join` is recorded and
-    /// answered.
+    /// after `since`, holding an empty incremental sync for the request's
+    /// `timeout`. A `/join` is recorded and answered.
     struct Homeserver {
         url: String,
         log: Arc<std::sync::Mutex<RoomLog>>,
@@ -4531,15 +4493,12 @@ mod catch_up_tests {
             .expect("the daemon never sent");
         }
 
-        /// Wait for the daemon to come back for more after an *empty* reply
-        /// at the room's current end: its second request from that position
-        /// is only sent once every earlier response, the empty one included,
-        /// has been through the event handlers.
+        /// `resilient_sync` finishes routing each response before polling
+        /// again. A held poll at the room's end means it has routed everything.
         async fn wait_until_caught_up(&self) {
             let caught_up = || {
-                let log = self.log.lock().unwrap();
-                let end = Some(format!("s{}", log.items.len()));
-                log.syncs.iter().filter(|since| **since == end).count() >= 2
+                let mut log = self.log.lock().unwrap();
+                log.held_at.take() == Some(log.items.len())
             };
             tokio::time::timeout(Duration::from_secs(30), async {
                 while !caught_up() {
@@ -4552,10 +4511,8 @@ mod catch_up_tests {
     }
 
     /// `/sync`: everything after `since`, and how long the caller holds it.
-    /// A request that found nothing new and is not the first from that
-    /// position is a long poll: it gets the same empty reply once the
-    /// `timeout` it asked for is up, which is what a restart's first sync
-    /// waits on when nothing arrived meanwhile.
+    /// A cold start gets room state immediately. A quiet restart asks for
+    /// zero timeout, so only a live poll can be held.
     ///
     /// An invite is in exactly the response whose window contains it, as
     /// tuwunel offers it: never again in a later one.
@@ -4577,7 +4534,6 @@ mod catch_up_tests {
         };
         log.other.extend(beside.clone());
         let fresh = &log.items[seen..];
-        let first_request_here = log.syncs.iter().filter(|s| **s == since).count() == 1;
         let fresh_is_empty = fresh.is_empty();
         let events: Vec<_> = fresh.iter().filter_map(Item::event).collect();
         let omitted = events.len().saturating_sub(10);
@@ -4622,16 +4578,18 @@ mod catch_up_tests {
         if let Some(event) = beside {
             rooms["join"][OTHER_ROOM] = json!({"timeline": {"events": [event], "limited": false}});
         }
+        let hold = if since.is_some() && fresh_is_empty {
+            timeout
+        } else {
+            Duration::ZERO
+        };
+        log.held_at = (!hold.is_zero()).then_some(seen);
         (
             json!({
                 "next_batch": format!("s{}", log.items.len()),
                 "rooms": rooms,
             }),
-            if fresh_is_empty && !first_request_here {
-                timeout
-            } else {
-                Duration::ZERO
-            },
+            hold,
         )
     }
 
@@ -4727,9 +4685,14 @@ mod catch_up_tests {
                 let timeout = Duration::from_millis(
                     param("timeout=").map_or(0, |ms| ms.parse().expect("sync timeout")),
                 );
-                let fail = std::mem::take(&mut log.lock().unwrap().fail_next_sync);
-                if fail {
-                    (503, json!({"errcode": "M_UNKNOWN", "error": "offline"}))
+                let fail = log.lock().unwrap().fail_next_sync.take();
+                if let Some(status) = fail {
+                    let errcode = if status == 401 {
+                        "M_UNKNOWN_TOKEN"
+                    } else {
+                        "M_UNKNOWN"
+                    };
+                    (status, json!({"errcode": errcode, "error": "refused"}))
                 } else {
                     let (reply, hold) = sync_reply(&log, since, timeout);
                     if !hold.is_zero() {
@@ -5163,12 +5126,13 @@ mod catch_up_tests {
         event
     }
 
-    /// Both candidates have a pending completion. Keep the background poll
-    /// out of the test so we can see exactly which one would publish.
-    async fn pending_completions(dir: &Path, db: &str) -> Arc<Egress> {
-        let egress = Egress::open(
+    /// The delay buffer `db`, opened with `room` as the only listed room.
+    /// The hour's delay keeps the background poll out of the test, so we can
+    /// see exactly what would publish.
+    fn delay_buffer(dir: &Path, db: &str, room: &str) -> Arc<Egress> {
+        Egress::open(
             EgressConfig {
-                rooms: vec![ROOM.to_owned()],
+                rooms: vec![room.to_owned()],
                 sink_path: Some(dir.join("feed.jsonl")),
                 sink_url: None,
                 sink_url_file: None,
@@ -5177,7 +5141,12 @@ mod catch_up_tests {
             },
             &dir.join(db),
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    /// Both candidates have a pending completion.
+    async fn pending_completions(dir: &Path, db: &str) -> Arc<Egress> {
+        let egress = delay_buffer(dir, db, ROOM);
         let mut meta = test_support::completion_meta();
         meta["visibility"] = json!("public");
         let completion = envelope::Envelope {
@@ -5284,7 +5253,7 @@ mod catch_up_tests {
             daemon = Daemon::start(&hs, &dir).await;
             assert_eq!(hs.joins(), [INVITED_ROOM]);
         } else {
-            hs.log.lock().unwrap().fail_next_sync = true;
+            hs.log.lock().unwrap().fail_next_sync = Some(503);
         }
         daemon.sync_until_caught_up(&hs).await;
         assert_eq!(daemon.check("reviewer_agent").await, expected);
@@ -5312,6 +5281,64 @@ mod catch_up_tests {
     #[tokio::test]
     async fn limited_live_sync_recovers_mail_after_a_retry() {
         busy_room(false).await;
+    }
+
+    /// #85: `status` reports the retry for as long as the loop waits on it.
+    #[tokio::test]
+    async fn status_reports_a_failed_sync_until_the_next_one_completes() {
+        let hs = Homeserver::start().await;
+        let dir = test_support::tempdir("safehoused-sync-retry-status");
+        let mut daemon = Daemon::start(&hs, &dir).await;
+        hs.log.lock().unwrap().fail_next_sync = Some(503);
+        let registry = daemon.contexts.registry.clone();
+        // Both are seen during one run of the loop, so the recovery is its own.
+        let observed = tokio::time::timeout(Duration::from_secs(30), async {
+            let status_when = async |connected: bool| loop {
+                let status = registry.status();
+                if status["connected"] == connected {
+                    break status;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            };
+            let waiting = status_when(false).await;
+            let retry = hs.syncs().len();
+            (waiting, retry, status_when(true).await)
+        });
+        let (waiting, retry, recovered) = tokio::select! {
+            result = resilient_sync(&daemon.client, &daemon.contexts, &mut daemon.rooms) => {
+                panic!("the sync loop exited: {result:?}")
+            }
+            observed = observed => observed.expect("the sync loop never failed and recovered"),
+        };
+        assert_eq!(waiting["retry_attempt"], 1);
+        assert_eq!(waiting["retry_backoff_secs"], 2);
+        // A retry resumes the saved position with the live long-poll timeout.
+        assert_eq!(hs.syncs()[retry].as_deref(), Some("s0"));
+        assert_eq!(hs.sync_timeouts()[retry], Duration::from_secs(30));
+        assert!(recovered["retry_attempt"].is_null());
+        assert!(recovered["retry_backoff_secs"].is_null());
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// #52: a rejected token is not retried, and so never shows as a retry.
+    #[tokio::test]
+    async fn a_rejected_token_ends_the_sync_loop_without_a_retry() {
+        let hs = Homeserver::start().await;
+        let dir = test_support::tempdir("safehoused-sync-fatal");
+        let mut daemon = Daemon::start(&hs, &dir).await;
+        hs.log.lock().unwrap().fail_next_sync = Some(401);
+        let sync = resilient_sync(&daemon.client, &daemon.contexts, &mut daemon.rooms);
+        let err = tokio::time::timeout(Duration::from_secs(30), sync)
+            .await
+            .expect("the sync loop kept going")
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("M_UNKNOWN_TOKEN"), "{err:#}");
+        let status = daemon.contexts.registry.status();
+        assert_eq!(status["connected"], true);
+        assert!(status["retry_attempt"].is_null());
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
@@ -5672,6 +5699,81 @@ mod catch_up_tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// #538: the mailbox cleanup shares each delivery's transaction, and here
+    /// it fails for every persona while `event` is routed. The room's
+    /// position still passes the event, so nothing delivers it again: it has
+    /// to be in the mailbox already, once, when the daemon comes back.
+    /// Returns what each of [`personas`] then has to read.
+    async fn routed_while_the_cleanup_fails(
+        event: Value,
+    ) -> Vec<Vec<(String, String, String, Option<String>)>> {
+        let hs = Homeserver::start().await;
+        let dir = test_support::tempdir("safehoused-cleanup-fault");
+        let mut daemon = Daemon::start(&hs, &dir).await;
+        // Read mail, for each persona's next delivery to collect.
+        hs.post(handoff("$read", "*", "read"));
+        daemon.sync_until_caught_up(&hs).await;
+        for persona in personas() {
+            assert_eq!(daemon.check(&persona).await.len(), 1);
+        }
+        let db = rusqlite::Connection::open(dir.join("mailbox.sqlite3")).unwrap();
+        let stored = |event_id: &str| -> i64 {
+            let count = "SELECT COUNT(*) FROM messages WHERE event_id = ?1";
+            db.query_row(count, [event_id], |row| row.get(0)).unwrap()
+        };
+        db.execute_batch(
+            "CREATE TRIGGER refuse BEFORE DELETE ON messages
+             BEGIN SELECT RAISE(FAIL, 'injected'); END",
+        )
+        .unwrap();
+        hs.post(event);
+        daemon.sync_until_caught_up(&hs).await;
+        assert_eq!(stored("$read"), 2, "the cleanup went through");
+        db.execute_batch("DROP TRIGGER refuse").unwrap();
+        drop(daemon);
+
+        let mut daemon = Daemon::start(&hs, &dir).await;
+        hs.post(handoff("$after", "*", "after"));
+        daemon.sync_until_caught_up(&hs).await;
+        assert_eq!(stored("$read"), 0, "a later delivery did not clean up");
+        let mut unread = Vec::new();
+        for persona in personas() {
+            unread.push(daemon.check(&persona).await);
+        }
+        drop(db);
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(dir);
+        unread
+    }
+
+    #[tokio::test]
+    async fn mail_routed_while_the_cleanup_fails_survives_a_restart() {
+        let unread = routed_while_the_cleanup_fails(handoff("$new", "writer_agent", "new")).await;
+        let after = mail("$after", "*", "after");
+        assert_eq!(
+            unread,
+            [
+                vec![mail("$new", "writer_agent", "new"), after.clone()],
+                vec![after],
+            ]
+        );
+    }
+
+    /// Every persona is notified of a redaction, each behind its own failing
+    /// cleanup.
+    #[tokio::test]
+    async fn a_redaction_routed_while_the_cleanup_fails_survives_a_restart() {
+        let unread = routed_while_the_cleanup_fails(redaction("$gone", "$read")).await;
+        let notice = (
+            "$gone".to_owned(),
+            "*".to_owned(),
+            format!("redaction: {HUMAN} redacted $read in {ROOM}"),
+            Some("$read".to_owned()),
+        );
+        let each = vec![notice, mail("$after", "*", "after")];
+        assert_eq!(unread, [each.clone(), each]);
+    }
+
     /// A message whose unknown-persona ack the daemon can be stopped in.
     fn stopper(event_id: &str) -> Value {
         human(event_id, None, "@nobody are you there")
@@ -5846,7 +5948,7 @@ mod catch_up_tests {
 
     /// The issue's scenario: a saved sync position, a previously consumed
     /// message, and a direct handoff that exists only in the first response
-    /// after the restart — the response after it carries no events.
+    /// after the restart. The live loop then waits for new events.
     #[tokio::test]
     async fn a_handoff_sent_while_the_daemon_was_down_is_delivered_exactly_once() {
         let hs = Homeserver::start().await;
@@ -5881,9 +5983,7 @@ mod catch_up_tests {
                 // The restart's first sync resumes from the saved position
                 // and is the only response that ever carries `$handoff` ...
                 Some("s2".to_owned()),
-                // ... the live loop's first response is empty, and its next
-                // request is the held long poll.
-                Some("s3".to_owned()),
+                // ... the live loop long-polls from there.
                 Some("s3".to_owned()),
             ],
             "{:?}",
@@ -5944,8 +6044,8 @@ mod catch_up_tests {
         daemon.sync_until_caught_up(&hs).await;
         assert_eq!(
             hs.sync_timeouts()[synced_before_restart + 1..],
-            // `$two`, the empty reply after it, and the held long poll.
-            [long_poll; 3],
+            // `$two` and the held long poll.
+            [long_poll; 2],
             "the live loop after a restart still long-polls"
         );
         assert_eq!(
@@ -5953,6 +6053,22 @@ mod catch_up_tests {
             ["$one", "$two"],
             "and the quiet restart refiled nothing"
         );
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn an_empty_live_response_counts_as_a_completed_sync() {
+        let hs = Homeserver::start().await;
+        hs.log.lock().unwrap().before_join = true;
+        let dir = test_support::tempdir("safehoused-empty-live-sync");
+        let mut daemon = Daemon::start(&hs, &dir).await;
+
+        // The token advances, but the room is absent until the daemon joins.
+        hs.post(handoff("$hidden", "writer_agent", "before joining"));
+        daemon.sync_until_caught_up(&hs).await;
+        assert!(daemon.contexts.registry.status()["last_sync_completed_secs_ago"].is_number());
+        assert!(daemon.check("writer_agent").await.is_empty());
         drop(daemon);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -7236,9 +7352,7 @@ mod catch_up_tests {
                 // The restart's first sync resumes from the saved position
                 // and is the only response that ever carries the invite ...
                 Some("s0".to_owned()),
-                // ... the live loop's first response is empty, and its next
-                // request is the held long poll.
-                Some("s1".to_owned()),
+                // ... the live loop long-polls from there.
                 Some("s1".to_owned()),
             ],
             "{:?}",

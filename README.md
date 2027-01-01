@@ -360,10 +360,17 @@ export SAFEHOUSE_FLEET_ROOM='!fleet-room-id:example.com'
 scripts/provision-host.sh --host studio
 ```
 
+**The invite addresses the new account by its full Matrix ID, never by the homeserver URL (issue #510).** The
+provisioner reports the new account as `USER_ID=@<bot>:<server-name>`, taking the server name from
+the admin account's own ID as the login returned it, and the wrapper uses that one ID for the
+automatic invite and in the manual command it prints. `SAFEHOUSE_ADMIN_HOMESERVER` is only where the
+HTTP requests go: a delegated endpoint (`https://matrix.example.com` serving accounts on
+`example.com`), a port or a trailing slash does not change who is invited.
+
 **The minted password never touches a terminal or a log (issue #274).** The provisioner writes it
 straight to a `0600` file — the path from `PROVISION_PASSWORD_FILE` if you export one (the file
 must not already exist; it is created exclusively and never overwritten), otherwise a fresh file it
-creates in `$TMPDIR` — and prints only `PASSWORD_FILE=<path>` (plus `USERNAME=<bot>`), so the
+creates in `$TMPDIR` — and prints only `PASSWORD_FILE=<path>` (plus `USERNAME=<bot>` and `USER_ID=`), so the
 credential cannot leak into scrollback, an agent-session capture, or a CI log. A definite server rejection of the create command (e.g. the account already exists) makes the
 provisioner remove the handoff file and exit non-zero, so neither wrapper reports a usable credential;
 only an admin-room reply to that run's own command (matched by event id, as an `m.in_reply_to` or
@@ -415,13 +422,15 @@ config entirely with the `*_file` references described in "Running it" step 2.
 
 A homeserver-side room-DAG corruption — every send failing
 `500 M_UNKNOWN "cannot create a non-create event in a room with no forward extremities"` — has no
-client-side fix; the room is permanently wedged. `scripts/room-cutover.sh` scripts the recovery: it
-creates a replacement room and invites every publisher/consumer identity you pass, over an
-already-running daemon's socket (the normal, always-encrypted `create_room` RPC), then prints the
-new room ID plus the per-host rollout commands (launchd vs systemd env-layer rollout and the
-egress-allowlist step). Run it with `--dry-run` first to render them without touching the socket.
-Full runbook, including the re-enable order, the dead-room registry and the traps from the incident
-this was built from: [`docs/runbooks/room-cutover.md`](docs/runbooks/room-cutover.md).
+client-side fix. Use `scripts/room-cutover.sh` to create a replacement through the running daemon's
+socket. One `create_room` call requests encryption and invites the publishers and consumers you
+specify. The script prints the new room ID and per-host rollout commands (launchd or systemd and
+the egress allowlist). Run it with `--dry-run` first to preview the commands without touching the
+socket.
+
+Before rollout, confirm that `safehouse-mcp list-rooms` shows `"encrypted": true` for the new room ID.
+See the [cutover runbook](docs/runbooks/room-cutover.md) for the re-enable order, the dead-room
+registry and lessons from the incident.
 
 ## Agent skill (Claude Code, Codex, pi, opencode)
 
