@@ -26,7 +26,8 @@ command -v jq >/dev/null 2>&1 || fail "jq not found (the installer and the stub 
 # Every case's throwaway checkout is named with a space and double quotes. The
 # build step hands the installer its binaries' paths as JSON, and a path like
 # this one is where pasting a path into JSON, on either side, stops working.
-CHECKOUT='checkout "A"'
+# The leading ./ exercises the same path normalization as TMPDIR=/tmp/.
+CHECKOUT='./checkout "A"'
 
 # setup_case NAME — a throwaway checkout + HOME for one installer run. The
 # config already exists, so the installer takes its no-prompt re-run path and
@@ -184,18 +185,23 @@ assert_not_installed() {
 # decides which binaries exist by asking for them, and it can read back the
 # path of each one.
 setup_case one-package
-built=$(cd "$T/one-package/$CHECKOUT" && STUB_DAEMON="$T/one-package/standin-daemon" \
-	"$T/one-package/stubs/cargo" build --release -p safehoused --message-format=json-render-diagnostics) ||
-	fail "the stub cargo failed to build one package"
-names=$(jq -r '.target.name' <<<"$built") || fail "the stub cargo's output is not JSON: $built"
-[ "$names" = safehoused ] ||
-	fail "asked to build safehoused alone, the stub cargo reported: $names"
-[ "$(ls -A "$T/one-package/$CHECKOUT/target/release")" = safehoused ] ||
-	fail "asked to build safehoused alone, the stub cargo built: $(ls -A "$T/one-package/$CHECKOUT/target/release")"
-[ "$(jq -r '.executable' <<<"$built")" = "$T/one-package/$CHECKOUT/target/release/safehoused" ] ||
-	fail "the stub cargo did not report the path it built into: $built"
-cmp -s "$T/one-package/standin-daemon" "$T/one-package/$CHECKOUT/target/release/safehoused" ||
-	fail "the stub cargo did not build the stand-in daemon as safehoused"
+(
+	# Compare against the same logical path the stub sees after cd.
+	cd "$T/one-package/$CHECKOUT"
+	built=$(STUB_DAEMON=../standin-daemon ../stubs/cargo build --release -p safehoused \
+		--message-format=json-render-diagnostics) ||
+		fail "the stub cargo failed to build one package"
+	names=$(jq -r '.target.name' <<<"$built") || fail "the stub cargo's output is not JSON: $built"
+	[ "$names" = safehoused ] ||
+		fail "asked to build safehoused alone, the stub cargo reported: $names"
+	files=$(ls -A target/release)
+	[ "$files" = safehoused ] ||
+		fail "asked to build safehoused alone, the stub cargo built: $files"
+	[ "$(jq -r '.executable' <<<"$built")" = "$PWD/target/release/safehoused" ] ||
+		fail "the stub cargo did not report the path it built into: $built"
+	cmp -s ../standin-daemon target/release/safehoused ||
+		fail "the stub cargo did not build the stand-in daemon as safehoused"
+)
 pass "the stub cargo builds one binary per requested package and reports its path, double quotes included"
 
 # --- the daemon boots, then fails its shutdown --------------------------------
