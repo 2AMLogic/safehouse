@@ -221,10 +221,14 @@ fn gc_persona(conn: &Connection, persona: &str, cap: i64) -> Result<()> {
         )
         .context("dropping consumed mailbox rows")?;
 
+    // #434: one cutoff, not a list of rows to keep. The newest row outside
+    // the cap and everything older go; with no such row the cutoff is NULL
+    // and nothing does. A negative cap is no cap, as it was for `LIMIT`.
     let capped_dropped = tx
         .execute(
-            "DELETE FROM messages WHERE persona = ?1 AND seq NOT IN ( \
-                 SELECT seq FROM messages WHERE persona = ?1 ORDER BY seq DESC LIMIT ?2 \
+            "DELETE FROM messages WHERE persona = ?1 AND ?2 >= 0 AND seq <= ( \
+                 SELECT seq FROM messages WHERE persona = ?1 \
+                 ORDER BY seq DESC LIMIT 1 OFFSET ?2 \
              )",
             params![persona, cap],
         )
@@ -400,6 +404,16 @@ pub struct Mailbox {
     conn: Mutex<Connection>,
 }
 
+/// The fields shared by every recipient of one event, ready for SQLite.
+struct MailboxRow<'a> {
+    room_id: &'a str,
+    event_id: &'a str,
+    sender: &'a str,
+    envelope: String,
+    matrix: Option<String>,
+    redacts: Option<String>,
+}
+
 /// #229: the control envelope stored alongside a redaction notification's
 /// explicit [`RedactionMeta`]. Local-storage compatibility, **not** a wire
 /// type: the mailbox row's `envelope` column is NOT NULL, so a redaction
@@ -410,7 +424,7 @@ pub struct Mailbox {
 /// The body is prose (never a JSON object) and the redaction delivery path
 /// never consults [`is_ephemeral_body`], so the #60 ephemeral filter cannot
 /// discard it.
-pub fn redaction_envelope(sender: &str, room_id: &str, redacts: &str) -> Envelope {
+fn redaction_envelope(sender: &str, room_id: &str, redacts: &str) -> Envelope {
     Envelope {
         v: crate::envelope::SUPPORTED_VERSION,
         from: crate::envelope::DAEMON_PERSONA.to_owned(),
@@ -672,32 +686,56 @@ impl Mailbox {
         if personas.is_empty() || is_ephemeral_body(&env.body) {
             return Ok(());
         }
-        let payload = serde_json::to_string(env).context("serializing envelope for mailbox")?;
+        let envelope = serde_json::to_string(env).context("serializing envelope for mailbox")?;
         let matrix = matrix.await;
         let matrix_json = if matrix.is_empty() {
             None
         } else {
             Some(serde_json::to_string(&matrix).context("serializing matrix metadata")?)
         };
+        let row = MailboxRow {
+            room_id,
+            event_id,
+            sender,
+            envelope,
+            matrix: matrix_json,
+            redacts: None,
+        };
         for persona in personas {
-            let conn = self.conn.lock().await;
-            let tx = conn
-                .unchecked_transaction()
-                .context("beginning mailbox delivery transaction")?;
-            if !mark_filed(&tx, persona, room_id, event_id)? {
-                continue;
-            }
-            tx.execute(
-                "INSERT INTO messages (persona, room_id, event_id, sender, envelope, matrix) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![persona, room_id, event_id, sender, payload, matrix_json],
-            )
-            .context("inserting mailbox row")?;
-            tx.commit().context("committing mailbox delivery")?;
-            gc_persona(&conn, persona, MAX_UNCONSUMED_PER_PERSONA)
-                .context("garbage-collecting mailbox after delivery")?;
+            self.file_row(persona, &row).await?;
         }
         Ok(())
+    }
+
+    /// Commit one persona's delivery record and row together. Once the room
+    /// advances and clears `filed`, the partial unique index still suppresses
+    /// duplicate redactions. Other insert errors must reach the caller.
+    async fn file_row(&self, persona: &str, row: &MailboxRow<'_>) -> Result<()> {
+        let conn = self.conn.lock().await;
+        let tx = conn
+            .unchecked_transaction()
+            .context("beginning mailbox delivery transaction")?;
+        if !mark_filed(&tx, persona, row.room_id, row.event_id)? {
+            return Ok(());
+        }
+        tx.execute(
+            "INSERT INTO messages (persona, room_id, event_id, sender, envelope, matrix, redacts) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+             ON CONFLICT(persona, event_id) WHERE redacts IS NOT NULL DO NOTHING",
+            params![
+                persona,
+                row.room_id,
+                row.event_id,
+                row.sender,
+                row.envelope,
+                row.matrix,
+                row.redacts
+            ],
+        )
+        .context("inserting mailbox row")?;
+        tx.commit().context("committing mailbox delivery")?;
+        gc_persona(&conn, persona, MAX_UNCONSUMED_PER_PERSONA)
+            .context("garbage-collecting mailbox after delivery")
     }
 
     /// Last timeline event processed in this room, including non-mail events.
@@ -864,8 +902,8 @@ impl Mailbox {
         .context("keeping undecryptable event")?;
         let dropped = conn
             .execute(
-                "DELETE FROM undecryptable WHERE rowid NOT IN ( \
-                     SELECT rowid FROM undecryptable ORDER BY rowid DESC LIMIT ?1 \
+                "DELETE FROM undecryptable WHERE rowid <= ( \
+                     SELECT rowid FROM undecryptable ORDER BY rowid DESC LIMIT 1 OFFSET ?1 \
                  )",
                 [MAX_UNDECRYPTABLE],
             )
@@ -955,9 +993,9 @@ impl Mailbox {
         )
         .context("recording thread target")?;
         conn.execute(
-            "DELETE FROM thread_targets WHERE room_id = ?1 AND rowid NOT IN ( \
+            "DELETE FROM thread_targets WHERE room_id = ?1 AND rowid <= ( \
                  SELECT rowid FROM thread_targets WHERE room_id = ?1 \
-                 ORDER BY rowid DESC LIMIT ?2 \
+                 ORDER BY rowid DESC LIMIT 1 OFFSET ?2 \
              )",
             params![room_id, MAX_THREAD_TARGETS_PER_ROOM],
         )
@@ -1018,56 +1056,44 @@ impl Mailbox {
         Ok(targets)
     }
 
-    /// #229: record one redaction notification in `persona`'s mailbox.
-    ///
-    /// Differs from [`Self::deliver_with_matrix`] in two load-bearing ways:
-    ///
-    /// 1. **Never consults [`is_ephemeral_body`]** — a deletion signal is
-    ///    privacy-relevant control data that must be durable, never filtered
-    ///    as a coordination heartbeat. (The [`redaction_envelope`] body is
-    ///    prose, so the filter wouldn't match it anyway; not calling it makes
-    ///    that a guarantee rather than an accident.)
-    /// 2. **Inserts with `OR IGNORE`** against the `(persona, event_id)`
-    ///    idempotency index, so re-observing the same redaction — sync replay
-    ///    overlap — files nothing new, while distinct redaction events stay
-    ///    distinct rows.
-    ///
-    /// `event_id` is the **redaction event's own id** (not the target's),
-    /// `sender` the redactor's Matrix id, `redacts` the target event id, and
-    /// `env` the caller's [`redaction_envelope`] synthesis (built once per
-    /// redaction, shared across personas). Retention bounds
-    /// ([`gc_persona`]) apply exactly as to ordinary mail.
+    /// #229: notify every local persona, including for our own redactions.
+    /// Once the target is stripped we cannot reconstruct its recipients,
+    /// so neither message routing nor the ephemeral body filter applies.
+    /// Try every mailbox and return the first failure for logging.
     pub async fn deliver_redaction(
         &self,
-        persona: &str,
+        personas: &[String],
         room_id: &str,
         event_id: &str,
         sender: &str,
         redacts: &str,
-        env: &Envelope,
     ) -> Result<()> {
-        let payload = serde_json::to_string(env).context("serializing envelope for mailbox")?;
-        let meta = serde_json::to_string(&RedactionMeta {
+        let env = redaction_envelope(sender, room_id, redacts);
+        let meta = RedactionMeta {
             redacts: redacts.to_owned(),
-        })
-        .context("serializing redaction metadata for mailbox")?;
-        let conn = self.conn.lock().await;
-        let tx = conn
-            .unchecked_transaction()
-            .context("beginning mailbox redaction transaction")?;
-        if !mark_filed(&tx, persona, room_id, event_id)? {
-            return Ok(());
+        };
+        let row = MailboxRow {
+            room_id,
+            event_id,
+            sender,
+            envelope: serde_json::to_string(&env).context("serializing envelope for mailbox")?,
+            matrix: None,
+            redacts: Some(
+                serde_json::to_string(&meta)
+                    .context("serializing redaction metadata for mailbox")?,
+            ),
+        };
+        let mut first_err = None;
+        for persona in personas {
+            if let Err(err) = self.file_row(persona, &row).await {
+                first_err.get_or_insert_with(|| {
+                    err.context(format!(
+                        "delivering redaction {event_id} to persona {persona:?}"
+                    ))
+                });
+            }
         }
-        tx.execute(
-            "INSERT OR IGNORE INTO messages (persona, room_id, event_id, sender, envelope, redacts) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![persona, room_id, event_id, sender, payload, meta],
-        )
-        .context("inserting mailbox redaction row")?;
-        tx.commit().context("committing mailbox redaction")?;
-        gc_persona(&conn, persona, MAX_UNCONSUMED_PER_PERSONA)
-            .context("garbage-collecting mailbox after redaction delivery")?;
-        Ok(())
+        first_err.map_or(Ok(()), Err)
     }
 
     /// Unread envelopes for `persona`, oldest first (so the caller can render
@@ -1354,6 +1380,38 @@ mod tests {
         assert_eq!(kept[0].event_id, "$e9");
     }
 
+    /// #434: the wait is capped across all rooms together, and an event kept
+    /// a second time stays where it was — so it is still the first to go.
+    #[tokio::test]
+    async fn a_duplicate_undecryptable_event_keeps_its_place_across_rooms() {
+        let mb = Mailbox::open_in_memory().unwrap();
+        let waiting = |room: &str, event_id: &str| UndecryptableEvent {
+            room_id: room.to_owned(),
+            event_id: event_id.to_owned(),
+            event: "{}".to_owned(),
+        };
+        for i in 0..MAX_UNDECRYPTABLE {
+            let room = if i % 2 == 0 { "!a" } else { "!b" };
+            mb.keep_undecryptable(room, &format!("$e{i}"), "{}")
+                .await
+                .unwrap();
+        }
+        // Seen again with the table full: nothing is added or dropped.
+        mb.keep_undecryptable("!a", "$e0", r#"{"again":true}"#)
+            .await
+            .unwrap();
+        let kept = mb.undecryptable().await.unwrap();
+        assert_eq!(kept.len() as i64, MAX_UNDECRYPTABLE);
+        assert_eq!(kept[0], waiting("!a", "$e0"));
+
+        // One more, from the other room, displaces it all the same.
+        mb.keep_undecryptable("!b", "$new", "{}").await.unwrap();
+        let kept = mb.undecryptable().await.unwrap();
+        assert_eq!(kept.len() as i64, MAX_UNDECRYPTABLE);
+        assert_eq!(kept[0], waiting("!b", "$e1"));
+        assert_eq!(kept.last(), Some(&waiting("!b", "$new")));
+    }
+
     #[tokio::test]
     async fn check_returns_exactly_what_was_missed_oldest_first() {
         let mailbox = Mailbox::open_in_memory().unwrap();
@@ -1542,7 +1600,6 @@ mod tests {
     async fn a_repeated_delivery_stays_filed_until_the_position_advances() {
         let mailbox = Mailbox::open_in_memory().unwrap();
         let mail = env("@robb:x", "writer_agent", "hi");
-        let gone = redaction_envelope("@robb:x", "!room:x", "$mail");
         let route = || async {
             mailbox
                 .deliver("writer_agent", "!room:x", "$mail", "@robb:x", &mail)
@@ -1550,12 +1607,11 @@ mod tests {
                 .unwrap();
             mailbox
                 .deliver_redaction(
-                    "writer_agent",
+                    &["writer_agent".to_owned()],
                     "!room:x",
                     "$gone",
                     "@robb:x",
                     "$mail",
-                    &gone,
                 )
                 .await
                 .unwrap();
@@ -1596,6 +1652,20 @@ mod tests {
             .collect()
     }
 
+    /// Fail delivery to the third persona in FLEET until this connection closes.
+    async fn fail_third_insert(mailbox: &Mailbox) {
+        mailbox
+            .conn
+            .lock()
+            .await
+            .execute_batch(
+                "CREATE TEMP TRIGGER fail_third BEFORE INSERT ON messages \
+                 WHEN NEW.persona = 'loom_builder_2' \
+                 BEGIN SELECT RAISE(ABORT, 'no room for it'); END;",
+            )
+            .unwrap();
+    }
+
     /// #438: a broadcast that failed at its third recipient is finished by
     /// routing the event again — the recipients already filed for are passed
     /// over, not taken as the end of it — and a further replay files nothing.
@@ -1618,17 +1688,7 @@ mod tests {
         }
         {
             let mailbox = Mailbox::open(&path).unwrap();
-            // A TEMP trigger lasts as long as this connection does.
-            mailbox
-                .conn
-                .lock()
-                .await
-                .execute_batch(
-                    "CREATE TEMP TRIGGER fail_third BEFORE INSERT ON messages \
-                     WHEN NEW.persona = 'loom_builder_2' \
-                     BEGIN SELECT RAISE(ABORT, 'no room for it'); END;",
-                )
-                .unwrap();
+            fail_third_insert(&mailbox).await;
             let err = route(&mailbox).await.unwrap_err();
             assert!(format!("{err:#}").contains("no room for it"), "{err:#}");
             assert_eq!(
@@ -1652,6 +1712,46 @@ mod tests {
             assert_eq!(got.len(), 1, "{persona}");
             assert_eq!(got[0].event_id, "$all");
         }
+        drop(mailbox);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn redaction_reaches_later_personas_and_replay_fills_only_the_gap() {
+        let dir = crate::test_support::tempdir("safehoused-mailbox-test");
+        let path = dir.join("mailbox.sqlite3");
+        async fn route(mailbox: &Mailbox) -> Result<()> {
+            mailbox
+                .deliver_redaction(
+                    &FLEET.map(str::to_owned),
+                    "!room:x",
+                    "$gone",
+                    "@robb:x",
+                    "$mail",
+                )
+                .await
+        }
+        {
+            let mailbox = Mailbox::open(&path).unwrap();
+            fail_third_insert(&mailbox).await;
+            let err = route(&mailbox).await.unwrap_err();
+            let message = format!("{err:#}");
+            assert!(message.contains(FLEET[2]), "{message}");
+            assert!(message.contains("no room for it"), "{message}");
+            assert_eq!(rows_per_persona(&mailbox, "$gone").await, [1, 1, 0, 1, 1]);
+        }
+
+        let mailbox = Mailbox::open(&path).unwrap();
+        route(&mailbox).await.unwrap();
+        assert_eq!(rows_per_persona(&mailbox, "$gone").await, [1, 1, 1, 1, 1]);
+
+        // Once the room advances, only the redaction index guards against replay.
+        mailbox
+            .set_routing_position("!room:x", Some("$later"))
+            .await
+            .unwrap();
+        route(&mailbox).await.unwrap();
+        assert_eq!(rows_per_persona(&mailbox, "$gone").await, [1, 1, 1, 1, 1]);
         drop(mailbox);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2115,6 +2215,141 @@ mod tests {
         assert!(after.is_empty());
     }
 
+    /// #434: the cap at its edges. Nothing lies outside a cap the backlog
+    /// fits in, a negative cap is no cap, a repeated pass drops nothing
+    /// more, and a cap of zero keeps nothing.
+    #[tokio::test]
+    async fn the_retention_cap_drops_only_what_lies_outside_it() {
+        let mailbox = Mailbox::open_in_memory().unwrap();
+        let bodies: Vec<String> = (0..4).map(|i| format!("msg {i}")).collect();
+        // The other persona's rows lie on both sides of every cutoff.
+        deliver_bodies(&mailbox, "research_agent", &bodies[..2]).await;
+        deliver_bodies(&mailbox, "writer_agent", &bodies).await;
+        deliver_bodies(&mailbox, "research_agent", &bodies[2..]).await;
+        for (cap, kept, evicted) in [(-1, 4, 0), (5, 4, 0), (4, 4, 0), (3, 3, 1), (3, 3, 1)] {
+            mailbox.gc_with_cap("writer_agent", cap).await.unwrap();
+            let peek = mailbox.check("writer_agent", false, None).await.unwrap();
+            assert_eq!(
+                (peek.len(), peek.evicted_unread),
+                (kept, evicted),
+                "cap {cap}"
+            );
+            assert_eq!(peek.last().unwrap().envelope.body, "msg 3", "cap {cap}");
+        }
+        mailbox.gc_with_cap("writer_agent", 0).await.unwrap();
+        let peek = mailbox.check("writer_agent", false, None).await.unwrap();
+        assert_eq!((peek.len(), peek.evicted_unread), (0, 4));
+
+        let other = mailbox.check("research_agent", false, None).await.unwrap();
+        assert_eq!((other.len(), other.evicted_unread), (4, 0));
+    }
+
+    /// #434: the cap as `deliver*` applies it, at the production limit. Two
+    /// personas' rows alternate, so each cutoff must count its own persona's
+    /// rows across the gaps the other leaves in `seq`, and drop only those.
+    #[tokio::test]
+    async fn the_production_cap_drops_each_personas_oldest_rows_across_a_reopen() {
+        const PERSONAS: [&str; 2] = ["writer_agent", "research_agent"];
+        let dir = crate::test_support::tempdir("safehoused-mailbox-test");
+        let db_path = dir.join("mailbox.sqlite3");
+        {
+            let mailbox = Mailbox::open(&db_path).unwrap();
+            {
+                // Fill both mailboxes exactly, in one commit; `deliver`
+                // would take one for every row. Each pair goes in against
+                // the delivery order, so the persona collected first always
+                // has an older row of the other's below its cutoff.
+                let conn = mailbox.conn.lock().await;
+                let tx = conn.unchecked_transaction().unwrap();
+                for i in 0..MAX_UNCONSUMED_PER_PERSONA {
+                    let payload =
+                        serde_json::to_string(&env("@robb:x", "*", &format!("msg {i}"))).unwrap();
+                    for persona in PERSONAS.iter().rev() {
+                        tx.execute(
+                            "INSERT INTO messages (persona, room_id, event_id, sender, envelope) \
+                             VALUES (?1, '!room:x', ?2, '@robb:x', ?3)",
+                            params![persona, format!("$seed{i}"), payload],
+                        )
+                        .unwrap();
+                    }
+                }
+                tx.commit().unwrap();
+            }
+            // `research_agent` has read its oldest row, `writer_agent` none.
+            let read = mailbox
+                .check("research_agent", true, Some(1))
+                .await
+                .unwrap();
+            assert_eq!(read[0].envelope.body, "msg 0");
+
+            mailbox
+                .deliver_with_matrix(
+                    &PERSONAS,
+                    "!room:x",
+                    "$mail",
+                    "@robb:x",
+                    &env("@robb:x", "*", "one more"),
+                    std::future::ready(MatrixMeta::default()),
+                )
+                .await
+                .unwrap();
+            for persona in PERSONAS {
+                deliver_one_redaction(&mailbox, persona, "$redaction", "$mail")
+                    .await
+                    .unwrap();
+            }
+        }
+        let reopened = Mailbox::open(&db_path).unwrap();
+
+        // Each mailbox is full again, from `msg 2` to the two new rows. Both
+        // dropped `msg 0` and `msg 1`, but the row `research_agent` had read
+        // was swept first and is not a loss.
+        for (persona, evicted) in [("writer_agent", 2), ("research_agent", 1)] {
+            let peek = reopened.check(persona, false, Some(1)).await.unwrap();
+            assert_eq!(peek[0].envelope.body, "msg 2", "{persona}");
+            assert_eq!(peek.remaining, MAX_UNCONSUMED_PER_PERSONA - 1, "{persona}");
+            assert_eq!(peek.evicted_unread, evicted, "{persona}");
+            let newest: Vec<String> = reopened
+                .conn
+                .lock()
+                .await
+                .prepare(
+                    "SELECT event_id FROM messages WHERE persona = ?1 ORDER BY seq DESC LIMIT 2",
+                )
+                .unwrap()
+                .query_map([persona], |row| row.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            assert_eq!(newest, ["$redaction", "$mail"], "{persona}");
+        }
+
+        // Acknowledging one reply twice moves the cursor and clears the loss
+        // once, and leaves the other persona's count standing.
+        let token = reopened
+            .check("writer_agent", false, Some(1))
+            .await
+            .unwrap()
+            .ack_token
+            .unwrap();
+        assert!(reopened.ack("writer_agent", &token).await.unwrap());
+        assert!(!reopened.ack("writer_agent", &token).await.unwrap());
+        let after = reopened
+            .check("writer_agent", false, Some(1))
+            .await
+            .unwrap();
+        assert_eq!(after[0].envelope.body, "msg 3");
+        assert_eq!(after.remaining, MAX_UNCONSUMED_PER_PERSONA - 2);
+        assert_eq!(after.evicted_unread, 0);
+        let other = reopened
+            .check("research_agent", false, Some(1))
+            .await
+            .unwrap();
+        assert_eq!(other.evicted_unread, 1);
+
+        std::fs::remove_dir_all(dir).ok();
+    }
+
     // ---- #321: reporting unread rows lost to the retention cap -------------
 
     /// #321: the ten-message retention fixture, on disk. Ten deliveries, the
@@ -2483,6 +2718,52 @@ mod tests {
         );
     }
 
+    /// #434: re-addressing a thread makes it the room's newest, so with the
+    /// room at its cap the next new thread displaces the oldest one that was
+    /// not refreshed. Another room's rows, older and newer, are untouched.
+    #[tokio::test]
+    async fn a_refreshed_thread_target_outlives_the_next_one_recorded_at_the_cap() {
+        let mailbox = Mailbox::open_in_memory().unwrap();
+        let cap = MAX_THREAD_TARGETS_PER_ROOM as usize;
+        let root = |i: usize| format!("$root{i}");
+        let own = |room, id: &str, persona| (room, id.to_owned(), persona, id.to_owned());
+        let mut recorded = vec![own("!elsewhere:x", "$early", "writer_agent")];
+        recorded.extend((0..cap).map(|i| own("!room:x", &root(i), "writer_agent")));
+        recorded.push(own("!elsewhere:x", "$late", "writer_agent"));
+        // The room is at its cap: refresh its oldest thread, then add one.
+        recorded.push(("!room:x", root(0), "reviewer_agent", "$reply".to_owned()));
+        recorded.push(own("!room:x", "$new", "writer_agent"));
+        for (room, thread_root, persona, event_id) in &recorded {
+            mailbox
+                .record_thread_target(room, thread_root, persona, event_id)
+                .await
+                .unwrap();
+        }
+
+        let kept = mailbox.thread_targets("!room:x", &[]).await.unwrap();
+        assert_eq!(kept.len(), cap);
+        assert_eq!(
+            kept.get("$reply"),
+            Some(&ThreadTarget {
+                persona: "reviewer_agent".to_owned(),
+                addressed_root: Some(root(0)),
+            }),
+            "the refreshed thread is kept, under the event that refreshed it"
+        );
+        assert!(!kept.contains_key(&root(0)), "replaced, not kept twice");
+        assert!(
+            !kept.contains_key(&root(1)),
+            "the oldest thread left is dropped"
+        );
+        assert!(kept.contains_key(&root(2)));
+        assert!(kept.contains_key("$new"));
+
+        let elsewhere = mailbox.thread_targets("!elsewhere:x", &[]).await.unwrap();
+        let mut ids: Vec<_> = elsewhere.keys().map(String::as_str).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, ["$early", "$late"]);
+    }
+
     /// #323: a handoff's logical `in_reply_to` and a nested extension field
     /// are stored inside the envelope column and survive a store reopen, with
     /// the event's native reply target still riding beside them in `matrix`.
@@ -2693,17 +2974,21 @@ mod tests {
 
     // ---- #229: durable redaction notifications ------------------------------
 
-    /// Deliver one redaction notification as `on_redaction` would (synthesized
-    /// envelope + explicit target), returning the row count filed.
+    /// Deliver a redaction notification to one persona.
     async fn deliver_one_redaction(
         mailbox: &Mailbox,
         persona: &str,
         event_id: &str,
         redacts: &str,
     ) -> anyhow::Result<()> {
-        let env = redaction_envelope("@redactor:x", "!room:x", redacts);
         mailbox
-            .deliver_redaction(persona, "!room:x", event_id, "@redactor:x", redacts, &env)
+            .deliver_redaction(
+                &[persona.to_owned()],
+                "!room:x",
+                event_id,
+                "@redactor:x",
+                redacts,
+            )
             .await
     }
 
