@@ -627,7 +627,7 @@ fn run_cli_to(
 
     let ok = reply.get("ok").and_then(Value::as_bool).unwrap_or(false);
     let response = if op_name == "fetch_media" {
-        media::cli_reply(&reply, output.as_deref(), temp_dir)?
+        media::cli_reply(reply, output.as_deref(), temp_dir)?
     } else {
         Response {
             value: guard::annotate_reply(&op_name, reply),
@@ -722,7 +722,7 @@ fn handle_tool_call(mut msg: Value, temp_dir: &Path) -> Result<Response> {
         .unwrap_or_default()
         .to_owned();
     match daemon_call(op) {
-        Ok((reply, _)) if op_name == "fetch_media" => media::tool_result(&reply, temp_dir),
+        Ok((reply, _)) if op_name == "fetch_media" => media::tool_result(reply, temp_dir),
         Ok((reply, token)) => Ok(Response {
             value: tool_result(&op_name, reply)?,
             after_delivery: token.map_or(AfterDelivery::None, AfterDelivery::Acknowledge),
