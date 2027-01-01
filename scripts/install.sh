@@ -434,38 +434,46 @@ VERIFY_SOCKET="$VERIFY_DIR/socket"
 SAFEHOUSED_INSTALL_SOCKET_REPORT="$VERIFY_SOCKET" "$BIN" "$CONFIG" >"$VERIFY_LOG" 2>&1 &
 VERIFY_PID=$!
 
-boot_ok=0
-rpc_ok=0
+sync_started() {
+	grep -q "entering sync loop" "$VERIFY_LOG"
+}
+
+ready=0
 deadline=$((SECONDS + 180))
 # The RPC task can bind after the sync loop starts. Read its NUL-terminated
-# report directly so even a trailing newline in the bound name survives.
-while kill -0 "$VERIFY_PID" 2>/dev/null; do
-	if grep -q "entering sync loop" "$VERIFY_LOG"; then
-		boot_ok=1
-	fi
-	if [ -f "$VERIFY_SOCKET" ] && IFS= read -r -d '' SOCKET_PATH <"$VERIFY_SOCKET"; then
-		rpc_ok=1
-	fi
-	if [ "$boot_ok" -eq 1 ] && [ "$rpc_ok" -eq 1 ]; then
+# report directly so even a trailing newline in the bound name survives. The
+# daemon is ready only with both the report and the sync line, so the log is
+# searched only once the report is complete.
+while :; do
+	# Note whether the daemon is running before reading what it wrote, not
+	# after: one that exits between two polls still gets a last poll, which
+	# sees everything it left behind.
+	running=1
+	kill -0 "$VERIFY_PID" 2>/dev/null || running=0
+	if [ -f "$VERIFY_SOCKET" ] && IFS= read -r -d '' SOCKET_PATH <"$VERIFY_SOCKET" && sync_started; then
+		ready=1
 		break
 	fi
-	if [ "$SECONDS" -gt "$deadline" ]; then
+	if [ "$running" -eq 0 ] || [ "$SECONDS" -gt "$deadline" ]; then
 		break
 	fi
 	sleep 1
 done
 
-if [ "$boot_ok" -eq 1 ] && [ "$rpc_ok" -eq 1 ]; then
+if [ "$ready" -eq 1 ]; then
 	# Show the load-bearing "device ... cross-signed; backup ..." line.
 	grep "cross-signed" "$VERIFY_LOG" | sed 's/^/    /' || true
 	# Reaching the sync loop is only half the check. The daemon can still fail
 	# on the way out — its final room-key backup flush turns an error into a
 	# failing exit — so ask it to stop and require a clean exit before calling
-	# the host ready. The request has to land, too: a daemon that is already
-	# gone when the signal is sent was never asked to stop, so its exit status,
-	# zero included, is not the result of a requested shutdown.
-	signal_ok=1
-	kill -INT "$VERIFY_PID" 2>/dev/null || signal_ok=0
+	# the host ready. The request has to land, too: a daemon that was already
+	# gone at the last poll, or is gone when the signal is sent, was never
+	# asked to stop, so its exit status, zero included, is not the result of a
+	# requested shutdown.
+	signal_ok=0
+	if [ "$running" -eq 1 ] && kill -INT "$VERIFY_PID" 2>/dev/null; then
+		signal_ok=1
+	fi
 	verify_rc=0
 	wait "$VERIFY_PID" 2>/dev/null || verify_rc=$?
 	if [ "$signal_ok" -ne 1 ]; then
@@ -495,20 +503,18 @@ if [ "$boot_ok" -eq 1 ] && [ "$rpc_ok" -eq 1 ]; then
 	ok "boot verified (device cross-signed, recovery enabled)"
 else
 	# Failed or timed out — reproduce the daemon's own error and stop.
-	running=0
-	if kill -0 "$VERIFY_PID" 2>/dev/null; then
-		running=1
+	if [ "$running" -eq 1 ]; then
 		kill -INT "$VERIFY_PID" 2>/dev/null || true
 		wait "$VERIFY_PID" 2>/dev/null || true
 	fi
-	if [ "$boot_ok" -eq 0 ]; then
-		if [ "$running" -eq 1 ]; then
-			printf '\n%s--- daemon did not reach the sync loop within 180s ---%s\n' "$C_RED" "$C_RESET" >&2
-		else
-			printf '\n%s--- daemon exited before boot completed ---%s\n' "$C_RED" "$C_RESET" >&2
-		fi
-	else
+	# The daemon has stopped, so its log is complete. Search it now instead of
+	# relying on an earlier poll: the sync line may have been printed since.
+	if sync_started; then
 		printf '\n%s--- daemon reached the sync loop but never reported its rpc socket ---%s\n' "$C_RED" "$C_RESET" >&2
+	elif [ "$running" -eq 1 ]; then
+		printf '\n%s--- daemon did not reach the sync loop within 180s ---%s\n' "$C_RED" "$C_RESET" >&2
+	else
+		printf '\n%s--- daemon exited before boot completed ---%s\n' "$C_RED" "$C_RESET" >&2
 	fi
 	sed 's/^/    /' "$VERIFY_LOG" >&2
 	die "boot verification failed — service NOT installed. Fix the config

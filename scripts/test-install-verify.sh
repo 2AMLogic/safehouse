@@ -227,6 +227,23 @@ pass "the failure names the shutdown stage, the exit status, and the daemon's ow
 assert_not_installed
 pass "no service is registered and no handoff is printed after a failed shutdown"
 
+# --- the daemon boots, then exits on its own between two installer polls ------
+setup_case exit-between-polls
+# The file the stand-in's exit waits for is already there, so it ends as soon
+# as it has booted, long before the installer (which polls once a second)
+# looks again. The installer can judge it only by what it left behind.
+: >"$T/exit-between-polls/exit-now"
+run_case exit-between-polls 0
+[ "$RC" -ne 0 ] ||
+	fail "installer exited 0 although the daemon exited without being asked to stop$(transcript)"
+grep -q "exited on its own with status 0 before it was asked to stop" "$ERR" ||
+	fail "the failure does not say that the daemon booted, then exited on its own$(transcript)"
+if grep -qF "safehoused: shutdown requested" "$ERR"; then
+	fail "test setup: the stand-in was still running when the installer asked it to stop$(transcript)"
+fi
+assert_not_installed
+pass "a daemon that boots and exits between two polls fails as an exit that was not requested"
+
 # --- the daemon boots, then exits cleanly before it is asked to stop ----------
 setup_case early-clean-exit
 exit_before_shutdown_request early-clean-exit
