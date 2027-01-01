@@ -37,7 +37,7 @@ use matrix_sdk::{
     authentication::matrix::MatrixSession,
     config::SyncSettings,
     encryption::{recovery::RecoveryState, BackupDownloadStrategy, EncryptionSettings},
-    event_handler::{Ctx, RawEvent},
+    event_handler::Ctx,
     room::MessagesOptions,
     ruma::{
         api::client::membership::joined_rooms,
@@ -70,9 +70,7 @@ use crate::{
     tts::{Synthesizer, TtsConfig},
 };
 
-/// The egress subsystem is optional; when absent from config the daemon runs
-/// exactly as before. This is the event-handler context type carrying that
-/// optionality through to `on_message`/`on_redaction`.
+/// Optional egress shared by the message and redaction handlers.
 type EgressHandle = Option<Arc<Egress>>;
 
 /// Voice-note transcription (#200) is optional the same way egress is: absent
@@ -444,11 +442,6 @@ fn validate_homeserver_mode(
     Ok(())
 }
 
-/// Event-handler context carrying `unknown_persona_ack` to `on_message`. A
-/// newtype, because matrix-sdk resolves handler contexts by type.
-#[derive(Clone, Copy)]
-struct UnknownPersonaAck(bool);
-
 /// Load the config and return it with the directory its relative `*_file`
 /// references resolve against.
 fn load_config() -> Result<(Config, PathBuf)> {
@@ -627,7 +620,7 @@ async fn run() -> Result<()> {
     let contexts = HandlerContexts {
         registry: registry.clone(),
         invite_allowlist: Arc::new(config.invite_allowlist.clone()),
-        unknown_persona_ack: UnknownPersonaAck(config.unknown_persona_ack),
+        unknown_persona_ack: config.unknown_persona_ack,
         egress,
         transcriber,
         alone_watch,
@@ -725,7 +718,7 @@ async fn run_until_shutdown(
 struct HandlerContexts {
     registry: Arc<Registry>,
     invite_allowlist: Arc<Option<Vec<String>>>,
-    unknown_persona_ack: UnknownPersonaAck,
+    unknown_persona_ack: bool,
     egress: EgressHandle,
     transcriber: TranscribeHandle,
     alone_watch: AloneWatchHandle,
@@ -850,18 +843,7 @@ async fn route_timeline_event(
             if let Ok(Some(id)) = raw.get_field::<String>("event_id") {
                 stop_waiting_for_key(room, contexts, &id).await;
             }
-            if let Err(err) = on_message(
-                Raw::from_json(json.to_owned()),
-                room.clone(),
-                client.clone(),
-                Ctx(contexts.registry.clone()),
-                Ctx(contexts.egress.clone()),
-                Ctx(contexts.transcriber.clone()),
-                Ctx(contexts.unknown_persona_ack),
-                turn,
-            )
-            .await
-            {
+            if let Err(err) = on_message(raw, room, client, contexts, turn).await {
                 eprintln!(
                     "safehoused: message event in {} could not be routed: {err:#}",
                     room.room_id()
@@ -876,14 +858,7 @@ async fn route_timeline_event(
             if let Some(target) = redaction_target(json.get()) {
                 stop_waiting_for_key(room, contexts, &target).await;
             }
-            on_redaction(
-                event,
-                room.clone(),
-                RawEvent(json.to_owned()),
-                Ctx(contexts.egress.clone()),
-                Ctx(contexts.registry.clone()),
-            )
-            .await;
+            on_redaction(event, room, json.get(), contexts).await;
         }
         "m.room.encrypted" => {
             if let Ok(event) = serde_json::from_str::<OriginalSyncRoomEncryptedEvent>(json.get()) {
@@ -1605,32 +1580,30 @@ fn message_event(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn on_message(
-    raw: Raw<OriginalSyncRoomMessageEvent>,
-    room: Room,
-    client: Client,
-    Ctx(registry): Ctx<Arc<Registry>>,
-    Ctx(egress): Ctx<EgressHandle>,
-    Ctx(transcriber): Ctx<TranscribeHandle>,
-    Ctx(UnknownPersonaAck(ack_unknown)): Ctx<UnknownPersonaAck>,
+    raw: &Raw<AnySyncTimelineEvent>,
+    room: &Room,
+    client: &Client,
+    contexts: &HandlerContexts,
     turn: Turn,
 ) -> Result<()> {
     let mut content: Value = raw
         .get_field("content")?
         .context("missing message content")?;
-    let event = match raw.deserialize() {
+    let json = raw.json().get();
+    let event = match serde_json::from_str::<OriginalSyncRoomMessageEvent>(json) {
         // Ruma requires a typed replacement payload before it can deserialize
         // an edit. Validate the event using its outer fallback message as that
         // payload. Delivery below still sees the actual wire content, including
         // the original relation and whatever replacement the sender supplied.
         Err(_) if envelope::correction_target(&content).is_some() => {
-            let mut fallback: Value = serde_json::from_str(raw.json().get())?;
+            let mut fallback: Value = serde_json::from_str(json)?;
             fallback["content"]["m.new_content"] = content.clone();
             serde_json::from_value(fallback)?
         }
         result => result?,
     };
+    let registry = &contexts.registry;
     // #85: any room event is evidence of life — narration chatter, not only
     // completions, is the sensitive liveness signal (it's far more frequent),
     // so this is recorded unconditionally, before any early return below.
@@ -1675,8 +1648,8 @@ async fn on_message(
     // rather than introducing a second, divergent notion of "will this reach
     // an agent". Transcription stays off entirely unless configured.
     let transcript_to_post = transcribe_audio_body(
-        transcriber.as_ref(),
-        &client,
+        contexts.transcriber.as_ref(),
+        client,
         &event,
         room.room_id().as_str(),
         &mut content,
@@ -1735,7 +1708,7 @@ async fn on_message(
                 .mark_unsupported_surfaced(event.sender.as_str(), v)
                 .await
             {
-                surface_unsupported_version(&room, &client, event.sender.as_str(), v).await;
+                surface_unsupported_version(room, client, event.sender.as_str(), v).await;
             }
             return Ok(());
         }
@@ -1830,7 +1803,7 @@ async fn on_message(
     // routed to `retract` rather than treated as a fresh completion to queue.
     // A superseded event is not queued for publication; what supersedes it
     // was retracted on arrival.
-    if let Some(egress) = egress.as_ref().filter(|_| !turn.superseded) {
+    if let Some(egress) = contexts.egress.as_ref().filter(|_| !turn.superseded) {
         let room_id = room.room_id().as_str().to_owned();
         if let Some(target) = egress::edit_target(&content) {
             if let Err(err) = egress.retract(&room_id, &target).await {
@@ -1852,7 +1825,7 @@ async fn on_message(
     // the early-return branch of `from_event_json` above and never re-enters
     // this path.
     // #195: suppressible for a daemon in a room of people talking to each other.
-    if let Some(token) = unknown_persona.filter(|_| ack_unknown) {
+    if let Some(token) = unknown_persona.filter(|_| contexts.unknown_persona_ack) {
         let ack = envelope::unknown_persona_ack(&env.from, &token, &registry.personas);
         let content = envelope::to_event_content(&ack, None);
         if let Err(err) = room.send_raw("m.room.message", content).await {
@@ -1870,7 +1843,7 @@ async fn on_message(
     // is off — see `transcribe_audio_body`.
     if let Some(transcript) = transcript_to_post {
         post_transcript_notice(
-            &room,
+            room,
             event.sender.as_str(),
             thread_root,
             &event_id,
@@ -2045,20 +2018,19 @@ async fn fetch_audio(client: Client, content: Value) -> std::result::Result<Vec<
 /// independently of* the egress half — see [`handle_redaction`].
 async fn on_redaction(
     event: OriginalSyncRoomRedactionEvent,
-    room: Room,
-    raw: RawEvent,
-    Ctx(egress): Ctx<EgressHandle>,
-    Ctx(registry): Ctx<Arc<Registry>>,
+    room: &Room,
+    raw: &str,
+    contexts: &HandlerContexts,
 ) {
-    // #85: counts as liveness too — see `on_message`'s doc comment.
-    registry.record_event_received();
+    // #85: redactions count as evidence of life even when egress is off.
+    contexts.registry.record_event_received();
     handle_redaction(
-        registry.as_ref(),
-        egress.as_ref(),
+        &contexts.registry,
+        contexts.egress.as_ref(),
         room.room_id().as_str(),
         event.event_id.as_str(),
         event.sender.as_str(),
-        raw.get(),
+        raw,
     )
     .await;
 }
@@ -4902,7 +4874,7 @@ mod catch_up_tests {
                 invite_allowlist: Arc::new(
                     invite_allowlist.map(|list| list.into_iter().map(str::to_owned).collect()),
                 ),
-                unknown_persona_ack: UnknownPersonaAck(true),
+                unknown_persona_ack: true,
                 egress,
                 transcriber,
                 alone_watch: None,

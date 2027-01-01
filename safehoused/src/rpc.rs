@@ -7044,7 +7044,7 @@ mod tests {
             let contexts = crate::HandlerContexts {
                 registry,
                 invite_allowlist: Arc::new(None),
-                unknown_persona_ack: crate::UnknownPersonaAck(true),
+                unknown_persona_ack: true,
                 egress: None,
                 transcriber: None,
                 alone_watch: None,
@@ -7125,6 +7125,29 @@ mod tests {
     fn text_in_thread(root: &str, body: &str) -> Value {
         json!({"msgtype": "m.text", "body": body,
                "m.relates_to": envelope::thread_relation(root, root)})
+    }
+
+    #[tokio::test]
+    async fn unknown_persona_is_broadcast_with_or_without_an_ack() {
+        let body = "@nobody confirm the list";
+        for enabled in [true, false] {
+            let mut room = EditRoom::start().await;
+            room.contexts.unknown_persona_ack = enabled;
+            room.deliver("$typo", text(body)).await;
+
+            for persona in ["research_agent", "writer_agent"] {
+                let got = room.check(persona).await;
+                assert_eq!(got.len(), 1, "{persona}, ack={enabled}: {got:?}");
+                assert_eq!(got[0]["event_id"], "$typo");
+                assert_eq!(got[0]["envelope"]["to"], "*");
+                assert_eq!(got[0]["envelope"]["body"], body);
+            }
+            let acks = room.acks();
+            assert_eq!(acks.len(), usize::from(enabled), "ack={enabled}: {acks:?}");
+            if enabled {
+                assert!(acks[0].contains("@nobody"), "{acks:?}");
+            }
+        }
     }
 
     #[tokio::test]

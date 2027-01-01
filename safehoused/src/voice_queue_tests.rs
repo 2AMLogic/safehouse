@@ -244,7 +244,7 @@ async fn a_stop_while_the_queue_drains_files_nothing_twice() {
     hs.post(human("$tail", None, "tail"));
     daemon.sync_until_caught_up(&hs).await;
     // The transcript notice goes through; the ack of `$stop` does not.
-    daemon.contexts.unknown_persona_ack = UnknownPersonaAck(true);
+    daemon.contexts.unknown_persona_ack = true;
     hs.log.lock().unwrap().stall_send_containing = Some("@nobody".to_owned());
     gate.release();
     daemon.sync_until_stalled(&hs).await;
