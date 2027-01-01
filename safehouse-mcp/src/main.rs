@@ -54,7 +54,7 @@ mod send_image;
 
 use std::{
     env,
-    io::{BufRead, BufReader, IsTerminal, Write},
+    io::{BufRead, BufReader, BufWriter, IsTerminal, Write},
     path::{Path, PathBuf},
 };
 
@@ -924,9 +924,15 @@ fn daemon_call(mut op: Value) -> Result<(Value, Option<String>)> {
     Ok((reply, token.and_then(|t| t.as_str().map(str::to_owned))))
 }
 
+/// Writes `value` as one line without building that line first (#457): an
+/// image request already holds up to 14 MB of Base64. The JSON is formatted
+/// through a small buffer, which a string that large bypasses.
 fn send_line(writer: &mut impl Write, value: &Value) -> Result<()> {
-    writer.write_all(format!("{value}\n").as_bytes())?;
-    Ok(())
+    let mut out = BufWriter::new(writer);
+    let sent = writeln!(out, "{value}").and_then(|()| out.flush());
+    // Discard any unsent bytes before Drop can try writing them again.
+    let _ = out.into_parts();
+    Ok(sent?)
 }
 
 fn read_reply(reader: &mut impl BufRead) -> Result<Value> {
@@ -1669,6 +1675,105 @@ mod tests {
         );
         assert_eq!(seen[0]["op"], json!("hello"));
         assert_eq!(seen[0]["persona"], json!("stale"));
+    }
+
+    // ---- request lines are streamed to the socket (#457) -------------------
+
+    /// A socket stand-in that takes at most 4096 bytes per `write`, as
+    /// `deadline::Timed` does. Once `room` bytes are in, the next `write`
+    /// fails with `fault`. Every call after that one is counted.
+    struct Faulty {
+        taken: Vec<u8>,
+        room: usize,
+        fault: std::io::ErrorKind,
+        failed: bool,
+        later_calls: usize,
+    }
+
+    impl Faulty {
+        fn new(room: usize, fault: std::io::ErrorKind) -> Self {
+            Self {
+                taken: Vec::new(),
+                room,
+                fault,
+                failed: false,
+                later_calls: 0,
+            }
+        }
+    }
+
+    impl Write for Faulty {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.failed {
+                self.later_calls += 1;
+                return Ok(buf.len());
+            }
+            let n = buf.len().min(4096).min(self.room - self.taken.len());
+            if n == 0 {
+                self.failed = true;
+                return Err(self.fault.into());
+            }
+            self.taken.extend_from_slice(&buf[..n]);
+            Ok(n)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.later_calls += usize::from(self.failed);
+            Ok(())
+        }
+    }
+
+    /// A handshake, escaped text, a body whose escapes fill the write buffer
+    /// many times over, and an image of `image_len` bytes.
+    fn request_lines(image_len: usize) -> Vec<Value> {
+        let image: Vec<u8> = (0..image_len).map(|i| (i % 251) as u8).collect();
+        vec![
+            json!({"id": 0, "op": "hello", "persona": "tester"}),
+            json!({"id": 1, "op": "send", "to": "*",
+                   "body": "tab\t \"quoted\" back\\slash\r\nnul\u{0} é \u{1f600} \u{2028}"}),
+            json!({"id": 1, "op": "send", "to": "*", "body": "\"\n".repeat(20_000)}),
+            json!({"id": 1, "op": "send_image", "filename": "plot.png",
+                   "content_type": "image/png", "image_base64": b64(&image)}),
+        ]
+    }
+
+    #[test]
+    fn a_request_line_reaches_the_socket_byte_for_byte() {
+        // The largest image `send_image` takes.
+        for value in request_lines(10 * 1024 * 1024) {
+            let mut socket = Faulty::new(usize::MAX, std::io::ErrorKind::BrokenPipe);
+            send_line(&mut socket, &value).unwrap();
+            let line = format!("{value}\n").into_bytes();
+            assert!(socket.taken == line, "{} differs", value["op"]);
+        }
+    }
+
+    /// A write that fails is the last one: nothing still buffered is offered
+    /// to the socket again, and the error is the socket's own, so a timeout is
+    /// still reported as one.
+    #[test]
+    fn a_failed_write_ends_the_request_line_with_the_sockets_error() {
+        use std::io::ErrorKind::{BrokenPipe, TimedOut, WouldBlock};
+        for value in request_lines(1024 * 1024) {
+            let line = format!("{value}\n").into_bytes();
+            let deadline = deadline::Deadline::for_op(&value).unwrap();
+            let rooms = [0, 1, 4096, 8192, 8193, line.len() / 2, line.len() - 1];
+            for room in rooms.into_iter().filter(|room| *room < line.len()) {
+                for fault in [WouldBlock, TimedOut, BrokenPipe] {
+                    let mut socket = Faulty::new(room, fault);
+                    let err = send_line(&mut socket, &value).unwrap_err();
+                    let case = format!("{} after {room} bytes, {fault:?}", value["op"]);
+                    assert!(socket.taken == line[..room], "{case}");
+                    assert_eq!(socket.later_calls, 0, "{case}");
+                    let kind = err.downcast_ref::<std::io::Error>().map(|e| e.kind());
+                    assert_eq!(kind, Some(fault), "{case}");
+                    let told = deadline
+                        .explain(err, &value, "/s.sock", deadline::Phase::Request)
+                        .to_string();
+                    assert_eq!(told.contains("timed out"), fault != BrokenPipe, "{told}");
+                }
+            }
+        }
     }
 
     // ---- acknowledge after delivery (#364) --------------------------------

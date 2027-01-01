@@ -247,6 +247,58 @@ fn mcp_reports_timed_out_calls_and_keeps_serving() {
     assert_eq!(replies[3], json!({"jsonrpc": "2.0", "id": 4, "result": {}}));
 }
 
+/// #457: the daemon stops reading after `hello`, so the write of the request
+/// is what runs out of time, part-way through the image.
+#[test]
+fn a_stalled_image_upload_is_reported_and_not_retried() {
+    let socket = Socket::new("stalled-upload");
+    let listener = UnixListener::bind(&socket.0).unwrap();
+    let daemon = thread::spawn(move || {
+        let (mut writer, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(writer.try_clone().unwrap());
+        accept_hello(&mut reader, &mut writer);
+        (reader, listener)
+    });
+    let mut image = tempfile::NamedTempFile::new().unwrap();
+    image.write_all(b"GIF89a").unwrap();
+    image.as_file().set_len(10 * 1024 * 1024).unwrap();
+
+    let mut child = shim(&socket.0, "0.5", &[]).spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    for frame in [
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params":
+            {"name": "safehouse_send_image", "arguments": {"file": image.path()}}}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "ping"}),
+    ] {
+        writeln!(stdin, "{frame}").unwrap();
+    }
+    drop(stdin);
+    let output = finish(child);
+
+    let replies: Vec<Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(replies.len(), 2, "{replies:?}");
+    assert_eq!(replies[0]["result"]["isError"], true, "{}", replies[0]);
+    let text = replies[0]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("timed out after 0.5s"), "{text}");
+    assert!(text.contains("the image may have posted"), "{text}");
+    assert_eq!(replies[1], json!({"jsonrpc": "2.0", "id": 2, "result": {}}));
+
+    // What the shim left behind is the start of one request and nothing else.
+    let (mut reader, listener) = daemon.join().unwrap();
+    let mut sent = Vec::new();
+    reader.read_to_end(&mut sent).unwrap();
+    assert!(sent.starts_with(b"{") && !sent.contains(&b'\n'));
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
 fn assert_send_not_retried(op: &'static str, args: &[&str], warning: &str) {
     let socket = Socket::new(op);
     let listener = UnixListener::bind(&socket.0).unwrap();
