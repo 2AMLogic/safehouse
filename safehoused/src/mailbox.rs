@@ -848,16 +848,19 @@ impl Mailbox {
             .context("reading queued event row")
     }
 
-    pub async fn deferred_count(&self, room_id: &str) -> Result<usize> {
-        self.conn
-            .lock()
-            .await
-            .query_row(
-                "SELECT COUNT(*) FROM deferred WHERE room_id = ?1",
-                [room_id],
-                |row| row.get(0),
-            )
-            .context("counting queued events")
+    /// Whether more than `limit` events are queued in `room_id`, history rows
+    /// included. A row at offset `limit` exists exactly then, whatever the
+    /// order, so the read stops there instead of counting the whole queue
+    /// for every event that arrives behind a note (#462).
+    pub async fn deferred_exceeds(&self, room_id: &str, limit: usize) -> Result<bool> {
+        // No table holds more rows than an `i64` counts.
+        let offset = i64::try_from(limit).unwrap_or(i64::MAX);
+        let conn = self.conn.lock().await;
+        let mut stmt = conn
+            .prepare_cached("SELECT 1 FROM deferred WHERE room_id = ?1 LIMIT 1 OFFSET ?2")
+            .context("preparing queued events check")?;
+        stmt.exists(params![room_id, offset])
+            .context("checking queued events")
     }
 
     /// Whether a queued event redacts or edits `event_id`.
@@ -3288,5 +3291,70 @@ mod tests {
             .unwrap();
         let reply = mailbox.check("writer_agent", false, None).await.unwrap();
         assert_eq!(reply.evicted_unread, 0);
+    }
+
+    /// #462: the queue checks ask whether a room holds more than a number of
+    /// events. The answer is per room, counts history rows, is not moved by
+    /// queueing an event again, and is the same after a reopen.
+    #[tokio::test]
+    async fn deferred_exceeds_tracks_each_rooms_depth_across_a_reopen() {
+        use crate::deferred::MAX_WAITING_PER_ROOM as LIMIT;
+
+        /// Queue `$e<n>` in `room` for each `n`; the odd ones are history.
+        /// One commit for the lot: a sync to disk per event is most of a
+        /// minute on a busy host.
+        async fn queue(mailbox: &Mailbox, room: &str, events: std::ops::Range<usize>) {
+            mailbox.conn.lock().await.execute_batch("BEGIN").unwrap();
+            for n in events {
+                mailbox
+                    .defer(room, &format!("$e{n}"), "{}", n % 2 == 0, None)
+                    .await
+                    .unwrap();
+            }
+            mailbox.conn.lock().await.execute_batch("COMMIT").unwrap();
+        }
+
+        /// `room` holds exactly `depth` events.
+        async fn assert_depth(mailbox: &Mailbox, room: &str, depth: usize) {
+            for limit in [0, 1, LIMIT - 1, LIMIT, LIMIT + 1, usize::MAX] {
+                assert_eq!(
+                    mailbox.deferred_exceeds(room, limit).await.unwrap(),
+                    depth > limit,
+                    "{room} holding {depth} events, asked about {limit}"
+                );
+            }
+        }
+
+        let dir = crate::test_support::tempdir("safehoused-mailbox-test");
+        let db_path = dir.join("mailbox.sqlite3");
+        let (busy, quiet, empty) = ("!busy:x", "!quiet:x", "!empty:x");
+        let mut mailbox = Mailbox::open(&db_path).unwrap();
+        // The same event ID as the busy room's first: each room's own event.
+        queue(&mailbox, quiet, 0..1).await;
+        let mut queued = 0;
+        for depth in [0, 1, LIMIT, LIMIT + 1] {
+            queue(&mailbox, busy, queued..depth).await;
+            queued = depth;
+            // Queued again: still one event each.
+            queue(&mailbox, busy, 0..depth).await;
+            queue(&mailbox, quiet, 0..1).await;
+            for reopened in [false, true] {
+                if reopened {
+                    drop(mailbox);
+                    mailbox = Mailbox::open(&db_path).unwrap();
+                }
+                assert_depth(&mailbox, busy, depth).await;
+                assert_depth(&mailbox, quiet, 1).await;
+                assert_depth(&mailbox, empty, 0).await;
+            }
+        }
+
+        // Routing the head brings the room back to the limit, not past it.
+        let head = mailbox.deferred_head(busy).await.unwrap().unwrap();
+        assert_eq!(head.event_id, "$e0");
+        mailbox.remove_deferred(busy, head.seq).await.unwrap();
+        assert_depth(&mailbox, busy, LIMIT).await;
+        assert_depth(&mailbox, quiet, 1).await;
+        std::fs::remove_dir_all(dir).ok();
     }
 }
