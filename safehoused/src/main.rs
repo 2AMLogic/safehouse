@@ -1747,17 +1747,23 @@ async fn on_message(
         }
     }
 
-    let push = message_event(
-        room.room_id().as_str(),
-        room.name(),
-        event.sender.as_str(),
-        event.event_id.as_str(),
-        &env,
-    );
     // §7 refined: own events still dispatch to local agents, skipping only the
     // authoring persona — that's how same-host agent-to-agent traffic flows
-    // while staying loop-free.
-    registry.dispatch(&push.to_string(), own_event, &env.from);
+    // while staying loop-free. The push is built only if a socket gets it
+    // (#440): none is connected while a restart delivers its downtime mail.
+    registry.dispatch(
+        || {
+            message_event(
+                room.room_id().as_str(),
+                room.name(),
+                event.sender.as_str(),
+                event.event_id.as_str(),
+                &env,
+            )
+        },
+        own_event,
+        &env.from,
+    );
 
     // D16/D17: the durable mailbox write. Unlike the live push above, this
     // always runs — receipt must not depend on any agent being connected.
@@ -5721,6 +5727,98 @@ mod catch_up_tests {
         );
         drop(daemon);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #440: a live event is pushed to every connected socket as the one line
+    /// [`message_event`] renders. That includes a direct message, which only
+    /// the mailbox files by recipient, and the mailbox files it regardless.
+    #[tokio::test]
+    async fn live_handoffs_are_pushed_one_line_each_to_every_socket_and_still_filed() {
+        let hs = Homeserver::start().await;
+        let dir = test_support::tempdir("safehoused-live-push");
+        let mut daemon = Daemon::start(&hs, &dir).await;
+        // A long TMPDIR can exceed the Unix socket address limit.
+        let socket_dir = test_support::tempdir_in(Path::new("/tmp"), "push");
+        let socket = socket_dir.join("sock");
+        let (_stop, stop) = tokio::sync::watch::channel(());
+        let rpc = tokio::spawn(rpc::serve(
+            daemon.client.clone(),
+            daemon.contexts.registry.clone(),
+            socket.clone(),
+            stop,
+        ));
+        let answer = Duration::from_secs(10);
+        let mut agents = Vec::new();
+        for persona in personas() {
+            let stream = loop {
+                match tokio::net::UnixStream::connect(&socket).await {
+                    Ok(stream) => break stream,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        tokio::task::yield_now().await
+                    }
+                    Err(err) => panic!("connect: {err}"),
+                }
+            };
+            let mut agent = BufReader::new(stream);
+            let hello = format!("{}\n", json!({"op": "hello", "persona": persona}));
+            agent.write_all(hello.as_bytes()).await.expect("hello");
+            let mut reply = String::new();
+            tokio::time::timeout(answer, agent.read_line(&mut reply))
+                .await
+                .expect("a hello reply")
+                .expect("read");
+            assert!(reply.contains(r#""ok":true"#), "{reply}");
+            agents.push(agent);
+        }
+
+        hs.post(handoff("$live", "writer_agent", "over to you"));
+        hs.post(handoff("$next", "reviewer_agent", "and to you"));
+        daemon.sync_until_caught_up(&hs).await;
+
+        let mut pushed = Vec::new();
+        for agent in &mut agents {
+            let mut lines = String::new();
+            for _ in 0..2 {
+                tokio::time::timeout(answer, agent.read_line(&mut lines))
+                    .await
+                    .expect("a push")
+                    .expect("read");
+            }
+            pushed.push(lines);
+        }
+        let events: Vec<Value> = pushed[0]
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("a JSON line"))
+            .collect();
+        assert_eq!(
+            pushed[0],
+            format!("{}\n{}\n", events[0], events[1]),
+            "one line and one newline for each event"
+        );
+        assert_eq!(pushed[1], pushed[0], "the other persona's socket");
+        let push = &events[0];
+        assert_eq!(push["event"], "message");
+        assert_eq!(push["room_id"], ROOM);
+        assert_eq!(push["sender"], PEER);
+        assert_eq!(push["event_id"], "$live");
+        assert_eq!(push["envelope"]["to"], "writer_agent");
+        assert_eq!(push["envelope"]["body"], "over to you");
+        assert!(push.get("id").is_none(), "a push carries no `id`");
+        assert_eq!(events[1]["event_id"], "$next");
+
+        assert_eq!(
+            daemon.check("writer_agent").await,
+            [mail("$live", "writer_agent", "over to you")],
+            "the push does not stand in for the mailbox"
+        );
+        assert_eq!(
+            daemon.check("reviewer_agent").await,
+            [mail("$next", "reviewer_agent", "and to you")]
+        );
+        rpc.abort();
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&socket_dir);
     }
 
     /// The batch is routed like a live sync response, not merely filed:
