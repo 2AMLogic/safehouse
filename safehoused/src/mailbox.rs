@@ -1116,6 +1116,8 @@ impl Mailbox {
                  WHERE persona = ?1 AND seq > ?2 ORDER BY seq ASC LIMIT ?3",
             )
             .context("preparing mailbox query")?;
+        let mut used_bytes: usize = 0;
+        let mut first = true;
         let rows = stmt
             .query_map(params![persona, cursor, cap], |row| {
                 Ok((
@@ -1129,25 +1131,38 @@ impl Mailbox {
                 ))
             })
             .context("querying mailbox rows")?
+            // #413: apply the size budget as rows are read, so a row the
+            // reply will not carry is dropped here instead of being held
+            // until the whole result has been read. Every row up to the row
+            // cap is still read, and a read error is kept for `collect` to
+            // report: a column that cannot be read fails the check wherever
+            // it sits, as it did when the rows were buffered first.
+            .filter(|row| {
+                let Ok((_, room_id, event_id, sender, envelope, matrix, redacts)) = row else {
+                    return true;
+                };
+                // #190: leave out the row that would push the reply over the
+                // size budget — but never the first row, so an envelope that
+                // alone exceeds the budget is still delivered (alone).
+                // #229: redaction metadata is part of the reply and therefore
+                // part of its cost, like `matrix` before it.
+                let cost = entry_cost(room_id, event_id, sender, envelope)
+                    + matrix.as_ref().map_or(0, String::len)
+                    + redacts.as_ref().map_or(0, String::len);
+                // A row left out still counts, so the total stays over the
+                // budget from there on and no later, smaller row is taken
+                // ahead of it.
+                used_bytes = used_bytes.saturating_add(cost);
+                let keep = first || used_bytes <= max_bytes;
+                first = false;
+                keep
+            })
             .collect::<rusqlite::Result<Vec<_>>>()
             .context("reading mailbox rows")?;
 
         let mut entries = Vec::with_capacity(rows.len());
         let mut max_seq = cursor;
-        let mut used_bytes: usize = 0;
         for (seq, room_id, event_id, sender, envelope, matrix, redacts) in rows {
-            // #190: stop before the row that would push the reply over the
-            // size budget — but never before the first row, so an envelope
-            // that alone exceeds the budget is still delivered (alone).
-            // #229: redaction metadata is part of the reply and therefore
-            // part of its cost, like `matrix` before it.
-            let cost = entry_cost(&room_id, &event_id, &sender, &envelope)
-                + matrix.as_ref().map_or(0, String::len)
-                + redacts.as_ref().map_or(0, String::len);
-            if !entries.is_empty() && used_bytes.saturating_add(cost) > max_bytes {
-                break;
-            }
-            used_bytes = used_bytes.saturating_add(cost);
             max_seq = max_seq.max(seq);
             let envelope: Envelope =
                 serde_json::from_str(&envelope).context("decoding stored envelope")?;
@@ -1644,6 +1659,46 @@ mod tests {
             .unwrap();
         assert_eq!(one.len(), 1);
         assert_eq!(one.remaining, 4);
+    }
+
+    /// #413: a row the size budget leaves out of the reply is dropped as it
+    /// is read, but it is still read. A column that cannot be read, in a row
+    /// past the ones the reply would carry, fails the check and leaves the
+    /// cursor where it was — it does not come back as a shorter page that a
+    /// consuming check then marks read.
+    #[tokio::test]
+    async fn unreadable_row_past_the_byte_budget_fails_the_check_and_keeps_the_cursor() {
+        let mailbox = Mailbox::open_in_memory().unwrap();
+        // Two of these exceed the 64 KiB budget, so the reply carries only
+        // the first; the third is two rows past it.
+        let bodies: Vec<String> = (0..3)
+            .map(|i| format!("msg {i} {}", "x".repeat(32 * 1024)))
+            .collect();
+        deliver_bodies(&mailbox, "writer_agent", &bodies).await;
+        {
+            let conn = mailbox.conn.lock().await;
+            let changed = conn
+                .execute(
+                    "UPDATE messages SET matrix = x'00' WHERE seq = \
+                     (SELECT MAX(seq) FROM messages WHERE persona = 'writer_agent')",
+                    [],
+                )
+                .unwrap();
+            assert_eq!(changed, 1);
+        }
+
+        let err = mailbox.check("writer_agent", true, None).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("reading mailbox rows"),
+            "{err:#}"
+        );
+
+        // The failed check consumed nothing: the first event is still unread.
+        // A row cap of one keeps this read short of the bad row.
+        let peek = mailbox.check("writer_agent", false, Some(1)).await.unwrap();
+        assert_eq!(peek.len(), 1);
+        assert_eq!(peek[0].envelope.body, bodies[0]);
+        assert_eq!(peek.remaining, 2);
     }
 
     #[tokio::test]
