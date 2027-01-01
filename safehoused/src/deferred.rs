@@ -7,6 +7,8 @@
 //! and is routed from there, in order, once the note is ready. Other rooms
 //! are routed as they arrive.
 //!
+//! - **Never inline.** A note the queue cannot take is delivered
+//!   untranscribed at once (a later `read` backfills it).
 //! - **Durable.** An event is committed to the queue before the room's
 //!   routing position moves past it, and leaves only after it has been
 //!   routed. A restart routes what is left, however far back it is.
@@ -22,10 +24,7 @@
 //!   Their egress retraction, and dropping a redacted event's wait for a room
 //!   key, happen as soon as they arrive.
 
-use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex},
-};
+use std::collections::HashMap;
 
 use matrix_sdk::{
     ruma::{events::AnySyncTimelineEvent, serde::Raw, OwnedRoomId, RoomId},
@@ -33,7 +32,7 @@ use matrix_sdk::{
 };
 use serde::Deserialize;
 use serde_json::Value;
-use tokio::task::{AbortHandle, JoinHandle};
+use tokio::task::JoinHandle;
 
 use crate::{
     egress, envelope, fetch_audio, redaction_target, route_timeline_event, stop_waiting_for_key,
@@ -94,27 +93,10 @@ struct Done {
     outcome: Transcription,
 }
 
-/// Cancels the transcription in progress from outside the sync loop.
-#[derive(Clone, Default)]
-pub struct Stop(Arc<Mutex<Option<AbortHandle>>>);
-
-impl Stop {
-    pub fn stop(&self) {
-        if let Some(job) = self.0.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            job.abort();
-        }
-    }
-
-    fn watch(&self, job: AbortHandle) {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(job);
-    }
-}
-
 /// The in-memory side of the queue.
 pub struct Deferred {
     job: Option<Job>,
     done: Option<Done>,
-    stop: Stop,
     /// Handles of rooms with waiting events: a room left and forgotten is no
     /// longer in the SDK store.
     rooms: HashMap<OwnedRoomId, Room>,
@@ -128,7 +110,6 @@ impl Default for Deferred {
         Self {
             job: None,
             done: None,
-            stop: Stop::default(),
             rooms: HashMap::new(),
             live: None,
             limit: MAX_WAITING_PER_ROOM,
@@ -138,27 +119,44 @@ impl Default for Deferred {
 
 impl Drop for Deferred {
     fn drop(&mut self) {
-        self.stop.stop();
+        self.stop();
     }
 }
 
 impl Deferred {
-    pub fn stopper(&self) -> Stop {
-        self.stop.clone()
+    /// Leave the note queued. Shutdown can join the aborted task to know
+    /// its future has been dropped before waiting for subprocess cleanup.
+    pub fn stop(&mut self) -> Option<JoinHandle<Transcription>> {
+        let job = self.job.take()?;
+        job.handle.abort();
+        Some(job.handle)
+    }
+
+    /// Abort the job and join it, so it cannot start a command later. The
+    /// subprocess reaper still runs independently. Cancel-safe: the job stays
+    /// here until joined, so a shutdown that drops this can still join it.
+    async fn cancel_job(&mut self) {
+        let Some(job) = self.job.as_mut() else {
+            return;
+        };
+        job.handle.abort();
+        let _ = (&mut job.handle).await;
+        self.job = None;
     }
 
     /// Queue `raw` if it has to wait: it is a note to transcribe, or its room
-    /// already has events waiting. `false` means the caller routes it now.
+    /// already has events waiting. `None` means it was queued. Otherwise
+    /// the caller routes it now, carrying the returned turn through delivery.
     /// `deliver` is false for history that only seeds thread state.
-    pub async fn defer(
+    pub async fn defer<'a>(
         &mut self,
         room: &Room,
-        contexts: &HandlerContexts,
+        contexts: &'a HandlerContexts,
         raw: &Event,
         deliver: bool,
-    ) -> bool {
+    ) -> Option<Turn<'a>> {
         let Ok(shape) = serde_json::from_str::<Shape>(raw.json().get()) else {
-            return false;
+            return Some(Turn::default());
         };
         let kind = shape.event_type.as_str();
         if shape.state_key.is_some()
@@ -167,10 +165,10 @@ impl Deferred {
                 "m.room.message" | "m.room.redaction" | "m.room.encrypted"
             )
         {
-            return false;
+            return Some(Turn::default());
         }
         let Some(event_id) = shape.event_id.as_deref() else {
-            return false;
+            return Some(Turn::default());
         };
         let room_id = room.room_id().as_str();
         let mailbox = &contexts.registry.mailbox;
@@ -179,7 +177,7 @@ impl Deferred {
             0
         });
         if backlog == 0 && !(deliver && untranscribed_note(contexts, raw).await.is_some()) {
-            return false;
+            return Some(Turn::default());
         }
         let target = match kind {
             "m.room.redaction" => redaction_target(raw.json().get()),
@@ -198,6 +196,14 @@ impl Deferred {
                 }
             }
         }
+        // A failed insert leaves the message in our hands. Hold the guard
+        // before attempting it, so there is no cancellable wait between a
+        // refusal and taking responsibility for the mailbox write.
+        let filing = if deliver && kind == "m.room.message" {
+            Some(contexts.filing.lock().await)
+        } else {
+            None
+        };
         if let Err(err) = mailbox
             .defer(
                 room_id,
@@ -208,10 +214,13 @@ impl Deferred {
             )
             .await
         {
-            // Routed now instead: out of order, or stalling, but not lost.
             eprintln!("safehoused: could not queue {event_id} in {room_id}: {err:#}");
-            return false;
+            return Some(Turn {
+                filing,
+                ..Turn::default()
+            });
         }
+        drop(filing);
         match (kind, target.as_deref()) {
             ("m.room.message", _) if deliver => {
                 stop_waiting_for_key(room, contexts, event_id).await
@@ -222,7 +231,7 @@ impl Deferred {
             _ => {}
         }
         self.rooms.insert(room.room_id().to_owned(), room.clone());
-        true
+        None
     }
 
     /// Wait for the transcription in progress; pending forever without one.
@@ -302,8 +311,7 @@ impl Deferred {
                                     .as_ref()
                                     .is_some_and(|j| is_this(&j.room_id, &j.event_id))
                                 {
-                                    self.stop.stop();
-                                    self.job = None;
+                                    self.cancel_job().await;
                                 }
                                 ready = Some(Transcription::abandoned(
                                     &note,
@@ -331,7 +339,11 @@ impl Deferred {
                                 .deferred_targets(id, &head.event_id)
                                 .await
                                 .unwrap_or(false);
-                            let turn = Turn { ready, superseded };
+                            let turn = Turn {
+                                ready,
+                                superseded,
+                                ..Turn::default()
+                            };
                             route_timeline_event(client, &room, contexts, &raw, turn).await;
                         } else {
                             let recorded = contexts
@@ -370,7 +382,6 @@ impl Deferred {
                         .transcribe(&job_note, || fetch_audio(client, content))
                         .await
                 });
-                self.stop.watch(handle.abort_handle());
                 self.job = Some(Job {
                     room_id,
                     event_id,
@@ -384,5 +395,28 @@ impl Deferred {
             (false, true) => self.live = None,
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use futures_util::FutureExt;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn a_dropped_cancel_leaves_the_job_for_shutdown() {
+        let mut deferred = Deferred::default();
+        deferred.job = Some(Job {
+            room_id: RoomId::parse("!room:example.org").expect("room id"),
+            event_id: "$note".to_owned(),
+            note: AudioNote::default(),
+            handle: tokio::spawn(std::future::pending()),
+        });
+        // On this single-threaded runtime the aborted task has not run yet,
+        // so the join is still pending when the future is dropped.
+        assert!(deferred.cancel_job().now_or_never().is_none());
+        let job = deferred.stop().expect("shutdown lost the job");
+        assert!(job.await.expect_err("not aborted").is_cancelled());
     }
 }

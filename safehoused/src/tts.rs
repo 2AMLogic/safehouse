@@ -430,6 +430,12 @@ impl Synthesizer {
         }))
     }
 
+    /// Once callers have stopped, the slot can still belong to a reaper
+    /// finishing a timeout or cancellation. Wait for it before runtime exit.
+    pub async fn wait_idle(&self) {
+        drop(self.slot.lock().await);
+    }
+
     pub fn when(&self) -> SpeakWhen {
         self.config.when
     }

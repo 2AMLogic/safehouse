@@ -174,6 +174,8 @@ When configured (`safehoused/src/transcribe.rs`, applied in `on_message` *before
   its own task; routing stays on the sync task. A note, and everything that follows it in its
   room, is queued in the mailbox database and routed in order once the note is ready. Other rooms,
   later sync responses and the RPC socket (including at a warm boot) are not held up.
+  - *Never inline.* A note the queue cannot take is delivered at once as its file name plus the
+    reason, not stored, so a later `read` backfills it. Routing never runs the transcriber.
   - *Durable.* An event is committed to the queue before the routing position moves past it and is
     removed only after it has been routed, so a restart routes what is left without paging history
     for it, however far the position has moved. The position therefore means "filed or queued". A

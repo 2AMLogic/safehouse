@@ -14,7 +14,7 @@ use matrix_sdk::{
 
 use crate::{
     deferred::Deferred, replay_room_history, replay_thread_events, route_timeline_event,
-    HandlerContexts, Turn,
+    HandlerContexts,
 };
 
 type Event = Raw<AnySyncTimelineEvent>;
@@ -206,12 +206,12 @@ pub async fn route_response(
             .recorded_thread_targets(id.as_str(), history_ids.iter().map(String::as_str))
             .await;
         for (event, deliver) in batch.events.iter().zip(deliverable) {
-            if rooms.deferred.defer(&room, contexts, event, deliver).await {
-                // Held durably, so the position may pass it.
-            } else if deliver {
-                route_timeline_event(client, &room, contexts, event, Turn::default()).await;
-            } else {
-                observe_thread(&room, contexts, event, &recorded).await;
+            if let Some(turn) = rooms.deferred.defer(&room, contexts, event, deliver).await {
+                if deliver {
+                    route_timeline_event(client, &room, contexts, event, turn).await;
+                } else {
+                    observe_thread(&room, contexts, event, &recorded).await;
+                }
             }
             // Where a restart resumes if the daemon stops before the next
             // event. Not on a cold boot, whose unrouted events are history a

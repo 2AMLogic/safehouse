@@ -57,6 +57,7 @@ use matrix_sdk::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, value::RawValue, Value};
+use tokio::signal::unix::{signal, Signal, SignalKind};
 
 use crate::{
     egress::{Egress, EgressConfig},
@@ -578,6 +579,7 @@ async fn run() -> Result<()> {
     // #231: with it comes the encrypted per-event transcript store (in the
     // state store opened with `store_passphrase`) and the background worker
     // that transcribes old voice notes the `read` op queues, one at a time.
+    let mut speech = SpeechShutdown::default();
     let transcriber: TranscribeHandle = match config.transcribe.clone() {
         Some(cfg) => {
             let transcriber = Transcriber::open(cfg).context("initializing transcription")?;
@@ -590,9 +592,12 @@ async fn run() -> Result<()> {
                 .context("opening the transcript store")?;
             let (voice, backfill) = VoiceNotes::new(transcriber, store);
             let media_client = client.clone();
-            tokio::spawn(voice.clone().run_backfill(backfill, move |content| {
-                fetch_audio(media_client.clone(), content)
-            }));
+            speech.transcriber = Some(voice.transcriber().clone());
+            speech.backfill = Some(tokio::spawn(
+                voice.clone().run_backfill(backfill, move |content| {
+                    fetch_audio(media_client.clone(), content)
+                }),
+            ));
             registry.set_voice_notes(voice.clone());
             Some(voice)
         }
@@ -606,7 +611,8 @@ async fn run() -> Result<()> {
     if let Some(cfg) = config.tts.clone() {
         let synth = Synthesizer::open(cfg).context("initializing text-to-speech")?;
         println!("safehoused: text-to-speech enabled: {}", synth.describe());
-        registry.set_tts(synth);
+        registry.set_tts(synth.clone());
+        speech.synth = Some(synth);
     }
 
     // Optional `leave_when_alone` watching (#201). Same shape again: `None`
@@ -631,51 +637,110 @@ async fn run() -> Result<()> {
         egress,
         transcriber,
         alone_watch,
+        filing: Default::default(),
+        #[cfg(test)]
+        interrupt_delivery: None,
     };
-    let mut rooms = start_routing(&client, &contexts, catch_up).await;
-    let transcription = rooms.deferred.stopper();
     let start_rpc = |stop| tokio::spawn(rpc::serve(client.clone(), registry, socket_path, stop));
 
-    println!("safehoused: entering sync loop (sync v2); ctrl-c to stop");
-    // #52: a transient network hiccup during /sync (timeout, DNS failure,
-    // connection refused, 5xx, 429) must not kill the daemon — a single
-    // `operation timed out` used to propagate straight to `main()`'s fatal path
-    // and left the daemon down for days. `resilient_sync` retries those with
-    // bounded exponential backoff, reserving a fatal return for genuinely
-    // unrecoverable errors (auth/config/unsupported endpoint). ctrl-c / SIGTERM
-    // still cancel it mid-backoff via the select! below.
-    let sync = resilient_sync(&client, &contexts, &mut rooms);
-    run_until_shutdown(sync, start_rpc, async {
-        // The note stays queued; the next start transcribes it.
-        transcription.stop();
+    let routing = start_routing(&client, &contexts, catch_up);
+    let exit = match start_unless_stopped(routing, &contexts.filing).await {
+        Ok(Some((mut stop, mut rooms))) => {
+            println!("safehoused: entering sync loop (sync v2); ctrl-c to stop");
+            // #52: a transient network hiccup during /sync (timeout, DNS
+            // failure, connection refused, 5xx, 429) must not kill the daemon —
+            // a single `operation timed out` used to propagate straight to
+            // `main()`'s fatal path and left the daemon down for days.
+            // `resilient_sync` retries those with bounded exponential backoff,
+            // reserving a fatal return for genuinely unrecoverable errors
+            // (auth/config/unsupported endpoint). ctrl-c / SIGTERM still cancel
+            // it mid-backoff via the select! in `wait_for_shutdown`.
+            let sync = resilient_sync(&client, &contexts, &mut rooms);
+            let exit = wait_for_shutdown(&mut stop, sync, start_rpc).await;
+            speech.live = rooms.deferred.stop();
+            exit
+        }
+        // Stopped during catch-up, which runs no speech command of its own.
+        Ok(None) => Ok(()),
+        Err(err) => Err(err),
+    };
+    let flush = async {
         client
             .encryption()
             .backups()
             .wait_for_steady_state()
             .await?;
         Ok(())
-    })
-    .await
+    };
+    finish_shutdown(exit, flush, speech).await
 }
 
 // A fatal sync error can mean the homeserver is unreachable. Give pending
 // keys a chance to upload without indefinitely delaying a supervised restart.
 const ERROR_FLUSH_TIMEOUT: Duration = Duration::from_secs(15);
 
-async fn run_until_shutdown(
+/// The signals that ask the daemon to stop.
+///
+/// SIGTERM is the routine supervised-stop signal (systemd `stop`, launchctl
+/// `bootout`, bare `kill`), so it MUST reach the same clean-shutdown path as
+/// ctrl-c (SIGINT) — otherwise the default termination action skips the speech
+/// cleanup, the socket cleanup and the load-bearing backup flush, leaving any
+/// just-minted room key unrecoverable after a store loss (found live in Q-J).
+/// The daemon is unix-only by invariant D8, so no cfg(unix) guard is needed.
+struct StopSignals {
+    sigint: Signal,
+    sigterm: Signal,
+}
+
+impl StopSignals {
+    fn install() -> Result<Self> {
+        Ok(Self {
+            sigint: signal(SignalKind::interrupt()).context("install SIGINT handler")?,
+            sigterm: signal(SignalKind::terminate()).context("install SIGTERM handler")?,
+        })
+    }
+
+    async fn requested(&mut self) {
+        tokio::select! {
+            _ = self.sigint.recv() => println!("safehoused: shutdown requested"),
+            _ = self.sigterm.recv() => println!("safehoused: shutdown requested (SIGTERM)"),
+        }
+    }
+}
+
+/// A stop cancels catch-up, except while filing a note the queue refused.
+/// Keep polling that same routing future until it releases the guard at
+/// the mailbox write. No other task can finish the delivery for it.
+async fn start_unless_stopped(
+    startup: impl Future<Output = RoomTracking>,
+    filing: &tokio::sync::Mutex<()>,
+) -> Result<Option<(StopSignals, RoomTracking)>> {
+    let mut stop = StopSignals::install()?;
+    tokio::pin!(startup);
+    tokio::select! {
+        biased;
+        () = stop.requested() => {},
+        started = &mut startup => return Ok(Some((stop, started))),
+    }
+    tokio::select! {
+        biased;
+        _ = filing.lock() => {},
+        mut rooms = startup => {
+            // Catch-up finished in the same poll as the write. It may
+            // already have started a queued note, so join it before shutdown.
+            if let Some(job) = rooms.deferred.stop() {
+                let _ = job.await;
+            }
+        }
+    }
+    Ok(None)
+}
+
+async fn wait_for_shutdown(
+    stop: &mut StopSignals,
     sync: impl Future<Output = Result<()>>,
     start_rpc: impl FnOnce(tokio::sync::watch::Receiver<()>) -> tokio::task::JoinHandle<Result<()>>,
-    flush: impl Future<Output = Result<()>>,
 ) -> Result<()> {
-    // SIGTERM is the routine supervised-stop signal (systemd `stop`, launchctl
-    // `bootout`, bare `kill`), so it MUST reach the same clean-shutdown path as
-    // ctrl-c below — otherwise the default termination action skips both the
-    // socket cleanup and the load-bearing backup flush, leaving any just-minted
-    // room key unrecoverable after a store loss (found live in Q-J). The daemon
-    // is unix-only by invariant D8, so no cfg(unix) guard is needed. Register
-    // before the select! because installation can fail.
-    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        .context("install SIGTERM handler")?;
     let (stop_connections, connections) = tokio::sync::watch::channel(());
     let mut rpc = start_rpc(connections);
     let exit = tokio::select! {
@@ -683,14 +748,7 @@ async fn run_until_shutdown(
         result = &mut rpc => result
             .context("rpc task panicked")
             .and_then(|result| result.context("rpc server exited")),
-        _ = tokio::signal::ctrl_c() => {
-            println!("safehoused: shutdown requested");
-            Ok(())
-        }
-        _ = sigterm.recv() => {
-            println!("safehoused: shutdown requested (SIGTERM)");
-            Ok(())
-        }
+        () = stop.requested() => Ok(()),
     };
     // Dropping a JoinHandle detaches the listener. Stop it first so even
     // an immediate sync failure cannot race a late bind during the flush.
@@ -702,7 +760,53 @@ async fn run_until_shutdown(
     // holds its receiver until its request future and stream have been dropped.
     let _ = stop_connections.send(());
     stop_connections.closed().await;
+    exit
+}
 
+/// The speech tasks and slots the daemon must drain before Tokio shuts down.
+#[derive(Default)]
+struct SpeechShutdown {
+    live: Option<tokio::task::JoinHandle<Transcription>>,
+    backfill: Option<tokio::task::JoinHandle<()>>,
+    transcriber: Option<Arc<Transcriber>>,
+    synth: Option<Arc<Synthesizer>>,
+}
+
+impl SpeechShutdown {
+    async fn stop(self) {
+        // Sync and RPC have stopped. Join the remaining producers before
+        // checking the slots: abort alone can race a task about to start a command.
+        if let Some(worker) = self.backfill {
+            worker.abort();
+            let _ = worker.await;
+        }
+        if let Some(job) = self.live {
+            let _ = job.await;
+        }
+        if let Some(transcriber) = self.transcriber {
+            transcriber.wait_idle().await;
+        }
+        if let Some(synth) = self.synth {
+            synth.wait_idle().await;
+        }
+    }
+}
+
+async fn finish_shutdown(
+    exit: Result<()>,
+    flush: impl Future<Output = Result<()>>,
+    speech: SpeechShutdown,
+) -> Result<()> {
+    // Even a failed or timed-out backup must leave the runtime alive until
+    // the detached reapers have finished draining, killing and reaping.
+    let (result, ()) = tokio::join!(flush_backup(exit, flush), speech.stop());
+    if result.is_ok() {
+        println!("safehoused: bye");
+    }
+    result
+}
+
+async fn flush_backup(exit: Result<()>, flush: impl Future<Output = Result<()>>) -> Result<()> {
     // A room key minted moments ago may not have reached the server-side
     // backup yet; exiting without flushing makes it unrecoverable after a
     // store loss. Found live in Q-J.
@@ -717,12 +821,16 @@ async fn run_until_shutdown(
         return Err(cause);
     }
     flush.await?;
-    println!("safehoused: room-key backup flushed; bye");
+    println!("safehoused: room-key backup flushed");
     Ok(())
 }
 
 /// Shared by SDK membership handlers and ordered timeline delivery.
 struct HandlerContexts {
+    /// Held from the queue insert until the message is queued or filed.
+    filing: tokio::sync::Mutex<()>,
+    #[cfg(test)]
+    interrupt_delivery: Option<libc::c_int>,
     registry: Arc<Registry>,
     invite_allowlist: Arc<Option<Vec<String>>>,
     unknown_persona_ack: UnknownPersonaAck,
@@ -785,6 +893,8 @@ async fn start_routing(
     route_response(client, contexts, response, &mut rooms, pass).await;
     retry_undecryptable(client, contexts, &mut rooms).await;
     // Starts on the first waiting note without waiting for it (#389).
+    // Nothing may await after this: a stop that drops `start_routing` would
+    // lose the job's handle, and shutdown could not join it.
     rooms.deferred.pump(client, contexts).await;
     // Reconciliation and the boot sweep may have left rooms omitted by /sync.
     rooms.joined.retain(|id| {
@@ -806,9 +916,11 @@ async fn start_routing(
     rooms
 }
 
-/// What a queued event brings to its routing (#389).
+/// What an event brings to its routing (#389).
 #[derive(Default)]
-struct Turn {
+struct Turn<'a> {
+    /// No queued copy to recover on restart. A stop must let this write finish.
+    filing: Option<tokio::sync::MutexGuard<'a, ()>>,
     /// The finished transcription of this note.
     ready: Option<Transcription>,
     /// A redaction or edit of this event is waiting behind it.
@@ -823,7 +935,7 @@ async fn route_timeline_event(
     room: &Room,
     contexts: &HandlerContexts,
     raw: &Raw<AnySyncTimelineEvent>,
-    turn: Turn,
+    turn: Turn<'_>,
 ) {
     #[derive(Deserialize)]
     struct Shape {
@@ -849,6 +961,10 @@ async fn route_timeline_event(
             // A restart can route an event again, and by then it may decrypt.
             if let Ok(Some(id)) = raw.get_field::<String>("event_id") {
                 stop_waiting_for_key(room, contexts, &id).await;
+            }
+            #[cfg(test)]
+            if let Some(signal) = contexts.interrupt_delivery {
+                catch_up_tests::interrupt_delivery(signal).await;
             }
             if let Err(err) = on_message(
                 Raw::from_json(json.to_owned()),
@@ -1614,7 +1730,7 @@ async fn on_message(
     Ctx(egress): Ctx<EgressHandle>,
     Ctx(transcriber): Ctx<TranscribeHandle>,
     Ctx(UnknownPersonaAck(ack_unknown)): Ctx<UnknownPersonaAck>,
-    turn: Turn,
+    turn: Turn<'_>,
 ) -> Result<()> {
     let mut content: Value = raw
         .get_field("content")?
@@ -1676,7 +1792,6 @@ async fn on_message(
     // an agent". Transcription stays off entirely unless configured.
     let transcript_to_post = transcribe_audio_body(
         transcriber.as_ref(),
-        &client,
         &event,
         room.room_id().as_str(),
         &mut content,
@@ -1823,6 +1938,8 @@ async fn on_message(
         );
     }
 
+    drop(turn.filing);
+
     // #30: public-feed egress. Only runs when configured; the allowlist +
     // is_allowlisted gate lives inside `consider`. A native edit (`m.replace`)
     // of a source event inside its delay window suppresses the pending
@@ -1949,13 +2066,12 @@ async fn post_transcript_notice(
 /// is stored under the event id so the `read` op returns the same body. A
 /// transient failure (download error, killed or crashed transcriber, ...) is
 /// delivered with its note but not stored, so a later `read` can backfill the
-/// transcript. A live note never waits behind a backfill run: it cancels it
-/// (`Transcriber::transcribe`). An event that already has a stored
+/// transcript. The transcriber is not run here: `ready` is the queue's result
+/// (`deferred.rs`). An event that already has a stored
 /// body (a `read` backfilled it first, or the event is seen again) reuses it
 /// and is not transcribed a second time; its transcript is not re-posted.
 async fn transcribe_audio_body(
     voice: Option<&Arc<VoiceNotes>>,
-    client: &Client,
     event: &OriginalSyncRoomMessageEvent,
     room_id: &str,
     content: &mut Value,
@@ -1972,17 +2088,12 @@ async fn transcribe_audio_body(
         transcribe::apply_body(content, &body);
         return None;
     }
-    // A note that had to wait was transcribed already (`deferred.rs`); this
-    // runs the transcriber only if the queue could not take it.
-    let outcome = match ready {
-        Some(outcome) => outcome,
-        None => {
-            let audio_content = content.clone();
-            transcriber
-                .transcribe(&note, || fetch_audio(client.clone(), audio_content))
-                .await
-        }
-    };
+    // The queue transcribes (`deferred.rs`). Without a result it could not
+    // take the note, which is then delivered as it is: a command run here
+    // would hold up routing, and a stop during it would lose the note.
+    let outcome = ready.unwrap_or_else(|| {
+        Transcription::abandoned(&note, "not transcribed: it could not be queued".to_owned())
+    });
 
     transcribe::apply_to_content(content, &outcome);
     voice.persist(event_id, &outcome).await;
@@ -2241,10 +2352,11 @@ async fn retry_undecryptable(
             // No longer in the room: not mail for this daemon any more.
             _ => None,
         };
-        // Queued before it is forgotten, so a stop cannot lose it (#389).
-        let queued = match (&room, &decrypted) {
+        // Queue before forgetting, or hold the filing guard across both
+        // forgetting the retry row and delivering the message (#389).
+        let turn = match (&room, &decrypted) {
             (Some(room), Some(event)) => rooms.deferred.defer(room, contexts, event, true).await,
-            _ => false,
+            _ => None,
         };
         // Forgotten first: if this fails, delivering would repeat every sync.
         if let Err(err) = registry
@@ -2258,8 +2370,8 @@ async fn retry_undecryptable(
         }
         if let (Some(room), Some(event)) = (room, decrypted) {
             println!("safehoused: room key arrived for {event_id} in {room_id}; delivering it");
-            if !queued {
-                route_timeline_event(client, &room, contexts, &event, Turn::default()).await;
+            if let Some(turn) = turn {
+                route_timeline_event(client, &room, contexts, &event, turn).await;
             }
         }
     }
@@ -3950,16 +4062,87 @@ mod shutdown_tests {
         });
         let task = rpc.abort_handle();
         let mut started = false;
-        let result = run_until_shutdown(sync, |_| rpc, async {
-            started = true;
-            assert!(task.is_finished(), "RPC listener still running");
-            assert!(!path.try_exists().unwrap());
-            flush.await
-        })
+        let mut stop = StopSignals::install().unwrap();
+        let exit = wait_for_shutdown(&mut stop, sync, |_| rpc).await;
+        let result = finish_shutdown(
+            exit,
+            async {
+                started = true;
+                assert!(task.is_finished(), "RPC listener still running");
+                assert!(!path.try_exists().unwrap());
+                flush.await
+            },
+            SpeechShutdown::default(),
+        )
         .await;
         fs::remove_dir_all(dir).unwrap();
         assert!(started, "skipped room-key backup");
         result
+    }
+
+    async fn wait_for_file(path: &std::path::Path) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !path.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("wrapper did not reach the expected step");
+    }
+
+    #[tokio::test]
+    async fn shutdown_waits_for_active_and_timed_out_wrappers() {
+        for timed_out in [false, true] {
+            let dir = test_support::tempdir_in(std::path::Path::new("/tmp"), "sh-term");
+            let script = format!(
+                "trap 'echo stopping >&2; touch {d}/term; sleep 0.2; rm {d}/audio; exit 143' TERM; \
+                 touch {d}/audio; sleep 30 & wait",
+                d = dir.display()
+            );
+            let transcriber = Transcriber::open(TranscribeConfig {
+                command: vec!["/bin/sh".into(), "-c".into(), script],
+                timeout_seconds: if timed_out { 1 } else { 30 },
+                max_seconds: 600,
+                max_bytes: transcribe::DEFAULT_MAX_BYTES,
+                post_transcript: false,
+                backfill_per_read: 2,
+            })
+            .unwrap();
+            let worker = transcriber.clone();
+            let job = tokio::spawn(async move {
+                worker
+                    .transcribe(&Default::default(), || ready(Ok(vec![1])))
+                    .await
+            });
+            wait_for_file(&dir.join("audio")).await;
+            let live = if timed_out {
+                let outcome = job.await.unwrap();
+                assert!(matches!(
+                    outcome,
+                    Transcription::Fallback {
+                        kind: transcribe::FailureKind::Killed,
+                        ..
+                    }
+                ));
+                wait_for_file(&dir.join("term")).await;
+                None
+            } else {
+                job.abort();
+                Some(job)
+            };
+            let mut stop = StopSignals::install().unwrap();
+            let exit =
+                wait_for_shutdown(&mut stop, ready(Ok(())), |_| tokio::spawn(pending())).await;
+            let speech = SpeechShutdown {
+                live,
+                transcriber: Some(transcriber),
+                ..SpeechShutdown::default()
+            };
+            finish_shutdown(exit, ready(Ok(())), speech).await.unwrap();
+            assert!(dir.join("term").exists(), "wrapper missed TERM");
+            assert!(!dir.join("audio").exists(), "shutdown interrupted cleanup");
+            fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[tokio::test]
@@ -4235,21 +4418,30 @@ mod live_transcript_tests {
         (event, content)
     }
 
+    /// The transcriber run whose result the queue hands to routing.
+    async fn run(voice: &Arc<VoiceNotes>, client: &Client, content: &Value) -> Transcription {
+        let note = transcribe::audio_note_from_content(content).unwrap();
+        voice
+            .transcriber()
+            .transcribe(&note, || fetch_audio(client.clone(), content.clone()))
+            .await
+    }
+
     #[tokio::test]
     async fn a_transient_live_failure_is_delivered_but_not_stored() {
         let dir = test_support::tempdir("safehoused-live-voice");
         let client = offline_client().await;
         let voice = voice(&client, &dir.join("runs")).await;
         let (event, mut content) = audio_event();
+        let outcome = run(&voice, &client, &content).await;
         // The offline client cannot download the media: a failure note, but a
         // passing one, so a later `read` may still backfill the transcript.
         let posted = transcribe_audio_body(
             Some(&voice),
-            &client,
             &event,
             "!r:example.org",
             &mut content,
-            None,
+            Some(outcome),
         )
         .await;
         assert!(posted.is_none());
@@ -4268,13 +4460,13 @@ mod live_transcript_tests {
         // Twenty minutes, over the 600s cap with no placeholder to trim with:
         // no retry can change that.
         let (event, mut content) = audio_event_lasting(20 * 60 * 1000);
+        let outcome = run(&voice, &client, &content).await;
         transcribe_audio_body(
             Some(&voice),
-            &client,
             &event,
             "!r:example.org",
             &mut content,
-            None,
+            Some(outcome),
         )
         .await;
         let body = content["body"].as_str().unwrap().to_owned();
@@ -4302,15 +4494,8 @@ mod live_transcript_tests {
             )
             .await;
         let (event, mut content) = audio_event();
-        let posted = transcribe_audio_body(
-            Some(&voice),
-            &client,
-            &event,
-            "!r:example.org",
-            &mut content,
-            None,
-        )
-        .await;
+        let posted =
+            transcribe_audio_body(Some(&voice), &event, "!r:example.org", &mut content, None).await;
         assert!(posted.is_none(), "a reused transcript is not re-posted");
         assert_eq!(content["body"], "🎙 (voice note, 0:42) already done");
         assert!(!runs.exists(), "the model ran again");
@@ -4871,6 +5056,25 @@ mod catch_up_tests {
             invite_allowlist: Option<Vec<&str>>,
             voice: Option<&Gate>,
         ) -> Self {
+            let (client, contexts, catch_up) =
+                Self::boot(hs, dir, personas, egress, invite_allowlist, voice).await;
+            let rooms = start_routing(&client, &contexts, catch_up).await;
+            Daemon {
+                client,
+                contexts,
+                rooms,
+            }
+        }
+
+        /// [`Self::start_with`] up to, not including, [`start_routing`].
+        async fn boot(
+            hs: &Homeserver,
+            dir: &Path,
+            personas: Vec<String>,
+            egress: EgressHandle,
+            invite_allowlist: Option<Vec<&str>>,
+            voice: Option<&Gate>,
+        ) -> (Client, HandlerContexts, InitialSync) {
             let client = Client::builder()
                 .homeserver_url(&hs.url)
                 .sqlite_store(dir.join("store"), None)
@@ -4906,13 +5110,10 @@ mod catch_up_tests {
                 egress,
                 transcriber,
                 alone_watch: None,
+                filing: Default::default(),
+                interrupt_delivery: None,
             };
-            let rooms = start_routing(&client, &contexts, catch_up).await;
-            Daemon {
-                client,
-                contexts,
-                rooms,
-            }
+            (client, contexts, catch_up)
         }
 
         /// `run`'s live sync loop, until the daemon has been given everything

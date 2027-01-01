@@ -229,6 +229,16 @@ cp "$T/state-config" "$CONFIG"
 printf '%s\n' "socket_path = \"$T/home/agent\\nrpc.sock\\n\"" >>"$CONFIG"
 scenario "newline socket_path" "$T/home/"$'agent\nrpc.sock\n'
 
+# --- the unit leaves the first stop signal to the daemon ----------------------
+# A control-group kill would signal a running speech command directly.
+if [ "$(uname -s)" = Linux ]; then
+	UNIT="$T/home/.config/systemd/user/safehoused.service"
+	for setting in KillMode=mixed KillSignal=SIGINT TimeoutStopSec=120; do
+		grep -qx "$setting" "$UNIT" || fail "systemd unit lacks $setting"
+	done
+	pass "systemd unit stops the daemon first"
+fi
+
 expect_rejected() {
 	local label=$1 diagnostic=$2
 	cp "$CONFIG" "$T/config.before"
