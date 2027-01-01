@@ -86,19 +86,10 @@ with socket.socket(socket.AF_UNIX) as listener:
 EOF
 chmod 0755 "$T/stub-daemon"
 
-cat >"$T/bin/cargo" <<'EOF'
-#!/usr/bin/env bash
-# install.sh builds safehoused and safehouse-mcp from the repo root and installs
-# whatever Cargo's JSON messages name: publish the stub daemon (and an inert
-# shim) there and report both.
-mkdir -p target/release
-cp "$STUB_DAEMON" target/release/safehoused
-printf '#!/bin/sh\n' >target/release/safehouse-mcp
-for bin in safehoused safehouse-mcp; do
-	jq -cn --arg bin "$bin" --arg exe "$PWD/target/release/$bin" \
-		'{reason: "compiler-artifact", target: {kind: ["bin"], name: $bin}, executable: $exe}'
-done
-EOF
+# install.sh installs whatever Cargo's JSON messages name. The stub cargo shared
+# with test-install-verify.sh reports one binary per requested package, with
+# the stub daemon (STUB_DAEMON, set by run_installer) as safehoused.
+cp "$HERE/fixtures/stub-cargo.sh" "$T/bin/cargo"
 for cmd in systemctl launchctl; do
 	printf '#!/usr/bin/env bash\nexit 0\n' >"$T/bin/$cmd"
 done
