@@ -380,6 +380,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::test_support::Scratch;
     use crate::transcribe::{TranscribeConfig, DEFAULT_MAX_BYTES};
 
     async fn offline_client() -> Client {
@@ -694,20 +695,16 @@ mod tests {
         // The backfill's transcriber would run for 30s; the live note's own
         // timeout is 5s. The live note is transcribed at once, and the
         // cancelled backfill is left unstored and queued again by a later read.
-        let dir = std::env::temp_dir().join(format!(
-            "safehoused-backfill-preempt-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = Scratch::new("safehoused-backfill-preempt");
         let started = dir.join("started");
-        let script = format!(
-            "if [ \"$(cat)\" = slow ]; then touch {0}; sleep 30; fi; echo live text",
-            started.display()
-        );
+        // `started` is the script's `$1`.
+        let script = "if [ \"$(cat)\" = slow ]; then touch \"$1\"; sleep 30; fi; echo live text";
         let store =
             TranscriptStore::with_cipher(offline_client().await, StoreCipher::new().unwrap());
-        let mut cfg = config(&["/bin/sh", "-c", &script], 2);
+        let mut cfg = config(
+            &["/bin/sh", "-c", script, "sh", started.to_str().unwrap()],
+            2,
+        );
         cfg.timeout_seconds = 5;
         let (voice, mut rx) = VoiceNotes::new(Transcriber::open(cfg).unwrap(), store);
 
@@ -746,6 +743,5 @@ mod tests {
         assert_eq!(voice.stored("$old").await, None);
         voice.bodies_for_read(&events).await;
         assert!(rx.try_recv().is_ok(), "the preempted note is queued again");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
