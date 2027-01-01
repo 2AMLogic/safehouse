@@ -89,7 +89,10 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
-use crate::envelope::{Envelope, MatrixMeta};
+use crate::{
+    envelope::{Envelope, MatrixMeta},
+    sqlite::add_column_if_missing,
+};
 
 /// JSON object key that marks a `body` payload as an ephemeral coordination
 /// broadcast rather than agent-facing content — e.g. loom-daemon's
@@ -617,41 +620,11 @@ impl Mailbox {
         // #364: `acked` is the running total of evictions already acknowledged,
         // so `acked + unread` only ever grows and an `ack` token can name the
         // point it covers. `unread` keeps its meaning.
-        let has_acked: bool = conn
-            .prepare("SELECT 1 FROM pragma_table_info('evicted') WHERE name = 'acked'")
-            .and_then(|mut s| s.exists([]))
-            .context("inspecting mailbox schema")?;
-        if !has_acked {
-            conn.execute(
-                "ALTER TABLE evicted ADD COLUMN acked INTEGER NOT NULL DEFAULT 0",
-                [],
-            )
-            .context("adding acked column to mailbox schema")?;
-        }
-        // #194: `CREATE TABLE IF NOT EXISTS` won't add a column to a mailbox
-        // store created before it existed, so add the nullable `matrix`
-        // column explicitly when missing. Old rows read back as NULL.
-        let has_matrix: bool = conn
-            .prepare("SELECT 1 FROM pragma_table_info('messages') WHERE name = 'matrix'")
-            .and_then(|mut s| s.exists([]))
-            .context("inspecting mailbox schema")?;
-        if !has_matrix {
-            conn.execute("ALTER TABLE messages ADD COLUMN matrix TEXT", [])
-                .context("adding matrix column to mailbox schema")?;
-        }
-        // #229: same guarded-ALTER treatment for the nullable `redacts`
-        // column (JSON [`RedactionMeta`]). Must run *before* the idempotency
-        // index below, which names the column — a partial index on a missing
-        // column is a schema error, so on a pre-#229 store the index has to
-        // wait for the ALTER.
-        let has_redacts: bool = conn
-            .prepare("SELECT 1 FROM pragma_table_info('messages') WHERE name = 'redacts'")
-            .and_then(|mut s| s.exists([]))
-            .context("inspecting mailbox schema")?;
-        if !has_redacts {
-            conn.execute("ALTER TABLE messages ADD COLUMN redacts TEXT", [])
-                .context("adding redacts column to mailbox schema")?;
-        }
+        add_column_if_missing(&conn, "evicted", "acked", "INTEGER NOT NULL DEFAULT 0")?;
+        // #194 and #229: old rows have NULL metadata. Add `redacts` before
+        // creating the partial index below, which references it.
+        add_column_if_missing(&conn, "messages", "matrix", "TEXT")?;
+        add_column_if_missing(&conn, "messages", "redacts", "TEXT")?;
         // #229: per-persona idempotency for redaction notifications —
         // re-observing the same redaction (sync replay overlap) must not file
         // a second row for a persona. Scoped to redaction rows (`WHERE redacts

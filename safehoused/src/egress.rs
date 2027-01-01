@@ -70,6 +70,7 @@ use tokio::sync::Mutex;
 use crate::{
     config_secrets,
     envelope::{validate_completion_meta, Envelope},
+    sqlite::add_column_if_missing,
 };
 
 /// How often the background publisher wakes to flush rows whose delay has
@@ -728,28 +729,6 @@ impl Egress {
             }
         }
     }
-}
-
-/// Add `column` to `table` if it isn't already present. `ALTER TABLE ... ADD
-/// COLUMN` has no `IF NOT EXISTS` form, so this checks `pragma_table_info`
-/// first — needed to safely open an `egress.sqlite3` file written by #30
-/// (before `attempts`/`failed` existed) without erroring on every later boot.
-fn add_column_if_missing(conn: &Connection, table: &str, column: &str, decl: &str) -> Result<()> {
-    let exists: bool = conn
-        .prepare(&format!(
-            "SELECT 1 FROM pragma_table_info('{table}') WHERE name = ?1"
-        ))
-        .context("preparing pragma_table_info query")?
-        .exists(params![column])
-        .context("checking for existing column")?;
-    if !exists {
-        conn.execute(
-            &format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"),
-            [],
-        )
-        .with_context(|| format!("adding {table}.{column}"))?;
-    }
-    Ok(())
 }
 
 /// Current wall-clock time in whole seconds since the Unix epoch.
@@ -1496,6 +1475,10 @@ mod tests {
     async fn opening_a_pre_31_store_adds_attempts_and_failed_columns() {
         let dir = crate::test_support::tempdir("safehoused-egress-test");
         let db = dir.join("egress.sqlite3");
+        let sink = dir.join("sink.jsonl");
+        let cfg = config(&["!r:x"], &["nothing"], 0, sink.clone());
+        let old_payload = json!({"schema": "completion-v1", "ref": "before"});
+        let new_payload = json!({"schema": "completion-v1", "ref": "after"});
         {
             // Simulate a #30-vintage store: the base table, no attempts/failed.
             let conn = Connection::open(&db).unwrap();
@@ -1511,21 +1494,41 @@ mod tests {
                 );",
             )
             .unwrap();
+            conn.execute(
+                "INSERT INTO pending_publish (room_id, event_id, publish_after, payload_json) \
+                 VALUES ('!r:x', '$old', 0, ?1)",
+                [old_payload.to_string()],
+            )
+            .unwrap();
         }
-        // Opening through Egress::open must migrate in the new columns rather
-        // than erroring on the pre-existing table, and the migrated schema
-        // must work end to end (enqueue + publish).
-        let egress = Egress::open(
-            config(&["!r:x"], &["nothing"], 0, dir.join("sink.jsonl")),
-            &db,
-        )
-        .unwrap();
+        // The retry defaults must work for rows queued on either side of the upgrade.
+        let egress = Egress::open(cfg.clone(), &db).unwrap();
         egress
-            .enqueue("!r:x", "$1", 0, &json!({"schema": "completion-v1"}))
+            .enqueue("!r:x", "$new", 0, &new_payload)
             .await
             .unwrap();
         let due = egress.publish_due(0).await.unwrap();
-        assert_eq!(due.len(), 1, "a migrated store must still publish");
+        assert_eq!(due.len(), 2);
+        assert_eq!(due[0].event_id, "$old");
+        assert_eq!(due[1].event_id, "$new");
+        drop(egress);
+
+        let reopened = Egress::open(cfg, &db).unwrap();
+        assert!(reopened.publish_due(0).await.unwrap().is_empty());
+
+        // After both polls, the sink must contain each row's original payload exactly once.
+        let delivered: Vec<Value> = std::fs::read_to_string(sink)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(
+            delivered,
+            [
+                json!({"room_id": "!r:x", "event_id": "$old", "payload": old_payload}),
+                json!({"room_id": "!r:x", "event_id": "$new", "payload": new_payload}),
+            ]
+        );
         std::fs::remove_dir_all(dir).ok();
     }
 
