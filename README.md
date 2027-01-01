@@ -596,7 +596,8 @@ It reads live from the homeserver's relations API, not the sync cache. Rows are 
 (`origin_server_ts`, ms) then `event_id`, and carry no message body. Redacted reactions are left
 out. A reaction another client encrypted is decrypted; one the daemon can't decrypt is counted in
 `undecryptable` (whatever its key, since the key is encrypted too) rather than dropped. `truncated`
-is `true` when more matching reactions exist than were returned. The full rules are in
+is `true` if the output limit left out matches or the scan reached 1,000 annotations with more
+still to read. The full rules are in
 [envelope-v1 §7c](docs/protocol/envelope-v1.md#7c-reading-reactions--the-reactions-op).
 
 As with every op, a request `id` is echoed back on the reply, and any failure (bad key, unknown
@@ -604,6 +605,15 @@ room, unknown event) is `{"ok": false, "error": "<reason>"}`.
 
 Run `safehouse-mcp --help` for the full flag list. With no subcommand (or on a bare TTY), the
 binary keeps its original behavior unchanged: a stdio MCP server for an MCP client to launch.
+
+**A flag's value can be any text except `--help`, `-h`, `--version` and `-V` (#648).** A value is
+taken as given even when it starts with a dash (`--body '--other'`). One of those four words in a
+value's place is an error that names the flag, and the command does not run:
+`safehouse-mcp leave --room fleet-ops --reason --help` neither prints the help nor leaves the room.
+It used to print the help and exit 0, which a script passing a variable as the value took for
+success. Where a flag may stand, including after a subcommand's other flags, the four words still
+print the help or the version and exit 0. To send a message that is exactly one of them, use the
+`safehouse_send` MCP tool.
 
 **Messages `read` can't decrypt (#252):** the `read` reply carries `undecryptable`, a count of
 events in the batch the daemon could not decrypt and so returned no row for (redacted events and
@@ -652,8 +662,13 @@ Every op the daemon answers, one row per entry in `OPS` (`safehoused/src/rpc.rs`
 (`readme_lists_every_advertised_op`) fails if this table and `OPS` disagree, naming the op. Fields are
 taken from the request parsers in `rpc.rs`. Every op takes an optional `id`, echoed on the reply.
 **`hello`** column: `yes` means the connection must have sent `hello` first (otherwise the reply is
-`hello first`); `status` alone does not need it. `room` is an id, name or alias of a joined room.
-Where the table allows `room` to be omitted, the daemon selects its sole joined room.
+`hello first`). Only `status` can run before `hello`.
+
+Pass a joined room's id, name or alias as a string in `room`, in `space` on `add_to_space`, or in
+`parent` on `create_room`. The daemon rejects a whole `list_rooms` row or any other non-string value
+except `null` for an optional room selector. Where the table allows `room` to be omitted, omitting it
+or passing `null` selects the sole joined room. The same applies to `space` on `add_to_space`.
+An omitted or `null` `parent` creates the room outside any Space.
 
 Use the documented JSON types even for optional fields. For example, send `"task_id": "629"`
 and `"wake": true`. A numeric task ID or a quoted boolean returns `ok: false` with an error naming
@@ -879,7 +894,8 @@ it's safe to display embedded tokens.
 The firewall fails **closed** if an explicitly configured file is missing, the file doesn't parse,
 or a `remote` rule requires a repository config the shim can't read. With no deny file, behavior is
 unchanged. `--help` and `--version` still work from inside a denied repository because they reach
-no room.
+no room. Everything else is refused before the shim acts on an argument: it reports the firewall,
+not a mistake in the flags, and reads no `send-image` file.
 
 `path` rules match whole directory names. `path /` covers every working directory. `path ~` and
 `path ~/` cover `$HOME` and everything under it. If `HOME` is set to an empty string, `~` expands to

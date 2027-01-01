@@ -108,12 +108,9 @@ const MAX_REACTIONS_LIMIT: u64 = 100;
 /// unset `limit` is bounded by `mailbox::DEFAULT_CHECK_LIMIT` instead (#188).
 const MAX_CHECK_LIMIT: u64 = 1000;
 
-/// The relations API page size the `reactions` op asks for, and the most
-/// annotations it reads for one call before it stops and reports
-/// `truncated` (#252). The ceiling keeps one request from walking an unbounded
-/// pile of reactions; the page size is the largest a homeserver is likely to
-/// honour.
-const REACTIONS_PAGE: u32 = 100;
+/// Maximum relations API page size and total annotations examined per
+/// `reactions` call (#252, #588), independent of the output limit.
+const REACTIONS_PAGE: usize = 100;
 const MAX_REACTIONS_SCANNED: usize = 1000;
 
 /// The `error` a `redact` gets for any target that is not one of this
@@ -130,7 +127,7 @@ const ROUTING_UNRESOLVED: &str = "unresolved";
 
 use crate::{
     envelope::{self, Envelope},
-    mailbox::{Mailbox, MailboxCheckResult},
+    mailbox::Mailbox,
     transcribe,
     transcripts::VoiceNotes,
     tts::{self, Synthesizer},
@@ -818,20 +815,6 @@ impl Registry {
         }
     }
 
-    /// #302: durably note that `event_id` addressed the thread rooted at
-    /// `thread_root` to `persona` — see [`Mailbox::record_thread_target`].
-    pub async fn record_thread_target(
-        &self,
-        room_id: &str,
-        thread_root: &str,
-        persona: &str,
-        event_id: &str,
-    ) -> anyhow::Result<()> {
-        self.mailbox
-            .record_thread_target(room_id, thread_root, persona, event_id)
-            .await
-    }
-
     /// Best-effort recovery of saved routes for a page of room history.
     pub async fn recorded_thread_targets<'a>(
         &self,
@@ -849,22 +832,6 @@ impl Registry {
                 eprintln!("safehoused: reading the recorded routes of {room_id} failed: {err:#}");
                 HashMap::new()
             })
-    }
-
-    /// Unread mailbox envelopes for `persona` — the `check` op / MCP tool.
-    /// See [`Mailbox::check`] for the peek/limit/cursor/default-cap semantics.
-    pub async fn check(
-        &self,
-        persona: &str,
-        advance: bool,
-        limit: Option<u32>,
-    ) -> anyhow::Result<MailboxCheckResult> {
-        self.mailbox.check(persona, advance, limit).await
-    }
-
-    /// Acknowledge a `check` reply — the `ack` op. See [`Mailbox::ack`].
-    pub async fn ack(&self, persona: &str, token: &str) -> anyhow::Result<bool> {
-        self.mailbox.ack(persona, token).await
     }
 }
 
@@ -1078,7 +1045,7 @@ async fn handle_op(
         "send" => {
             let outbound = build_send_envelope(persona, &mut req)?;
             let env = &outbound.env;
-            let room = resolve_room(client, req.get("room").and_then(Value::as_str))?;
+            let room = requested_room(client, &req, "room")?;
             // D6, before any root claim, so a refusal holds nothing. Covers
             // the voice reply too.
             ensure_encrypted("send", &room).await?;
@@ -1191,7 +1158,7 @@ async fn handle_op(
         }
         "send_image" => {
             let img = parse_send_image(&req)?;
-            let room = resolve_room(client, req.get("room").and_then(Value::as_str))?;
+            let room = requested_room(client, &req, "room")?;
             // #443: `img` and `room` are owned, and the request still holds
             // the image as Base64.
             drop(req);
@@ -1228,7 +1195,7 @@ async fn handle_op(
         }
         "fetch_media" => {
             let event_id = parse_event_id("fetch_media", &req)?;
-            let room = resolve_room(client, req.get("room").and_then(Value::as_str))?;
+            let room = requested_room(client, &req, "room")?;
             let event = room
                 .event(&event_id, None)
                 .await
@@ -1346,17 +1313,17 @@ async fn handle_op(
             // with its `m.relates_to` in the clear, which is how the
             // homeserver files it under the target. `Room::relations`
             // decrypts each one; one that stays encrypted is counted in
-            // `undecryptable`, never dropped silently (`reaction_rows`).
+            // `undecryptable`, never dropped silently (`ReactionScan`).
             let target = parse_reactions(&req)?;
             let room = resolve_room(client, Some(required_room("reactions", &req)?))?;
-            let mut events: Vec<Value> = Vec::new();
-            let mut from: Option<String> = None;
-            let mut unscanned = true;
-            while events.len() < MAX_REACTIONS_SCANNED {
+            let mut scan = ReactionScan::default();
+            let mut remaining = MAX_REACTIONS_SCANNED;
+            let mut from = None;
+            let unscanned = loop {
                 let options = RelationsOptions {
-                    from: from.take(),
+                    from,
                     dir: Direction::Forward,
-                    limit: Some(UInt::from(REACTIONS_PAGE)),
+                    limit: Some(UInt::from(remaining.min(REACTIONS_PAGE) as u32)),
                     include_relations: IncludeRelations::RelationsOfType(RelationType::Annotation),
                     recurse: false,
                 };
@@ -1364,26 +1331,26 @@ async fn handle_op(
                     .relations(target.event_id.clone(), options)
                     .await
                     .context("reading the event's reactions")?;
+                // Charge every SDK entry before parsing or filtering. A
+                // homeserver can return more than the requested limit.
                 let fetched = page.chunk.len();
-                events.extend(page.chunk.iter().filter_map(|event| {
-                    serde_json::from_str::<Value>(event.raw().json().get()).ok()
-                }));
-                match page.next_batch_token {
-                    // An empty page with a token would loop; treat it as the end.
-                    Some(token) if fetched > 0 => from = Some(token),
-                    _ => {
-                        unscanned = false;
-                        break;
+                let count = fetched.min(remaining);
+                remaining -= count;
+                for event in page.chunk.into_iter().take(count) {
+                    if let Ok(parsed) = serde_json::from_str(event.raw().json().get()) {
+                        scan.record(parsed, target.event_id.as_str(), target.key.as_deref());
                     }
                 }
-            }
-            let found = reaction_rows(
-                &events,
-                target.event_id.as_str(),
-                target.key.as_deref(),
-                target.limit,
-                unscanned,
-            );
+                from = page.next_batch_token;
+                if remaining == 0 {
+                    break fetched > count || from.is_some();
+                }
+                // An empty page with a token would loop. Treat it as the end.
+                if fetched == 0 || from.is_none() {
+                    break false;
+                }
+            };
+            let found = scan.finish(target.limit, unscanned);
             let mut reply = json!({
                 "ok": true,
                 "room_id": room.room_id().as_str(),
@@ -1406,19 +1373,18 @@ async fn handle_op(
             let invites = optional(&req, "invite", "an array", Value::as_array)?;
             // Optionally create the room already linked under an existing space,
             // resolved through the same id/name/alias path as everything else.
-            let parent = match req.get("parent").and_then(Value::as_str) {
-                Some(p) => {
-                    let parent = resolve_room(client, Some(p))?;
-                    // Symmetry with `add_to_space`: refuse to write an
-                    // `m.space.child` into a plain message room.
-                    anyhow::ensure!(
-                        parent.is_space(),
-                        "parent room {:?} is not a Space (m.space)",
-                        parent.room_id().as_str()
-                    );
-                    Some(parent)
-                }
-                None => None,
+            let parent = if req["parent"].is_null() {
+                None
+            } else {
+                let parent = requested_room(client, &req, "parent")?;
+                // As in `add_to_space`, never write an `m.space.child`
+                // into a plain message room.
+                anyhow::ensure!(
+                    parent.is_space(),
+                    "parent room {:?} is not a Space (m.space)",
+                    parent.room_id().as_str()
+                );
+                Some(parent)
             };
             let mut request = CreateRoomRequest::new();
             request.name = Some(name.to_owned());
@@ -1489,8 +1455,7 @@ async fn handle_op(
             let user_id: OwnedUserId = user
                 .try_into()
                 .with_context(|| format!("invalid user id {user:?}"))?;
-            let room = resolve_room(client, req.get("room").and_then(Value::as_str))
-                .context("resolving `room`")?;
+            let room = requested_room(client, &req, "room").context("resolving `room`")?;
             room.invite_user_by_id(&user_id)
                 .await
                 .with_context(|| format!("inviting {user} to {}", room.room_id()))?;
@@ -1512,17 +1477,7 @@ async fn handle_op(
             // watcher uses: a left-but-remembered room is the #57 stale-entry
             // hazard — it keeps being thread-replayed at boot and stays
             // addressable over RPC.
-            // `room` is mandatory here, unlike every other room-taking op:
-            // `resolve_room(None)` falls through to "the sole joined room",
-            // which is a convenience worth having for `send`/`read` and a
-            // hazard for a destructive op — on a host that happens to be in
-            // exactly one room, a `leave` that forgot its `room` field would
-            // silently leave that room. Required explicitly, so the shorthand
-            // can never apply.
-            let spec = req
-                .get("room")
-                .and_then(Value::as_str)
-                .context("`room` required for `leave`")?;
+            let spec = required_room("leave", &req)?;
             let reason = optional_str(&req, "reason")?;
             let room = resolve_room(client, Some(spec)).context("resolving `room`")?;
             let room_id = room.room_id().to_string();
@@ -1539,15 +1494,13 @@ async fn handle_op(
             }))
         }
         "add_to_space" => {
-            let space = resolve_room(client, req.get("space").and_then(Value::as_str))
-                .context("resolving `space`")?;
+            let space = requested_room(client, &req, "space").context("resolving `space`")?;
             anyhow::ensure!(
                 space.is_space(),
                 "room {:?} is not a Space (m.space)",
                 space.room_id().as_str()
             );
-            let room = resolve_room(client, req.get("room").and_then(Value::as_str))
-                .context("resolving `room`")?;
+            let room = requested_room(client, &req, "room").context("resolving `room`")?;
             // Idempotent: only skip the write when *both* halves are already
             // present. A half-link (one side written, the other lost to a
             // mid-write crash) reports `false` and is repaired by re-running the
@@ -1593,8 +1546,7 @@ async fn handle_op(
             // shorthand `resolve_room` offers is fine here (contrast `leave`).
             // Served from the state the sync already holds: no extra CS-API
             // round trip.
-            let room = resolve_room(client, req.get("room").and_then(Value::as_str))
-                .context("resolving `room`")?;
+            let room = requested_room(client, &req, "room").context("resolving `room`")?;
             let present = room
                 .members(RoomMemberships::JOIN | RoomMemberships::INVITE)
                 .await
@@ -1612,7 +1564,7 @@ async fn handle_op(
             let limit = optional(&req, "limit", "a non-negative integer", Value::as_u64)?
                 .unwrap_or(20)
                 .min(100);
-            let room = resolve_room(client, req.get("room").and_then(Value::as_str))?;
+            let room = requested_room(client, &req, "room")?;
             let mut options = MessagesOptions::backward();
             options.limit = (limit as u32).into();
             let batch = room.messages(options).await?;
@@ -1651,7 +1603,10 @@ async fn handle_op(
             // come back in fewer rows than `limit` — reported via
             // `more_available`/`remaining` like any other truncation.
             let check = parse_check(&req)?;
-            let result = registry.check(persona, !check.peek, check.limit).await?;
+            let result = registry
+                .mailbox
+                .check(persona, !check.peek, check.limit)
+                .await?;
             let mut reply = json!({
                 "ok": true,
                 "advanced": !check.peek,
@@ -1690,7 +1645,7 @@ async fn handle_op(
                 .get("token")
                 .and_then(Value::as_str)
                 .context("ack `token` must be a string")?;
-            let advanced = registry.ack(persona, token).await?;
+            let advanced = registry.mailbox.ack(persona, token).await?;
             Ok(json!({"ok": true, "advanced": advanced}))
         }
         other => anyhow::bail!("unknown op {other:?}"),
@@ -2317,7 +2272,7 @@ fn parse_reactions(req: &Value) -> Result<ReactionsRequest> {
     let event_id = parse_event_id("reactions", req)?;
     let key = optional_str(req, "key")?;
     if let Some(key) = key {
-        // Apply the same rule as `react` and `reaction_rows`.
+        // Apply the same rule as `react` and `ReactionScan`.
         validate_reaction_key(key)?;
     }
     let limit = optional(req, "limit", "a non-negative integer", Value::as_u64)?
@@ -2330,7 +2285,7 @@ fn parse_reactions(req: &Value) -> Result<ReactionsRequest> {
     })
 }
 
-/// What `reaction_rows` makes of a relations-API result.
+/// The result of one live relations scan.
 #[derive(Debug)]
 struct FoundReactions {
     rows: Vec<Value>,
@@ -2338,94 +2293,94 @@ struct FoundReactions {
     truncated: bool,
 }
 
-/// The `reactions` op's rows (#252), from the annotation events the relations
-/// API returned for `target` (decrypted where the daemon could). Split out of
-/// `handle_op` so it is testable without a homeserver.
-///
-/// - A redacted reaction (`unsigned.redacted_because`) is no reaction and is
-///   skipped, counted nowhere.
-/// - An event still `m.room.encrypted` after the decryption attempt is
-///   counted in `undecryptable`. Its key is unknown, so it is counted whether
-///   or not the request filtered on a `key`.
-/// - Otherwise a row needs an `m.reaction` whose `m.relates_to` is an
-///   `m.annotation` of `target` with a key `react` would accept (1–16 bytes,
-///   no control characters): this op is no side door for long text. A
-///   decrypted relation pointing anywhere else is not a reaction on `target`.
-/// - Rows are deduplicated by event id, sorted by `ts` then event id, and cut
-///   to `limit`. `truncated` says more rows exist than were returned, or that
-///   the scan stopped (`unscanned`) before the relations ran out.
-///
-/// The sort runs over fields borrowed from `events`; only the rows that
-/// survive the cut become JSON (#460). Every event is still examined whatever
-/// the `limit`: a row past a full page can sort first, and `undecryptable`
-/// counts them all.
-fn reaction_rows(
-    events: &[Value],
-    target: &str,
-    key: Option<&str>,
-    limit: usize,
-    unscanned: bool,
-) -> FoundReactions {
-    let mut seen = HashSet::new();
-    let mut rows: Vec<(u64, &str, &str, &str)> = Vec::new();
-    let mut undecryptable = 0u64;
-    for event in events {
-        let redacted = event
+struct Reaction {
+    ts: u64,
+    sender: String,
+    key: String,
+}
+
+/// Retain only the first non-redacted occurrence of each id across pages.
+/// `None` reserves an id even when the event was filtered out or encrypted.
+#[derive(Default)]
+struct ReactionScan {
+    by_id: HashMap<String, Option<Reaction>>,
+    undecryptable: u64,
+}
+
+impl ReactionScan {
+    fn record(&mut self, mut event: Value, target: &str, key: Option<&str>) {
+        fn take_string(object: &mut Value, name: &str) -> Option<String> {
+            match object.get_mut(name)?.take() {
+                Value::String(s) => Some(s),
+                _ => None,
+            }
+        }
+
+        if event
             .get("unsigned")
             .and_then(|u| u.get("redacted_because"))
-            .is_some();
-        if redacted {
-            continue;
+            .is_some()
+        {
+            return;
         }
-        let Some(event_id) = event.get("event_id").and_then(Value::as_str) else {
-            continue;
+        let Some(event_id) = take_string(&mut event, "event_id") else {
+            return;
         };
-        if !seen.insert(event_id) {
-            continue;
-        }
-        match event.get("type").and_then(Value::as_str) {
-            Some("m.room.encrypted") => {
-                undecryptable += 1;
-                continue;
+        self.by_id.entry(event_id).or_insert_with(|| {
+            match event.get("type")?.as_str()? {
+                "m.room.encrypted" => {
+                    // The key is unknown, so count this id under any filter.
+                    self.undecryptable += 1;
+                    return None;
+                }
+                "m.reaction" => {}
+                _ => return None,
             }
-            Some("m.reaction") => {}
-            _ => continue,
-        }
-        let Some(relation) = event.get("content").and_then(|c| c.get("m.relates_to")) else {
-            continue;
-        };
-        let field = |name: &str| relation.get(name).and_then(Value::as_str);
-        if field("rel_type") != Some("m.annotation") || field("event_id") != Some(target) {
-            continue;
-        }
-        let Some(found_key) = field("key") else {
-            continue;
-        };
-        if validate_reaction_key(found_key).is_err() || key.is_some_and(|k| k != found_key) {
-            continue;
-        }
-        let (Some(sender), Some(ts)) = (
-            event.get("sender").and_then(Value::as_str),
-            event.get("origin_server_ts").and_then(Value::as_u64),
-        ) else {
-            continue;
-        };
-        rows.push((ts, event_id, sender, found_key));
-    }
-    // `seen` leaves one row per event id, so `(ts, event_id)` is a total
-    // order and an unstable sort gives the same answer as a stable one.
-    rows.sort_unstable_by_key(|&(ts, event_id, ..)| (ts, event_id));
-    let truncated = unscanned || rows.len() > limit;
-    FoundReactions {
-        rows: rows
-            .into_iter()
-            .take(limit)
-            .map(|(ts, event_id, sender, key)| {
-                json!({"event_id": event_id, "sender": sender, "key": key, "ts": ts})
+            let relation = event.get_mut("content")?.get_mut("m.relates_to")?;
+            if relation.get("rel_type")?.as_str()? != "m.annotation"
+                || relation.get("event_id")?.as_str()? != target
+            {
+                return None;
+            }
+            // Enforce the same key rules as `react` so a row cannot carry long text.
+            let found_key = take_string(relation, "key")?;
+            if validate_reaction_key(&found_key).is_err() || key.is_some_and(|k| k != found_key) {
+                return None;
+            }
+            Some(Reaction {
+                ts: event.get("origin_server_ts")?.as_u64()?,
+                sender: take_string(&mut event, "sender")?,
+                key: found_key,
             })
-            .collect(),
-        undecryptable,
-        truncated,
+        });
+    }
+
+    /// A late page can change who claimed first. Sort all matches before
+    /// applying even a zero limit, and build JSON only for returning rows (#460).
+    fn finish(self, limit: usize, unscanned: bool) -> FoundReactions {
+        let mut rows: Vec<_> = self
+            .by_id
+            .into_iter()
+            .filter_map(|(id, row)| row.map(|row| (id, row)))
+            .collect();
+        rows.sort_unstable_by(|(id_a, a), (id_b, b)| (a.ts, id_a).cmp(&(b.ts, id_b)));
+        let truncated = unscanned || rows.len() > limit;
+        FoundReactions {
+            rows: rows
+                .into_iter()
+                .take(limit)
+                .map(|(id, row)| {
+                    Value::from_iter([
+                        ("event_id", Value::String(id)),
+                        ("sender", Value::String(row.sender)),
+                        ("key", Value::String(row.key)),
+                        ("ts", Value::from(row.ts)),
+                    ])
+                })
+                .collect(),
+            undecryptable: self.undecryptable,
+            truncated,
+        }
     }
 }
 
@@ -2440,10 +2395,9 @@ fn parse_event_id(op: &str, req: &Value) -> Result<OwnedEventId> {
         .map_err(|_| anyhow::anyhow!("event_id {event_id:?} is not an event id"))
 }
 
-/// The `room` of a `react`/`redact`/`reactions` request. Mandatory, unlike `send`'s: an
-/// event id only means something inside its room, so `resolve_room`'s "the
-/// sole joined room" shorthand could only ever guess — and for `redact`, as
-/// for `leave`, a guess is a hazard.
+/// `leave` and the reaction ops require an explicit room. An event id only
+/// means something inside its room, and guessing is destructive for `leave`
+/// and `redact`.
 fn required_room<'a>(op: &str, req: &'a Value) -> Result<&'a str> {
     req.get("room")
         .and_then(Value::as_str)
@@ -2593,6 +2547,12 @@ fn room_matches(room: &Room, spec: &str) -> bool {
         || room.name().as_deref() == Some(spec)
         || room.canonical_alias().is_some_and(|a| a.as_str() == spec)
         || room.alt_aliases().iter().any(|a| a.as_str() == spec)
+}
+
+/// Only omission and null may select the sole joined room. Treating a
+/// malformed selector as absent could send to the wrong audience (#629).
+fn requested_room(client: &Client, req: &Value, field: &str) -> Result<Room> {
+    resolve_room(client, optional_str(req, field)?)
 }
 
 /// Room by id, name, or alias, or the sole joined room when `spec` is omitted.
@@ -4365,6 +4325,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             registry
+                .mailbox
                 .check("research_agent", true, None)
                 .await
                 .unwrap()
@@ -4372,6 +4333,7 @@ mod tests {
             1
         );
         assert!(registry
+            .mailbox
             .check("writer_agent", true, None)
             .await
             .unwrap()
@@ -4390,6 +4352,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             registry
+                .mailbox
                 .check("writer_agent", true, None)
                 .await
                 .unwrap()
@@ -4398,6 +4361,7 @@ mod tests {
         );
         assert_eq!(
             registry
+                .mailbox
                 .check("research_agent", true, None)
                 .await
                 .unwrap()
@@ -4670,12 +4634,14 @@ mod tests {
             .await
             .unwrap();
         assert!(registry
+            .mailbox
             .check("writer_agent", true, None)
             .await
             .unwrap()
             .is_empty());
         assert_eq!(
             registry
+                .mailbox
                 .check("research_agent", true, None)
                 .await
                 .unwrap()
@@ -4701,6 +4667,7 @@ mod tests {
             .await
             .unwrap();
         assert!(registry
+            .mailbox
             .check("writer_agent", true, None)
             .await
             .unwrap()
@@ -5100,7 +5067,11 @@ mod tests {
 
         // The recipient consumes the reply, and its next delivery collects
         // the row: nothing on record places the reply any more.
-        registry.check("research_agent", true, None).await.unwrap();
+        registry
+            .mailbox
+            .check("research_agent", true, None)
+            .await
+            .unwrap();
         registry
             .mailbox_deliver(
                 false,
@@ -5196,7 +5167,11 @@ mod tests {
         }
         // What the reply is built from: the two blobs that decode come back
         // as metadata with no field set, not as `None`.
-        let stored = registry.check("writer_agent", false, None).await.unwrap();
+        let stored = registry
+            .mailbox
+            .check("writer_agent", false, None)
+            .await
+            .unwrap();
         let empty = Some(crate::envelope::MatrixMeta::default());
         assert_eq!(
             stored.iter().map(|e| &e.matrix).collect::<Vec<_>>(),
@@ -5303,7 +5278,7 @@ mod tests {
             .await
             .unwrap();
         for persona in ["writer_agent", "research_agent"] {
-            let got = registry.check(persona, true, None).await.unwrap();
+            let got = registry.mailbox.check(persona, true, None).await.unwrap();
             assert_eq!(got.len(), 1, "{persona} must be notified");
             assert_eq!(got[0].event_id, "$redaction1");
             assert_eq!(got[0].sender, "@safehoused:x");
@@ -5330,7 +5305,11 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let got = registry.check("writer_agent", true, None).await.unwrap();
+        let got = registry
+            .mailbox
+            .check("writer_agent", true, None)
+            .await
+            .unwrap();
         assert_eq!(got.len(), 1);
     }
 
@@ -5757,12 +5736,14 @@ mod tests {
         deliver(&registry, "writer_agent", "$w1").await;
         deliver(&registry, "writer_agent", "$w2").await;
         let older = registry
+            .mailbox
             .check("writer_agent", false, Some(1))
             .await
             .unwrap()
             .ack_token
             .unwrap();
         let newer = registry
+            .mailbox
             .check("writer_agent", false, None)
             .await
             .unwrap()
@@ -5776,7 +5757,7 @@ mod tests {
         let reply = call(&mut write, &mut read, json!({"op": "ack", "token": newer})).await;
         assert_eq!(reply["ok"], false, "{reply}");
         for persona in ["writer_agent", "research_agent"] {
-            let unread = registry.check(persona, false, None).await.unwrap();
+            let unread = registry.mailbox.check(persona, false, None).await.unwrap();
             assert!(!unread.entries.is_empty(), "{persona}");
         }
 
@@ -5795,7 +5776,7 @@ mod tests {
             json!(foreign_store),
         ] {
             let err = match token.as_str() {
-                Some(t) => registry.ack("writer_agent", t).await.is_err(),
+                Some(t) => registry.mailbox.ack("writer_agent", t).await.is_err(),
                 None => {
                     let req = json!({"op": "ack", "token": token});
                     call(&mut write, &mut read, req).await["ok"] == false
@@ -5803,12 +5784,20 @@ mod tests {
             };
             assert!(err, "{token} must be refused");
         }
-        let unread = registry.check("writer_agent", false, None).await.unwrap();
+        let unread = registry
+            .mailbox
+            .check("writer_agent", false, None)
+            .await
+            .unwrap();
         assert_eq!(unread.entries.len(), 2);
 
-        assert!(registry.ack("writer_agent", &newer).await.unwrap());
-        assert!(!registry.ack("writer_agent", &older).await.unwrap());
-        let unread = registry.check("writer_agent", false, None).await.unwrap();
+        assert!(registry.mailbox.ack("writer_agent", &newer).await.unwrap());
+        assert!(!registry.mailbox.ack("writer_agent", &older).await.unwrap());
+        let unread = registry
+            .mailbox
+            .check("writer_agent", false, None)
+            .await
+            .unwrap();
         assert!(unread.entries.is_empty());
     }
 
@@ -5818,6 +5807,7 @@ mod tests {
         let (_write, _read, registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
         let pending = || async {
             registry
+                .mailbox
                 .check("writer_agent", false, None)
                 .await
                 .unwrap()
@@ -5828,7 +5818,11 @@ mod tests {
         }
         let gc = || registry.mailbox.gc_with_cap("writer_agent", 3);
         gc().await.unwrap();
-        let reply = registry.check("writer_agent", false, None).await.unwrap();
+        let reply = registry
+            .mailbox
+            .check("writer_agent", false, None)
+            .await
+            .unwrap();
         assert_eq!(reply.evicted_unread, 2);
         let token = reply.ack_token.unwrap();
 
@@ -5838,15 +5832,81 @@ mod tests {
         gc().await.unwrap();
         assert_eq!(pending().await, 4);
 
-        registry.ack("writer_agent", &token).await.unwrap();
+        registry.mailbox.ack("writer_agent", &token).await.unwrap();
         assert_eq!(pending().await, 2);
-        registry.ack("writer_agent", &token).await.unwrap();
+        registry.mailbox.ack("writer_agent", &token).await.unwrap();
         assert_eq!(pending().await, 2);
 
         // The consuming check still clears what it reports.
-        let reply = registry.check("writer_agent", true, None).await.unwrap();
+        let reply = registry
+            .mailbox
+            .check("writer_agent", true, None)
+            .await
+            .unwrap();
         assert_eq!(reply.evicted_unread, 2);
         assert_eq!(pending().await, 0);
+    }
+
+    /// #601: a consuming `check` that fails replies `ok: false` and has
+    /// marked nothing read. A client shows no mail for that reply, so a
+    /// cursor that had already moved would cost it the page, and the count
+    /// of what the retention cap dropped along with it.
+    #[tokio::test]
+    async fn a_failed_consuming_check_leaves_its_mail_for_the_next_check() {
+        let dir = crate::test_support::Scratch::new("sh-rpc-store-id");
+        let db_path = dir.join("mailbox.sqlite3");
+        let registry = Registry::new(
+            vec!["writer_agent".to_owned()],
+            Mailbox::open(&db_path).unwrap(),
+        );
+        let (server, client_side) = UnixStream::pair().expect("socketpair");
+        let client = offline_client().await;
+        let conn_registry = registry.clone();
+        tokio::spawn(async move {
+            let _ = handle_conn(server, client, conn_registry).await;
+        });
+        let (read_half, mut write) = client_side.into_split();
+        let mut read = BufReader::new(read_half);
+        let hello = json!({"op": "hello", "persona": "writer_agent"});
+        call(&mut write, &mut read, hello).await;
+        for i in 0..5 {
+            deliver(&registry, "writer_agent", &format!("$e{i}")).await;
+        }
+        let gc = registry.mailbox.gc_with_cap("writer_agent", 3);
+        gc.await.unwrap();
+
+        // A reply with mail carries a token built from the store id. Make
+        // the id unreadable, as it is in a damaged store, from outside the
+        // daemon's own connection.
+        let store = rusqlite::Connection::open(&db_path).unwrap();
+        let id: String = store
+            .query_row("SELECT value FROM store_identity", [], |row| row.get(0))
+            .unwrap();
+        store
+            .execute("UPDATE store_identity SET value = x'00'", [])
+            .unwrap();
+        // Three unread rows, one to a page: a cursor that moved with each
+        // failure would leave the fourth check an empty mailbox to report.
+        for attempt in 1..=4 {
+            let check = json!({"op": "check", "limit": 1});
+            let reply = call(&mut write, &mut read, check).await;
+            assert_eq!(reply["ok"], false, "attempt {attempt}: {reply}");
+            assert!(
+                reply["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("reading mailbox store identity"),
+                "attempt {attempt}: {reply}"
+            );
+        }
+        store
+            .execute("UPDATE store_identity SET value = ?1", [id])
+            .unwrap();
+
+        let reply = call(&mut write, &mut read, json!({"op": "check"})).await;
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(event_ids(&reply), ["$e2", "$e3", "$e4"]);
+        assert_eq!(reply["evicted_unread"], 2, "{reply}");
     }
 
     #[test]
@@ -5997,6 +6057,14 @@ mod tests {
         })
     }
 
+    fn scan_reactions(events: impl IntoIterator<Item = Value>, key: Option<&str>) -> ReactionScan {
+        let mut scan = ReactionScan::default();
+        for event in events {
+            scan.record(event, "$t", key);
+        }
+        scan
+    }
+
     #[test]
     fn reaction_rows_keeps_only_live_annotations_of_the_target() {
         let mut redacted = reaction("$redacted", "$t", "🤖", 1);
@@ -6023,7 +6091,7 @@ mod tests {
             json!({"type": "m.room.encrypted", "event_id": "$sealed2", "content": {}}),
             json!({"type": "m.room.encrypted", "event_id": "$sealed2", "content": {}}),
         ];
-        let found = reaction_rows(&events, "$t", None, 50, false);
+        let found = scan_reactions(events, None).finish(50, false);
         let ids: Vec<&str> = found
             .rows
             .iter()
@@ -6040,6 +6108,31 @@ mod tests {
     }
 
     #[test]
+    fn reaction_rows_first_non_redacted_occurrence_wins() {
+        let mut redacted = reaction("$live", "$t", "🤖", 1);
+        redacted["unsigned"] = json!({"redacted_because": {}});
+        let sealed = |id: &str| json!({"type": "m.room.encrypted", "event_id": id});
+        let events = [
+            redacted,
+            reaction("$live", "$t", "🤖", 20),
+            reaction("$live", "$t", "🤖", 10),
+            sealed("$live"),
+            reaction("$filtered", "$t", "👍", 1),
+            reaction("$filtered", "$t", "🤖", 2),
+            sealed("$filtered"),
+            sealed("$sealed"),
+            sealed("$sealed"),
+            reaction("$sealed", "$t", "🤖", 1),
+        ];
+        let found = scan_reactions(events, Some("🤖")).finish(50, false);
+        assert_eq!(found.rows.len(), 1);
+        assert_eq!(found.rows[0]["event_id"], "$live");
+        assert_eq!(found.rows[0]["ts"], 20);
+        assert_eq!(found.undecryptable, 1);
+        assert!(!found.truncated);
+    }
+
+    #[test]
     fn reaction_rows_filters_by_key_and_truncates() {
         let events = [
             reaction("$c", "$t", "🤖", 3),
@@ -6047,7 +6140,8 @@ mod tests {
             reaction("$b", "$t", "🤖", 2),
             reaction("$a", "$t", "🤖", 2),
         ];
-        let found = reaction_rows(&events, "$t", Some("🤖"), 2, false);
+        let scan = || scan_reactions(events.clone(), Some("🤖"));
+        let found = scan().finish(2, false);
         let ids: Vec<&str> = found
             .rows
             .iter()
@@ -6055,12 +6149,12 @@ mod tests {
             .collect();
         assert_eq!(ids, ["$a", "$b"]);
         assert!(found.truncated);
-        let all = reaction_rows(&events, "$t", Some("🤖"), 3, false);
+        let all = scan().finish(3, false);
         assert_eq!((all.rows.len(), all.truncated), (3, false));
         // A scan that stopped before the relations ran out is truncated even
         // when every row it found fits.
-        assert!(reaction_rows(&events, "$t", Some("🤖"), 3, true).truncated);
-        let none = reaction_rows(&events, "$t", Some("🤖"), 0, false);
+        assert!(scan().finish(3, true).truncated);
+        let none = scan().finish(0, false);
         assert!(none.rows.is_empty() && none.truncated);
     }
 
@@ -6763,6 +6857,43 @@ mod tests {
         })
     }
 
+    /// Ten 99-entry pages leave room for ten more annotations. The only
+    /// claims are #1000 and (if present) #1001, which would sort first.
+    fn many_annotations(target: &str, query: &str) -> Value {
+        let number = |prefix: &str| {
+            query
+                .split('&')
+                .find_map(|kv| kv.strip_prefix(prefix))?
+                .parse::<usize>()
+                .ok()
+        };
+        let start = number("from=").unwrap_or(0);
+        let total = if target == "$exact" { 1000 } else { 1001 };
+        let count = if target == "$oversized" {
+            99 // Ignore the requested limit, even on the last page.
+        } else {
+            number("limit=").unwrap().min(99)
+        };
+        let end = (start + count).min(total);
+        let chunk: Vec<_> = (start + 1..=end)
+            .map(|n| {
+                let (key, ts) = match n {
+                    1000 => ("🤖", 20),
+                    1001 => ("🤖", 10),
+                    _ => ("👍", 1),
+                };
+                let mut event = reaction(&format!("$r{n}"), target, key, ts);
+                event["room_id"] = json!(FAKE_ROOM);
+                event
+            })
+            .collect();
+        let mut page = json!({"chunk": chunk});
+        if end < total {
+            page["next_batch"] = json!(end.to_string());
+        }
+        page
+    }
+
     fn percent_decode(s: &str) -> String {
         let bytes = s.as_bytes();
         let mut out = Vec::with_capacity(bytes.len());
@@ -6798,11 +6929,17 @@ mod tests {
             .map(|room| format!("/_matrix/client/v3/rooms/{room}/"))
             .find(|prefix| path.starts_with(prefix))
             .unwrap_or_default();
-        let relations = format!(
-            "/_matrix/client/v1/rooms/{FAKE_ROOM}/relations/{FAKE_OTHER_EVENT}/m.annotation"
-        );
+        let target = path
+            .strip_prefix(&format!("/_matrix/client/v1/rooms/{FAKE_ROOM}/relations/"))
+            .and_then(|rest| rest.strip_suffix("/m.annotation"));
+        match (method, target) {
+            ("GET", Some(FAKE_OTHER_EVENT)) => return (200, fake_annotations(query)),
+            ("GET", Some(id @ ("$more" | "$exact" | "$oversized"))) => {
+                return (200, many_annotations(id, query));
+            }
+            _ => {}
+        }
         match (method, path) {
-            ("GET", p) if p == relations => (200, fake_annotations(query)),
             ("GET", "/_matrix/client/versions") => (
                 200,
                 json!({"versions": ["v1.1", "v1.11"], "unstable_features": {}}),
@@ -7394,6 +7531,86 @@ mod tests {
         (write, read)
     }
 
+    /// #629, #646: malformed fields must fail before any room lookup on
+    /// the homeserver, attachment upload, or Space change.
+    fn assert_no_room_requests(hs: &FakeHomeserver) {
+        for req in hs.requests.lock().unwrap().iter() {
+            assert!(
+                !req.path.contains("/rooms/")
+                    && !req.path.contains("/media/")
+                    && !req.path.ends_with("/createRoom"),
+                "unexpected request: {req:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_room_never_selects_the_only_joined_room() {
+        let hs = FakeHomeserver::start().await;
+        let (mut write, mut read) = spawn_live_conn(&hs).await;
+        for mut req in [
+            json!({"op": "send", "to": "*", "body": "hi"}),
+            json!({"op": "send_image", "content_type": "image/gif", "image_base64": b64(b"GIF89a")}),
+            json!({"op": "send_file", "file_base64": b64(b"x")}),
+            json!({"op": "invite", "user": "@alice:example.org"}),
+            json!({"op": "read"}),
+            json!({"op": "members"}),
+            json!({"op": "fetch_media", "event_id": FAKE_OTHER_EVENT}),
+            json!({"op": "fetch_file", "event_id": FAKE_OTHER_EVENT, "sha256": "0".repeat(64)}),
+        ] {
+            for room in [
+                json!({"room_id": FAKE_OTHER_ROOM}),
+                json!([FAKE_OTHER_ROOM]),
+                json!(1),
+                json!(false),
+            ] {
+                req["room"] = room;
+                let reply = ask(&mut write, &mut read, req.clone()).await;
+                assert!(
+                    refusal(&reply).contains("`room` must be a string"),
+                    "{req}: {reply}"
+                );
+            }
+            req["room"] = json!(FAKE_OTHER_ROOM);
+            let reply = ask(&mut write, &mut read, req).await;
+            assert!(
+                refusal(&reply).contains("no joined room matching"),
+                "{reply}"
+            );
+        }
+        assert_no_room_requests(&hs);
+    }
+
+    #[tokio::test]
+    async fn malformed_space_destinations_never_link_or_create_rooms() {
+        let hs = FakeHomeserver::with_space(FakeSpaceState::new()).await;
+        let (mut write, mut read) = spawn_live_conn(&hs).await;
+        for (field, mut req) in [
+            ("room", json!({"op": "add_to_space", "space": FAKE_SPACE})),
+            ("space", json!({"op": "add_to_space", "room": FAKE_SPACE})),
+            ("parent", json!({"op": "create_room", "name": "ops"})),
+        ] {
+            req[field] = json!({"room_id": FAKE_OTHER_ROOM});
+            let reply = ask(&mut write, &mut read, req).await;
+            assert!(
+                refusal(&reply).contains(&format!("`{field}` must be a string")),
+                "{reply}"
+            );
+        }
+        assert_no_room_requests(&hs);
+
+        // Even with a single Space joined, null means no parent.
+        let reply = ask(
+            &mut write,
+            &mut read,
+            json!({"op": "create_room", "name": "ops", "parent": null}),
+        )
+        .await;
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(reply["parent_space"], Value::Null);
+        assert_eq!(link_halves(&hs), (Value::Null, Value::Null));
+    }
+
     #[tokio::test]
     async fn react_sends_an_annotation_and_returns_its_event_id() {
         let hs = FakeHomeserver::start().await;
@@ -7585,6 +7802,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reactions_stops_at_1000_annotations_across_uneven_pages() {
+        for (target, limit, truncated) in [
+            ("$more", 50, true),
+            ("$exact", 50, false),
+            ("$oversized", 50, true),
+            ("$exact", 0, true),
+        ] {
+            let hs = FakeHomeserver::start().await;
+            let (mut write, mut read) = spawn_live_conn(&hs).await;
+            send(
+                &mut write,
+                json!({"op": "reactions", "room": FAKE_ROOM, "event_id": target, "key": "🤖", "limit": limit}),
+            )
+            .await;
+            let reply = recv(&mut read).await;
+            let expected = if limit == 0 {
+                json!([])
+            } else {
+                json!([{"event_id": "$r1000", "sender": "@a:example.org", "key": "🤖", "ts": 20}])
+            };
+            assert_eq!(
+                reply["reactions"], expected,
+                "{target} limit={limit}: {reply}"
+            );
+            assert_eq!(reply["truncated"], truncated, "{target} limit={limit}");
+            assert_eq!(reply["undecryptable"], 0);
+            let pages = hs.requests_matching("GET", "/relations/");
+            assert_eq!(pages.len(), 11, "{pages:?}");
+            for page in &pages[..10] {
+                assert!(
+                    page.query.split('&').any(|kv| kv == "limit=100"),
+                    "{page:?}"
+                );
+            }
+            let last = &pages[10].query;
+            assert!(last.split('&').any(|kv| kv == "from=990"), "{last}");
+            assert!(last.split('&').any(|kv| kv == "limit=10"), "{last}");
+        }
+    }
+
+    #[tokio::test]
     async fn reactions_filters_by_key_and_reports_truncation() {
         let hs = FakeHomeserver::start().await;
         let (mut write, mut read) = spawn_live_conn(&hs).await;
@@ -7632,6 +7890,35 @@ mod tests {
         let pages = hs.requests_matching("GET", "/relations/");
         assert_eq!(pages.len(), 2, "{pages:?}");
         assert!(pages[1].query.split('&').any(|kv| kv == "from=page2"));
+    }
+
+    #[tokio::test]
+    async fn read_applies_the_limit_to_the_selected_room() {
+        let hs = FakeHomeserver::serving(&[FAKE_ROOM, FAKE_OTHER_ROOM], None, None, None).await;
+        let (mut write, mut read) = spawn_live_conn(&hs).await;
+        for (room, limit, expected) in [
+            (FAKE_ROOM, Value::Null, "limit=20"),
+            (FAKE_OTHER_ROOM, json!(5), "limit=5"),
+            (FAKE_ROOM, json!(101), "limit=100"),
+        ] {
+            let reply = ask(
+                &mut write,
+                &mut read,
+                json!({"op": "read", "room": room, "limit": limit}),
+            )
+            .await;
+            assert_eq!(reply["ok"], true, "{reply}");
+            let requests = hs.requests_matching("GET", "/messages");
+            let request = requests.last().unwrap();
+            assert!(
+                request.path.ends_with(&format!("/rooms/{room}/messages")),
+                "{request:?}"
+            );
+            assert!(
+                request.query.split('&').any(|kv| kv == expected),
+                "{request:?}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -8810,13 +9097,18 @@ mod tests {
         let hs = FakeHomeserver::start().await;
         let (mut write, mut read) = spawn_live_conn(&hs).await;
         for req in [
+            json!({"op": "send", "to": "*", "body": "hi"}),
+            json!({"op": "send", "room": null, "to": "*", "body": "hi"}),
             json!({"op": "send", "room": FAKE_ROOM, "to": "*", "body": "hi"}),
             json!({"op": "react", "room": FAKE_ROOM, "event_id": FAKE_OTHER_EVENT, "key": "x"}),
         ] {
             let reply = ask(&mut write, &mut read, req).await;
             assert_eq!(reply["ok"], true, "{reply}");
+            assert_eq!(reply["room_id"], FAKE_ROOM, "{reply}");
         }
-        assert!(hs.requests_matching("PUT", "/send/m.room.message/")[0].encrypted);
+        let messages = hs.requests_matching("PUT", "/send/m.room.message/");
+        assert_eq!(messages.len(), 3);
+        assert!(messages.iter().all(|message| message.encrypted));
         // Reactions are never encrypted by matrix-sdk, even here.
         assert!(!hs.requests_matching("PUT", "/send/m.reaction/")[0].encrypted);
     }
@@ -8850,9 +9142,7 @@ mod tests {
                 "{base} {field}: {reply}"
             );
         }
-        assert!(hs.requests_matching("PUT", "/send/").is_empty());
-        assert!(hs.requests_matching("POST", "/media/v3/upload").is_empty());
-        assert!(hs.requests_matching("GET", "/messages").is_empty());
+        assert_no_room_requests(&hs);
     }
 
     #[tokio::test]
@@ -8879,9 +9169,7 @@ mod tests {
                 "{field}: {reply}"
             );
         }
-        for path in ["/createRoom", "/leave", "/forget"] {
-            assert!(hs.requests_matching("POST", path).is_empty(), "{path}");
-        }
+        assert_no_room_requests(&hs);
     }
 
     #[tokio::test]

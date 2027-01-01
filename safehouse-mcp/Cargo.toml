@@ -14,5 +14,9 @@ serde_json = { workspace = true }
 tempfile = { version = "3", default-features = false }
 rustix = { version = "1", features = ["fs", "process"] }
 
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+# Return freed image buffers to the OS with glibc's malloc_trim.
+libc = "0.2"
+
 [dev-dependencies]
 rustix = { version = "1", features = ["net"] }
