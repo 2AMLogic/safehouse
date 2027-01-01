@@ -444,11 +444,6 @@ impl Egress {
         }))
     }
 
-    /// Whether `room_id` is opted into egress.
-    pub fn is_egress_room(&self, room_id: &str) -> bool {
-        self.rooms.contains(room_id)
-    }
-
     /// Consider one observed envelope for the feed. Returns `Ok(true)` when the
     /// envelope was redacted and enqueued into the delay buffer, `Ok(false)`
     /// when it was ignored (wrong room, wrong type, not feed-eligible, or
@@ -465,7 +460,7 @@ impl Egress {
     /// boundary this whole gate exists for). Duplicate `(room_id, event_id)`
     /// enqueues are ignored, so a re-observed event never double-publishes.
     pub async fn consider(&self, room_id: &str, event_id: &str, env: &Envelope) -> Result<bool> {
-        if !self.is_egress_room(room_id) || !is_allowlisted(env) {
+        if !self.rooms.contains(room_id) || !is_allowlisted(env) {
             return Ok(false);
         }
         // `is_allowlisted` guarantees `meta` is present and valid.
@@ -519,6 +514,10 @@ impl Egress {
     /// inside the delay window (retraction). No-op if there is no matching
     /// un-published row — a redaction of some unrelated event, or one that
     /// arrives after the completion already published, changes nothing.
+    ///
+    /// Callers must not check the room against `[egress].rooms` first (#535).
+    /// That list decides what may be queued; a row queued before its room was
+    /// taken off it is still pending, and `publish_due` will still send it.
     pub async fn retract(&self, room_id: &str, event_id: &str) -> Result<()> {
         let conn = self.conn.lock().await;
         conn.execute(
