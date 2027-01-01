@@ -370,29 +370,48 @@ fn check_schema_gives_the_boot_verdict_and_stops_there() {
         "control: a start does read the credential file: {boot_stderr}"
     );
 
-    // A config no daemon could boot from fails the check, with the boot's
-    // own error — which never echoes a value from the file.
-    let config = write_config_with(
-        &case_dir("malformed"),
-        &state_dir,
-        &homeserver_url,
-        "password = \"pw\"\nschema_version = \"Leaky-Value-9\"\n",
-    );
-    let check = safehoused(&["--check-schema", config.to_str().unwrap()]);
-    let boot = safehoused(&[config.to_str().unwrap()]);
-    let stderr = String::from_utf8_lossy(&check.stderr);
-    assert_eq!(check.status.code(), Some(1), "a malformed value: {stderr}");
-    assert!(
-        stderr.contains(&format!("parsing {}", config.display()))
-            && stderr.contains("expected u32")
-            && !stderr.contains("Leaky-Value-9"),
-        "the parse error says what is wrong without echoing the value: {stderr}"
-    );
-    assert_eq!(check.stdout, b"", "a failed check reports no version");
-    assert_eq!(
-        check.stderr, boot.stderr,
-        "the check fails exactly as a start does"
-    );
+    // All three commands share the parser. Check each stream independently:
+    // agreement with boot alone would miss a leak in the shared diagnostic.
+    for (name, line, expected) in [
+        (
+            "malformed",
+            r#"schema_version = "SYNTHETIC-CANARY""#,
+            "expected u32",
+        ),
+        (
+            "quote",
+            r#"schema_version = 'x"SYNTHETIC-CANARY'"#,
+            "expected u32",
+        ),
+        (
+            "backtick",
+            r#"homeserver_mode = "x`SYNTHETIC-CANARY""#,
+            "unknown variant",
+        ),
+    ] {
+        let config = write_config_with(
+            &case_dir(name),
+            &state_dir,
+            &homeserver_url,
+            &format!("password = \"pw\"\n{line}\n"),
+        );
+        let path = config.to_str().unwrap();
+        let check = safehoused(&["--check-schema", path]);
+        let boot = safehoused(&[path]);
+        let print = safehoused(&["--print-config", path]);
+        for out in [&check, &boot, &print] {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(1), "{name}: {stderr}");
+            assert_eq!(out.stdout, b"", "{name}: a failed parse prints nothing");
+            assert!(!stderr.contains("SYNTHETIC-CANARY"), "{name}: {stderr}");
+            assert!(
+                stderr.contains("line 7, column ") && stderr.contains(expected),
+                "{name}: {stderr}"
+            );
+        }
+        assert!(String::from_utf8_lossy(&check.stderr).contains(&format!("parsing {path}")));
+        assert_eq!(check.stderr, boot.stderr, "{name}: check and boot agree");
+    }
 
     let missing = dir.join("no-such-config.toml");
     let check = safehoused(&["--check-schema", missing.to_str().unwrap()]);

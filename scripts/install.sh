@@ -209,13 +209,9 @@ case ":$PATH:" in
 *) warn "$BIN_DIR is not on your PATH — add it so 'safehoused' and 'safehouse-mcp' are runnable directly." ;;
 esac
 
-# Single source of truth for the config schema version (issue #101,
-# provisioning parity): read from the binary we just built rather than
-# hand-duplicating the number here, so this script can never drift from
-# safehoused/src/main.rs::CONFIG_SCHEMA_VERSION.
-CURRENT_SCHEMA_VERSION=$("$BIN" --schema-version)
-
 if [ "$BINARIES_ONLY" = 1 ]; then
+	# Smoke-test the installed daemon without reading a config.
+	"$BIN" --schema-version >/dev/null
 	printf '\n'
 	ok "binaries only — no config written, no boot verification, no service installed"
 	exit 0
@@ -299,6 +295,8 @@ if [ -f "$CONFIG" ]; then
 	ok "$CONFIG left untouched"
 else
 	step "Writing config ($CONFIG)"
+	# Stamp a new file with the installed daemon's schema version (#101).
+	CURRENT_SCHEMA_VERSION=$("$BIN" --schema-version)
 
 	HOMESERVER_DEFAULT=${SAFEHOUSE_ADMIN_HOMESERVER:-https://matrix.example.com}
 	printf 'Homeserver base URL [%s]: ' "$HOMESERVER_DEFAULT"

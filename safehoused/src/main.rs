@@ -295,29 +295,10 @@ impl BootSecrets {
     }
 }
 
-/// Every key name a config file may contain (top level plus the nested
-/// blocks), for keeping names readable in a sanitized parse error.
-fn config_field_names() -> Vec<String> {
-    let mut names = config_secrets::struct_field_names::<Config>();
-    names.extend(config_secrets::struct_field_names::<EgressConfig>());
-    names.extend(config_secrets::struct_field_names::<TranscribeConfig>());
-    names.extend(config_secrets::struct_field_names::<TtsConfig>());
-    // Enum values are not secrets either; keep them readable in "unknown
-    // variant" errors.
-    names.extend(["sealed".to_owned(), "federated".to_owned()]);
-    names.extend([
-        "voice_reply".to_owned(),
-        "explicit".to_owned(),
-        "always".to_owned(),
-    ]);
-    names
-}
-
 /// Parse a config file's contents, with an error that never echoes a value
 /// from the file (see [`config_secrets::sanitized_parse_error`]).
 fn parse_config(raw: &str) -> std::result::Result<Config, String> {
-    toml::from_str(raw)
-        .map_err(|err| config_secrets::sanitized_parse_error(raw, &err, &config_field_names()))
+    toml::from_str(raw).map_err(|err| config_secrets::sanitized_parse_error(raw, &err))
 }
 
 /// `safehoused --print-config [--no-redact] [<config.toml>]` (issue #215):

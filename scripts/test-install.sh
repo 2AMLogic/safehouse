@@ -237,6 +237,8 @@ scenario() {
 # --- 1. default config, written by the installer itself ----------------------
 DEFAULT_SOCKET="$T/home/.local/state/safehoused/safehoused.sock"
 scenario "default config" "$DEFAULT_SOCKET"
+grep -qxF 'schema_version = 7' "$CONFIG" ||
+	fail "fresh run did not stamp the daemon's schema version"
 grep -q "^state_dir = \"$T/home/.local/state/safehoused\"$" "$CONFIG" ||
 	fail "fresh run did not write the default state_dir"
 

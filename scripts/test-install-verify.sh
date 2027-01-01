@@ -49,22 +49,20 @@ setup_case() {
 	# appears first, it ends on its own with exit 0 instead, the way the daemon
 	# would if its sync loop returned: no shutdown was requested.
 	#
-	# Before any of that the installer asks it to check the existing config
-	# (`--check-schema <config>`, issue #473). Each such call is recorded in
-	# STANDIN_CHECK_LOG, one line of arguments per call, and exits
-	# STANDIN_CHECK_RC — with the daemon's fatal-error shape on stderr when that
-	# is non-zero, the way the daemon rejects a config it cannot load.
+	# Record both schema commands so a redundant version probe on a re-run
+	# is visible (#473). Only --check-schema can reject the config, with the
+	# daemon's fatal-error shape on stderr when STANDIN_CHECK_RC is non-zero.
 	cat >"$dir/standin-daemon" <<'PERL'
 #!/usr/bin/env perl
 use strict;
 use warnings;
 $| = 1;
 
-if (@ARGV && $ARGV[0] eq '--schema-version') { print "1\n"; exit 0; }
-if (@ARGV && $ARGV[0] eq '--check-schema') {
+if (@ARGV && ($ARGV[0] eq '--schema-version' || $ARGV[0] eq '--check-schema')) {
 	open(my $log, '>>', $ENV{STANDIN_CHECK_LOG}) or die "stand-in: $ENV{STANDIN_CHECK_LOG}: $!\n";
-	print $log join("\t", @ARGV[1 .. $#ARGV]), "\n";
+	print $log join("\t", @ARGV), "\n";
 	close($log);
+	if ($ARGV[0] eq '--schema-version') { print "1\n"; exit 0; }
 	my $check_rc = $ENV{STANDIN_CHECK_RC} // 0;
 	if ($check_rc) {
 		print STDERR "safehoused: fatal: parsing $ARGV[1]: stand-in parse error\n";
@@ -290,7 +288,7 @@ cp "$T/rejected-config/home/.config/safehoused/config.toml" "$T/rejected-config/
 run_case rejected-config 0 1
 [ "$RC" -ne 0 ] ||
 	fail "installer exited 0 although the daemon rejected the existing config$(transcript)"
-printf '%s\n' "$CASE_HOME/.config/safehoused/config.toml" | cmp -s - "$CHECKS" ||
+printf '%s\t%s\n' --check-schema "$CASE_HOME/.config/safehoused/config.toml" | cmp -s - "$CHECKS" ||
 	fail "expected one '--check-schema <config>' call, got: $(cat "$CHECKS")$(transcript)"
 grep -qF "safehoused: fatal: parsing $CASE_HOME/.config/safehoused/config.toml: stand-in parse error" "$ERR" ||
 	fail "the daemon's own error is not shown$(transcript)"
@@ -314,7 +312,8 @@ pass "the running service is not stopped, no daemon is started, and the config i
 # its binaries.
 run_case rejected-config 0 1 --binaries-only
 [ "$RC" -eq 0 ] || fail "--binaries-only failed (exit $RC) on a host whose config is rejected$(transcript)"
-[ ! -s "$CHECKS" ] || fail "--binaries-only checked the config: $(cat "$CHECKS")"
+printf '%s\n' --schema-version | cmp -s - "$CHECKS" ||
+	fail "--binaries-only should only probe the schema version, got: $(cat "$CHECKS")"
 [ ! -s "$CALLS" ] || fail "--binaries-only called the service manager: $(cat "$CALLS")"
 pass "--binaries-only still installs on a host whose config the daemon rejects"
 
@@ -322,7 +321,7 @@ pass "--binaries-only still installs on a host whose config the daemon rejects"
 setup_case clean-shutdown
 run_case clean-shutdown 0
 [ "$RC" -eq 0 ] || fail "installer failed (exit $RC) although the daemon shut down cleanly$(transcript)"
-printf '%s\n' "$CASE_HOME/.config/safehoused/config.toml" | cmp -s - "$CHECKS" ||
+printf '%s\t%s\n' --check-schema "$CASE_HOME/.config/safehoused/config.toml" | cmp -s - "$CHECKS" ||
 	fail "expected one '--check-schema <config>' call before verification, got: $(cat "$CHECKS")$(transcript)"
 grep -qxF "safehoused: config schema_version=1 is current" "$OUT" ||
 	fail "the daemon's schema report is not shown$(transcript)"
