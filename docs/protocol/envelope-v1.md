@@ -514,16 +514,18 @@ with `🤖`) reads the claims back here to see who was first.
   event id, `key` (when given) obeys `react`'s rule (1–16 bytes of UTF-8, no control characters),
   and `limit` must be a non-negative integer; larger than 100 is treated as 100. All of this is
   checked before the room is resolved.
-- **Source.** The homeserver's relations API,
+- **Source.** The daemon reads live from the homeserver's relations API,
   `GET /_matrix/client/v1/rooms/{room}/relations/{event_id}/m.annotation`, paged forward from the
-  start of the room. The answer is live, not the daemon's sync cache. One call reads at most 1000
-  annotations; if more remain, `truncated` is `true`.
+  start of the room. One call scans at most 1000 annotations, counted before parsing, deduplication
+  or filtering. If more remain, `truncated` is `true`. Even a `limit` of zero scans for matches and
+  undecryptable events.
 - **Rows.** Each row is `event_id` (the reaction's own id), `sender`, `key` and `ts`
   (`origin_server_ts` in ms). Rows are sorted by `ts`, then `event_id`, and cut to `limit`. No row
   ever carries a message body, and the target event itself is never fetched.
-- **What is left out.** A redacted reaction (`unsigned.redacted_because`) is no reaction and is not
-  returned or counted. Nor is an event whose decrypted `m.relates_to` is not an `m.annotation` of
-  this `event_id`, or whose key `react` would refuse (so the op cannot carry long text).
+- **What is left out.** The daemon skips redacted reactions (`unsigned.redacted_because`) and
+  considers only the first remaining occurrence of each event id. It omits events whose decrypted
+  `m.relates_to` is not an `m.annotation` of this `event_id`, or whose key `react` would refuse
+  (so the op cannot carry long text).
 - **Encrypted rooms.** A reaction there is not necessarily encrypted: the daemon's own `react`
   (matrix-sdk 0.19.1) sends a plaintext `m.reaction`. Another client may send one as an
   `m.room.encrypted` event whose `m.relates_to` is in the clear, which is how the homeserver files

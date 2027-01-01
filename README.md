@@ -592,7 +592,8 @@ It reads live from the homeserver's relations API, not the sync cache. Rows are 
 (`origin_server_ts`, ms) then `event_id`, and carry no message body. Redacted reactions are left
 out. A reaction another client encrypted is decrypted; one the daemon can't decrypt is counted in
 `undecryptable` (whatever its key, since the key is encrypted too) rather than dropped. `truncated`
-is `true` when more matching reactions exist than were returned. The full rules are in
+is `true` if the output limit left out matches or the scan reached 1,000 annotations with more
+still to read. The full rules are in
 [envelope-v1 §7c](docs/protocol/envelope-v1.md#7c-reading-reactions--the-reactions-op).
 
 As with every op, a request `id` is echoed back on the reply, and any failure (bad key, unknown
