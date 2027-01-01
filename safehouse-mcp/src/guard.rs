@@ -178,33 +178,34 @@ pub fn annotate_reply(op: &str, mut reply: Value) -> Value {
 /// escapes) and every invisible/bidi formatting character becomes a space,
 /// whitespace runs collapse to one space, and the result is capped at
 /// [`ROOM_NAME_DISPLAY_MAX`] characters with a trailing `…`.
+///
+/// One pass, one buffer: a separator run is only remembered, and is written as
+/// a single space when the next visible character turns out to fit. So leading
+/// and trailing separators never appear, the copy stops at the first character
+/// that would pass the cap, and the `…` never follows a space.
 pub fn sanitize_display_text(name: &str) -> String {
-    let mut flat = String::with_capacity(name.len());
-    let mut last_space = true; // drops leading whitespace
+    // Reserved in bytes but capped in characters, so this is an estimate: a
+    // name of wide characters grows the buffer.
+    let mut flat = String::with_capacity(name.len().min(ROOM_NAME_DISPLAY_MAX + '…'.len_utf8()));
+    let mut shown = 0; // characters in `flat`
+    let mut pending_space = false;
     for c in name.chars() {
-        let c = if c.is_control() || is_invisible_format(c) || c.is_whitespace() {
-            ' '
-        } else {
-            c
-        };
-        if c == ' ' {
-            if !last_space {
-                flat.push(' ');
-            }
-            last_space = true;
-        } else {
-            flat.push(c);
-            last_space = false;
+        if c.is_control() || is_invisible_format(c) || c.is_whitespace() {
+            pending_space = !flat.is_empty(); // drops leading separators
+            continue;
         }
+        shown += 1 + usize::from(pending_space);
+        if shown > ROOM_NAME_DISPLAY_MAX {
+            flat.push('…');
+            break;
+        }
+        if pending_space {
+            flat.push(' ');
+            pending_space = false;
+        }
+        flat.push(c);
     }
-    let flat = flat.trim_end();
-    if flat.chars().count() <= ROOM_NAME_DISPLAY_MAX {
-        return flat.to_owned();
-    }
-    let mut capped: String = flat.chars().take(ROOM_NAME_DISPLAY_MAX).collect();
-    capped.truncate(capped.trim_end().len());
-    capped.push('…');
-    capped
+    flat
 }
 
 /// Zero-width, bidi-override, and line/paragraph-separator characters: none
@@ -1163,6 +1164,48 @@ mod tests {
         // Exactly at the cap: no ellipsis.
         let at_cap = "b".repeat(ROOM_NAME_DISPLAY_MAX);
         assert_eq!(sanitize_display_text(&at_cap), at_cap);
+    }
+
+    #[test]
+    fn display_cap_counts_a_separator_with_the_character_after_it() {
+        // A separator run (here a tab and a bidi override) costs one space,
+        // charged together with the visible character that follows it.
+        let capped = |prefix_len: usize, tail: &str| {
+            let prefix = "b".repeat(prefix_len);
+            (sanitize_display_text(&format!("{prefix}{tail}")), prefix)
+        };
+
+        // 62 + the space + `x` is exactly the cap: both fit, no ellipsis.
+        let (display, prefix) = capped(ROOM_NAME_DISPLAY_MAX - 2, "\t\u{202E}x");
+        assert_eq!(display, format!("{prefix} x"));
+        assert_eq!(display.chars().count(), ROOM_NAME_DISPLAY_MAX);
+
+        // 63 + the space + `x` is one over: the ellipsis replaces both, so it
+        // never trails a space.
+        let (display, prefix) = capped(ROOM_NAME_DISPLAY_MAX - 1, "\t\u{202E}x");
+        assert_eq!(display, format!("{prefix}…"));
+
+        // At the cap with nothing visible after it: separators alone are
+        // dropped, not truncated — the name is unchanged and gets no ellipsis.
+        let (display, prefix) = capped(ROOM_NAME_DISPLAY_MAX, "\t\u{202E} \n");
+        assert_eq!(display, prefix);
+
+        // One visible character past the cap is what triggers the ellipsis.
+        let (display, prefix) = capped(ROOM_NAME_DISPLAY_MAX, "\t\u{202E}x");
+        assert_eq!(display, format!("{prefix}…"));
+        assert_eq!(display.chars().count(), ROOM_NAME_DISPLAY_MAX + 1);
+
+        // The cap is in characters, not bytes.
+        let wide = "界".repeat(ROOM_NAME_DISPLAY_MAX);
+        assert_eq!(sanitize_display_text(&wide), wide);
+        assert_eq!(
+            sanitize_display_text(&format!("{wide}界")),
+            format!("{wide}…")
+        );
+
+        // Nothing visible at all flattens to nothing.
+        assert_eq!(sanitize_display_text(" \t\u{202E}\n"), "");
+        assert_eq!(sanitize_display_text(""), "");
     }
 
     #[test]
