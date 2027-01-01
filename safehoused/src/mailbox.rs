@@ -495,6 +495,16 @@ const MAX_UNDECRYPTABLE: i64 = 500;
 /// How long an event waits for its room key before the daemon gives up (#377).
 const UNDECRYPTABLE_MAX_AGE_SECS: i64 = 7 * 24 * 60 * 60;
 
+/// [`Mailbox::deferred_head`]: the oldest event queued in room `?1`.
+/// `idx_deferred_room_seq` keeps each room in queue order, so this is the
+/// room's first entry there (#571).
+const DEFERRED_HEAD_SQL: &str = "SELECT seq, event_id, event, deliver FROM deferred \
+     WHERE room_id = ?1 ORDER BY seq LIMIT 1";
+
+/// [`Mailbox::deferred_targets`]: a queued event of room `?1` that redacts or
+/// edits `?2`. Answered from `idx_deferred_target` (#571).
+const DEFERRED_TARGETS_SQL: &str = "SELECT 1 FROM deferred WHERE room_id = ?1 AND target = ?2";
+
 /// An event kept by [`Mailbox::keep_undecryptable`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UndecryptableEvent {
@@ -583,6 +593,9 @@ impl Mailbox {
                 target   TEXT,
                 UNIQUE (room_id, event_id)
             );
+            CREATE INDEX IF NOT EXISTS idx_deferred_room_seq ON deferred(room_id, seq);
+            CREATE INDEX IF NOT EXISTS idx_deferred_target
+                ON deferred(room_id, target) WHERE target IS NOT NULL;
             CREATE TABLE IF NOT EXISTS filed (
                 room_id  TEXT NOT NULL,
                 event_id TEXT NOT NULL,
@@ -610,6 +623,13 @@ impl Mailbox {
             ",
         )
         .context("creating mailbox schema")?;
+        // #571: `deferred`'s unique key orders a room by event ID, so it can
+        // find neither the room's oldest event nor the events that target
+        // another, and both are asked for every event routed from the queue.
+        // `idx_deferred_room_seq` and `idx_deferred_target` answer them; the
+        // second holds only the redactions and edits. `IF NOT EXISTS` is the
+        // whole upgrade: a queue written before them is indexed when its
+        // store is next opened.
         // #321: `evicted` is the per-persona count of unread rows the
         // retention cap has dropped and no advancing check has acknowledged
         // (no row = 0). `IF NOT EXISTS` is the whole upgrade: a store from
@@ -823,23 +843,19 @@ impl Mailbox {
             .context("reading queued room row")
     }
 
+    /// The event that has waited longest in `room_id`: the next to route.
     pub async fn deferred_head(&self, room_id: &str) -> Result<Option<DeferredEvent>> {
         self.conn
             .lock()
             .await
-            .query_row(
-                "SELECT seq, event_id, event, deliver FROM deferred \
-                 WHERE room_id = ?1 ORDER BY seq LIMIT 1",
-                [room_id],
-                |row| {
-                    Ok(DeferredEvent {
-                        seq: row.get(0)?,
-                        event_id: row.get(1)?,
-                        event: row.get(2)?,
-                        deliver: row.get(3)?,
-                    })
-                },
-            )
+            .query_row(DEFERRED_HEAD_SQL, [room_id], |row| {
+                Ok(DeferredEvent {
+                    seq: row.get(0)?,
+                    event_id: row.get(1)?,
+                    event: row.get(2)?,
+                    deliver: row.get(3)?,
+                })
+            })
             .optional()
             .context("reading the next queued event")
     }
@@ -873,16 +889,15 @@ impl Mailbox {
             .context("checking queued events")
     }
 
-    /// Whether a queued event redacts or edits `event_id`.
+    /// Whether an event queued in `room_id` redacts or edits `event_id`.
+    /// Asked for every event routed from the queue, and usually answered
+    /// with no: an event with no target is not in the index this reads.
     pub async fn deferred_targets(&self, room_id: &str, event_id: &str) -> Result<bool> {
-        self.conn
-            .lock()
-            .await
-            .query_row(
-                "SELECT EXISTS (SELECT 1 FROM deferred WHERE room_id = ?1 AND target = ?2)",
-                [room_id, event_id],
-                |row| row.get(0),
-            )
+        let conn = self.conn.lock().await;
+        let mut stmt = conn
+            .prepare_cached(DEFERRED_TARGETS_SQL)
+            .context("preparing queued redaction or edit check")?;
+        stmt.exists([room_id, event_id])
             .context("looking for a queued redaction or edit")
     }
 
@@ -3562,6 +3577,195 @@ mod tests {
         mailbox.remove_deferred(busy, head.seq).await.unwrap();
         assert_depth(&mailbox, busy, LIMIT).await;
         assert_depth(&mailbox, quiet, 1).await;
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// What SQLite does to answer `sql`: the `detail` of each step of its
+    /// query plan.
+    async fn query_plan(mailbox: &Mailbox, sql: &str) -> Vec<String> {
+        let conn = mailbox.conn.lock().await;
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let unbound = vec![rusqlite::types::Null; stmt.parameter_count()];
+        let steps = stmt
+            .query_map(rusqlite::params_from_iter(unbound), |row| row.get("detail"))
+            .unwrap();
+        steps.collect::<rusqlite::Result<_>>().unwrap()
+    }
+
+    /// #571: each of the two reads made for every queued event goes straight
+    /// to its rows, however many events the room has waiting.
+    async fn assert_queue_reads_use_their_indexes(mailbox: &Mailbox) {
+        // The room's first entry in queue order, with nothing to sort.
+        let head = query_plan(mailbox, DEFERRED_HEAD_SQL).await;
+        assert!(
+            head.iter()
+                .any(|step| step.contains("INDEX idx_deferred_room_seq (room_id=?)")),
+            "{head:?}"
+        );
+        assert!(
+            !head.iter().any(|step| step.contains("TEMP B-TREE")),
+            "{head:?}"
+        );
+        // Found by room and target together, not by looking through the room.
+        let targets = query_plan(mailbox, DEFERRED_TARGETS_SQL).await;
+        assert!(
+            targets
+                .iter()
+                .any(|step| step.contains("INDEX idx_deferred_target (room_id=? AND target=?)")),
+            "{targets:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_new_queue_answers_its_per_event_reads_from_indexes() {
+        let mailbox = Mailbox::open_in_memory().unwrap();
+        assert_queue_reads_use_their_indexes(&mailbox).await;
+    }
+
+    /// #571: a queue written before its indexes existed gains them when the
+    /// store is next opened, and is routed exactly as it would have been.
+    #[tokio::test]
+    async fn an_older_queue_gains_its_indexes_and_is_routed_in_the_same_order() {
+        const A: &str = "!a:x";
+        const B: &str = "!b:x";
+        // As queued: the rooms interleaved, and no room in event ID order,
+        // which is the order of the table's unique key. Each room has its own
+        // `$z`, `$note`, `$history` and `$edit`.
+        let queued: [(&str, &str, bool, Option<&str>); 11] = [
+            (A, "$z", true, None),
+            (B, "$z", true, None),
+            (A, "$note", true, None),
+            // Targets the `$z` of its own room only.
+            (B, "$fix", true, Some("$z")),
+            (A, "$history", false, None),
+            (B, "$note", true, None),
+            // Two events target A's `$note`.
+            (A, "$edit", true, Some("$note")),
+            (A, "$redaction", true, Some("$note")),
+            (B, "$history", false, None),
+            (B, "$edit", true, Some("$note")),
+            (A, "$m", true, None),
+        ];
+
+        /// What each event is queued as, so a read shows whose row it found.
+        fn body(room: &str, event_id: &str) -> String {
+            format!("{room} {event_id}")
+        }
+
+        /// Whether something queued in `room` redacts or edits `event_id`.
+        async fn superseded(mailbox: &Mailbox, room: &str, event_id: &str) -> bool {
+            mailbox.deferred_targets(room, event_id).await.unwrap()
+        }
+
+        /// Take the `count` oldest events off `room`'s queue.
+        async fn route(mailbox: &Mailbox, room: &str, count: usize) -> Vec<(String, bool)> {
+            let mut routed = Vec::new();
+            for _ in 0..count {
+                let head = mailbox.deferred_head(room).await.unwrap().unwrap();
+                assert_eq!(head.event, body(room, &head.event_id));
+                mailbox.remove_deferred(room, head.seq).await.unwrap();
+                routed.push((head.event_id, head.deliver));
+            }
+            routed
+        }
+
+        fn events(expected: &[(&str, bool)]) -> Vec<(String, bool)> {
+            expected
+                .iter()
+                .map(|(event_id, deliver)| ((*event_id).to_owned(), *deliver))
+                .collect()
+        }
+
+        let dir = crate::test_support::tempdir("safehoused-mailbox-test");
+        let db_path = dir.join("mailbox.sqlite3");
+        {
+            // The table as every store before #571 has it.
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "BEGIN;
+                 CREATE TABLE deferred (
+                     seq      INTEGER PRIMARY KEY AUTOINCREMENT,
+                     room_id  TEXT NOT NULL,
+                     event_id TEXT NOT NULL,
+                     event    TEXT NOT NULL,
+                     deliver  INTEGER NOT NULL,
+                     target   TEXT,
+                     UNIQUE (room_id, event_id)
+                 );",
+            )
+            .unwrap();
+            for (room, event_id, deliver, target) in queued {
+                conn.execute(
+                    "INSERT INTO deferred (room_id, event_id, event, deliver, target) \
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![room, event_id, body(room, event_id), deliver, target],
+                )
+                .unwrap();
+            }
+            conn.execute_batch("COMMIT").unwrap();
+        }
+
+        // Opened twice: the indexes are created once and then left alone.
+        drop(Mailbox::open(&db_path).unwrap());
+        let mailbox = Mailbox::open(&db_path).unwrap();
+        assert_queue_reads_use_their_indexes(&mailbox).await;
+
+        // Queued again, as after a sync overlap: each keeps its place, its
+        // body and its target. A new event goes to the back of its room.
+        mailbox
+            .defer(A, "$note", "again", true, Some("$z"))
+            .await
+            .unwrap();
+        mailbox
+            .defer(B, "$fix", "again", false, None)
+            .await
+            .unwrap();
+        mailbox
+            .defer(A, "$new", &body(A, "$new"), true, None)
+            .await
+            .unwrap();
+        assert_eq!(mailbox.deferred_rooms().await.unwrap(), [A, B]);
+
+        // B's `$fix` says nothing about the `$z` of A.
+        assert!(!superseded(&mailbox, A, "$z").await);
+        assert!(superseded(&mailbox, B, "$z").await);
+        // Nothing targets A's history row or the event at the back.
+        assert!(!superseded(&mailbox, A, "$history").await);
+        assert!(!superseded(&mailbox, A, "$m").await);
+
+        assert_eq!(
+            route(&mailbox, A, 3).await,
+            events(&[("$z", true), ("$note", true), ("$history", false)])
+        );
+        assert_eq!(route(&mailbox, B, 1).await, events(&[("$z", true)]));
+        // Both of A's events that target `$note` are still queued.
+        assert!(superseded(&mailbox, A, "$note").await);
+        assert_eq!(route(&mailbox, A, 1).await, events(&[("$edit", true)]));
+        // One of them has gone; the redaction remains.
+        assert!(superseded(&mailbox, A, "$note").await);
+        assert_eq!(route(&mailbox, A, 1).await, events(&[("$redaction", true)]));
+        // Both have gone. B's edit of its own `$note` is still queued, and
+        // counts only there.
+        assert!(!superseded(&mailbox, A, "$note").await);
+        assert!(superseded(&mailbox, B, "$note").await);
+
+        assert!(superseded(&mailbox, B, "$z").await);
+        assert_eq!(route(&mailbox, B, 1).await, events(&[("$fix", true)]));
+        assert!(!superseded(&mailbox, B, "$z").await);
+        assert_eq!(
+            route(&mailbox, B, 3).await,
+            events(&[("$note", true), ("$history", false), ("$edit", true)])
+        );
+        assert!(!superseded(&mailbox, B, "$note").await);
+        assert!(mailbox.deferred_head(B).await.unwrap().is_none());
+        assert_eq!(mailbox.deferred_rooms().await.unwrap(), [A]);
+
+        assert_eq!(
+            route(&mailbox, A, 2).await,
+            events(&[("$m", true), ("$new", true)])
+        );
+        assert!(mailbox.deferred_head(A).await.unwrap().is_none());
+        assert!(mailbox.deferred_rooms().await.unwrap().is_empty());
         std::fs::remove_dir_all(dir).ok();
     }
 }
