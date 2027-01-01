@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Tests for the boot-verification step of scripts/install.sh (issue #311): a
+# Tests for provisioning and boot verification in scripts/install.sh. A
 # host is reported ready only when the daemon reaches the sync loop AND then
 # exits cleanly after the installer asks it to stop.
 #
@@ -13,6 +13,8 @@ set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 INSTALL="$HERE/install.sh"
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+# Compare tool paths in the same form the stub reports after changing directory.
+T=$(cd "$T" && pwd)
 fail() { echo "FAIL: $*" >&2; exit 1; }
 pass() { echo "ok - $*"; }
 
@@ -29,9 +31,8 @@ command -v jq >/dev/null 2>&1 || fail "jq not found (the installer and the stub 
 # The leading ./ exercises the same path normalization as TMPDIR=/tmp/.
 CHECKOUT='./checkout "A"'
 
-# setup_case NAME — a throwaway checkout + HOME for one installer run. The
-# config already exists, so the installer takes its no-prompt re-run path and
-# goes straight from the "build" to boot verification.
+# setup_case NAME [fresh] — a throwaway checkout + HOME for one installer run.
+# By default an existing config takes us straight to boot verification.
 setup_case() {
 	local dir="$T/$1"
 	mkdir -p "$dir/$CHECKOUT/scripts" "$dir/$CHECKOUT/safehoused" "$dir/stubs" "$dir/tmp" \
@@ -39,8 +40,10 @@ setup_case() {
 	cp "$INSTALL" "$dir/$CHECKOUT/scripts/install.sh"
 	: >"$dir/$CHECKOUT/Cargo.toml"
 	: >"$dir/$CHECKOUT/safehoused/Cargo.toml"
-	printf 'schema_version = 1\n' >"$dir/home/.config/safehoused/config.toml"
-	# The one prompt on this path: the optional fleet room, asked at the handoff.
+	if [ "${2:-}" != fresh ]; then
+		printf 'schema_version = 1\n' >"$dir/home/.config/safehoused/config.toml"
+	fi
+	# The only prompt on a rerun is the optional fleet room at the handoff.
 	printf '\n' >"$dir/stdin"
 
 	# Stand-in daemon: prints the real boot lines, waits for the installer's
@@ -116,7 +119,7 @@ STUB
 # the installer asking it to stop. That gap is a few shell statements wide, so
 # it is hooked rather than timed: the file replaces `kill` in the installer's
 # own shell, and the stand-in is ended just before the shutdown request is
-# forwarded. run_case hands the file to the installer through BASH_ENV.
+# forwarded. The case hands the file to the installer through BASH_ENV.
 exit_before_shutdown_request() {
 	cat >"$T/$1/bash-env" <<'HOOK'
 # Read once, by the installer's bash: unset first, so the installer's child
@@ -145,21 +148,19 @@ kill() {
 HOOK
 }
 
-# run_case NAME SHUTDOWN_RC [BASH_ENV_FILE] — run the case's installer against
-# a stand-in that exits SHUTDOWN_RC when asked to stop. BASH_ENV_FILE, when
-# given, is sourced by the installer's own shell. Sets RC, OUT, ERR, CALLS,
-# CASE_HOME.
+# run_case NAME SHUTDOWN_RC [args...] — run the case's installer, with args,
+# against a stand-in that exits SHUTDOWN_RC when asked to stop. Variables set
+# on the call reach the installer: BASH_ENV names a file for its own shell to
+# source. Sets RC, OUT, ERR, CALLS, CASE_HOME.
 run_case() {
-	local dir="$T/$1"
+	local dir="$T/$1" shutdown_rc="$2"
+	shift 2
 	OUT="$dir/stdout" ERR="$dir/stderr" CALLS="$dir/service-calls.log" CASE_HOME="$dir/home"
 	: >"$CALLS"
 	RC=0
-	(
-		[ -z "${3:-}" ] || export BASH_ENV="$3"
-		STANDIN_SHUTDOWN_RC="$2" STANDIN_PIDFILE="$dir/standin.pid" \
-			STUB_DAEMON="$dir/standin-daemon" HOME="$CASE_HOME" TMPDIR="$dir/tmp" PATH="$dir/stubs:$PATH" \
-			"$dir/$CHECKOUT/scripts/install.sh" <"$dir/stdin" >"$OUT" 2>"$ERR"
-	) || RC=$?
+	STANDIN_SHUTDOWN_RC="$shutdown_rc" STANDIN_PIDFILE="$dir/standin.pid" \
+		STUB_DAEMON="$dir/standin-daemon" HOME="$CASE_HOME" TMPDIR="$dir/tmp" PATH="$dir/stubs:$PATH" \
+		"$dir/$CHECKOUT/scripts/install.sh" "$@" <"$dir/stdin" >"$OUT" 2>"$ERR" || RC=$?
 	# Every exit path must remove the private directories the installer made.
 	[ -z "$(ls -A "$dir/tmp")" ] ||
 		fail "the installer left temporary files behind: $(ls -A "$dir/tmp")$(transcript)"
@@ -232,7 +233,7 @@ pass "no service is registered and no handoff is printed after a failed shutdown
 # --- the daemon boots, then exits cleanly before it is asked to stop ----------
 setup_case early-clean-exit
 exit_before_shutdown_request early-clean-exit
-run_case early-clean-exit 0 "$T/early-clean-exit/bash-env"
+BASH_ENV="$T/early-clean-exit/bash-env" run_case early-clean-exit 0
 # Guard the case itself: without this the stand-in would simply take the SIGINT
 # and the run would be a second clean-shutdown case.
 [ -e "$T/early-clean-exit/standin-gone" ] ||
@@ -280,5 +281,113 @@ Darwin)
 esac
 grep -q "loom handoff" "$OUT" || fail "the loom handoff was not printed$(transcript)"
 pass "a daemon that shuts down cleanly is verified, registered as a service, and handed off"
+
+# --- one release build for the whole install (issue #498) --------------------
+setup_onboarding() {
+	local dir="$T/$1"
+	setup_case "$1" "${2:-fresh}"
+	cp "$HERE/provision-host.sh" "$dir/$CHECKOUT/scripts/"
+	mkdir -p "$dir/$CHECKOUT/spikes/provision-host"
+	: >"$dir/$CHECKOUT/spikes/provision-host/Cargo.toml"
+	printf '\nfixture-recovery\n\n' >"$dir/stdin"
+	printf '#!/bin/sh\nexit 0\n' >"$dir/stubs/curl"
+	: >"$dir/home/tools.log"
+	cat >"$dir/stubs/tool" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s %s\n' "$0" "$*" >>"$HOME/tools.log"
+if [ "$1" = create ]; then
+	(umask 077 && set -C && printf 'fixture-password' >"$PROVISION_PASSWORD_FILE")
+	printf 'USERNAME=safehoused-%s\nUSER_ID=@safehoused-%s:example.test\nPASSWORD_FILE=%s\n' \
+		"$PROVISION_HOST" "$PROVISION_HOST" "$PROVISION_PASSWORD_FILE"
+fi
+STUB
+
+	# Run the shared stub outside the checkout to catch guessed paths. Record
+	# even a failed second call since an invite failure only produces a warning.
+	export STUB_BUILD_DIR="$dir/build \"B\""
+	release="$STUB_BUILD_DIR/target/release"
+	mv "$dir/stubs/cargo" "$dir/stubs/build"
+	cat >"$dir/stubs/cargo" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$*" >>"$HOME/cargo.log"
+[[ "$1" = build && " $* " = *" --release "* ]] || { echo "unexpected cargo $*" >&2; exit 1; }
+mkdir "$STUB_BUILD_DIR" # fails on a second build
+cd "$STUB_BUILD_DIR"
+if [ "${STUB_CONFIG_DURING_BUILD:-}" = 1 ]; then
+	printf 'schema_version = 1\n' >"$HOME/.config/safehoused/config.toml"
+fi
+here=$(dirname "$0")
+STUB_TOOL="$here/tool" "$here/build" "$@" | jq -c 'select(.target.name != env.STUB_OMIT_ARTIFACT)'
+STUB
+	chmod +x "$dir/stubs/"{cargo,curl,tool}
+}
+
+assert_build() {
+	[ "$(wc -l <"$CASE_HOME/cargo.log")" -eq 1 ] ||
+		fail "expected one Cargo call, got: $(cat "$CASE_HOME/cargo.log")"
+	[ "$(LC_ALL=C ls -A "$release")" = "$1" ] || fail "unexpected packages: $(cat "$CASE_HOME/cargo.log")"
+	[ "$(LC_ALL=C ls -A "$CASE_HOME/.local/bin")" = "$pair" ] || fail "expected only the installed pair"
+	[ "$(cat "$CASE_HOME/tools.log")" = "${2:-}" ] ||
+		fail "unexpected provisioning calls: $(cat "$CASE_HOME/tools.log")$(transcript)"
+}
+
+export SAFEHOUSE_ADMIN_HOMESERVER=https://matrix.example.test SAFEHOUSE_ADMIN_USERNAME=admin
+export SAFEHOUSE_ADMIN_PASSWORD=fixture-admin SAFEHOUSE_ADMIN_ROOM='!admin:example.test'
+export SAFEHOUSE_HOST_LABEL=test SAFEHOUSE_INVITE_SOCKET="$T/socket" SAFEHOUSE_FLEET_ROOM='!fleet:example.test'
+pair=$'safehouse-mcp\nsafehoused'
+trio=$'provision-host\n'"$pair"
+
+for name in with-invite without-invite; do
+	setup_onboarding "$name"
+	expected="$release/provision-host create"
+	if [ "$name" = with-invite ]; then
+		expected+=$'\n'"$release/safehouse-mcp invite --room !fleet:example.test --user @safehoused-test:example.test"
+		run_case "$name" 0
+	else
+		SAFEHOUSE_INVITE_SOCKET='' run_case "$name" 0
+	fi
+	[ "$RC" -eq 0 ] || fail "$name failed$(transcript)"
+	assert_build "$trio" "$expected"
+	grep -qxF 'password = "fixture-password"' "$CASE_HOME/.config/safehoused/config.toml" ||
+		fail "the minted password did not reach the config"
+	pass "$name uses one release build and installs only the daemon and shim"
+done
+
+setup_onboarding existing rerun
+run_case existing 0
+[ "$RC" -eq 0 ] || fail "rerun failed$(transcript)"
+assert_build "$pair"
+
+setup_onboarding manual
+printf '\nmanual-user\nmanual-password\nfixture-recovery\n\n' >"$T/manual/stdin"
+SAFEHOUSE_ADMIN_ROOM='' run_case manual 0
+[ "$RC" -eq 0 ] || fail "manual setup failed$(transcript)"
+assert_build "$pair"
+
+setup_onboarding binaries
+run_case binaries 0 --binaries-only
+[ "$RC" -eq 0 ] || fail "--binaries-only failed$(transcript)"
+assert_build "$pair"
+pass "reruns, incomplete admin settings and --binaries-only build just the pair"
+
+setup_onboarding late-config
+STUB_CONFIG_DURING_BUILD=1 run_case late-config 0
+[ "$RC" -eq 0 ] || fail "config written during build failed$(transcript)"
+assert_build "$trio"
+[ "$(cat "$CASE_HOME/.config/safehoused/config.toml")" = 'schema_version = 1' ] ||
+	fail "config written during build was overwritten"
+pass "a config written during the build prevents account creation"
+
+for bin in provision-host safehouse-mcp safehoused; do
+	setup_onboarding "missing-$bin"
+	STUB_OMIT_ARTIFACT="$bin" run_case "missing-$bin" 0
+	[ "$RC" -ne 0 ] || fail "installer accepted a missing $bin artifact$(transcript)"
+	grep -qF "usable path for the $bin executable" "$ERR" ||
+		fail "installer did not report the missing $bin artifact$(transcript)"
+	[ ! -s "$CASE_HOME/tools.log" ] || fail "provisioning started despite a missing $bin artifact"
+done
+pass "a missing build artifact stops the install before account creation"
 
 echo "all passed"

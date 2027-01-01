@@ -52,6 +52,9 @@
 # never printed by either the binary or this script.
 #
 # Usage:  scripts/provision-host.sh --host <name> [--help]
+#
+# install.sh passes --built-binaries <provision-host> <safehouse-mcp> with
+# absolute paths from its release build. Standalone runs use Cargo.
 
 set -euo pipefail
 
@@ -83,6 +86,8 @@ usage() {
 }
 
 HOST=""
+PROVISION_CMD=(cargo run --quiet -p provision-host --)
+MCP_CMD=(cargo run --quiet -p safehouse-mcp --)
 while [ $# -gt 0 ]; do
 	case "$1" in
 	-h | --help) usage ;;
@@ -90,6 +95,16 @@ while [ $# -gt 0 ]; do
 		HOST=${2:-}
 		[ -n "$HOST" ] || die "--host requires a value"
 		shift 2
+		;;
+	--built-binaries)
+		[ "$#" -ge 3 ] || die "--built-binaries requires paths to provision-host and safehouse-mcp"
+		for bin in "$2" "$3"; do
+			[[ "$bin" = /* && -f "$bin" && -x "$bin" ]] ||
+				die "expected an absolute path to an executable: $bin"
+		done
+		PROVISION_CMD=("$2")
+		MCP_CMD=("$3")
+		shift 3
 		;;
 	*) die "unknown argument: $1 (try --help)" ;;
 	esac
@@ -99,10 +114,12 @@ done
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO_ROOT=$(cd "$SCRIPT_DIR/.." && pwd)
 
-command -v cargo >/dev/null 2>&1 ||
-	die "cargo not found — install Rust from https://rustup.rs and re-run."
-[ -f "$REPO_ROOT/spikes/provision-host/Cargo.toml" ] ||
-	die "spikes/provision-host/ not found under $REPO_ROOT — run this from a safehouse checkout."
+if [ "${PROVISION_CMD[0]}" = cargo ]; then
+	command -v cargo >/dev/null 2>&1 ||
+		die "cargo not found — install Rust from https://rustup.rs and re-run."
+	[ -f "$REPO_ROOT/spikes/provision-host/Cargo.toml" ] ||
+		die "spikes/provision-host/ not found under $REPO_ROOT — run this from a safehouse checkout."
+fi
 
 : "${SAFEHOUSE_ADMIN_HOMESERVER:?SAFEHOUSE_ADMIN_HOMESERVER must be set}"
 : "${SAFEHOUSE_ADMIN_USERNAME:?SAFEHOUSE_ADMIN_USERNAME must be set}"
@@ -134,7 +151,7 @@ if [ -n "${PROVISION_PASSWORD_FILE:-}" ]; then
 	export PROVISION_PASSWORD_FILE
 fi
 STATUS=0
-OUT=$( cd "$REPO_ROOT" && cargo run --quiet -p provision-host -- create ) || STATUS=$?
+OUT=$( cd "$REPO_ROOT" && "${PROVISION_CMD[@]}" create ) || STATUS=$?
 
 unset SAFEHOUSE_ADMIN_PASSWORD PROVISION_ADMIN_PASSWORD
 
@@ -179,7 +196,7 @@ if [ -n "${SAFEHOUSE_INVITE_SOCKET:-}" ] && [ -n "${SAFEHOUSE_FLEET_ROOM:-}" ]; 
 	(
 		export SAFEHOUSED_SOCKET="$SAFEHOUSE_INVITE_SOCKET"
 		export SAFEHOUSE_PERSONA="${SAFEHOUSE_INVITE_PERSONA:-operator}"
-		cd "$REPO_ROOT" && cargo run --quiet -p safehouse-mcp -- invite \
+		cd "$REPO_ROOT" && "${MCP_CMD[@]}" invite \
 			--room "$SAFEHOUSE_FLEET_ROOM" --user "$NEW_USER_ID"
 	) || INVITE_STATUS=$?
 	if [ "$INVITE_STATUS" -eq 0 ]; then
