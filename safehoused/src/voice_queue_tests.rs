@@ -244,6 +244,37 @@ async fn a_queued_handoff_does_not_redirect_the_reply_queued_before_it() {
     finish(daemon, &gate, &dir);
 }
 
+/// #462: what waits is decided by the durable queue, not by this run's
+/// settings. A daemon restarted with transcription turned off still delivers
+/// what the previous run left waiting before anything newer.
+#[tokio::test]
+async fn a_restart_without_transcription_delivers_the_queue_before_new_mail() {
+    let (hs, dir, gate, mut daemon) = voice_daemon("safehoused-voice-disabled").await;
+    hs.post(note("$note"));
+    hs.post(human("$behind", None, "behind"));
+    daemon.sync_until_caught_up(&hs).await;
+    assert!(daemon.bodies().await.is_empty());
+    drop(daemon);
+    gate.idle().await;
+
+    hs.post(human("$down", None, "while down"));
+    // No transcriber this time, and the gate stays shut.
+    let mut daemon = Daemon::start(&hs, &dir).await;
+    assert_eq!(
+        daemon.bodies().await,
+        pairs(&[
+            ("$note", "voice.ogg"),
+            ("$behind", "behind"),
+            ("$down", "while down"),
+        ])
+    );
+    // Nothing is left waiting, so the room is back to routing on arrival.
+    hs.post(human("$up", None, "up again"));
+    daemon.sync_until_caught_up(&hs).await;
+    assert_eq!(daemon.bodies().await, pairs(&[("$up", "up again")]));
+    finish(daemon, &gate, &dir);
+}
+
 #[tokio::test]
 async fn a_note_in_the_warm_boot_catch_up_does_not_delay_the_start() {
     let (hs, dir, gate, daemon) = voice_daemon("safehoused-voice-catch-up").await;
