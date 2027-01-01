@@ -222,10 +222,10 @@ impl Deferred {
         }
         match (kind, target.as_deref()) {
             ("m.room.message", _) if deliver => {
-                stop_waiting_for_key(room, contexts, event_id).await
+                stop_waiting_for_key(mailbox, room_id, event_id).await
             }
             ("m.room.redaction", Some(target)) => {
-                stop_waiting_for_key(room, contexts, target).await
+                stop_waiting_for_key(mailbox, room_id, target).await
             }
             _ => {}
         }
