@@ -734,17 +734,29 @@ fn handle_tool_call(mut msg: Value, temp_dir: &Path) -> Result<Response> {
     let mut args = msg
         .pointer_mut("/params/arguments")
         .map(Value::take)
-        .unwrap_or_default();
+        .unwrap_or_else(|| json!({}));
     let name = msg
         .pointer("/params/name")
         .and_then(Value::as_str)
         .unwrap_or("");
-    // The named op with each listed field the caller gave. A null counts as
-    // omitted, and nothing unlisted is forwarded.
+    // Looking up fields on a non-object would turn a malformed peek into
+    // a consuming check for the default page (#685).
+    if name == "safehouse_check" && !args.is_object() {
+        return Ok(tool_error(anyhow::anyhow!(
+            "check `arguments` must be an object"
+        )));
+    }
+
+    // Forward only listed fields. Keep explicit nulls where daemon_call
+    // must reject them before a consuming read or a single-room fallback.
     let mut request = |op: &str, fields: &[&str]| {
         let mut req = json!({"op": op});
         for &field in fields {
-            if let Some(value) = args.get_mut(field).filter(|v| !v.is_null()) {
+            let keep_null = matches!(
+                (op, field),
+                ("check", "peek" | "limit") | ("fetch_media", "room")
+            );
+            if let Some(value) = args.get_mut(field).filter(|v| keep_null || !v.is_null()) {
                 req[field] = value.take();
             }
         }
@@ -772,24 +784,8 @@ fn handle_tool_call(mut msg: Value, temp_dir: &Path) -> Result<Response> {
         "safehouse_add_to_space" => request("add_to_space", &["space", "room"]),
         "safehouse_list_rooms" => json!({"op": "list_rooms"}),
         "safehouse_read" => request("read", &["room", "limit"]),
-        "safehouse_check" => {
-            let mut op = json!({"op": "check"});
-            // Preserve explicit nulls so daemon_call validates them.
-            for field in ["peek", "limit"] {
-                if let Some(value) = args.get_mut(field) {
-                    op[field] = value.take();
-                }
-            }
-            op
-        }
-        "safehouse_fetch_media" => {
-            let mut op = request("fetch_media", &["event_id"]);
-            // Only omission permits the daemon's single-room fallback.
-            if let Some(room) = args.get_mut("room") {
-                op["room"] = room.take();
-            }
-            op
-        }
+        "safehouse_check" => request("check", &["peek", "limit"]),
+        "safehouse_fetch_media" => request("fetch_media", &["event_id", "room"]),
         other => bail!("unknown tool: {other}"),
     };
     let op_name = op
@@ -2284,7 +2280,7 @@ mod tests {
             let rows = Arc::new(Mutex::new(args(rows)));
             let (seen, mail) = (requests.clone(), rows.clone());
             std::thread::spawn(move || {
-                let mut cursor = 0;
+                let mut cursor: usize = 0;
                 for stream in listener.incoming() {
                     let mut writer = stream.expect("accept fixture connection");
                     let reader = BufReader::new(writer.try_clone().unwrap());
@@ -2296,7 +2292,9 @@ mod tests {
                             "hello" => json!({"ok": true, "ops": ["check"]}),
                             "check" => {
                                 let mail = mail.lock().unwrap();
-                                let unread = &mail[cursor..];
+                                let limit = req["limit"].as_u64().unwrap_or(u64::MAX) as usize;
+                                let end = cursor.saturating_add(limit).min(mail.len());
+                                let unread = &mail[cursor..end];
                                 let peek = req["peek"] == true;
                                 let mut reply = json!({
                                     "ok": true,
@@ -2304,10 +2302,10 @@ mod tests {
                                     "messages": unread,
                                 });
                                 if lists_ack && !unread.is_empty() {
-                                    reply["ack_token"] = json!(mail.len().to_string());
+                                    reply["ack_token"] = json!(end.to_string());
                                 }
                                 if !peek {
-                                    cursor = mail.len();
+                                    cursor = end;
                                 }
                                 reply
                             }
@@ -2403,6 +2401,75 @@ mod tests {
                 json!({"jsonrpc": "2.0", "id": null, "result": {}}),
             ]
         );
+    }
+
+    /// #685: a double-encoded peek must never become a consuming default check.
+    #[test]
+    fn check_rejects_non_object_arguments_before_hello() {
+        for lists_ack in [false, true] {
+            for arguments in [
+                json!(r#"{"peek":true,"limit":1}"#),
+                json!([{"peek": true, "limit": 1}]),
+                json!(false),
+                json!(1),
+                Value::Null,
+            ] {
+                let env = SocketEnv::new("check-args", Some("writer_agent"));
+                let daemon = FakeMailbox::start(&env.socket, lists_ack, &["$a", "$b"]);
+                let mut out = Vec::new();
+                mcp_check(arguments.clone(), &mut out).unwrap();
+
+                let reply: Value = serde_json::from_slice(&out).unwrap();
+                let result = &reply["result"];
+                assert_eq!(result["isError"], true, "{arguments}: {reply}");
+                assert!(result["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("arguments"));
+                // unread() sends its own hello and peek.
+                assert!(daemon.requests.lock().unwrap().is_empty());
+                assert_eq!(daemon.unread(), json!(["$a", "$b"]));
+            }
+        }
+    }
+
+    #[test]
+    fn check_preserves_defaults_peeks_and_page_limits() {
+        let omitted = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                             "params": {"name": "safehouse_check"}})
+        .to_string();
+        for lists_ack in [false, true] {
+            for (frame, messages, advanced, unread) in [
+                (omitted.clone(), json!(["$a", "$b"]), true, json!([])),
+                (check_frame(json!({})), json!(["$a", "$b"]), true, json!([])),
+                (
+                    check_frame(json!({"peek": true, "limit": 1})),
+                    json!(["$a"]),
+                    false,
+                    json!(["$a", "$b"]),
+                ),
+                (
+                    check_frame(json!({"limit": 1})),
+                    json!(["$a"]),
+                    true,
+                    json!(["$b"]),
+                ),
+            ] {
+                let env = SocketEnv::new("check-page", Some("writer_agent"));
+                let daemon = FakeMailbox::start(&env.socket, lists_ack, &["$a", "$b"]);
+                let mut out = Vec::new();
+                serve_stdio(frame.as_bytes(), &mut out, &env::temp_dir()).unwrap();
+
+                let reply: Value = serde_json::from_slice(&out).unwrap();
+                let expected = json!({"ok": true, "advanced": advanced, "messages": messages});
+                assert_eq!(
+                    reply["result"],
+                    tool_result("check", expected).unwrap(),
+                    "{frame}"
+                );
+                assert_eq!(daemon.unread(), unread, "{frame}");
+            }
+        }
     }
 
     /// The client goes away after the daemon has read the rows: nothing is
