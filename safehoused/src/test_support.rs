@@ -19,7 +19,7 @@ use tokio::sync::mpsc;
 
 use crate::{
     envelope::Envelope,
-    transcribe::{TranscribeConfig, Transcriber, DEFAULT_MAX_BYTES},
+    transcribe::{render_command, TranscribeConfig, Transcriber, DEFAULT_MAX_BYTES},
     transcripts::{BackfillJob, TranscriptStore, VoiceNotes},
 };
 
@@ -123,15 +123,23 @@ fn echo_voice_notes(
     post_transcript: bool,
     runs: Option<&Path>,
 ) -> (Arc<VoiceNotes>, mpsc::Receiver<BackfillJob>) {
-    let transcriber = Transcriber::open(TranscribeConfig {
+    let config = TranscribeConfig {
         command: echo_command(runs),
         max_seconds: 600,
         timeout_seconds: 10,
         max_bytes: DEFAULT_MAX_BYTES,
         post_transcript,
         backfill_per_read: 2,
-    })
-    .expect("the test transcriber's config is valid");
+    };
+    // Every argument is rendered before it runs, the log path included. A
+    // path with a duration placeholder in it would be logged to under another
+    // name, and a test asserting that no run happened would pass regardless.
+    assert_eq!(
+        render_command(&config, None),
+        config.command,
+        "the run log path {runs:?} contains a transcriber placeholder"
+    );
+    let transcriber = Transcriber::open(config).expect("the test transcriber's config is valid");
     let store = TranscriptStore::with_cipher(client, StoreCipher::new().unwrap());
     VoiceNotes::new(transcriber, store)
 }
@@ -259,5 +267,26 @@ mod tests {
         assert_eq!(names(&parent), [dir.file_name().unwrap()]);
         assert_eq!(names(&dir), ["runs"]);
         let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    /// A log path that rendering would rewrite is refused up front, so it can
+    /// never be logged to under one name and read under another.
+    #[tokio::test]
+    async fn a_run_log_path_with_a_transcriber_placeholder_is_refused() {
+        for placeholder in ["{max_seconds}", "{max_millis}"] {
+            let runs = PathBuf::from(format!("/voice logs {placeholder}/runs"));
+            let refused = tokio::spawn(async move {
+                read_voice_notes(Some(&runs)).await;
+            })
+            .await
+            .expect_err("the fixture accepted a path rendering rewrites")
+            .into_panic();
+            let message = refused.downcast_ref::<String>().unwrap();
+            assert!(
+                message.contains("contains a transcriber placeholder")
+                    && message.contains(placeholder),
+                "{message}"
+            );
+        }
     }
 }
