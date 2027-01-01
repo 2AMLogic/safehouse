@@ -13,6 +13,7 @@ set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 INSTALL="$HERE/install.sh"
 RPC_SRC="$HERE/../safehoused/src/rpc.rs"
+MAIN_SRC="$HERE/../safehoused/src/main.rs"
 for tool in jq python3; do
 	command -v "$tool" >/dev/null 2>&1 || { echo "FAIL: $tool is required" >&2; exit 1; }
 done
@@ -29,6 +30,9 @@ pass() { echo "ok - $*"; }
 # Keep the stub and installer in step with the real daemon's report interface.
 grep -qF 'std::env::var_os("SAFEHOUSED_INSTALL_SOCKET_REPORT")' "$RPC_SRC" ||
 	fail "rpc.rs no longer supports the installer's socket report"
+# Likewise the check of an existing config's schema version (issue #473).
+grep -qF 'Some("--check-schema")' "$MAIN_SRC" ||
+	fail "main.rs no longer supports the installer's schema check"
 
 # --- fixture: fake checkout, stubs, stub daemon ------------------------------
 mkdir -p "$T/repo/scripts" "$T/repo/safehoused" "$T/bin" "$T/home" "$T/service" "$T/client"
@@ -39,7 +43,8 @@ cp "$INSTALL" "$T/repo/scripts/install.sh"
 cat >"$T/stub-daemon" <<'EOF'
 #!/usr/bin/env python3
 # Stand-in for safehoused, driven by test-install.sh. Answers
-# --schema-version and binds the socket selected by the fixture config.
+# --schema-version and --check-schema, and binds the socket selected by the
+# fixture config.
 # install.sh starts the daemon with `&`, so SIGINT arrives ignored —
 # a shell stub could never react to its kill -INT (bash cannot trap a signal
 # ignored on entry); this one does, like the real daemon. Like the real
@@ -54,6 +59,26 @@ import tomllib
 
 if sys.argv[1:2] == ["--schema-version"]:
     print(7)
+    sys.exit(0)
+if sys.argv[1:2] == ["--check-schema"]:
+    # The installer's check of an existing config (issue #473). Each call is
+    # recorded, one line of arguments per call. The verdict is the real
+    # daemon's, in its words and on its streams: the file is read as TOML, an
+    # absent key is 0, an older schema is warned about on stderr and still
+    # succeeds, and a config that cannot be loaded fails.
+    with open(os.environ["TEST_SCHEMA_CHECKS"], "a") as calls:
+        calls.write("\t".join(sys.argv[2:]) + "\n")
+    try:
+        with open(sys.argv[2], "rb") as config_file:
+            version = tomllib.load(config_file).get("schema_version", 0)
+        if type(version) is not int:
+            raise ValueError("invalid type for schema_version, expected u32")
+    except (OSError, ValueError) as err:
+        sys.exit(f"safehoused: fatal: parsing {sys.argv[2]}: {err}")
+    if version < 7:
+        print(f"safehoused: warning: config schema_version={version} is behind current 7", file=sys.stderr)
+    else:
+        print(f"safehoused: config schema_version={version} is current")
     sys.exit(0)
 signal.signal(signal.SIGINT, lambda *_: sys.exit(0))
 signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
@@ -99,6 +124,7 @@ chmod 0755 "$T/bin/"*
 ln -s "$(command -v python3)" "$T/bin/python3"
 
 CONFIG="$T/home/.config/safehoused/config.toml"
+SCHEMA_CHECKS="$T/schema-checks"
 STDIN=$'https://matrix.example.com\nstub-bot\nstub-password\nstub-recovery\n\n'
 
 # Watchdog for run_installer: runs its arguments as a command for at most 120s.
@@ -116,10 +142,12 @@ sys.exit(0 if rc == 0 else 1)'
 # run so a regression can never hang the suite. It kills a stalled installer
 # outright, which skips the installer's EXIT trap, so TMPDIR keeps the boot
 # verification directory inside the fixture this suite removes itself.
+# SCHEMA_CHECKS records only this run's --check-schema calls.
 run_installer() {
 	local rc=0
+	: >"$SCHEMA_CHECKS"
 	(cd "$T/service" && exec env -i HOME="$T/home" PATH="$T/bin:/usr/bin:/bin" TMPDIR="$T" \
-		STUB_DAEMON="$T/stub-daemon" TEST_REPORT="${1:-}" \
+		STUB_DAEMON="$T/stub-daemon" TEST_REPORT="${1:-}" TEST_SCHEMA_CHECKS="$SCHEMA_CHECKS" \
 		python3 -c "$WATCHDOG" bash "$T/repo/scripts/install.sh") <<<"$STDIN" >"$T/out" 2>"$T/err" || rc=$?
 	if [ "$rc" -eq 124 ]; then
 		fail "installer did not exit within 120s; last output: $(tail -n 5 "$T/out" "$T/err")"
@@ -184,14 +212,30 @@ with socket.socket(socket.AF_UNIX) as service:
 PYCLIENT
 }
 
+# check_schema_calls <label> <existing: 0|1> — the last run asked the daemon to
+# check a config that was already there, exactly once and by its path alone,
+# and did not ask about one it had just written itself (issue #473)
+check_schema_calls() {
+	if [ "$2" = 1 ]; then
+		printf '%s\n' "$CONFIG" | cmp -s - "$SCHEMA_CHECKS" ||
+			fail "$1: expected one 'safehoused --check-schema $CONFIG', got: $(cat "$SCHEMA_CHECKS")"
+	else
+		[ ! -s "$SCHEMA_CHECKS" ] ||
+			fail "$1: a config the installer just wrote was schema-checked: $(cat "$SCHEMA_CHECKS")"
+	fi
+}
+
 # scenario <label> <expected socket> — run the installer, check
 # both handoff values, re-run and check the config survived byte-for-byte
 scenario() {
-	local out
+	local out existing=0
+	[ ! -f "$CONFIG" ] || existing=1
 	out=$(run_installer) || fail "$1: installer run failed (output above)"
+	check_schema_calls "$1" "$existing"
 	check_handoff "$1" "$2" "$out"
 	cp "$CONFIG" "$T/config.before"
 	out=$(run_installer) || fail "$1: installer re-run failed (output above)"
+	check_schema_calls "$1 (re-run)" 1
 	cmp -s "$CONFIG" "$T/config.before" || fail "$1: re-run modified the existing config"
 	check_handoff "$1 (re-run)" "$2" "$out"
 	pass "$1: JSON + export carry the daemon's socket; re-run left the config intact"
@@ -200,6 +244,8 @@ scenario() {
 # --- 1. default config, written by the installer itself ----------------------
 DEFAULT_SOCKET="$T/home/.local/state/safehoused/safehoused.sock"
 scenario "default config" "$DEFAULT_SOCKET"
+grep -qxF 'schema_version = 7' "$CONFIG" ||
+	fail "fresh run did not stamp the daemon's schema version"
 grep -q "^state_dir = \"$T/home/.local/state/safehoused\"$" "$CONFIG" ||
 	fail "fresh run did not write the default state_dir"
 
@@ -234,6 +280,7 @@ expect_rejected() {
 		fail "$label: installer succeeded"
 	fi
 	grep -q "$diagnostic" "$T/err" || fail "$label: wrong diagnostic: $(cat "$T/err")"
+	check_schema_calls "$label" 1
 	if grep -Eq 'Installing supervised service|loom handoff|export SAFEHOUSED_SOCKET=' "$T/out"; then
 		fail "$label: installer proceeded to service installation or handoff"
 	fi
@@ -251,5 +298,55 @@ expect_rejected "relative state_dir" "absolute path"
 cp "$T/state-config" "$CONFIG"
 expect_rejected "empty report" "empty rpc socket" empty
 expect_rejected "unterminated report" "never reported its rpc socket" partial
+
+# --- the schema verdict on an existing config is the daemon's (issue #473) ---
+# The installer used to grep the key out of the file, and got valid TOML wrong:
+# a number in a trailing comment made the comparison fail ("integer expression
+# expected") and report the config current, and an indented key was not found
+# at all. Now it asks the daemon and shows what the daemon says.
+#
+# schema_case <label> <schema_version line> <behind|current> <version>
+schema_case() {
+	local label=$1 line=$2 verdict=$3 version=$4
+	{
+		grep -v 'schema_version' "$T/state-config"
+		[ -z "$line" ] || printf '%s\n' "$line"
+	} >"$CONFIG"
+	cp "$CONFIG" "$T/config.before"
+	run_installer >/dev/null || fail "$label: installer run failed (output above)"
+	check_schema_calls "$label" 1
+	cmp -s "$CONFIG" "$T/config.before" || fail "$label: the installer modified the config"
+	if grep -q 'integer expression expected' "$T/out" "$T/err"; then
+		fail "$label: the installer compared the version itself: $(cat "$T/err")"
+	fi
+	if [ "$verdict" = behind ]; then
+		grep -qF "safehoused: warning: config schema_version=$version is behind current 7" "$T/err" ||
+			fail "$label: the daemon's warning is not shown: $(cat "$T/err")"
+		if grep -q 'is current' "$T/out"; then
+			fail "$label: a config behind the schema was reported current: $(cat "$T/out")"
+		fi
+	else
+		grep -qxF "safehoused: config schema_version=$version is current" "$T/out" ||
+			fail "$label: the daemon's report is not shown: $(cat "$T/out")"
+		if grep -q 'is behind' "$T/out" "$T/err"; then
+			fail "$label: a current config was warned about: $(cat "$T/err")"
+		fi
+	fi
+	pass "$label: the installer shows the daemon's verdict ($verdict, $version) and keeps the config"
+}
+schema_case "older schema, a year in a trailing comment" 'schema_version = 6 # from 2026' behind 6
+schema_case "current schema, indented key" '  schema_version = 7' current 7
+schema_case "no schema_version key" '' behind 0
+
+# A config the daemon cannot load stops the run at the check.
+{
+	grep -v 'schema_version' "$T/state-config"
+	printf 'schema_version = "seven"\n'
+} >"$CONFIG"
+expect_rejected "schema_version of the wrong type" "safehoused cannot load"
+if grep -q 'Verifying boot' "$T/out"; then
+	fail "a config the daemon rejected still reached boot verification"
+fi
+pass "a config the daemon rejects is reported with the daemon's error, before boot verification"
 
 echo "all install.sh handoff tests passed"

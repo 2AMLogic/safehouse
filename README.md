@@ -158,12 +158,18 @@ account via admin-room automation — no human on the homeserver, `allow_registr
 mechanism (including the room-join half) and its manual fallback, which is the walkthrough that
 follows this note and remains the documented, always-available path.
 
-**Provisioning parity (issue #101).** `scripts/install.sh` is deliberately **no-clobber**: it never
-rewrites an existing `config.toml`, so a host provisioned before a new optional field was added (e.g.
-`[egress]`, #30) never picks it up on its own. Every re-run now compares the config's `schema_version`
-(see [`safehoused/example-config.toml`](safehoused/example-config.toml)) against the binary's current
-one (`safehoused --schema-version`) and **warns** — never rewrites — when the config is behind, so
-drift is visible instead of silent. `safehouse-mcp status` (and `hello`) also surface the running
+**Config schema checks (#101, #473).** `scripts/install.sh` stamps a fresh config with the version
+from `safehoused --schema-version`. On a re-run it leaves the existing file untouched and runs
+`safehoused --check-schema <config.toml>`. For a current or newer schema, the check prints the
+version. For an older schema, it prints the startup warning and exits 0. Compare your file with
+[`safehoused/example-config.toml`](safehoused/example-config.toml) to find new optional fields.
+
+You can run the check alongside a live daemon. It reads only the config, skips credential files
+and the state lock, and never contacts the homeserver. If the file cannot be read or parsed,
+the installer exits before stopping the service. Parse errors from the check, startup and
+`--print-config` omit rejected values and report the line and column when available.
+
+`safehouse-mcp status` (and `hello`) also surface the running
 daemon's own build version (`version`, alongside `known_types` from #95) for the same reason spelled
 out below in "Diagnosing envelope-type skew": a fleet host quietly running a weeks-old binary is the
 same class of invisible-until-it-bites-you problem, just for the binary instead of the config.

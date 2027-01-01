@@ -448,11 +448,16 @@ recovery_passphrase = "change-me-as-well"
 # logs a one-line warning at boot if the config predates it, and
 # `scripts/install.sh` checks the same thing on every re-run and WARNS
 # (never rewrites — the installer stays no-clobber on an existing config)
-# when a host's config.toml is behind. This exists because a new optional
-# field (e.g. [egress] above, #30) otherwise silently no-ops on a host
-# whose config predates it, since install.sh never touches an existing
-# config.toml. Absent defaults to 0 ("predates this versioning scheme
-# entirely") — every config that existed before this field was introduced.
-# scripts/install.sh writes this automatically for every config it
-# generates; hand-written configs may set it explicitly or leave it out.
+# when a host's config.toml is behind. Both are one check, which you can
+# also run by hand, next to a live daemon:
+#
+#   safehoused --check-schema config.toml
+#
+# This exists because a new optional field (e.g. [egress] above, #30)
+# otherwise silently no-ops on a host whose config predates it, since
+# install.sh never touches an existing config.toml. Absent defaults to 0
+# ("predates this versioning scheme entirely") — every config that existed
+# before this field was introduced. scripts/install.sh writes this
+# automatically for every config it generates; hand-written configs may set
+# it explicitly or leave it out.
 # schema_version = 7

@@ -209,13 +209,9 @@ case ":$PATH:" in
 *) warn "$BIN_DIR is not on your PATH — add it so 'safehoused' and 'safehouse-mcp' are runnable directly." ;;
 esac
 
-# Single source of truth for the config schema version (issue #101,
-# provisioning parity): read from the binary we just built rather than
-# hand-duplicating the number here, so this script can never drift from
-# safehoused/src/main.rs::CONFIG_SCHEMA_VERSION.
-CURRENT_SCHEMA_VERSION=$("$BIN" --schema-version)
-
 if [ "$BINARIES_ONLY" = 1 ]; then
+	# Smoke-test the installed daemon without reading a config.
+	"$BIN" --schema-version >/dev/null
 	printf '\n'
 	ok "binaries only — no config written, no boot verification, no service installed"
 	exit 0
@@ -282,21 +278,25 @@ if [ -f "$CONFIG" ]; then
 	# no-clobber block, so the only allowed action here is a warning; a
 	# stale config keeps booting exactly as before until an operator
 	# chooses to hand-edit it (see safehoused/example-config.toml).
-	CONFIG_SCHEMA_VERSION=$(grep -E '^schema_version[[:space:]]*=' "$CONFIG" | head -1 | grep -oE '[0-9]+' || true)
-	CONFIG_SCHEMA_VERSION=${CONFIG_SCHEMA_VERSION:-0}
-	if [ "$CONFIG_SCHEMA_VERSION" -lt "$CURRENT_SCHEMA_VERSION" ]; then
-		warn "$CONFIG has schema_version=$CONFIG_SCHEMA_VERSION, behind the current"
-		warn "schema_version=$CURRENT_SCHEMA_VERSION. A newer optional field may exist that this"
-		warn "config predates (e.g. [egress], #30) and will never appear on its own —"
-		warn "compare against safehoused/example-config.toml and hand-edit $CONFIG"
-		warn "if you want it. This installer never rewrites an existing config."
-	else
-		ok "$CONFIG schema_version=$CONFIG_SCHEMA_VERSION is current"
-	fi
+	#
+	# The daemon makes the comparison (issue #473): it reads the file with the
+	# TOML parser it boots with and prints the very warning it logs at boot,
+	# so this script cannot disagree with the binary it just installed. (A
+	# grep here once took `schema_version = 6 # from 2026` for current and an
+	# indented key for absent.) The check reads the config and nothing else —
+	# no credential file, no state lock, no homeserver — so it is safe while
+	# the service is still running. A config the daemon cannot load at all
+	# stops the run here, before that service is stopped for verification.
+	"$BIN" --check-schema "$CONFIG" ||
+		die "safehoused cannot load $CONFIG — its own error is shown above.
+     The binaries were replaced, but the config was left as it is and the
+     service was neither stopped nor restarted. Fix the config and re-run."
 
 	ok "$CONFIG left untouched"
 else
 	step "Writing config ($CONFIG)"
+	# Stamp a new file with the installed daemon's schema version (#101).
+	CURRENT_SCHEMA_VERSION=$("$BIN" --schema-version)
 
 	HOMESERVER_DEFAULT=${SAFEHOUSE_ADMIN_HOMESERVER:-https://matrix.example.com}
 	printf 'Homeserver base URL [%s]: ' "$HOMESERVER_DEFAULT"

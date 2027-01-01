@@ -30,7 +30,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use serde::de::DeserializeOwned;
 use toml::Value;
 
 /// What a redacted value is replaced with.
@@ -367,11 +366,10 @@ pub fn render_document(
 // ---- parse errors that do not echo values -------------------------------------
 
 /// Field names a `#[serde(deny_unknown_fields)]` struct accepts, recovered from
-/// serde's own "unknown field `x`, expected one of `a`, `b`" message. Used to
-/// keep field names readable in a sanitized parse error and by the drift test
-/// over `crate::SECRET_FIELDS`. Fails safe: if the message format ever
-/// changes this returns nothing, which only makes errors terser.
-pub fn struct_field_names<T: DeserializeOwned>() -> Vec<String> {
+/// serde's own "unknown field `x`, expected one of `a`, `b`" message for the
+/// drift test over `crate::SECRET_FIELDS`. Only parses a fixed test input.
+#[cfg(test)]
+pub fn struct_field_names<T: serde::de::DeserializeOwned>() -> Vec<String> {
     const PROBE: &str = "__safehoused_field_probe__";
     let Err(err) = toml::from_str::<T>(&format!("{PROBE} = 0\n")) else {
         return Vec::new();
@@ -380,35 +378,22 @@ pub fn struct_field_names<T: DeserializeOwned>() -> Vec<String> {
     let Some((_, expected)) = message.split_once("expected") else {
         return Vec::new();
     };
-    backtick_segments(expected)
-        .into_iter()
+    expected
+        .split('`')
+        .skip(1)
+        .step_by(2)
+        .map(str::to_owned)
         .filter(|name| name != PROBE)
-        .collect()
-}
-
-fn backtick_segments(s: &str) -> Vec<String> {
-    s.split('`')
-        .enumerate()
-        .filter(|(i, _)| i % 2 == 1)
-        .map(|(_, seg)| seg.to_owned())
         .collect()
 }
 
 /// A config parse error that never echoes a value from the file.
 ///
-/// `toml::de::Error`'s `Display` quotes the offending source line, and serde's
-/// own messages quote values (`invalid type: string "hunter2"`, `unknown
-/// variant `hunter2``) — either can put a secret pasted into the wrong field
-/// into a terminal, a journal, or an agent transcript. This keeps the line and
-/// column, keeps the message, and replaces every quoted or backticked segment
-/// with `…` unless it is a known field name or a key actually present in the
-/// document (keys are names, not secrets).
-pub fn sanitized_parse_error(raw: &str, err: &toml::de::Error, known_names: &[String]) -> String {
-    let mut keep: Vec<String> = known_names.to_vec();
-    if let Ok(doc) = toml::from_str::<Value>(raw) {
-        collect_keys(&doc, &mut keep);
-    }
-    let message = scrub_quoted(err.message(), &keep);
+/// TOML's Display quotes the source line. Even serde's message can contain
+/// escaped quotes or literal backticks inside a rejected value, so looking
+/// for a matching delimiter can expose the rest of a secret (#215, #473).
+pub fn sanitized_parse_error(raw: &str, err: &toml::de::Error) -> String {
+    let message = parse_error_summary(err.message());
     match err.span() {
         Some(span) => {
             let (line, column) = line_column(raw, span.start);
@@ -418,44 +403,49 @@ pub fn sanitized_parse_error(raw: &str, err: &toml::de::Error, known_names: &[St
     }
 }
 
-fn collect_keys(node: &Value, out: &mut Vec<String>) {
-    if let Value::Table(table) = node {
-        for (key, value) in table {
-            out.push(key.clone());
-            collect_keys(value, out);
-        }
-    }
-}
-
-fn scrub_quoted(message: &str, keep: &[String]) -> String {
-    let mut out = String::with_capacity(message.len());
-    let mut rest = message;
-    while let Some(start) = rest.find(['`', '"']) {
-        let quote = rest[start..].chars().next().unwrap_or('"');
-        out.push_str(&rest[..start]);
-        let after = &rest[start + 1..];
-        match after.find(quote) {
-            Some(end) => {
-                let segment = &after[..end];
-                out.push(quote);
-                if keep.iter().any(|k| k == segment) {
-                    out.push_str(segment);
-                } else {
-                    out.push('…');
+/// Rebuild only recognized diagnostics. A rejected value can itself contain
+/// ", expected ", so consider only the final suffix and only known hints.
+fn parse_error_summary(message: &str) -> String {
+    let (problem, expected) = message.rsplit_once(", expected ").unwrap_or((message, ""));
+    for kind in ["invalid type", "invalid value", "unknown variant"] {
+        if problem.starts_with(kind) {
+            return match expected {
+                "u32"
+                | "u64"
+                | "usize"
+                | "a boolean"
+                | "a string"
+                | "a sequence"
+                | "path string"
+                | "`sealed` or `federated`"
+                | "`notice` or `text`"
+                | "one of `voice_reply`, `explicit`, `always`" => {
+                    format!("{kind}, expected {expected}")
                 }
-                out.push(quote);
-                rest = &after[end + 1..];
-            }
-            None => {
-                // An unterminated quote: drop everything after it.
-                out.push(quote);
-                out.push('…');
-                rest = "";
-            }
+                _ => kind.to_owned(),
+            };
         }
     }
-    out.push_str(rest);
-    out
+    // Only field diagnostics may show a name, and only a simple TOML key.
+    for kind in [
+        "unknown field",
+        "missing field",
+        "duplicate field",
+        "duplicate key",
+    ] {
+        if let Some(rest) = problem.strip_prefix(kind) {
+            if let Some(key) = rest.strip_prefix(" `").and_then(|s| s.strip_suffix('`')) {
+                if key
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                {
+                    return format!("{kind} `{key}`");
+                }
+            }
+            return kind.to_owned();
+        }
+    }
+    "invalid config".to_owned()
 }
 
 fn line_column(raw: &str, offset: usize) -> (usize, usize) {
@@ -612,20 +602,34 @@ mod tests {
     }
 
     #[test]
-    fn scrub_keeps_known_names_and_hides_everything_else() {
-        let keep = vec!["homeserver_mode".to_owned()];
+    fn parse_error_summary_discards_values_even_when_they_look_like_diagnostics() {
         assert_eq!(
-            scrub_quoted(
-                "unknown variant `hunter2`, expected `sealed` in `homeserver_mode`",
-                &keep
+            parse_error_summary(
+                "unknown variant `x`, expected `hunter2``, expected `sealed` or `federated`"
             ),
-            "unknown variant `…`, expected `…` in `homeserver_mode`"
+            "unknown variant, expected `sealed` or `federated`"
         );
         assert_eq!(
-            scrub_quoted("invalid type: string \"hunter2\", expected u32", &keep),
-            "invalid type: string \"…\", expected u32"
+            parse_error_summary(r#"invalid type: string "x\", expected hunter2", expected u32"#),
+            "invalid type, expected u32"
         );
-        assert_eq!(scrub_quoted("bad `unterminated", &keep), "bad `…");
+        assert_eq!(
+            parse_error_summary("invalid type: string \"password\", expected hunter2"),
+            "invalid type"
+        );
+        assert_eq!(parse_error_summary("bad `unterminated"), "invalid config");
+    }
+
+    #[test]
+    fn parse_error_summary_only_shows_simple_field_names() {
+        assert_eq!(
+            parse_error_summary("missing field `username`"),
+            "missing field `username`"
+        );
+        assert_eq!(
+            parse_error_summary("unknown field `x`hunter2`, expected `username`"),
+            "unknown field"
+        );
     }
 
     #[test]
