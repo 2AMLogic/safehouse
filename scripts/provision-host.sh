@@ -36,12 +36,18 @@
 # is still minted — this script prints the manual `safehouse-mcp invite`
 # command to finish the room-join step (README "Running it" step 4).
 #
+# Either way the invitee is the new account's full Matrix ID as the
+# provisioner reports it (`USER_ID=`: the bot's localpart on the admin
+# account's server name, taken from the login). It is never built from
+# SAFEHOUSE_ADMIN_HOMESERVER, which is only the HTTP endpoint and need not be
+# the Matrix server name (issue #510).
+#
 # The minted bot password never touches a terminal or a log (issue #274):
 # the provisioner writes it to a 0600 file — `PROVISION_PASSWORD_FILE` if
 # you export one (the file must not already exist; it is never overwritten),
 # else a fresh file it creates in `$TMPDIR` — and prints only its path. This
 # script captures the provisioner's stdout (it is not teed), reads
-# `USERNAME=`/`PASSWORD_FILE=` from it, and leaves the password file in
+# `USERNAME=`/`USER_ID=`/`PASSWORD_FILE=` from it, and leaves the password file in
 # place for you to deliver out of band (a fresh private destination; never overwrite an existing file). The value itself is
 # never printed by either the binary or this script.
 #
@@ -158,18 +164,26 @@ unset SAFEHOUSE_ADMIN_PASSWORD PROVISION_ADMIN_PASSWORD
 	die "account creation failed — see output above."
 }
 
-NEW_USERNAME=$(printf '%s\n' "$OUT" | grep -E '^USERNAME=' | tail -1 | cut -d= -f2- || true)
+# One pass over the captured output: each field keeps its last value, split at
+# the first `=` only. The same pass carries the provisioner's own
+# (credential-free) warnings, e.g. a missing or unmatched admin-room ack,
+# through to the caller on stderr: a minted account that could not be
+# confirmed must not look like a clean success.
+NEW_USERNAME=""
+NEW_USER_ID=""
+PASSWORD_FILE=""
+while IFS= read -r line; do
+	case "$line" in
+	USERNAME=*) NEW_USERNAME=${line#*=} ;;
+	USER_ID=*) NEW_USER_ID=${line#*=} ;;
+	PASSWORD_FILE=*) PASSWORD_FILE=${line#*=} ;;
+	"provision-host: warning:"*) warn "$line" ;;
+	esac
+done <<<"$OUT"
 [ -n "$NEW_USERNAME" ] || die "could not find USERNAME in provision-host output."
-PASSWORD_FILE=$(printf '%s\n' "$OUT" | grep -E '^PASSWORD_FILE=' | tail -1 | cut -d= -f2- || true)
+[ -n "$NEW_USER_ID" ] || die "could not find USER_ID in provision-host output."
 [ -n "$PASSWORD_FILE" ] || die "could not find PASSWORD_FILE in provision-host output."
 [ -f "$PASSWORD_FILE" ] || die "password file $PASSWORD_FILE missing — the provisioner did not write it."
-
-# Carry the provisioner's own (credential-free) warnings, e.g. a missing or
-# unmatched admin-room ack, through to the caller on stderr: a minted account
-# that could not be confirmed must not look like a clean success.
-while IFS= read -r line; do
-	warn "$line"
-done < <(printf '%s\n' "$OUT" | grep -E '^provision-host: warning:' || true)
 
 # Machine-readable lines for callers (scripts/install.sh greps USERNAME=
 # from this script's stdout). The password is only ever at $PASSWORD_FILE.
@@ -177,9 +191,7 @@ printf 'USERNAME=%s\n' "$NEW_USERNAME"
 printf 'PASSWORD_FILE=%s\n' "$PASSWORD_FILE"
 
 if [ -n "${SAFEHOUSE_INVITE_SOCKET:-}" ] && [ -n "${SAFEHOUSE_FLEET_ROOM:-}" ]; then
-	step "Inviting @$NEW_USERNAME to the fleet room via an already-onboarded host's socket"
-	SERVER=${SAFEHOUSE_ADMIN_HOMESERVER#*://}
-	NEW_USER_ID="@${NEW_USERNAME}:${SERVER}"
+	step "Inviting $NEW_USER_ID to the fleet room via an already-onboarded host's socket"
 	INVITE_STATUS=0
 	(
 		export SAFEHOUSED_SOCKET="$SAFEHOUSE_INVITE_SOCKET"
@@ -195,7 +207,7 @@ if [ -n "${SAFEHOUSE_INVITE_SOCKET:-}" ] && [ -n "${SAFEHOUSE_FLEET_ROOM:-}" ]; 
 else
 	warn "SAFEHOUSE_INVITE_SOCKET/SAFEHOUSE_FLEET_ROOM not set — account minted, but the new"
 	warn "host still needs an invite. From an already-onboarded host's socket, run:"
-	warn "  safehouse-mcp invite --room <fleet-room> --user @${NEW_USERNAME}:<your-server>"
+	warn "  safehouse-mcp invite --room <fleet-room> --user $NEW_USER_ID"
 fi
 
 printf '\n'

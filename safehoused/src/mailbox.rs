@@ -221,10 +221,14 @@ fn gc_persona(conn: &Connection, persona: &str, cap: i64) -> Result<()> {
         )
         .context("dropping consumed mailbox rows")?;
 
+    // #434: one cutoff, not a list of rows to keep. The newest row outside
+    // the cap and everything older go; with no such row the cutoff is NULL
+    // and nothing does. A negative cap is no cap, as it was for `LIMIT`.
     let capped_dropped = tx
         .execute(
-            "DELETE FROM messages WHERE persona = ?1 AND seq NOT IN ( \
-                 SELECT seq FROM messages WHERE persona = ?1 ORDER BY seq DESC LIMIT ?2 \
+            "DELETE FROM messages WHERE persona = ?1 AND ?2 >= 0 AND seq <= ( \
+                 SELECT seq FROM messages WHERE persona = ?1 \
+                 ORDER BY seq DESC LIMIT 1 OFFSET ?2 \
              )",
             params![persona, cap],
         )
@@ -844,16 +848,19 @@ impl Mailbox {
             .context("reading queued event row")
     }
 
-    pub async fn deferred_count(&self, room_id: &str) -> Result<usize> {
-        self.conn
-            .lock()
-            .await
-            .query_row(
-                "SELECT COUNT(*) FROM deferred WHERE room_id = ?1",
-                [room_id],
-                |row| row.get(0),
-            )
-            .context("counting queued events")
+    /// Whether more than `limit` events are queued in `room_id`, history rows
+    /// included. A row at offset `limit` exists exactly then, whatever the
+    /// order, so the read stops there instead of counting the whole queue
+    /// for every event that arrives behind a note (#462).
+    pub async fn deferred_exceeds(&self, room_id: &str, limit: usize) -> Result<bool> {
+        // No table holds more rows than an `i64` counts.
+        let offset = i64::try_from(limit).unwrap_or(i64::MAX);
+        let conn = self.conn.lock().await;
+        let mut stmt = conn
+            .prepare_cached("SELECT 1 FROM deferred WHERE room_id = ?1 LIMIT 1 OFFSET ?2")
+            .context("preparing queued events check")?;
+        stmt.exists(params![room_id, offset])
+            .context("checking queued events")
     }
 
     /// Whether a queued event redacts or edits `event_id`.
@@ -898,8 +905,8 @@ impl Mailbox {
         .context("keeping undecryptable event")?;
         let dropped = conn
             .execute(
-                "DELETE FROM undecryptable WHERE rowid NOT IN ( \
-                     SELECT rowid FROM undecryptable ORDER BY rowid DESC LIMIT ?1 \
+                "DELETE FROM undecryptable WHERE rowid <= ( \
+                     SELECT rowid FROM undecryptable ORDER BY rowid DESC LIMIT 1 OFFSET ?1 \
                  )",
                 [MAX_UNDECRYPTABLE],
             )
@@ -989,9 +996,9 @@ impl Mailbox {
         )
         .context("recording thread target")?;
         conn.execute(
-            "DELETE FROM thread_targets WHERE room_id = ?1 AND rowid NOT IN ( \
+            "DELETE FROM thread_targets WHERE room_id = ?1 AND rowid <= ( \
                  SELECT rowid FROM thread_targets WHERE room_id = ?1 \
-                 ORDER BY rowid DESC LIMIT ?2 \
+                 ORDER BY rowid DESC LIMIT 1 OFFSET ?2 \
              )",
             params![room_id, MAX_THREAD_TARGETS_PER_ROOM],
         )
@@ -1374,6 +1381,38 @@ mod tests {
         let kept = mb.undecryptable().await.unwrap();
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].event_id, "$e9");
+    }
+
+    /// #434: the wait is capped across all rooms together, and an event kept
+    /// a second time stays where it was — so it is still the first to go.
+    #[tokio::test]
+    async fn a_duplicate_undecryptable_event_keeps_its_place_across_rooms() {
+        let mb = Mailbox::open_in_memory().unwrap();
+        let waiting = |room: &str, event_id: &str| UndecryptableEvent {
+            room_id: room.to_owned(),
+            event_id: event_id.to_owned(),
+            event: "{}".to_owned(),
+        };
+        for i in 0..MAX_UNDECRYPTABLE {
+            let room = if i % 2 == 0 { "!a" } else { "!b" };
+            mb.keep_undecryptable(room, &format!("$e{i}"), "{}")
+                .await
+                .unwrap();
+        }
+        // Seen again with the table full: nothing is added or dropped.
+        mb.keep_undecryptable("!a", "$e0", r#"{"again":true}"#)
+            .await
+            .unwrap();
+        let kept = mb.undecryptable().await.unwrap();
+        assert_eq!(kept.len() as i64, MAX_UNDECRYPTABLE);
+        assert_eq!(kept[0], waiting("!a", "$e0"));
+
+        // One more, from the other room, displaces it all the same.
+        mb.keep_undecryptable("!b", "$new", "{}").await.unwrap();
+        let kept = mb.undecryptable().await.unwrap();
+        assert_eq!(kept.len() as i64, MAX_UNDECRYPTABLE);
+        assert_eq!(kept[0], waiting("!b", "$e1"));
+        assert_eq!(kept.last(), Some(&waiting("!b", "$new")));
     }
 
     #[tokio::test]
@@ -2179,6 +2218,141 @@ mod tests {
         assert!(after.is_empty());
     }
 
+    /// #434: the cap at its edges. Nothing lies outside a cap the backlog
+    /// fits in, a negative cap is no cap, a repeated pass drops nothing
+    /// more, and a cap of zero keeps nothing.
+    #[tokio::test]
+    async fn the_retention_cap_drops_only_what_lies_outside_it() {
+        let mailbox = Mailbox::open_in_memory().unwrap();
+        let bodies: Vec<String> = (0..4).map(|i| format!("msg {i}")).collect();
+        // The other persona's rows lie on both sides of every cutoff.
+        deliver_bodies(&mailbox, "research_agent", &bodies[..2]).await;
+        deliver_bodies(&mailbox, "writer_agent", &bodies).await;
+        deliver_bodies(&mailbox, "research_agent", &bodies[2..]).await;
+        for (cap, kept, evicted) in [(-1, 4, 0), (5, 4, 0), (4, 4, 0), (3, 3, 1), (3, 3, 1)] {
+            mailbox.gc_with_cap("writer_agent", cap).await.unwrap();
+            let peek = mailbox.check("writer_agent", false, None).await.unwrap();
+            assert_eq!(
+                (peek.len(), peek.evicted_unread),
+                (kept, evicted),
+                "cap {cap}"
+            );
+            assert_eq!(peek.last().unwrap().envelope.body, "msg 3", "cap {cap}");
+        }
+        mailbox.gc_with_cap("writer_agent", 0).await.unwrap();
+        let peek = mailbox.check("writer_agent", false, None).await.unwrap();
+        assert_eq!((peek.len(), peek.evicted_unread), (0, 4));
+
+        let other = mailbox.check("research_agent", false, None).await.unwrap();
+        assert_eq!((other.len(), other.evicted_unread), (4, 0));
+    }
+
+    /// #434: the cap as `deliver*` applies it, at the production limit. Two
+    /// personas' rows alternate, so each cutoff must count its own persona's
+    /// rows across the gaps the other leaves in `seq`, and drop only those.
+    #[tokio::test]
+    async fn the_production_cap_drops_each_personas_oldest_rows_across_a_reopen() {
+        const PERSONAS: [&str; 2] = ["writer_agent", "research_agent"];
+        let dir = crate::test_support::tempdir("safehoused-mailbox-test");
+        let db_path = dir.join("mailbox.sqlite3");
+        {
+            let mailbox = Mailbox::open(&db_path).unwrap();
+            {
+                // Fill both mailboxes exactly, in one commit; `deliver`
+                // would take one for every row. Each pair goes in against
+                // the delivery order, so the persona collected first always
+                // has an older row of the other's below its cutoff.
+                let conn = mailbox.conn.lock().await;
+                let tx = conn.unchecked_transaction().unwrap();
+                for i in 0..MAX_UNCONSUMED_PER_PERSONA {
+                    let payload =
+                        serde_json::to_string(&env("@robb:x", "*", &format!("msg {i}"))).unwrap();
+                    for persona in PERSONAS.iter().rev() {
+                        tx.execute(
+                            "INSERT INTO messages (persona, room_id, event_id, sender, envelope) \
+                             VALUES (?1, '!room:x', ?2, '@robb:x', ?3)",
+                            params![persona, format!("$seed{i}"), payload],
+                        )
+                        .unwrap();
+                    }
+                }
+                tx.commit().unwrap();
+            }
+            // `research_agent` has read its oldest row, `writer_agent` none.
+            let read = mailbox
+                .check("research_agent", true, Some(1))
+                .await
+                .unwrap();
+            assert_eq!(read[0].envelope.body, "msg 0");
+
+            mailbox
+                .deliver_with_matrix(
+                    &PERSONAS,
+                    "!room:x",
+                    "$mail",
+                    "@robb:x",
+                    &env("@robb:x", "*", "one more"),
+                    std::future::ready(MatrixMeta::default()),
+                )
+                .await
+                .unwrap();
+            for persona in PERSONAS {
+                deliver_one_redaction(&mailbox, persona, "$redaction", "$mail")
+                    .await
+                    .unwrap();
+            }
+        }
+        let reopened = Mailbox::open(&db_path).unwrap();
+
+        // Each mailbox is full again, from `msg 2` to the two new rows. Both
+        // dropped `msg 0` and `msg 1`, but the row `research_agent` had read
+        // was swept first and is not a loss.
+        for (persona, evicted) in [("writer_agent", 2), ("research_agent", 1)] {
+            let peek = reopened.check(persona, false, Some(1)).await.unwrap();
+            assert_eq!(peek[0].envelope.body, "msg 2", "{persona}");
+            assert_eq!(peek.remaining, MAX_UNCONSUMED_PER_PERSONA - 1, "{persona}");
+            assert_eq!(peek.evicted_unread, evicted, "{persona}");
+            let newest: Vec<String> = reopened
+                .conn
+                .lock()
+                .await
+                .prepare(
+                    "SELECT event_id FROM messages WHERE persona = ?1 ORDER BY seq DESC LIMIT 2",
+                )
+                .unwrap()
+                .query_map([persona], |row| row.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            assert_eq!(newest, ["$redaction", "$mail"], "{persona}");
+        }
+
+        // Acknowledging one reply twice moves the cursor and clears the loss
+        // once, and leaves the other persona's count standing.
+        let token = reopened
+            .check("writer_agent", false, Some(1))
+            .await
+            .unwrap()
+            .ack_token
+            .unwrap();
+        assert!(reopened.ack("writer_agent", &token).await.unwrap());
+        assert!(!reopened.ack("writer_agent", &token).await.unwrap());
+        let after = reopened
+            .check("writer_agent", false, Some(1))
+            .await
+            .unwrap();
+        assert_eq!(after[0].envelope.body, "msg 3");
+        assert_eq!(after.remaining, MAX_UNCONSUMED_PER_PERSONA - 2);
+        assert_eq!(after.evicted_unread, 0);
+        let other = reopened
+            .check("research_agent", false, Some(1))
+            .await
+            .unwrap();
+        assert_eq!(other.evicted_unread, 1);
+
+        std::fs::remove_dir_all(dir).ok();
+    }
+
     // ---- #321: reporting unread rows lost to the retention cap -------------
 
     /// #321: the ten-message retention fixture, on disk. Ten deliveries, the
@@ -2545,6 +2719,52 @@ mod tests {
             1,
             "another room's rows do not count toward the cap"
         );
+    }
+
+    /// #434: re-addressing a thread makes it the room's newest, so with the
+    /// room at its cap the next new thread displaces the oldest one that was
+    /// not refreshed. Another room's rows, older and newer, are untouched.
+    #[tokio::test]
+    async fn a_refreshed_thread_target_outlives_the_next_one_recorded_at_the_cap() {
+        let mailbox = Mailbox::open_in_memory().unwrap();
+        let cap = MAX_THREAD_TARGETS_PER_ROOM as usize;
+        let root = |i: usize| format!("$root{i}");
+        let own = |room, id: &str, persona| (room, id.to_owned(), persona, id.to_owned());
+        let mut recorded = vec![own("!elsewhere:x", "$early", "writer_agent")];
+        recorded.extend((0..cap).map(|i| own("!room:x", &root(i), "writer_agent")));
+        recorded.push(own("!elsewhere:x", "$late", "writer_agent"));
+        // The room is at its cap: refresh its oldest thread, then add one.
+        recorded.push(("!room:x", root(0), "reviewer_agent", "$reply".to_owned()));
+        recorded.push(own("!room:x", "$new", "writer_agent"));
+        for (room, thread_root, persona, event_id) in &recorded {
+            mailbox
+                .record_thread_target(room, thread_root, persona, event_id)
+                .await
+                .unwrap();
+        }
+
+        let kept = mailbox.thread_targets("!room:x", &[]).await.unwrap();
+        assert_eq!(kept.len(), cap);
+        assert_eq!(
+            kept.get("$reply"),
+            Some(&ThreadTarget {
+                persona: "reviewer_agent".to_owned(),
+                addressed_root: Some(root(0)),
+            }),
+            "the refreshed thread is kept, under the event that refreshed it"
+        );
+        assert!(!kept.contains_key(&root(0)), "replaced, not kept twice");
+        assert!(
+            !kept.contains_key(&root(1)),
+            "the oldest thread left is dropped"
+        );
+        assert!(kept.contains_key(&root(2)));
+        assert!(kept.contains_key("$new"));
+
+        let elsewhere = mailbox.thread_targets("!elsewhere:x", &[]).await.unwrap();
+        let mut ids: Vec<_> = elsewhere.keys().map(String::as_str).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, ["$early", "$late"]);
     }
 
     /// #323: a handoff's logical `in_reply_to` and a nested extension field
@@ -3071,5 +3291,70 @@ mod tests {
             .unwrap();
         let reply = mailbox.check("writer_agent", false, None).await.unwrap();
         assert_eq!(reply.evicted_unread, 0);
+    }
+
+    /// #462: the queue checks ask whether a room holds more than a number of
+    /// events. The answer is per room, counts history rows, is not moved by
+    /// queueing an event again, and is the same after a reopen.
+    #[tokio::test]
+    async fn deferred_exceeds_tracks_each_rooms_depth_across_a_reopen() {
+        use crate::deferred::MAX_WAITING_PER_ROOM as LIMIT;
+
+        /// Queue `$e<n>` in `room` for each `n`; the odd ones are history.
+        /// One commit for the lot: a sync to disk per event is most of a
+        /// minute on a busy host.
+        async fn queue(mailbox: &Mailbox, room: &str, events: std::ops::Range<usize>) {
+            mailbox.conn.lock().await.execute_batch("BEGIN").unwrap();
+            for n in events {
+                mailbox
+                    .defer(room, &format!("$e{n}"), "{}", n % 2 == 0, None)
+                    .await
+                    .unwrap();
+            }
+            mailbox.conn.lock().await.execute_batch("COMMIT").unwrap();
+        }
+
+        /// `room` holds exactly `depth` events.
+        async fn assert_depth(mailbox: &Mailbox, room: &str, depth: usize) {
+            for limit in [0, 1, LIMIT - 1, LIMIT, LIMIT + 1, usize::MAX] {
+                assert_eq!(
+                    mailbox.deferred_exceeds(room, limit).await.unwrap(),
+                    depth > limit,
+                    "{room} holding {depth} events, asked about {limit}"
+                );
+            }
+        }
+
+        let dir = crate::test_support::tempdir("safehoused-mailbox-test");
+        let db_path = dir.join("mailbox.sqlite3");
+        let (busy, quiet, empty) = ("!busy:x", "!quiet:x", "!empty:x");
+        let mut mailbox = Mailbox::open(&db_path).unwrap();
+        // The same event ID as the busy room's first: each room's own event.
+        queue(&mailbox, quiet, 0..1).await;
+        let mut queued = 0;
+        for depth in [0, 1, LIMIT, LIMIT + 1] {
+            queue(&mailbox, busy, queued..depth).await;
+            queued = depth;
+            // Queued again: still one event each.
+            queue(&mailbox, busy, 0..depth).await;
+            queue(&mailbox, quiet, 0..1).await;
+            for reopened in [false, true] {
+                if reopened {
+                    drop(mailbox);
+                    mailbox = Mailbox::open(&db_path).unwrap();
+                }
+                assert_depth(&mailbox, busy, depth).await;
+                assert_depth(&mailbox, quiet, 1).await;
+                assert_depth(&mailbox, empty, 0).await;
+            }
+        }
+
+        // Routing the head brings the room back to the limit, not past it.
+        let head = mailbox.deferred_head(busy).await.unwrap().unwrap();
+        assert_eq!(head.event_id, "$e0");
+        mailbox.remove_deferred(busy, head.seq).await.unwrap();
+        assert_depth(&mailbox, busy, LIMIT).await;
+        assert_depth(&mailbox, quiet, 1).await;
+        std::fs::remove_dir_all(dir).ok();
     }
 }

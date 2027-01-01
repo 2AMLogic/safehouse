@@ -360,10 +360,17 @@ export SAFEHOUSE_FLEET_ROOM='!fleet-room-id:example.com'
 scripts/provision-host.sh --host studio
 ```
 
+**The invite addresses the new account by its full Matrix ID, never by the homeserver URL (issue #510).** The
+provisioner reports the new account as `USER_ID=@<bot>:<server-name>`, taking the server name from
+the admin account's own ID as the login returned it, and the wrapper uses that one ID for the
+automatic invite and in the manual command it prints. `SAFEHOUSE_ADMIN_HOMESERVER` is only where the
+HTTP requests go: a delegated endpoint (`https://matrix.example.com` serving accounts on
+`example.com`), a port or a trailing slash does not change who is invited.
+
 **The minted password never touches a terminal or a log (issue #274).** The provisioner writes it
 straight to a `0600` file — the path from `PROVISION_PASSWORD_FILE` if you export one (the file
 must not already exist; it is created exclusively and never overwritten), otherwise a fresh file it
-creates in `$TMPDIR` — and prints only `PASSWORD_FILE=<path>` (plus `USERNAME=<bot>`), so the
+creates in `$TMPDIR` — and prints only `PASSWORD_FILE=<path>` (plus `USERNAME=<bot>` and `USER_ID=`), so the
 credential cannot leak into scrollback, an agent-session capture, or a CI log. A definite server rejection of the create command (e.g. the account already exists) makes the
 provisioner remove the handoff file and exit non-zero, so neither wrapper reports a usable credential;
 only an admin-room reply to that run's own command (matched by event id, as an `m.in_reply_to` or

@@ -23,16 +23,22 @@ desc=$(sed -n 's/^description: *//p' <<<"$fm")
 if [ -z "$desc" ] || [ "${#desc}" -gt 1024 ]; then fail "description missing or > 1024 chars"; fi
 pass "frontmatter portable (name=$name, description ${#desc} chars)"
 
-# --- every CLI subcommand the skill tells an agent to run exists ------------
-# `build_cli_op` dispatches each subcommand to its `build_*` parser, wrapping
-# the op for the ones with nothing else to carry (`"read" => CliCommand::op(build_read_op(..))`).
-for sub in check read send send-image list-rooms status fetch-media; do
-    grep -q "safehouse-mcp $sub" "$SRC" || continue
-    grep -qE "\"$sub\" => (CliCommand::op\()?build_" "$HERE/../safehouse-mcp/src/main.rs" || fail "skill documents unknown subcommand: $sub"
-done
-while read -r tool; do
-    grep -q "\"name\": \"$tool\"" "$HERE/../safehouse-mcp/src/main.rs" || fail "skill documents unknown MCP tool: $tool"
-done < <(grep -o 'safehouse_[a-z][a-z_]*[a-z]' "$SRC" | sort -u)
+# --- the skill may document a subset of the shim's commands and tools -------
+LC_ALL=C grep -Eo '(safehouse-mcp[[:blank:]]+|safehouse_)[a-z][a-z0-9_-]*' "$SRC" |
+    tr -s '[:blank:]' ' ' | LC_ALL=C sort -u >"$T/used"
+
+# Read only the CLI dispatch arms and advertised tools. Private parser names
+# can change, and test requests can still mention a removed tool.
+awk -F'"' '
+    /^fn build_cli_op\(/, /^}/ {
+        if (/^[[:space:]]*"[^"]+"[[:space:]]*=>/) print "safehouse-mcp " $2
+    }
+    /^fn tool_definitions\(/, /^}/ {
+        if (/^[[:space:]]*"name":[[:space:]]*"safehouse_/) print $4
+    }
+' "$HERE/../safehouse-mcp/src/main.rs" | LC_ALL=C sort -u >"$T/offered"
+missing=$(LC_ALL=C comm -23 "$T/used" "$T/offered")
+[ -z "$missing" ] || fail "skill documents unknown commands or tools: $missing"
 pass "documented subcommands and MCP tools exist in safehouse-mcp"
 
 # --- user-level install -----------------------------------------------------

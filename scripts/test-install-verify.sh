@@ -48,9 +48,9 @@ setup_case() {
 
 	# Stand-in daemon: prints the real boot lines, waits for the installer's
 	# SIGINT, then exits STANDIN_SHUTDOWN_RC — with the daemon's fatal-error
-	# shape on stderr when that is non-zero. If the file STANDIN_EXIT_WHEN
-	# appears first, it ends on its own with exit 0 instead, the way the daemon
-	# would if its sync loop returned: no shutdown was requested.
+	# shape on stderr when that is non-zero. USR1 ends it with exit 0 instead,
+	# the way the daemon would if its sync loop returned: no shutdown was
+	# requested.
 	cat >"$dir/standin-daemon" <<'PERL'
 #!/usr/bin/env perl
 use strict;
@@ -60,7 +60,6 @@ $| = 1;
 if (@ARGV && $ARGV[0] eq '--schema-version') { print "1\n"; exit 0; }
 
 my $shutdown_rc = $ENV{STANDIN_SHUTDOWN_RC} // 0;
-my $exit_when = $ENV{STANDIN_EXIT_WHEN} // '';
 if (defined $ENV{STANDIN_PIDFILE}) {
 	open(my $fh, '>', $ENV{STANDIN_PIDFILE}) or die "stand-in: $ENV{STANDIN_PIDFILE}: $!\n";
 	print $fh "$$\n";
@@ -75,6 +74,10 @@ $SIG{INT} = sub {
 	}
 	exit $shutdown_rc;
 };
+$SIG{USR1} = sub {
+	print "safehoused: room-key backup flushed; bye\n";
+	exit 0;
+};
 
 # The installer also waits for the bound socket's NUL-terminated report. It is
 # written before the boot lines, so it is already there when the installer's
@@ -87,13 +90,7 @@ close($report);
 print "safehoused: \@bot:example.org device STANDIN cross-signed; backup Enabled\n";
 print "safehoused: entering sync loop (sync v2); ctrl-c to stop\n";
 # Bounded (120s), so a missed signal can never leave a stand-in running.
-for (1 .. 12000) {
-	if ($exit_when ne '' && -e $exit_when) {
-		print "safehoused: room-key backup flushed; bye\n";
-		exit 0;
-	}
-	select(undef, undef, undef, 0.01);
-}
+sleep 120;
 print STDERR "stand-in: no SIGINT within 120s\n";
 exit 97;
 PERL
@@ -116,50 +113,52 @@ STUB
 	chmod +x "$dir/stubs/cargo" "$dir/stubs/systemctl" "$dir/stubs/launchctl" "$dir/stubs/loginctl"
 }
 
-# exit_before_shutdown_request NAME — make the case's stand-in end on its own in
-# the gap between the installer seeing the startup line and the installer
-# asking it to stop. The gap is a few shell statements wide, so it is hit with
-# a `grep` wrapper rather than with timing: when the installer's startup probe
-# finds the sync-loop line, the wrapper tells the stand-in to exit and returns
-# only once it is gone.
+# exit_before_shutdown_request NAME — write the case's BASH_ENV file, which the
+# installer's bash sources before its first statement. It makes the stand-in
+# end on its own in the gap between the installer seeing the startup line and
+# the installer asking it to stop. That gap is a few shell statements wide, so
+# it is hooked rather than timed: the file replaces `kill` in the installer's
+# own shell, and the stand-in is ended just before the shutdown request is
+# forwarded. The case hands the file to the installer through BASH_ENV.
 exit_before_shutdown_request() {
-	local dir="$T/$1"
-	# The real grep is resolved here, before the stubs directory is on PATH.
-	printf '#!/usr/bin/env bash\nreal_grep=%q\n' "$(command -v grep)" >"$dir/stubs/grep"
-	cat >>"$dir/stubs/grep" <<'STUB'
-here=$(cd "$(dirname "$0")" && pwd)
-rc=0
-"$real_grep" "$@" || rc=$?
-if [ "$rc" -eq 0 ] && [ ! -e "$here/../exit-now" ]; then
-	for arg in "$@"; do
-		[ "$arg" = "entering sync loop" ] || continue
-		: >"$here/../exit-now"
-		pid=$(cat "$here/../standin.pid")
+	cat >"$T/$1/bash-env" <<'HOOK'
+# Read once, by the installer's bash: unset first, so the installer's child
+# shells — the stub cargo, the stub service managers — do not load this too.
+unset BASH_ENV
+kill() {
+	# Only the shutdown request is intercepted, and only when it targets the
+	# stand-in; the installer's `kill -0` liveness probes are only forwarded.
+	if [ "${1:-}" = -INT ] && [ "$(cat "${STANDIN_PIDFILE:-}" 2>/dev/null)" = "${2:-}" ]; then
 		# Signal 0 still reaches an exited child until its parent — the
-		# installer's shell — has collected it, so this waits for exactly the
-		# state in which the installer's own signal cannot be delivered.
+		# installer's shell, which is this shell — has collected it, so waiting
+		# for `kill -0` to fail waits for exactly the state in which the
+		# installer's own signal cannot be delivered. Collecting it here is
+		# what leaves its exit status for the installer's own `wait`.
+		builtin kill -USR1 "$2"
 		i=0
-		while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 1000 ]; do
+		while builtin kill -0 "$2" 2>/dev/null && [ "$i" -lt 1000 ]; do
 			sleep 0.01
 			i=$((i + 1))
 		done
-		kill -0 "$pid" 2>/dev/null || : >"$here/../standin-gone"
-	done
-fi
-exit "$rc"
-STUB
-	chmod +x "$dir/stubs/grep"
+		# The proof the case's setup guard looks for, next to the PID file.
+		builtin kill -0 "$2" 2>/dev/null || : >"${STANDIN_PIDFILE%/*}/standin-gone"
+	fi
+	builtin kill "$@"
+}
+HOOK
 }
 
-# run_case NAME SHUTDOWN_RC [args...] — run the installer against a stand-in that
-# exits SHUTDOWN_RC when asked to stop. Sets RC, OUT, ERR, CALLS, CASE_HOME.
+# run_case NAME SHUTDOWN_RC [args...] — run the case's installer, with args,
+# against a stand-in that exits SHUTDOWN_RC when asked to stop. Variables set
+# on the call reach the installer: BASH_ENV names a file for its own shell to
+# source. Sets RC, OUT, ERR, CALLS, CASE_HOME.
 run_case() {
 	local dir="$T/$1" shutdown_rc="$2"
 	shift 2
 	OUT="$dir/stdout" ERR="$dir/stderr" CALLS="$dir/service-calls.log" CASE_HOME="$dir/home"
 	: >"$CALLS"
 	RC=0
-	STANDIN_SHUTDOWN_RC="$shutdown_rc" STANDIN_PIDFILE="$dir/standin.pid" STANDIN_EXIT_WHEN="$dir/exit-now" \
+	STANDIN_SHUTDOWN_RC="$shutdown_rc" STANDIN_PIDFILE="$dir/standin.pid" \
 		STUB_DAEMON="$dir/standin-daemon" HOME="$CASE_HOME" TMPDIR="$dir/tmp" PATH="$dir/stubs:$PATH" \
 		"$dir/$CHECKOUT/scripts/install.sh" "$@" <"$dir/stdin" >"$OUT" 2>"$ERR" || RC=$?
 	# Every exit path must remove the private directories the installer made.
@@ -234,7 +233,7 @@ pass "no service is registered and no handoff is printed after a failed shutdown
 # --- the daemon boots, then exits cleanly before it is asked to stop ----------
 setup_case early-clean-exit
 exit_before_shutdown_request early-clean-exit
-run_case early-clean-exit 0
+BASH_ENV="$T/early-clean-exit/bash-env" run_case early-clean-exit 0
 # Guard the case itself: without this the stand-in would simply take the SIGINT
 # and the run would be a second clean-shutdown case.
 [ -e "$T/early-clean-exit/standin-gone" ] ||
@@ -299,7 +298,8 @@ set -euo pipefail
 printf '%s %s\n' "$0" "$*" >>"$HOME/tools.log"
 if [ "$1" = create ]; then
 	(umask 077 && set -C && printf 'fixture-password' >"$PROVISION_PASSWORD_FILE")
-	printf 'USERNAME=safehoused-%s\nPASSWORD_FILE=%s\n' "$PROVISION_HOST" "$PROVISION_PASSWORD_FILE"
+	printf 'USERNAME=safehoused-%s\nUSER_ID=@safehoused-%s:example.test\nPASSWORD_FILE=%s\n' \
+		"$PROVISION_HOST" "$PROVISION_HOST" "$PROVISION_PASSWORD_FILE"
 fi
 STUB
 
@@ -343,7 +343,7 @@ for name in with-invite without-invite; do
 	setup_onboarding "$name"
 	expected="$release/provision-host create"
 	if [ "$name" = with-invite ]; then
-		expected+=$'\n'"$release/safehouse-mcp invite --room !fleet:example.test --user @safehoused-test:matrix.example.test"
+		expected+=$'\n'"$release/safehouse-mcp invite --room !fleet:example.test --user @safehoused-test:example.test"
 		run_case "$name" 0
 	else
 		SAFEHOUSE_INVITE_SOCKET='' run_case "$name" 0

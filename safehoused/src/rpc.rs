@@ -181,7 +181,7 @@ pub struct Registry {
     undecryptable_waiting: std::sync::atomic::AtomicU64,
     /// The in-progress sync retry/backoff attempt, if any (#85) — mirrors the
     /// existing `"sync error (attempt N), retrying in Ms"` log line
-    /// (`main.rs`'s `retry_sync_attempts`). Cleared back to `None` the moment
+    /// (`main.rs`'s `resilient_sync`). Cleared back to `None` the moment
     /// a sync cycle completes successfully, so `status`'s `connected` field
     /// reflects live reality, not a stale in-backoff snapshot.
     retry_state: std::sync::Mutex<Option<RetryState>>,
@@ -635,7 +635,7 @@ impl Registry {
     /// Record that the sync loop is about to sleep before retry attempt
     /// `attempt`, backing off for `backoff_secs` (#85) — called alongside the
     /// existing `"sync error (attempt N), retrying in Ms"` log line in
-    /// `main.rs::retry_sync_attempts`, so the two never drift apart.
+    /// `main.rs::resilient_sync`, so the two never drift apart.
     pub fn record_retry_attempt(&self, attempt: u32, backoff_secs: u64) {
         *self.retry_state.lock().unwrap() = Some(RetryState {
             attempt,
@@ -752,7 +752,7 @@ impl Registry {
         if !wanted {
             return;
         }
-        let line: Arc<str> = format!("{}\n", event()).into();
+        let line: Arc<str> = json_line(event()).into();
         for handle in self.lock_conns().values() {
             if handle.hears(own_event, author) {
                 let _ = handle.tx.send(line.clone());
@@ -959,6 +959,17 @@ async fn serve_connections(
     }
 }
 
+/// One socket line for a push or a reply: the JSON, then the newline that
+/// frames it.
+///
+/// #505: it takes the value, not a reference, so the value is freed when the
+/// line exists — before the caller waits on a socket. A download reply holds
+/// the whole file as base64, and a client can stall that wait as long as it
+/// likes.
+fn json_line(value: Value) -> String {
+    format!("{value}\n")
+}
+
 async fn handle_conn(stream: UnixStream, client: Client, registry: Arc<Registry>) -> Result<()> {
     let (read_half, mut write_half) = stream.into_split();
     let mut lines = BufReader::new(read_half).lines();
@@ -984,8 +995,7 @@ async fn handle_conn(stream: UnixStream, client: Client, registry: Arc<Registry>
                     Ok(v) => v,
                     Err(e) => {
                         let reply = json!({"ok": false, "error": format!("bad json: {e}")});
-                        write_half.write_all(reply.to_string().as_bytes()).await?;
-                        write_half.write_all(b"\n").await?;
+                        write_half.write_all(json_line(reply).as_bytes()).await?;
                         continue;
                     }
                 };
@@ -1051,8 +1061,7 @@ async fn handle_conn(stream: UnixStream, client: Client, registry: Arc<Registry>
                 if let Some(obj) = reply.as_object_mut() {
                     obj.insert("id".into(), id);
                 }
-                write_half.write_all(reply.to_string().as_bytes()).await?;
-                write_half.write_all(b"\n").await?;
+                write_half.write_all(json_line(reply).as_bytes()).await?;
             }
         }
     }
@@ -1202,7 +1211,7 @@ async fn handle_op(
             // D4: one Matrix account speaks for every persona, so the caption
             // always names the sender, as send's header does over a body.
             let (plain, html) =
-                envelope::image_caption(persona, img.to.as_deref(), img.caption.as_deref());
+                envelope::render_parts(persona, img.to.as_deref(), "image", img.caption.as_deref());
             config = config.caption(Some(TextMessageEventContent::html(plain, html)));
             if let Some(event_id) = img.reply_to {
                 // Follow the original's thread if it had one, as a text reply would.
@@ -1382,14 +1391,16 @@ async fn handle_op(
                 target.limit,
                 unscanned,
             );
-            Ok(json!({
+            let mut reply = json!({
                 "ok": true,
                 "room_id": room.room_id().as_str(),
                 "event_id": target.event_id.as_str(),
-                "reactions": found.rows,
                 "undecryptable": found.undecryptable,
                 "truncated": found.truncated,
-            }))
+            });
+            // Moved in, not copied: `json!` would serialise the rows again.
+            reply["reactions"] = Value::Array(found.rows);
+            Ok(reply)
         }
         "create_room" => {
             let name = req
@@ -2358,6 +2369,11 @@ struct FoundReactions {
 /// - Rows are deduplicated by event id, sorted by `ts` then event id, and cut
 ///   to `limit`. `truncated` says more rows exist than were returned, or that
 ///   the scan stopped (`unscanned`) before the relations ran out.
+///
+/// The sort runs over fields borrowed from `events`; only the rows that
+/// survive the cut become JSON (#460). Every event is still examined whatever
+/// the `limit`: a row past a full page can sort first, and `undecryptable`
+/// counts them all.
 fn reaction_rows(
     events: &[Value],
     target: &str,
@@ -2366,7 +2382,7 @@ fn reaction_rows(
     unscanned: bool,
 ) -> FoundReactions {
     let mut seen = HashSet::new();
-    let mut rows: Vec<(u64, String, Value)> = Vec::new();
+    let mut rows: Vec<(u64, &str, &str, &str)> = Vec::new();
     let mut undecryptable = 0u64;
     for event in events {
         let redacted = event
@@ -2409,17 +2425,20 @@ fn reaction_rows(
         ) else {
             continue;
         };
-        rows.push((
-            ts,
-            event_id.to_owned(),
-            json!({"event_id": event_id, "sender": sender, "key": found_key, "ts": ts}),
-        ));
+        rows.push((ts, event_id, sender, found_key));
     }
-    rows.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    // `seen` leaves one row per event id, so `(ts, event_id)` is a total
+    // order and an unstable sort gives the same answer as a stable one.
+    rows.sort_unstable_by_key(|&(ts, event_id, ..)| (ts, event_id));
     let truncated = unscanned || rows.len() > limit;
-    rows.truncate(limit);
     FoundReactions {
-        rows: rows.into_iter().map(|(_, _, row)| row).collect(),
+        rows: rows
+            .into_iter()
+            .take(limit)
+            .map(|(ts, event_id, sender, key)| {
+                json!({"event_id": event_id, "sender": sender, "key": key, "ts": ts})
+            })
+            .collect(),
         undecryptable,
         truncated,
     }
@@ -3766,6 +3785,25 @@ mod tests {
             let reply: Value = serde_json::from_str(reply.trim_end_matches('\n')).unwrap();
             assert_eq!(reply["id"], 7);
             assert_eq!(reply["ok"], true);
+
+            // #505: a line that is not JSON is answered without an id, and
+            // the requests after it with their own. A newline inside an id
+            // stays escaped, so each reply is one line with none between.
+            let malformed = "{\"op\":";
+            let parse_error = serde_json::from_str::<Value>(malformed).unwrap_err();
+            let line = format!("{malformed}\n");
+            agent.write.write_all(line.as_bytes()).await.unwrap();
+            agent.send(json!({"op": "list_rooms", "id": "a\nb"})).await;
+            agent.send(json!({"op": "list_rooms", "id": 8})).await;
+            for expected in [
+                format!(r#"{{"error":"bad json: {parse_error}","ok":false}}"#),
+                r#"{"id":"a\nb","ok":true,"rooms":[]}"#.to_owned(),
+                r#"{"id":8,"ok":true,"rooms":[]}"#.to_owned(),
+            ] {
+                let mut reply = String::new();
+                agent.read.read_line(&mut reply).await.unwrap();
+                assert_eq!(reply, format!("{expected}\n"));
+            }
         })
         .await;
     }
@@ -7480,6 +7518,33 @@ mod tests {
         assert_eq!(reply["undecryptable"], 1);
     }
 
+    /// #460: a `limit` of zero returns no row, but the scan must not stop
+    /// early on that account. The later page is still read, so `truncated`
+    /// and `undecryptable` describe every annotation, not just the first page.
+    #[tokio::test]
+    async fn reactions_at_limit_zero_still_reads_every_page() {
+        let hs = FakeHomeserver::start().await;
+        let (mut write, mut read) = spawn_live_conn(&hs).await;
+        send(
+            &mut write,
+            json!({"op": "reactions", "id": 4, "room": FAKE_ROOM, "event_id": FAKE_OTHER_EVENT, "key": "🤖", "limit": 0}),
+        )
+        .await;
+        let reply = recv(&mut read).await;
+        assert_eq!(
+            reply,
+            json!({
+                "ok": true, "id": 4, "room_id": FAKE_ROOM, "event_id": FAKE_OTHER_EVENT,
+                "reactions": [],
+                "undecryptable": 1,
+                "truncated": true,
+            })
+        );
+        let pages = hs.requests_matching("GET", "/relations/");
+        assert_eq!(pages.len(), 2, "{pages:?}");
+        assert!(pages[1].query.split('&').any(|kv| kv == "from=page2"));
+    }
+
     #[tokio::test]
     async fn read_reports_the_messages_it_could_not_decrypt() {
         let hs = FakeHomeserver::start().await;
@@ -8127,6 +8192,159 @@ mod tests {
         assert_eq!(got["size"], image.len());
         assert_eq!(got["content_type"], "image/png");
         assert_eq!(got["name"], "s.png");
+
+        // #533: the caption is the sender's header, with the caption under it
+        // when there is one. `""` is no caption; whitespace is one.
+        let colored = "<span data-mx-color=\"#21918c\">●</span> [log](javascript:alert(1))";
+        for (kind, msgtype, filename, upload) in [
+            (
+                "file",
+                "m.file",
+                "s.tar",
+                json!({"op": "send_file", "file_base64": b64(b"x"), "filename": "s.tar"}),
+            ),
+            (
+                "image",
+                "m.image",
+                "s.png",
+                json!({"op": "send_image", "content_type": "image/png",
+                       "image_base64": b64(b"\x89PNG\r\n\x1a\nx"), "filename": "s.png"}),
+            ),
+        ] {
+            // (request fields, `to` as shown, plain and HTML after the header)
+            for (fields, to, plain, html) in [
+                (json!({}), "everyone", "", ""),
+                (json!({"caption": ""}), "everyone", "", ""),
+                (json!({"caption": " "}), "everyone", "\n ", "<br/>"),
+                (
+                    json!({"caption": "**done**", "to": "research_agent"}),
+                    "research-agent",
+                    "\n**done**",
+                    "<br/><p><strong>done</strong></p>",
+                ),
+                (
+                    json!({"caption": colored, "to": "@alice:example.org"}),
+                    "@alice:example.org",
+                    "\n● [log](javascript:alert(1))",
+                    "<br/><p><span data-mx-color=\"#21918c\">●</span> log</p>",
+                ),
+            ] {
+                let mut req = upload.clone();
+                let fields = fields.as_object().unwrap().clone();
+                req.as_object_mut().unwrap().extend(fields);
+                let sent = ask(&mut write, &mut read, req.clone()).await;
+                assert_eq!(sent["ok"], true, "{sent}");
+                let events = hs.requests_matching("PUT", "/send/m.room.message/");
+                let event = events.last().expect("the upload's event");
+                assert!(event.encrypted, "{event:?}");
+                assert_eq!(
+                    event.body["body"],
+                    format!("writer-agent → {to} · {kind}{plain}"),
+                    "{req}"
+                );
+                assert_eq!(
+                    event.body["formatted_body"],
+                    format!("<b>writer-agent → {to}</b> · <i>{kind}</i>{html}"),
+                    "{req}"
+                );
+                assert_eq!(event.body["format"], "org.matrix.custom.html");
+                assert_eq!(event.body["msgtype"], msgtype);
+                assert_eq!(event.body["filename"], filename);
+            }
+        }
+    }
+
+    /// One reply line, read the way a stalled client reads it: one byte,
+    /// nothing for a moment, then the rest. The reply has to be larger than
+    /// the socket holds, so that the daemon is left waiting to write it.
+    async fn reply_after_a_pause(read: &mut BufReader<tokio::net::unix::OwnedReadHalf>) -> String {
+        use tokio::io::AsyncReadExt as _;
+
+        let mut line = vec![read.read_u8().await.expect("the reply's first byte")];
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        // Take what the socket accepted meanwhile. The test runtime has one
+        // thread, so the daemon cannot write more until the next await.
+        let buffered = read.buffer().len();
+        line.extend_from_slice(read.buffer());
+        read.consume(buffered);
+        let mut chunk = vec![0; 64 * 1024];
+        while let Ok(n @ 1..) = read.get_ref().try_read(&mut chunk) {
+            line.extend_from_slice(&chunk[..n]);
+        }
+        assert!(
+            !line.contains(&b'\n'),
+            "all {} bytes of the reply fit in the socket, so the daemon never waited",
+            line.len()
+        );
+        read.read_until(b'\n', &mut line)
+            .await
+            .expect("the rest of the reply");
+        String::from_utf8(line).expect("a reply is UTF-8")
+    }
+
+    /// #505: a client that stops reading partway through a download. The
+    /// daemon is left waiting on the socket with most of the reply unwritten;
+    /// the reply still arrives as one line, byte for byte, and the connection
+    /// goes on to serve the next request.
+    #[tokio::test]
+    async fn a_download_reaches_a_client_that_pauses_partway_through_the_reply() {
+        // Encoded, several times what a socket buffers (about 200 KiB on
+        // Linux, less on macOS). The 10 MiB limit would leave the daemon
+        // waiting just the same, for ten times the encryption.
+        const LEN: usize = 1024 * 1024;
+        let hs = FakeHomeserver::with_files().await;
+        let (mut write, mut read) = spawn_live_conn(&hs).await;
+        let data = random_bytes(LEN);
+        let mut image = b"\x89PNG\r\n\x1a\n".to_vec();
+        image.extend(random_bytes(LEN));
+
+        let file = ask(
+            &mut write,
+            &mut read,
+            json!({"op": "send_file", "file_base64": b64(&data), "filename": "s.tar"}),
+        )
+        .await;
+        assert_eq!(file["ok"], true, "{file}");
+        let picture = ask(
+            &mut write,
+            &mut read,
+            json!({"op": "send_image", "content_type": "image/png",
+                   "image_base64": b64(&image), "filename": "s.png"}),
+        )
+        .await;
+        assert_eq!(picture["ok"], true, "{picture}");
+
+        let downloads = [
+            (
+                json!({"op": "fetch_file", "id": "file", "event_id": file["event_id"],
+                       "sha256": file["sha256"]}),
+                json!({"ok": true, "id": "file", "event_id": file["event_id"],
+                       "name": "s.tar", "mimetype": "application/octet-stream",
+                       "size": data.len(), "sha256": file["sha256"],
+                       "data_base64": b64(&data)}),
+            ),
+            (
+                json!({"op": "fetch_media", "id": "image", "event_id": picture["event_id"]}),
+                json!({"ok": true, "id": "image", "event_id": picture["event_id"],
+                       "name": "s.png", "content_type": "image/png",
+                       "size": image.len(), "data_base64": b64(&image)}),
+            ),
+        ];
+        for (request, expected) in downloads {
+            send(&mut write, request).await;
+            let reply = reply_after_a_pause(&mut read).await;
+            // Not `assert_eq!`: a failure would print megabytes of base64.
+            assert!(
+                reply == format!("{expected}\n"),
+                "the {} reply is not the line expected ({} bytes)",
+                expected["id"],
+                reply.len()
+            );
+        }
+
+        let after = ask(&mut write, &mut read, json!({"op": "list_rooms", "id": 3})).await;
+        assert_eq!(after["ok"], true, "{after}");
+        assert_eq!(after["id"], 3);
     }
 
     #[tokio::test]

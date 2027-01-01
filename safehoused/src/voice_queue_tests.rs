@@ -89,10 +89,10 @@ impl Daemon {
         Self::start_with(hs, dir, personas(), egress, None, Some(gate)).await
     }
 
-    /// Run the sync loop until `writer_agent` has `count` unread entries.
-    async fn sync_until_mail(&mut self, count: usize) {
+    /// Wait for `writer_agent` to have `count` unread entries.
+    fn mail_arrives(&self, count: usize) -> impl Future<Output = ()> {
         let registry = self.contexts.registry.clone();
-        let arrived = async {
+        async move {
             tokio::time::timeout(Duration::from_secs(30), async {
                 while registry
                     .check("writer_agent", false, None)
@@ -107,7 +107,12 @@ impl Daemon {
             })
             .await
             .expect("the mail never arrived")
-        };
+        }
+    }
+
+    /// Run the sync loop until `writer_agent` has `count` unread entries.
+    async fn sync_until_mail(&mut self, count: usize) {
+        let arrived = self.mail_arrives(count);
         tokio::select! {
             result = resilient_sync(&self.client, &self.contexts, &mut self.rooms) => {
                 panic!("the sync loop exited: {result:?}")
@@ -174,6 +179,28 @@ async fn a_note_holds_up_its_own_room_only() {
     finish(daemon, &gate, &dir);
 }
 
+/// The wait after a failed sync is far longer than the test, so the note can
+/// only arrive during it.
+#[tokio::test]
+async fn a_note_that_finishes_during_a_backoff_is_delivered_before_it_ends() {
+    let (hs, dir, gate, mut daemon) = voice_daemon("safehoused-voice-backoff").await;
+    hs.post(note("$note"));
+    daemon.sync_until_caught_up(&hs).await;
+    assert!(daemon.bodies().await.is_empty());
+
+    gate.release();
+    let arrived = daemon.mail_arrives(1);
+    let wait = Duration::from_secs(3600);
+    tokio::select! {
+        () = back_off(&daemon.client, &daemon.contexts, &mut daemon.rooms, wait) => {
+            panic!("the wait ended")
+        }
+        () = arrived => {}
+    }
+    assert_eq!(daemon.bodies().await, pairs(&[("$note", HEARD)]));
+    finish(daemon, &gate, &dir);
+}
+
 #[tokio::test]
 async fn waiting_events_survive_a_stop_and_do_not_delay_the_next_start() {
     let (hs, dir, gate, mut daemon) = voice_daemon("safehoused-voice-restart").await;
@@ -211,6 +238,37 @@ async fn waiting_events_survive_a_stop_and_do_not_delay_the_next_start() {
             ("$up", "up again"),
         ])
     );
+    finish(daemon, &gate, &dir);
+}
+
+/// #462: what waits is decided by the durable queue, not by this run's
+/// settings. A daemon restarted with transcription turned off still delivers
+/// what the previous run left waiting before anything newer.
+#[tokio::test]
+async fn a_restart_without_transcription_delivers_the_queue_before_new_mail() {
+    let (hs, dir, gate, mut daemon) = voice_daemon("safehoused-voice-disabled").await;
+    hs.post(note("$note"));
+    hs.post(human("$behind", None, "behind"));
+    daemon.sync_until_caught_up(&hs).await;
+    assert!(daemon.bodies().await.is_empty());
+    drop(daemon);
+    gate.idle().await;
+
+    hs.post(human("$down", None, "while down"));
+    // No transcriber this time, and the gate stays shut.
+    let mut daemon = Daemon::start(&hs, &dir).await;
+    assert_eq!(
+        daemon.bodies().await,
+        pairs(&[
+            ("$note", "voice.ogg"),
+            ("$behind", "behind"),
+            ("$down", "while down"),
+        ])
+    );
+    // Nothing is left waiting, so the room is back to routing on arrival.
+    hs.post(human("$up", None, "up again"));
+    daemon.sync_until_caught_up(&hs).await;
+    assert_eq!(daemon.bodies().await, pairs(&[("$up", "up again")]));
     finish(daemon, &gate, &dir);
 }
 
@@ -421,6 +479,33 @@ async fn leaving_and_rejoining_keep_what_was_waiting_in_order() {
             ("$last", "before leaving"),
             ("$back", "back"),
         ])
+    );
+    finish(daemon, &gate, &dir);
+}
+
+#[tokio::test]
+async fn an_absence_within_a_response_keeps_its_bounds_while_waiting() {
+    let (hs, dir, gate, mut daemon) = voice_daemon("safehoused-voice-absence").await;
+    hs.post(note("$note"));
+    daemon.sync_until_caught_up(&hs).await;
+    for event in absence_within_a_response() {
+        hs.post(event);
+    }
+    daemon.sync_until_caught_up(&hs).await;
+    assert!(daemon.bodies().await.is_empty());
+
+    gate.release();
+    let mut expected = vec![("$note", HEARD)];
+    expected.extend(MAIL_AROUND_AN_ABSENCE);
+    // The last of the writer's mail is also the last event waiting.
+    daemon.sync_until_mail(expected.len()).await;
+    assert_eq!(daemon.bodies().await, pairs(&expected));
+    assert_eq!(
+        daemon.check("reviewer_agent").await,
+        [
+            mail("$note", "*", HEARD),
+            mail("$reply", "reviewer_agent", "any news"),
+        ]
     );
     finish(daemon, &gate, &dir);
 }
