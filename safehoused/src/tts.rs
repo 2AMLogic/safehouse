@@ -247,12 +247,11 @@ pub fn is_tts_event(content: &Value) -> bool {
     content.get(TTS_KEY).is_some()
 }
 
-/// The plain spoken text for an envelope `body`: Markdown stripped to the
-/// words a reader would say aloud, whitespace collapsed, and cut at
-/// `max_chars` on a UTF-8 character boundary — at whitespace when there is
-/// any, so the engine never gets half a word. The body handed in is
-/// `envelope.body`, never the rendered `<from> → <to>` header line, which
-/// is attribution for the eye and noise to an ear.
+/// Strip Markdown and collapse whitespace for speech. If the result is too
+/// long, cut at the last space in the first `max_chars` characters, or at
+/// the character limit if that prefix contains no spaces.
+///
+/// Pass `envelope.body` without the rendered `<from> → <to>` header.
 pub fn spoken_text(body: &str, max_chars: usize) -> String {
     let parser = Parser::new_ext(
         body,
@@ -294,8 +293,21 @@ pub fn spoken_text(body: &str, max_chars: usize) -> String {
             _ => {}
         }
     }
-    let plain = collapse_whitespace(&out);
-    truncate_chars(&plain, max_chars)
+
+    // Put a single space before each word and skip the leading one.
+    let mut chars = out
+        .split_whitespace()
+        .flat_map(|word| std::iter::once(' ').chain(word.chars()))
+        .skip(1);
+    let mut spoken = String::with_capacity(max_chars.min(out.len()));
+    spoken.extend(chars.by_ref().take(max_chars));
+    // Only back up to the last space if the text exceeds the cap.
+    if chars.next().is_some() {
+        if let Some(at) = spoken.rfind(' ') {
+            spoken.truncate(at);
+        }
+    }
+    spoken
 }
 
 /// End the current sentence: a full stop unless the text already ends in
@@ -312,23 +324,6 @@ fn sentence_break(out: &mut String) {
         out.push('.');
     }
     out.push(' ');
-}
-
-fn collapse_whitespace(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-/// Cut at `max_chars` characters, at the last whitespace before that when
-/// there is one. Always leaves a valid UTF-8 string.
-fn truncate_chars(s: &str, max_chars: usize) -> String {
-    if s.chars().count() <= max_chars {
-        return s.to_owned();
-    }
-    let prefix: String = s.chars().take(max_chars).collect();
-    match prefix.rfind(char::is_whitespace) {
-        Some(at) if at > 0 => prefix[..at].to_owned(),
-        _ => prefix,
-    }
 }
 
 /// Duration in milliseconds of an Opus-in-Ogg stream, from the last page's
@@ -676,6 +671,17 @@ mod tests {
     fn paragraphs_end_in_a_full_stop_once() {
         assert_eq!(spoken_text("Done.\n\nNext", 500), "Done. Next.");
         assert_eq!(spoken_text("Why?\n\nBecause", 500), "Why? Because.");
+    }
+
+    #[test]
+    fn only_overflow_cuts_back_to_a_space_inside_the_prefix() {
+        assert_eq!(spoken_text("one two!", 8), "one two!");
+        assert_eq!(spoken_text("one two! three", 8), "one");
+    }
+
+    #[test]
+    fn unicode_whitespace_collapses_before_counting_characters() {
+        assert_eq!(spoken_text("café\u{2003}\u{a0}au!", 8), "café au!");
     }
 
     #[test]
