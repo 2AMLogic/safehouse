@@ -1,6 +1,9 @@
 //! Order and bound mailbox delivery independently of the homeserver's /sync page size.
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
 
 use anyhow::{bail, Context, Result};
 use matrix_sdk::{
@@ -42,6 +45,7 @@ pub struct InitialSync {
 
 pub async fn initial_sync(client: &Client) -> Result<InitialSync> {
     let mut rooms = RoomTracking::default();
+    let mut settings = SyncSettings::default();
     let resumed = client
         .state_store()
         .get_kv_data(StateStoreDataKey::SyncToken)
@@ -54,11 +58,15 @@ pub async fn initial_sync(client: &Client) -> Result<InitialSync> {
                 .iter()
                 .map(|room| room.room_id().to_owned()),
         );
+        // With nothing missed the homeserver would hold this request for the
+        // default 30 s long poll, while `boot` waits on it with no socket
+        // open (#486). `sync_once` ignores `ignore_timeout_on_first_sync`.
+        // A cold start is answered at once anyway and keeps the default,
+        // which also leaves its full room state the longer request deadline
+        // the SDK derives from the timeout.
+        settings = settings.timeout(Duration::ZERO);
     }
-    let response = client
-        .sync_once(SyncSettings::default())
-        .await
-        .context("initial sync")?;
+    let response = client.sync_once(settings).await.context("initial sync")?;
     Ok(InitialSync {
         rooms,
         resumed,
