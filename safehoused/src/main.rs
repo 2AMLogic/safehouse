@@ -5251,12 +5251,16 @@ mod catch_up_tests {
         busy_room(false).await;
     }
 
-    /// #85: `status` reports the retry for as long as the loop waits on it.
+    /// #85: `status` reports the retry until a live sync completes, even with no rooms.
     #[tokio::test]
     async fn status_reports_a_failed_sync_until_the_next_one_completes() {
         let hs = Homeserver::start().await;
+        hs.log.lock().unwrap().before_join = true;
         let dir = test_support::tempdir("safehoused-sync-retry-status");
         let mut daemon = Daemon::start(&hs, &dir).await;
+        // The pending event lets the retry return immediately. Before the daemon
+        // joins, the token advances but the response contains no rooms.
+        hs.post(handoff("$hidden", "writer_agent", "before joining"));
         hs.log.lock().unwrap().fail_next_sync = Some(503);
         let registry = daemon.contexts.registry.clone();
         // Both are seen during one run of the loop, so the recovery is its own.
@@ -5280,11 +5284,14 @@ mod catch_up_tests {
         };
         assert_eq!(waiting["retry_attempt"], 1);
         assert_eq!(waiting["retry_backoff_secs"], 2);
+        assert!(waiting["last_sync_completed_secs_ago"].is_null());
         // A retry resumes the saved position with the live long-poll timeout.
         assert_eq!(hs.syncs()[retry].as_deref(), Some("s0"));
         assert_eq!(hs.sync_timeouts()[retry], Duration::from_secs(30));
         assert!(recovered["retry_attempt"].is_null());
         assert!(recovered["retry_backoff_secs"].is_null());
+        assert!(recovered["last_sync_completed_secs_ago"].is_number());
+        assert!(daemon.check("writer_agent").await.is_empty());
         drop(daemon);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -6021,22 +6028,6 @@ mod catch_up_tests {
             ["$one", "$two"],
             "and the quiet restart refiled nothing"
         );
-        drop(daemon);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[tokio::test]
-    async fn an_empty_live_response_counts_as_a_completed_sync() {
-        let hs = Homeserver::start().await;
-        hs.log.lock().unwrap().before_join = true;
-        let dir = test_support::tempdir("safehoused-empty-live-sync");
-        let mut daemon = Daemon::start(&hs, &dir).await;
-
-        // The token advances, but the room is absent until the daemon joins.
-        hs.post(handoff("$hidden", "writer_agent", "before joining"));
-        daemon.sync_until_caught_up(&hs).await;
-        assert!(daemon.contexts.registry.status()["last_sync_completed_secs_ago"].is_number());
-        assert!(daemon.check("writer_agent").await.is_empty());
         drop(daemon);
         let _ = std::fs::remove_dir_all(dir);
     }
