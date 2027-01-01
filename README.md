@@ -790,9 +790,9 @@ safely, `TMPDIR` must be on the output volume so the completed file can be publi
   inline text sits inside the fence, whose token is derived from the text, so an attachment that
   spells out a closing marker cannot end the fence early.
 
-A large attachment on a slow link can outlast the 60s deadline every op but `status` and `send`
-gets; `SAFEHOUSE_TIMEOUT_SECS` raises it, and a timed-out `fetch_media` changes nothing, so it can
-simply be tried again.
+On a slow link, a large attachment can exceed the default 60-second deadline for `fetch_media`.
+You can safely retry a timed-out download. To allow more time, set `SAFEHOUSE_TIMEOUT_SECS`
+to a value above 60. This overrides the default deadlines for all daemon calls.
 
 ### Shim-side guards
 
