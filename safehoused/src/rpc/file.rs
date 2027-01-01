@@ -193,15 +193,10 @@ pub(super) async fn fetch_file(req: &Value, client: &Client) -> Result<Value> {
         .context("downloading the file")?
         .context("the event carries no media source")?;
     let sha256 = verify(&data, advertised, expected)?;
-    Ok(json!({
-        "ok": true,
-        "event_id": event_id.as_str(),
-        "name": file.filename(),
-        "mimetype": file.info.as_ref().and_then(|i| i.mimetype.as_deref()),
-        "size": data.len(),
-        "sha256": sha256,
-        "data_base64": base64::engine::general_purpose::STANDARD.encode(&data),
-    }))
+    let mut reply = super::download_reply(event_id.as_str(), file.filename(), &data);
+    reply["mimetype"] = json!(file.info.as_ref().and_then(|i| i.mimetype.as_deref()));
+    reply["sha256"] = Value::String(sha256);
+    Ok(reply)
 }
 
 #[cfg(test)]
