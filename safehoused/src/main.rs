@@ -315,8 +315,17 @@ fn config_field_names() -> Vec<String> {
 /// Parse a config file's contents, with an error that never echoes a value
 /// from the file (see [`config_secrets::sanitized_parse_error`]).
 fn parse_config(raw: &str) -> std::result::Result<Config, String> {
-    toml::from_str(raw)
-        .map_err(|err| config_secrets::sanitized_parse_error(raw, &err, &config_field_names()))
+    let sanitize = |err: toml::de::Error| {
+        config_secrets::sanitized_parse_error(raw, &err, &config_field_names())
+    };
+    let config: Config = toml::from_str(raw).map_err(sanitize)?;
+    // `toml` 1.x reads an integer above `i64::MAX` into a `u64` field, where
+    // 0.8 refused it as a parse error (#591). Keep refusing it: `--print-config`
+    // cannot render such a value, and `egress.delay_seconds as i64` would wrap
+    // it into the past and publish at once. `toml::Value` holds integers as
+    // `i64`, so parsing into it fails on exactly those values.
+    toml::from_str::<toml::Value>(raw).map_err(sanitize)?;
+    Ok(config)
 }
 
 /// `safehoused --print-config [--no-redact] [<config.toml>]` (issue #215):
@@ -2917,6 +2926,35 @@ mod config_tests {
         assert!(err.contains("`bogus_key`"), "{err}");
         let err = render_config(&config_toml("homeserver_mode = \"typo\"\n"), true).unwrap_err();
         assert!(err.contains("`sealed`"), "{err}");
+    }
+
+    #[test]
+    fn an_integer_above_i64_max_is_a_parse_error() {
+        // `toml` 0.8 refused these while parsing. `toml` 1.x reads them into a
+        // `u64` field, so `parse_config` refuses them itself (#591): booting
+        // with one would wrap `egress.delay_seconds as i64` into the past.
+        for (extra, line) in [
+            ("[egress]\ndelay_seconds = 9223372036854775808\n", 8),
+            ("[egress]\ndelay_seconds = 18446744073709551615\n", 8),
+            (
+                "[transcribe]\ncommand = [\"/bin/true\"]\nmax_bytes = 18446744073709551615\n",
+                9,
+            ),
+        ] {
+            let raw = config_toml(extra);
+            let err = parse_config(&raw)
+                .err()
+                .unwrap_or_else(|| panic!("accepted an out-of-range integer:\n{raw}"));
+            assert!(err.starts_with(&format!("line {line}, column ")), "{err}");
+            // `--print-config` reports the same error as boot, with its position.
+            assert_eq!(render_config(&raw, true).unwrap_err(), err);
+        }
+        // The largest integer TOML guarantees still loads.
+        let config = parse_config(&config_toml(
+            "[egress]\ndelay_seconds = 9223372036854775807\n",
+        ))
+        .unwrap_or_else(|err| panic!("{err}"));
+        assert_eq!(config.egress.unwrap().delay_seconds, i64::MAX as u64);
     }
 }
 
