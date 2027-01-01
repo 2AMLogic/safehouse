@@ -1,7 +1,12 @@
 //! Runs the real `provision-host create` against a loopback fake homeserver
 //! whose admin room answers two commands: this run's and another's. Only the
 //! reply tagged with this run's command may decide whether the password
-//! handoff file survives, in either arrival order.
+//! handoff file survives, in either arrival order — and when this run's
+//! command is answered twice, only the first answer does.
+//!
+//! The fixture is reached at a loopback address but logs the admin in as
+//! `@admin:example.test`, so it also pins which server name a kept handoff's
+//! `USER_ID` carries (issue #510): the login's, never the URL's.
 
 use std::{
     fs,
@@ -18,6 +23,8 @@ const CREATED: &str =
     "Created user with user_id: @safehoused-t:example.test and password: `fixture`";
 const DUPLICATE: &str =
     "Command failed with error:\n```\nUser @safehoused-t:example.test already exists\n```";
+/// The account `CREATED` names: the fleet-room invitee.
+const USER_ID: &str = "USER_ID=@safehoused-t:example.test";
 
 /// A server reply: the event it answers, and its body.
 type Reply = (&'static str, &'static str);
@@ -145,6 +152,11 @@ fn assert_kept(name: &str, password: &str, replies: &[Reply]) {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(output.status.success(), "{output:?}");
     assert!(stdout.contains("treating as success"), "{stdout}");
+    let user_ids: Vec<_> = stdout
+        .lines()
+        .filter(|line| line.starts_with("USER_ID="))
+        .collect();
+    assert_eq!(user_ids, [USER_ID], "{stdout}");
     assert_eq!(fs::read_to_string(&file).unwrap(), password);
     fs::remove_file(file).unwrap();
 }
@@ -154,6 +166,7 @@ fn assert_rejected(name: &str, password: &str, replies: &[Reply]) {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(!output.status.success(), "{output:?}");
     assert!(!stdout.contains("PASSWORD_FILE="), "{stdout}");
+    assert!(!stdout.contains("USER_ID="), "{stdout}");
     assert!(!file.exists(), "a rejected handoff must be removed");
 }
 
@@ -175,6 +188,16 @@ fn our_rejection_after_another_commands_success_removes_the_handoff() {
 #[test]
 fn our_rejection_before_another_commands_success_removes_the_handoff() {
     assert_rejected("d", "fixture-pw", &[(OURS, DUPLICATE), ("$other", CREATED)]);
+}
+
+#[test]
+fn our_success_before_our_rejection_keeps_the_handoff() {
+    assert_kept("f", "fixture-pw", &[(OURS, CREATED), (OURS, DUPLICATE)]);
+}
+
+#[test]
+fn our_rejection_before_our_success_removes_the_handoff() {
+    assert_rejected("g", "fixture-pw", &[(OURS, DUPLICATE), (OURS, CREATED)]);
 }
 
 #[test]

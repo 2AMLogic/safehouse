@@ -146,7 +146,10 @@ pub enum CompletionResult {
 /// `Err` — and a `completion` envelope with no `meta` at all — as
 /// non-feed-eligible and never publish it.
 pub fn validate_completion_meta(meta: &Value) -> Result<CompletionMeta, String> {
-    let parsed: CompletionMeta = serde_json::from_value(meta.clone())
+    // Read `meta` where it is (#479). The typed payload owns its fields
+    // either way, and whatever else `meta` carries (`visibility`, extension
+    // fields) is skipped instead of being copied first.
+    let parsed = CompletionMeta::deserialize(meta)
         .map_err(|e| format!("not a valid completion-v1 object: {e}"))?;
     if parsed.schema != COMPLETION_SCHEMA {
         return Err(format!(
@@ -369,9 +372,29 @@ pub fn valid_persona(s: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
 }
 
-/// §8: `<from> → <to> · <type>` over the body. Personas render hyphenated;
-/// the wire form stays underscored. `chat` omits the type suffix.
+/// §8: `<from> → <to> · <type>` over the body, as (plain, HTML). Personas
+/// render hyphenated; the wire form stays underscored. `chat` omits the type
+/// suffix.
 pub fn render(env: &Envelope) -> (String, String) {
+    render_parts(&env.from, Some(&env.to), &env.kind, Some(&env.body))
+}
+
+/// [`render`] over borrowed parts, for a caller that has no [`Envelope`].
+///
+/// That is an upload's caption (D4): a `send_image` or `send_file` event
+/// carries no envelope, so its caption carries the header [`render`] puts
+/// over a text body, with `kind` `image` or `file`, letting a human or agent
+/// in the room tell which persona posted it.
+///
+/// A missing `to` is the broadcast `*`. A missing `body` is the header alone,
+/// with nothing after it; a present one, empty included, follows the header's
+/// newline (plain) and `<br/>` (HTML).
+pub fn render_parts(
+    from: &str,
+    to: Option<&str>,
+    kind: &str,
+    body: Option<&str>,
+) -> (String, String) {
     let display = |s: &str| {
         if s == "*" {
             "everyone".to_owned()
@@ -381,31 +404,28 @@ pub fn render(env: &Envelope) -> (String, String) {
             s.replace('_', "-")
         }
     };
-    let (from, to) = (display(&env.from), display(&env.to));
-    let suffix = if env.kind == "chat" {
-        String::new()
-    } else {
-        format!(" · {}", env.kind)
+    let (from, to) = (display(from), display(to.unwrap_or("*")));
+    let mut plain = format!("{from} → {to}");
+    let mut html = format!("<b>{} → {}</b>", html_escape(&from), html_escape(&to));
+    if kind != "chat" {
+        plain.push_str(" · ");
+        plain.push_str(kind);
+        html.push_str(" · <i>");
+        html.push_str(&html_escape(kind));
+        html.push_str("</i>");
+    }
+    let Some(body) = body else {
+        return (plain, html);
     };
-    let (plain_body, html_body) = render_body(&env.body);
-    let plain = format!("{from} → {to}{suffix}\n{plain_body}");
-    let html_suffix = if env.kind == "chat" {
-        String::new()
-    } else {
-        format!(" · <i>{}</i>", html_escape(&env.kind))
-    };
-    let html = format!(
-        "<b>{} → {}</b>{}<br/>{}",
-        html_escape(&from),
-        html_escape(&to),
-        html_suffix,
-        html_body
-    );
+    plain.push('\n');
+    html.push_str("<br/>");
+    push_body(body, &mut plain, &mut html);
     (plain, html)
 }
 
-/// The body as (plain, HTML): agents (and people) write Markdown, and a
-/// plain-escaped body loses every line break and shows `**bold**` literally.
+/// Appends the body to the header [`render_parts`] has written into `plain`
+/// and `html`: agents (and people) write Markdown, and a plain-escaped body
+/// loses every line break and shows `**bold**` literally.
 /// Raw HTML in the body is escaped rather than passed through. A body can
 /// carry text an agent read from anywhere, so it must never inject markup into
 /// the room.
@@ -427,38 +447,46 @@ pub fn render(env: &Envelope) -> (String, String) {
 /// built from a URL that can carry anything an agent read from anywhere.
 /// Matrix clients are expected to sanitize `formatted_body` against an
 /// allowed-scheme list, but the daemon must not depend on every client doing
-/// that — [`sanitize_link_events`] applies the same allowlist here, at the
+/// that — [`sanitize_link_event`] applies the same allowlist here, at the
 /// only place that renders.
-fn render_body(body: &str) -> (String, String) {
-    use pulldown_cmark::{html, CowStr, Event, Options, Parser};
+///
+/// The parsed events are collected once, because a colour opener can only be
+/// accepted after its closer has been seen ([`pair_color_tags`]). Everything
+/// after that is one lazy pass straight into the HTML writer.
+fn push_body(body: &str, plain: &mut String, html: &mut String) {
+    use pulldown_cmark::{html::push_html, CowStr, Event, Options, Parser};
     let parsed: Vec<(Event<'_>, std::ops::Range<usize>)> =
         Parser::new_ext(body, Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES)
             .into_offset_iter()
             .collect();
     let colors = pair_color_tags(&parsed);
 
-    let mut plain = String::with_capacity(body.len());
+    plain.reserve(body.len());
     let mut copied_to = 0;
-    let mut events = Vec::with_capacity(parsed.len());
-    for ((event, range), color) in parsed.into_iter().zip(colors) {
-        match (event, color) {
+    let mut open_links = Vec::new();
+    let events = parsed
+        .into_iter()
+        .zip(colors)
+        .filter_map(|((event, range), color)| match (event, color) {
             (Event::InlineHtml(_), Some(markup)) => {
                 // Validated colour wrapper: drop its source from the plain
                 // fallback, and emit the freshly built markup for the HTML.
                 plain.push_str(&body[copied_to..range.start]);
                 copied_to = range.end;
-                events.push(Event::InlineHtml(CowStr::from(markup)));
+                Some(Event::InlineHtml(CowStr::from(markup)))
             }
-            (Event::Html(raw) | Event::InlineHtml(raw), _) => events.push(Event::Text(raw)),
-            (other, _) => events.push(other),
-        }
-    }
+            (Event::Html(raw) | Event::InlineHtml(raw), _) => Some(Event::Text(raw)),
+            (other, _) => sanitize_link_event(&mut open_links, other),
+        });
+    let body_start = html.len();
+    push_html(html, events);
+    // The closure above fills `plain` as the writer pulls events, so the text
+    // after the last colour wrapper can only be added once the writer is done.
     plain.push_str(&body[copied_to..]);
-
-    let events = sanitize_link_events(events);
-    let mut out = String::new();
-    html::push_html(&mut out, events.into_iter());
-    (plain, out.trim_end().to_owned())
+    // The writer ends its last block with a newline. Trim the body alone: the
+    // header before it is not this function's to shorten.
+    let body_end = body_start + html[body_start..].trim_end().len();
+    html.truncate(body_end);
 }
 
 /// The two tag names a colour wrapper may use. Matrix v1.16 prefers `span`
@@ -610,7 +638,7 @@ fn pair_color_tags(
 
 /// The URL schemes a rendered `<a href>` / image-turned-link may carry
 /// (case-insensitive). Deny-by-default: anything not on this list is dropped
-/// to plain text by [`sanitize_link_events`] rather than guessed at — the
+/// to plain text by [`sanitize_link_event`] rather than guessed at — the
 /// safe failure mode for untrusted, agent-sourced URLs.
 ///
 /// `matrix` covers the `matrix:` URI scheme (MSC2312); ordinary
@@ -655,25 +683,13 @@ fn scheme_allowed(url: &str) -> bool {
     url_scheme(url).is_some_and(|scheme| ALLOWED_URL_SCHEMES.contains(&scheme.as_str()))
 }
 
-/// What to do with a `Start(Tag::Link)` / `Start(Tag::Image)` once its URL has
-/// been judged, carried forward so the matching `End` event is handled the
-/// same way.
-enum LinkDecision {
-    /// Scheme allowed: pass the link through unchanged.
-    Keep,
-    /// Scheme not allowed: drop the wrapping tag; inner content (link text /
-    /// image alt text) still passes through as plain inline text.
-    Drop,
-    /// An `![alt](url)` whose scheme *is* allowed: rendered as `<a
-    /// href="url">alt</a>` rather than `<img>` (#212's "turn image tags into
-    /// a link, or into their alt text").
-    ImageToLink,
-}
-
-/// Rewrite a Markdown event stream so every `Tag::Link` / `Tag::Image` only
-/// becomes live markup when its destination URL's scheme is on
-/// [`ALLOWED_URL_SCHEMES`] — otherwise the tag is dropped and its inner
-/// content (link text, or an image's alt text) passes through as plain text.
+/// Filter one Markdown event so a `Tag::Link` / `Tag::Image` only becomes
+/// live markup when its destination URL's scheme is on
+/// [`ALLOWED_URL_SCHEMES`]. Otherwise the tag is dropped (`None`) and its
+/// inner content (link text, or an image's alt text) passes through as plain
+/// text. An image with an allowed scheme is rendered as `<a href="url">alt</a>`
+/// rather than `<img>` (#212's "turn image tags into a link, or into their
+/// alt text").
 ///
 /// An email autolink (`<user@example.com>`, `LinkType::Email`) is always
 /// kept: pulldown-cmark's own grammar already restricts its `dest_url` to a
@@ -681,119 +697,54 @@ enum LinkDecision {
 /// prepends `mailto:` at render time, see its `Tag::Link` match arm), so
 /// there is no attacker-controlled scheme to judge.
 ///
-/// `Start`/`End` pairs are balanced per pulldown-cmark's grammar (a proper
-/// tree), so tracking only the `Link`/`Image` opens on a stack — ignoring
-/// every other tag type in between — still pairs each `End` with the correct
-/// `Start`, even when an image appears inside a link's label.
-fn sanitize_link_events(events: Vec<pulldown_cmark::Event<'_>>) -> Vec<pulldown_cmark::Event<'_>> {
+/// `open` holds one entry per link or image that is still open: whether its
+/// `Start` was emitted as a link. `Start`/`End` pairs are balanced per
+/// pulldown-cmark's grammar (a proper tree), so each `End` pops the entry its
+/// own `Start` pushed, and a kept link and a converted image both close with
+/// `TagEnd::Link`. A dropped tag pushes an entry too. Without it, the `End`
+/// of a dropped image inside a link's label would close the outer link.
+fn sanitize_link_event<'a>(
+    open: &mut Vec<bool>,
+    event: pulldown_cmark::Event<'a>,
+) -> Option<pulldown_cmark::Event<'a>> {
     use pulldown_cmark::{Event, LinkType, Tag, TagEnd};
 
-    let mut stack: Vec<LinkDecision> = Vec::new();
-    let mut out = Vec::with_capacity(events.len());
-    for event in events {
-        match event {
-            Event::Start(Tag::Link {
-                link_type: LinkType::Email,
-                dest_url,
-                title,
-                id,
-            }) => {
-                stack.push(LinkDecision::Keep);
-                out.push(Event::Start(Tag::Link {
-                    link_type: LinkType::Email,
-                    dest_url,
-                    title,
-                    id,
-                }));
-            }
-            Event::Start(Tag::Link {
+    match event {
+        Event::Start(Tag::Link {
+            link_type,
+            dest_url,
+            title,
+            id,
+        }) => {
+            let emit = link_type == LinkType::Email || scheme_allowed(&dest_url);
+            open.push(emit);
+            emit.then_some(Event::Start(Tag::Link {
                 link_type,
                 dest_url,
                 title,
                 id,
-            }) => {
-                if scheme_allowed(&dest_url) {
-                    stack.push(LinkDecision::Keep);
-                    out.push(Event::Start(Tag::Link {
-                        link_type,
-                        dest_url,
-                        title,
-                        id,
-                    }));
-                } else {
-                    stack.push(LinkDecision::Drop);
-                }
-            }
-            Event::End(TagEnd::Link) => {
-                if let Some(LinkDecision::Keep) = stack.pop() {
-                    out.push(Event::End(TagEnd::Link));
-                }
-            }
-            Event::Start(Tag::Image {
-                link_type,
-                dest_url,
-                title,
-                id,
-            }) => {
-                if scheme_allowed(&dest_url) {
-                    stack.push(LinkDecision::ImageToLink);
-                    out.push(Event::Start(Tag::Link {
-                        link_type,
-                        dest_url,
-                        title,
-                        id,
-                    }));
-                } else {
-                    stack.push(LinkDecision::Drop);
-                }
-            }
-            Event::End(TagEnd::Image) => {
-                if let Some(LinkDecision::ImageToLink) = stack.pop() {
-                    out.push(Event::End(TagEnd::Link));
-                }
-            }
-            other => out.push(other),
+            }))
         }
-    }
-    out
-}
-
-/// D4 attribution for `send_image`: the image event carries no envelope, so
-/// its caption carries the same `<from> → <to> · image` header [`render`]
-/// puts over a text body, letting a human or agent in the room tell which
-/// persona posted it. Returns (plain, html).
-pub fn image_caption(from: &str, to: Option<&str>, caption: Option<&str>) -> (String, String) {
-    attachment_caption(from, to, "image", caption)
-}
-
-/// [`image_caption`] for any attachment `kind` (`send_file`'s is `file`).
-pub fn attachment_caption(
-    from: &str,
-    to: Option<&str>,
-    kind: &str,
-    caption: Option<&str>,
-) -> (String, String) {
-    let env = Envelope {
-        v: 1,
-        from: from.to_owned(),
-        to: to.unwrap_or("*").to_owned(),
-        kind: kind.to_owned(),
-        task_id: None,
-        body: caption.unwrap_or("").to_owned(),
-        wake: None,
-        meta: None,
-        in_reply_to: None,
-        extra: Map::new(),
-    };
-    let (plain, html) = render(&env);
-    if caption.is_some() {
-        (plain, html)
-    } else {
-        // No caption: the header alone, without render's trailing newline/break.
-        (
-            plain.trim_end_matches('\n').to_owned(),
-            html.trim_end_matches("<br/>").to_owned(),
-        )
+        Event::Start(Tag::Image {
+            link_type,
+            dest_url,
+            title,
+            id,
+        }) => {
+            let emit = scheme_allowed(&dest_url);
+            open.push(emit);
+            emit.then_some(Event::Start(Tag::Link {
+                link_type,
+                dest_url,
+                title,
+                id,
+            }))
+        }
+        Event::End(TagEnd::Link | TagEnd::Image) => open
+            .pop()
+            .unwrap_or(false)
+            .then_some(Event::End(TagEnd::Link)),
+        other => Some(other),
     }
 }
 
@@ -1132,7 +1083,9 @@ pub(crate) fn from_event_json_with_addressing(
         // Supported version (or a malformed envelope with no integer `v`):
         // best-effort parse. A well-formed v1 envelope returns here; anything
         // else falls through to human synthesis, preserving prior behavior.
-        if let Ok(mut env) = serde_json::from_value::<Envelope>(raw.clone()) {
+        // Read from `raw` where it is (#479): the envelope owns everything
+        // it keeps, so a clone of the tree would only be made to be consumed.
+        if let Ok(mut env) = Envelope::deserialize(raw) {
             // §9: a `type` this build doesn't know is a version skew, not a
             // protocol violation — degrade it to `chat` (#95) so the message
             // still reaches the mailbox. `meta` goes with it: `meta` is only
@@ -1777,9 +1730,10 @@ mod tests {
 
     #[test]
     fn color_in_send_image_caption() {
-        let (plain, html) = image_caption(
+        let (plain, html) = render_parts(
             "writer_agent",
             Some("@alice:x"),
+            "image",
             Some("<span data-mx-color=\"#21918c\">●</span> <span style=\"x\">no</span>"),
         );
         assert!(
@@ -1933,12 +1887,49 @@ mod tests {
     }
 
     #[test]
+    fn render_nested_link_and_image_close_only_their_own_tag() {
+        // #471: the link filter sees one event at a time. The end of a dropped
+        // image must not close the kept link around it, and an image that
+        // became a link still closes inside a dropped link. The colour wrapper
+        // and the text after it reach both outputs.
+        for (body, plain_body, html_body) in [
+            (
+                // Relative image inside an HTTPS link.
+                "[<span data-mx-color=\"#21918c\">![logo](img/logo.png)</span> docs](https://example.org/docs) then more",
+                "[![logo](img/logo.png) docs](https://example.org/docs) then more",
+                "<p><a href=\"https://example.org/docs\"><span data-mx-color=\"#21918c\">logo</span> docs</a> then more</p>",
+            ),
+            (
+                // HTTPS image inside a relative link.
+                "[<span data-mx-color=\"#21918c\">![logo](https://example.org/logo.png)</span> docs](docs/index.md) then more",
+                "[![logo](https://example.org/logo.png) docs](docs/index.md) then more",
+                "<p><span data-mx-color=\"#21918c\"><a href=\"https://example.org/logo.png\">logo</a></span> docs then more</p>",
+            ),
+        ] {
+            let e = env("bot", "@a:x", "chat", body);
+            let (plain, html) = render(&e);
+            assert_eq!(plain, format!("bot → @a:x\n{plain_body}"), "{body}");
+            assert_eq!(
+                html,
+                format!("<b>bot → @a:x</b><br/>{html_body}"),
+                "{body}"
+            );
+            // The structured payload keeps the original source.
+            let content = to_event_content(&e, None);
+            assert_eq!(content["org.safehouse.envelope"]["body"], body);
+            assert_eq!(content["body"], plain);
+            assert_eq!(content["formatted_body"], html);
+        }
+    }
+
+    #[test]
     fn sanitize_links_in_send_image_caption() {
         // #212: send_image captions route through the same `render` path —
         // a malicious caption must be sanitized exactly like a chat body.
-        let (_, html) = image_caption(
+        let (_, html) = render_parts(
             "writer_agent",
             Some("@alice:x"),
+            "image",
             Some("see [this](javascript:alert(1))"),
         );
         assert!(!html.contains("<a "), "{html}");
@@ -2967,6 +2958,115 @@ mod tests {
         }
     }
 
+    /// #479: `completion-v1` validation reads `meta` where it is and takes
+    /// only its own seven fields. Whatever else the sender put there —
+    /// `visibility`, nested fields of every JSON shape — neither fails it
+    /// nor is lost: the envelope keeps the `meta` it was sent, whole.
+    #[test]
+    fn completion_keeps_meta_fields_validation_does_not_read() {
+        let mut meta = valid_completion_meta();
+        meta["visibility"] = json!("public");
+        meta["x_trace"] = json!({
+            "parent": {"id": 7, "label": "nested"},
+            "tags": ["a", "b"],
+            "ok": true,
+            "none": null,
+            "ratio": 1.5,
+            "big": u64::MAX,
+        });
+        let typed = validate_completion_meta(&meta).expect("extra fields are not an error");
+        assert_eq!(
+            serde_json::to_value(&typed).unwrap(),
+            valid_completion_meta(),
+            "the typed payload is the seven completion-v1 fields and nothing else"
+        );
+
+        let content = completion_content(meta.clone());
+        let raw = content[ENVELOPE_KEY].clone();
+        match from_event_json(&content, "@safehoused-hosta:server", &personas(), None) {
+            Inbound::Envelope(env, unknown) => {
+                assert!(unknown.is_none());
+                assert_eq!(env.kind, "completion");
+                assert_eq!(env.meta.as_ref(), Some(&meta));
+                assert_eq!(serde_json::to_value(&env).unwrap(), raw);
+                assert_eq!(to_event_content(&env, None)[ENVELOPE_KEY], raw);
+            }
+            other => panic!("expected Envelope, got {other:?}"),
+        }
+    }
+
+    /// The reason `validate_completion_meta` gives is the tail of the error
+    /// an agent reads when its `send` is refused (`invalid completion-v1
+    /// meta: …`). Each one is pinned word for word — the shapes serde
+    /// refuses as well as the checks made after it.
+    #[test]
+    fn validate_completion_meta_states_the_reason() {
+        let with = |key: &str, value: Value| {
+            let mut meta = valid_completion_meta();
+            meta[key] = value;
+            meta
+        };
+        let mut incomplete = valid_completion_meta();
+        incomplete.as_object_mut().unwrap().remove("completed_at");
+        let serde_refuses = "not a valid completion-v1 object: ";
+        let cases = [
+            (
+                json!("just a string"),
+                format!(
+                    "{serde_refuses}invalid type: string \"just a string\", \
+                     expected struct CompletionMeta"
+                ),
+            ),
+            (
+                json!(null),
+                format!("{serde_refuses}invalid type: null, expected struct CompletionMeta"),
+            ),
+            (
+                incomplete,
+                format!("{serde_refuses}missing field `completed_at`"),
+            ),
+            (
+                with("result", json!("maybe")),
+                format!("{serde_refuses}unknown variant `maybe`, expected `success` or `failure`"),
+            ),
+            (
+                with("agent", json!(7)),
+                format!("{serde_refuses}invalid type: integer `7`, expected a string"),
+            ),
+            (
+                with("schema", json!("v2")),
+                "meta.schema must be \"completion-v1\", got \"v2\"".to_owned(),
+            ),
+            (
+                with("agent", json!("")),
+                "meta.agent must be non-empty".to_owned(),
+            ),
+            (
+                with("repo", json!("")),
+                "meta.repo must be non-empty".to_owned(),
+            ),
+            (
+                with("ref", json!("")),
+                "meta.ref must be non-empty".to_owned(),
+            ),
+            (
+                with("started_at", json!("yesterday")),
+                "meta.started_at is not an RFC3339 timestamp: \"yesterday\"".to_owned(),
+            ),
+            (
+                with("completed_at", json!("soon")),
+                "meta.completed_at is not an RFC3339 timestamp: \"soon\"".to_owned(),
+            ),
+        ];
+        for (meta, reason) in cases {
+            assert_eq!(
+                validate_completion_meta(&meta).expect_err("must be refused"),
+                reason,
+                "meta {meta}"
+            );
+        }
+    }
+
     // ---- §9 — unknown types degrade to `chat` (#95) ----------------------
 
     /// An envelope of `kind` from a peer daemon, with an optional `meta`.
@@ -3226,9 +3326,11 @@ mod tests {
         assert!(!is_rfc3339("last tuesday"));
     }
 
+    // ---- #533 — render_parts: the header without an Envelope ---------------
+
     #[test]
-    fn image_caption_attributes_the_persona() {
-        let (plain, html) = image_caption("writer_agent", Some("@alice:x"), Some("a cat"));
+    fn upload_caption_attributes_the_persona() {
+        let (plain, html) = render_parts("writer_agent", Some("@alice:x"), "image", Some("a cat"));
         assert_eq!(plain, "writer-agent → @alice:x · image\na cat");
         // The caption's HTML is whatever `render` makes of a body (escaped
         // text today, Markdown once #199 lands): assert the header, not that.
@@ -3237,13 +3339,52 @@ mod tests {
                 && html.contains("a cat"),
             "{html}"
         );
-        let (plain, html) = image_caption("writer_agent", None, None);
-        assert_eq!(plain, "writer-agent → everyone · image");
-        assert_eq!(html, "<b>writer-agent → everyone</b> · <i>image</i>");
-        let (_, html) = image_caption("w", None, Some("<script>"));
+        let (_, html) = render_parts("w", None, "image", Some("<script>"));
         assert!(
             html.contains("&lt;script&gt;") && !html.contains("<script>"),
             "{html}"
+        );
+    }
+
+    #[test]
+    fn render_parts_without_a_body_is_the_header_alone() {
+        for kind in ["image", "file"] {
+            let (plain, html) = render_parts("writer_agent", None, kind, None);
+            assert_eq!(plain, format!("writer-agent → everyone · {kind}"));
+            assert_eq!(
+                html,
+                format!("<b>writer-agent → everyone</b> · <i>{kind}</i>")
+            );
+        }
+        // `chat` has no type suffix to end on either.
+        let (plain, html) = render_parts("writer_agent", Some("@a<b:x"), "chat", None);
+        assert_eq!(plain, "writer-agent → @a<b:x");
+        assert_eq!(html, "<b>writer-agent → @a&lt;b:x</b>");
+    }
+
+    #[test]
+    fn render_parts_keeps_the_separators_for_a_present_body() {
+        // An empty or blank body is still a body. `render` passes every
+        // envelope's, so only `None` drops the newline and the break.
+        for body in ["", " ", "\n"] {
+            let (plain, html) = render_parts("writer_agent", None, "file", Some(body));
+            assert_eq!(plain, format!("writer-agent → everyone · file\n{body}"));
+            assert_eq!(html, "<b>writer-agent → everyone</b> · <i>file</i><br/>");
+        }
+    }
+
+    #[test]
+    fn render_is_render_parts_with_every_part_present() {
+        let e = env("writer_agent", "*", "handoff", "Hi **there**.\n\n- one\n");
+        assert_eq!(
+            render(&e),
+            render_parts("writer_agent", None, "handoff", Some(&e.body))
+        );
+        // The body's HTML ends at its last tag, not the writer's newline.
+        assert_eq!(
+            render(&e).1,
+            "<b>writer-agent → everyone</b> · <i>handoff</i><br/>\
+             <p>Hi <strong>there</strong>.</p>\n<ul>\n<li>one</li>\n</ul>"
         );
     }
 

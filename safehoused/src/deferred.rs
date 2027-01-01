@@ -177,11 +177,16 @@ impl Deferred {
         let event_id = shape.event_id.as_str();
         let room_id = room.room_id().as_str();
         let mailbox = &contexts.registry.mailbox;
-        let backlog = mailbox.deferred_count(room_id).await.unwrap_or_else(|err| {
-            eprintln!("safehoused: reading the waiting events of {room_id} failed: {err:#}");
-            0
-        });
-        if backlog == 0 {
+        // The durable queue decides, not this run's settings: what a previous
+        // run left waiting is not overtaken with transcription turned off.
+        let waiting = mailbox
+            .deferred_exceeds(room_id, 0)
+            .await
+            .unwrap_or_else(|err| {
+                eprintln!("safehoused: reading the waiting events of {room_id} failed: {err:#}");
+                false
+            });
+        if !waiting {
             let Some(voice) = &contexts.transcriber else {
                 return false;
             };
@@ -222,10 +227,10 @@ impl Deferred {
         }
         match (kind, target.as_deref()) {
             ("m.room.message", _) if deliver => {
-                stop_waiting_for_key(room, contexts, event_id).await
+                stop_waiting_for_key(mailbox, room_id, event_id).await
             }
             ("m.room.redaction", Some(target)) => {
-                stop_waiting_for_key(room, contexts, target).await
+                stop_waiting_for_key(mailbox, room_id, target).await
             }
             _ => {}
         }
@@ -304,7 +309,11 @@ impl Deferred {
                                 .is_some_and(|d| is_this(&d.room_id, &d.event_id))
                             {
                                 ready = self.done.take().map(|d| d.outcome);
-                            } else if mailbox.deferred_count(id).await.unwrap_or(0) > self.limit {
+                            } else if mailbox
+                                .deferred_exceeds(id, self.limit)
+                                .await
+                                .unwrap_or(false)
+                            {
                                 if self
                                     .job
                                     .as_ref()
