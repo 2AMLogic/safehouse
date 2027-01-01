@@ -1,3 +1,6 @@
+mod socket;
+pub use socket::socket_dir;
+
 use std::{
     path::Path,
     process::{Child, Command, Output, Stdio},

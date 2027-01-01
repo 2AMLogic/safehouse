@@ -52,6 +52,12 @@ mod guard;
 mod media;
 mod send_image;
 
+/// The one test fixture the integration tests and the unit tests share: a
+/// private directory for a socket, short enough to bind.
+#[cfg(test)]
+#[path = "../tests/common/socket.rs"]
+mod test_socket;
+
 use std::{
     env,
     io::{BufRead, BufReader, BufWriter, IsTerminal, Write},
@@ -1531,25 +1537,31 @@ mod tests {
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     /// The process-wide state one socket test touches: `SAFEHOUSED_SOCKET`
-    /// and `SAFEHOUSE_PERSONA`, plus the fixture's socket file. All of it is
-    /// cleared again on drop, so a failed assertion can't strand any of it
-    /// for the next test.
+    /// and `SAFEHOUSE_PERSONA`, plus the private directory holding the
+    /// fixture's socket. All of it is cleared again on drop, so a failed
+    /// assertion can't strand any of it for the next test.
     struct SocketEnv {
         socket: PathBuf,
+        /// The directory behind `socket`: its drop removes that directory
+        /// with the socket in it, once the guard is done.
+        _dir: tempfile::TempDir,
         _env: MutexGuard<'static, ()>,
     }
 
     impl SocketEnv {
-        fn new(tag: &str, persona: Option<&str>) -> Self {
+        fn new(persona: Option<&str>) -> Self {
             let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            let socket =
-                env::temp_dir().join(format!("safehouse-mcp-{tag}-{}.sock", std::process::id()));
+            let (dir, socket) = test_socket::socket_dir();
             env::set_var("SAFEHOUSED_SOCKET", &socket);
             match persona {
                 Some(p) => env::set_var("SAFEHOUSE_PERSONA", p),
                 None => env::remove_var("SAFEHOUSE_PERSONA"),
             }
-            Self { socket, _env: lock }
+            Self {
+                socket,
+                _dir: dir,
+                _env: lock,
+            }
         }
     }
 
@@ -1557,7 +1569,6 @@ mod tests {
         fn drop(&mut self) {
             env::remove_var("SAFEHOUSED_SOCKET");
             env::remove_var("SAFEHOUSE_PERSONA");
-            let _ = std::fs::remove_file(&self.socket);
         }
     }
 
@@ -1594,7 +1605,7 @@ mod tests {
     /// in front of that.
     #[test]
     fn status_is_the_only_request_and_needs_no_persona() {
-        let env = SocketEnv::new("status-no-persona", None);
+        let env = SocketEnv::new(None);
         let daemon = spawn_daemon_fixture(
             &env.socket,
             vec![
@@ -1620,7 +1631,7 @@ mod tests {
     /// a `hello` the daemon would reject.
     #[test]
     fn status_skips_the_handshake_even_with_a_stale_persona() {
-        let env = SocketEnv::new("status-stale-persona", Some("no-longer-allowlisted"));
+        let env = SocketEnv::new(Some("no-longer-allowlisted"));
         let daemon = spawn_daemon_fixture(
             &env.socket,
             vec![json!({"ok": true, "id": 1, "connected": false, "retry_attempt": 3})],
@@ -1648,7 +1659,7 @@ mod tests {
     /// never bound, so an attempted connect would surface a different error.
     #[test]
     fn read_still_requires_a_configured_persona() {
-        let _env = SocketEnv::new("read-no-persona", None);
+        let _env = SocketEnv::new(None);
 
         let err = daemon_call(json!({"op": "read", "room": "fleet-ops"}))
             .unwrap_err()
@@ -1661,7 +1672,7 @@ mod tests {
     /// handshake — and a daemon that rejects the `hello` never sees the op.
     #[test]
     fn read_still_requires_an_accepted_handshake() {
-        let env = SocketEnv::new("read-rejected-hello", Some("stale"));
+        let env = SocketEnv::new(Some("stale"));
         let daemon = spawn_daemon_fixture(
             &env.socket,
             vec![json!({"ok": false, "id": 0, "error": "persona \"stale\" not in allowlist"})],
@@ -1928,7 +1939,7 @@ mod tests {
     #[test]
     fn an_undelivered_check_is_not_acknowledged() {
         for accepts_writes in [false, true] {
-            let env = SocketEnv::new("ack-undelivered", Some("writer_agent"));
+            let env = SocketEnv::new(Some("writer_agent"));
             let daemon = FakeMailbox::start(&env.socket, true, &["$a", "$b"]);
 
             mcp_check(json!({}), &mut Closed { accepts_writes }).unwrap_err();
@@ -1942,7 +1953,7 @@ mod tests {
     #[test]
     fn a_delivered_check_is_acknowledged_and_returns_nothing_next_time() {
         for cli in [false, true] {
-            let env = SocketEnv::new("ack-delivered", Some("writer_agent"));
+            let env = SocketEnv::new(Some("writer_agent"));
             let daemon = FakeMailbox::start(&env.socket, true, &["$a"]);
             let mut out = Vec::new();
 
@@ -1963,7 +1974,7 @@ mod tests {
     /// Mail that arrives after the read is not covered by the `ack`.
     #[test]
     fn mail_arriving_before_the_acknowledgement_stays_unread() {
-        let env = SocketEnv::new("ack-late-mail", Some("writer_agent"));
+        let env = SocketEnv::new(Some("writer_agent"));
         let daemon = FakeMailbox::start(&env.socket, true, &["$a"]);
 
         let (reply, token) = daemon_call(json!({"op": "check"})).unwrap();
@@ -1976,7 +1987,7 @@ mod tests {
 
     #[test]
     fn a_peek_is_never_acknowledged() {
-        let env = SocketEnv::new("ack-peek", Some("writer_agent"));
+        let env = SocketEnv::new(Some("writer_agent"));
         let daemon = FakeMailbox::start(&env.socket, true, &["$a"]);
 
         mcp_check(json!({"peek": true}), &mut Vec::new()).unwrap();
@@ -1990,7 +2001,7 @@ mod tests {
     /// The reply is already out, so a failed `ack` is not a failed check.
     #[test]
     fn a_failed_acknowledgement_does_not_fail_the_delivered_check() {
-        let env = SocketEnv::new("ack-fails", Some("writer_agent"));
+        let env = SocketEnv::new(Some("writer_agent"));
         let daemon = spawn_daemon_fixture(
             &env.socket,
             vec![
@@ -2009,7 +2020,7 @@ mod tests {
 
     #[test]
     fn a_daemon_without_ack_gets_the_consuming_check() {
-        let env = SocketEnv::new("ack-old-daemon", Some("writer_agent"));
+        let env = SocketEnv::new(Some("writer_agent"));
         let daemon = FakeMailbox::start(&env.socket, false, &["$a"]);
         let mut out = Vec::new();
 
@@ -2186,7 +2197,7 @@ mod tests {
     /// untrusted room content and never as the base64 the daemon sent.
     #[test]
     fn fetch_media_tool_returns_an_image_as_image_content() {
-        let env = SocketEnv::new("fetch-image", Some("reader_agent"));
+        let env = SocketEnv::new(Some("reader_agent"));
         let png = b"\x89PNG\r\n\x1a\n\x00\x01".as_slice();
         let daemon = spawn_daemon_fixture(
             &env.socket,
@@ -2225,7 +2236,7 @@ mod tests {
 
     #[test]
     fn fetch_media_rejects_non_string_rooms_before_contacting_the_daemon() {
-        let env = SocketEnv::new("fetch-room", Some("reader_agent"));
+        let env = SocketEnv::new(Some("reader_agent"));
         let daemon = spawn_daemon_fixture(
             &env.socket,
             vec![
@@ -2276,7 +2287,7 @@ mod tests {
         );
         for accepts_writes in [false, true] {
             for (cli, reply) in [(false, &pdf), (false, &long), (true, &pdf)] {
-                let env = SocketEnv::new("fetch-undelivered", Some("reader_agent"));
+                let env = SocketEnv::new(Some("reader_agent"));
                 let daemon = spawn_daemon_fixture(
                     &env.socket,
                     vec![json!({"ok": true, "ops": ["fetch_media"]}), reply.clone()],
@@ -2301,7 +2312,7 @@ mod tests {
 
     #[test]
     fn fetch_media_tool_returns_text_inside_the_fence() {
-        let env = SocketEnv::new("fetch-text", Some("reader_agent"));
+        let env = SocketEnv::new(Some("reader_agent"));
         let daemon = spawn_daemon_fixture(
             &env.socket,
             vec![
@@ -2332,7 +2343,7 @@ mod tests {
     /// printed is the metadata and the path.
     #[test]
     fn fetch_media_cli_saves_the_bytes_and_prints_only_the_path() {
-        let env = SocketEnv::new("fetch-cli", Some("reader_agent"));
+        let env = SocketEnv::new(Some("reader_agent"));
         let pdf = b"%PDF-1.7 stub".as_slice();
         let daemon = spawn_daemon_fixture(
             &env.socket,
@@ -2392,7 +2403,7 @@ mod tests {
         let mut wrong_size = good.clone();
         wrong_size["size"] = json!(999);
 
-        for (index, (reply, expected, daemon_error)) in [
+        for (reply, expected, daemon_error) in [
             (
                 json!({"ok": false, "error": r#"attachment type "application/zip" isn't served"#}),
                 "application/zip",
@@ -2400,17 +2411,12 @@ mod tests {
             ),
             (bad_base64, "invalid base64", false),
             (wrong_size, "says 999 bytes but decoded to 8", false),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let tag = format!("fetch-bad-{index}");
-
+        ] {
             // As a tool result: an error the client shows as the tool's own.
             // Each fixture owns the socket lock until dropped, so the two
             // halves use separate sockets.
             let result = {
-                let env = SocketEnv::new(&format!("{tag}-tool"), Some("reader_agent"));
+                let env = SocketEnv::new(Some("reader_agent"));
                 let daemon = spawn_daemon_fixture(
                     &env.socket,
                     vec![json!({"ok": true, "ops": ["fetch_media"]}), reply.clone()],
@@ -2431,7 +2437,7 @@ mod tests {
 
             // Through the CLI: the daemon's own error prints as `ok: false`
             // and exits non-zero; the rest are errors. No file either way.
-            let env = SocketEnv::new(&format!("{tag}-cli"), Some("reader_agent"));
+            let env = SocketEnv::new(Some("reader_agent"));
             let daemon = spawn_daemon_fixture(
                 &env.socket,
                 vec![json!({"ok": true, "ops": ["fetch_media"]}), reply],
@@ -2533,7 +2539,7 @@ mod tests {
     /// with a payload large enough to cross socket read boundaries.
     #[test]
     fn fetch_media_round_trips_through_the_stdio_server() {
-        let env = SocketEnv::new("fetch-stdio", Some("reader_agent"));
+        let env = SocketEnv::new(Some("reader_agent"));
         let png: Vec<u8> = std::iter::once(0x89)
             .chain(b"PNG\r\n\x1a\n".iter().copied())
             .chain((0..70_000u32).map(|i| (i % 251) as u8))
@@ -2612,7 +2618,7 @@ mod tests {
     /// is opened.
     #[test]
     fn each_tool_forwards_only_its_own_arguments() {
-        let env = SocketEnv::new("tool-args", Some("reader_agent"));
+        let env = SocketEnv::new(Some("reader_agent"));
         let requests = record_daemon_requests(&env.socket);
         let scratch = tempfile::tempdir().unwrap();
         let image = scratch.path().join("shot.gif");

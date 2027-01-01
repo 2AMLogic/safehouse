@@ -6,7 +6,7 @@ mod common;
 
 use std::{fs, io::ErrorKind, os::unix::net::UnixListener, path::Path};
 
-use common::{finish, shim};
+use common::{finish, shim, socket_dir};
 use tempfile::tempdir;
 
 /// Not a credential: it only has to be recognizable in the shim's output.
@@ -39,7 +39,7 @@ fn remote_refusal_names_the_rule_and_never_the_remote_url() {
     );
     let firewall = dir.path().join("firewall");
     fs::write(&firewall, "remote acme/secret-notebook\n").unwrap();
-    let socket = dir.path().join("daemon.sock");
+    let (_socket_dir, socket) = socket_dir();
     let listener = UnixListener::bind(&socket).unwrap();
 
     // A one-shot command, then the MCP server.

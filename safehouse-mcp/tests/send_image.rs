@@ -12,7 +12,7 @@ use std::{
 };
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use common::{finish, shim};
+use common::{finish, shim, socket_dir};
 use serde_json::{json, Value};
 use tempfile::tempdir;
 
@@ -118,8 +118,7 @@ fn image_calls_round_trip_through_the_persona_handshake() {
             } else {
                 json!({"id":1, "ok":false, "error":"send_image refuses unencrypted room !r:x"})
             };
-            let socket_dir = tempdir().unwrap();
-            let socket = socket_dir.path().join("daemon.sock");
+            let (_socket_dir, socket) = socket_dir();
             let daemon = expect_upload(&socket, format!("{daemon_reply}\n"));
 
             let (ok, message) = if via_cli {
@@ -175,7 +174,7 @@ fn image_calls_round_trip_through_the_persona_handshake() {
 #[test]
 fn invalid_arguments_and_files_open_no_connection() {
     let dir = tempdir().unwrap();
-    let socket = dir.path().join("daemon.sock");
+    let (_socket_dir, socket) = socket_dir();
     let listener = UnixListener::bind(&socket).unwrap();
     let image = dir.path().join("input.png");
     let path = image.to_str().unwrap();
@@ -246,7 +245,7 @@ fn credential_shaped_captions_are_refused_and_masked_locally() {
     let dir = tempdir().unwrap();
     let image = dir.path().join("image");
     fs::write(&image, b"GIF89a").unwrap();
-    let socket = dir.path().join("daemon.sock");
+    let (_socket_dir, socket) = socket_dir();
     let listener = UnixListener::bind(&socket).unwrap();
     let caption = "ghp_AbCdEfGhIjKlMnOpQrStUvWxYz0123456";
     for (ok, err) in [
@@ -276,7 +275,7 @@ fn firewall_refuses_image_sends_from_a_denied_directory() {
     let dir = tempdir().unwrap();
     let firewall = dir.path().join("firewall");
     fs::write(&firewall, format!("path {}\n", dir.path().display())).unwrap();
-    let socket = dir.path().join("daemon.sock");
+    let (_socket_dir, socket) = socket_dir();
     let listener = UnixListener::bind(&socket).unwrap();
     for args in [&["send-image", "--file", "missing.png"][..], &[]] {
         let output = shim(&socket, "3", args)
@@ -313,8 +312,7 @@ fn a_full_size_image_arrives_whole_before_any_answer(via_cli: bool) {
         // A reply that stops part-way leaves the call to run out of time.
         ("{\"id\":1,\"ok\":".to_owned(), None),
     ] {
-        let socket_dir = tempdir().unwrap();
-        let socket = socket_dir.path().join("daemon.sock");
+        let (_socket_dir, socket) = socket_dir();
         let daemon = expect_upload(&socket, answer);
         let (ok, message) = if via_cli {
             cli(&socket, &["send-image", "--file", file])
@@ -383,10 +381,10 @@ fn a_sender_awaiting_its_reply_no_longer_holds_the_image() {
         "params": {"name": "safehouse_send_image", "arguments": {"file": file}}
     });
     let encoded_kib = bytes.len().div_ceil(3) * 4 / 1024;
-    let socket = dir.path().join("daemon.sock");
     for via_cli in [true, false] {
         let mut resident_kib: Vec<usize> = Vec::new();
         for _ in 0..7 {
+            let (_socket_dir, socket) = socket_dir();
             let listener = UnixListener::bind(&socket).unwrap();
             let args: &[&str] = if via_cli {
                 &["send-image", "--file", file]
@@ -416,7 +414,6 @@ fn a_sender_awaiting_its_reply_no_longer_holds_the_image() {
             );
             child.kill().unwrap();
             child.wait().unwrap();
-            fs::remove_file(&socket).unwrap();
         }
         resident_kib.sort_unstable();
         let median = resident_kib[resident_kib.len() / 2];

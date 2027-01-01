@@ -2,34 +2,40 @@
 //! gets its own environment, so nothing here can reach a live daemon.
 
 use std::{
+    fs,
     io::{BufRead, BufReader, Read, Write},
-    os::unix::net::{UnixListener, UnixStream},
+    os::unix::{
+        fs::PermissionsExt,
+        net::{UnixListener, UnixStream},
+    },
     path::PathBuf,
     thread,
     time::{Duration, Instant},
 };
 
 mod common;
-use common::{finish, shim};
+use common::{finish, shim, socket_dir};
 use serde_json::{json, Value};
 
-/// A temp socket path, removed on drop.
-struct Socket(PathBuf);
+/// A private directory holding one temp socket, both removed on drop.
+struct Socket {
+    socket: PathBuf,
+    _dir: tempfile::TempDir,
+}
 
 impl Socket {
-    fn new(tag: &str) -> Self {
-        let path = std::env::temp_dir().join(format!("sh-dl-{tag}-{}.sock", std::process::id()));
-        let _ = std::fs::remove_file(&path);
-        Self(path)
+    fn new() -> Self {
+        let (dir, socket) = socket_dir();
+        Self { socket, _dir: dir }
     }
 
     fn path(&self) -> &str {
-        self.0.to_str().unwrap()
+        self.socket.to_str().unwrap()
     }
 
     /// Runs `script` on each connection, on a thread the test never joins.
     fn serve(&self, script: fn(BufReader<UnixStream>, UnixStream)) {
-        let listener = UnixListener::bind(&self.0).unwrap();
+        let listener = UnixListener::bind(&self.socket).unwrap();
         thread::spawn(move || {
             for stream in listener.incoming() {
                 let stream = stream.unwrap();
@@ -40,9 +46,28 @@ impl Socket {
     }
 }
 
-impl Drop for Socket {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+/// The guard owns what it removes: a bound socket and its directory are gone
+/// once the guard drops, after a failed assertion too, and the directory was
+/// private to begin with.
+#[test]
+fn the_socket_and_its_directory_go_with_the_guard() {
+    for fails in [true, false] {
+        let mut kept = None;
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let socket = Socket::new();
+            // Still bound when the guard drops, as `serve` leaves it.
+            let listener = UnixListener::bind(&socket.socket).unwrap();
+            kept = Some((socket.socket.clone(), listener));
+            let dir = socket.socket.parent().unwrap();
+            let mode = fs::metadata(dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700);
+            assert!(!fails, "a failed assertion");
+        }));
+        assert_eq!(outcome.is_err(), fails);
+
+        let (path, _listener) = kept.unwrap();
+        assert!(!path.exists());
+        assert!(!path.parent().unwrap().exists());
     }
 }
 
@@ -101,7 +126,7 @@ fn answers_late(mut reader: BufReader<UnixStream>, mut writer: UnixStream) {
 /// Runs a CLI command that must fail on its deadline, returning stderr.
 fn times_out(socket: &Socket, args: &[&str]) -> String {
     let start = Instant::now();
-    let output = finish(shim(&socket.0, "0.5", args).spawn().unwrap());
+    let output = finish(shim(&socket.socket, "0.5", args).spawn().unwrap());
     assert!(!output.status.success());
     assert!(start.elapsed() >= Duration::from_millis(500));
     let stderr = String::from_utf8(output.stderr).unwrap();
@@ -112,7 +137,7 @@ fn times_out(socket: &Socket, args: &[&str]) -> String {
 
 #[test]
 fn status_against_a_silent_daemon() {
-    let socket = Socket::new("silent");
+    let socket = Socket::new();
     socket.serve(silent);
     let stderr = times_out(&socket, &["status"]);
     assert!(stderr.contains("did not answer"), "{stderr}");
@@ -120,9 +145,9 @@ fn status_against_a_silent_daemon() {
 
 #[test]
 fn status_uses_its_short_default() {
-    let socket = Socket::new("default");
+    let socket = Socket::new();
     socket.serve(silent);
-    let mut command = shim(&socket.0, "", &["status"]);
+    let mut command = shim(&socket.socket, "", &["status"]);
     command.env_remove("SAFEHOUSE_TIMEOUT_SECS");
     let output = finish(command.spawn().unwrap());
     let stderr = String::from_utf8(output.stderr).unwrap();
@@ -131,44 +156,44 @@ fn status_uses_its_short_default() {
 
 #[test]
 fn silence_after_hello() {
-    let socket = Socket::new("hello");
+    let socket = Socket::new();
     socket.serve(hello_then_silent);
     times_out(&socket, &["read"]);
 }
 
 #[test]
 fn pushed_events_do_not_extend_the_deadline() {
-    let socket = Socket::new("push");
+    let socket = Socket::new();
     socket.serve(pushes_events_for_ever);
     times_out(&socket, &["read"]);
 }
 
 #[test]
 fn a_partial_reply_does_not_extend_the_deadline() {
-    let socket = Socket::new("partial");
+    let socket = Socket::new();
     socket.serve(partial_line_then_silent);
     times_out(&socket, &["read"]);
 }
 
 #[test]
 fn a_trickled_reply_does_not_extend_the_deadline() {
-    let socket = Socket::new("trickle");
+    let socket = Socket::new();
     socket.serve(trickles_for_ever);
     times_out(&socket, &["read"]);
 }
 
 #[test]
 fn a_full_listen_backlog_does_not_block_connect_for_ever() {
-    let socket = Socket::new("backlog");
+    let socket = Socket::new();
     // Queue two clients before lowering the limit so setup never has to block.
-    let listener = UnixListener::bind(&socket.0).unwrap();
-    let _first = UnixStream::connect(&socket.0).unwrap();
-    let _second = UnixStream::connect(&socket.0).unwrap();
+    let listener = UnixListener::bind(&socket.socket).unwrap();
+    let _first = UnixStream::connect(&socket.socket).unwrap();
+    let _second = UnixStream::connect(&socket.socket).unwrap();
     rustix::net::listen(&listener, 1).unwrap();
 
     if cfg!(target_os = "macos") {
         // macOS refuses the connection as soon as it sees a full queue.
-        let output = finish(shim(&socket.0, "0.5", &["status"]).spawn().unwrap());
+        let output = finish(shim(&socket.socket, "0.5", &["status"]).spawn().unwrap());
         assert!(!output.status.success());
         let stderr = String::from_utf8(output.stderr).unwrap();
         let connecting = format!("connecting to safehoused at {}", socket.path());
@@ -183,9 +208,9 @@ fn a_full_listen_backlog_does_not_block_connect_for_ever() {
 
 #[test]
 fn a_reply_just_before_the_deadline_is_returned() {
-    let socket = Socket::new("late");
+    let socket = Socket::new();
     socket.serve(answers_late);
-    let output = finish(shim(&socket.0, "3", &["list-rooms"]).spawn().unwrap());
+    let output = finish(shim(&socket.socket, "3", &["list-rooms"]).spawn().unwrap());
     assert!(output.status.success(), "{output:?}");
     let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(reply["ok"], true);
@@ -193,9 +218,9 @@ fn a_reply_just_before_the_deadline_is_returned() {
 
 #[test]
 fn an_invalid_override_is_refused() {
-    let socket = Socket::new("invalid");
+    let socket = Socket::new();
     for bad in ["", "0", "-3", "soon"] {
-        let output = finish(shim(&socket.0, bad, &["status"]).spawn().unwrap());
+        let output = finish(shim(&socket.socket, bad, &["status"]).spawn().unwrap());
         assert!(!output.status.success());
         let stderr = String::from_utf8(output.stderr).unwrap();
         assert!(
@@ -207,9 +232,9 @@ fn an_invalid_override_is_refused() {
 
 #[test]
 fn mcp_reports_timed_out_calls_and_keeps_serving() {
-    let socket = Socket::new("mcp");
+    let socket = Socket::new();
     socket.serve(hello_then_silent);
-    let mut child = shim(&socket.0, "0.5", &[]).spawn().unwrap();
+    let mut child = shim(&socket.socket, "0.5", &[]).spawn().unwrap();
     let mut stdin = child.stdin.take().unwrap();
     let mut image = tempfile::NamedTempFile::new().unwrap();
     image.write_all(b"GIF89a").unwrap();
@@ -255,8 +280,8 @@ fn mcp_reports_timed_out_calls_and_keeps_serving() {
 /// second to reach its first write of a request this large.
 #[test]
 fn a_stalled_image_upload_is_reported_and_not_retried() {
-    let socket = Socket::new("stalled-upload");
-    let listener = UnixListener::bind(&socket.0).unwrap();
+    let socket = Socket::new();
+    let listener = UnixListener::bind(&socket.socket).unwrap();
     let daemon = thread::spawn(move || {
         let (mut writer, _) = listener.accept().unwrap();
         let mut reader = BufReader::new(writer.try_clone().unwrap());
@@ -267,7 +292,7 @@ fn a_stalled_image_upload_is_reported_and_not_retried() {
     image.write_all(b"GIF89a").unwrap();
     image.as_file().set_len(10 * 1024 * 1024).unwrap();
 
-    let mut child = shim(&socket.0, "5", &[]).spawn().unwrap();
+    let mut child = shim(&socket.socket, "5", &[]).spawn().unwrap();
     let mut stdin = child.stdin.take().unwrap();
     for frame in [
         json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params":
@@ -308,8 +333,8 @@ fn a_stalled_image_upload_is_reported_and_not_retried() {
 }
 
 fn assert_send_not_retried(op: &'static str, args: &[&str], warning: &str) {
-    let socket = Socket::new(op);
-    let listener = UnixListener::bind(&socket.0).unwrap();
+    let socket = Socket::new();
+    let listener = UnixListener::bind(&socket.socket).unwrap();
     let daemon = thread::spawn(move || {
         let (mut writer, _) = listener.accept().unwrap();
         let mut reader = BufReader::new(writer.try_clone().unwrap());
