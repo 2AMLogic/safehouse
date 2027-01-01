@@ -184,14 +184,12 @@ pub struct Registry {
     /// a sync cycle completes successfully, so `status`'s `connected` field
     /// reflects live reality, not a stale in-backoff snapshot.
     retry_state: std::sync::Mutex<Option<RetryState>>,
-    /// Stored voice-note transcripts and the backfill queue (#231), set once
-    /// at boot when `[transcribe]` is configured. Unset, `read` returns an
-    /// `m.audio` row's file name exactly as before.
-    voice: std::sync::OnceLock<Arc<VoiceNotes>>,
-    /// The text-to-speech runtime (#277), set once at boot when `[tts]` is
-    /// configured. Unset, no `send` ever synthesizes; one that asks
+    /// Live delivery, deferred notes and `read` share the same transcriber,
+    /// transcript store and backfill queue when `[transcribe]` is configured.
+    pub(super) voice: Option<Arc<VoiceNotes>>,
+    /// The optional text-to-speech runtime (#277). Without it, a `send` that asks
     /// (`"speak": true`) still succeeds and reports `audio_error`.
-    tts: std::sync::OnceLock<Arc<Synthesizer>>,
+    tts: Option<Arc<Synthesizer>>,
 }
 
 /// A snapshot of an in-progress sync retry/backoff cycle (#85). See
@@ -232,20 +230,23 @@ pub struct ThreadState {
     /// that thread, so a human's un-tokened in-thread reply (§5.2) still
     /// routes correctly.
     thread_target: HashMap<String, String>,
-    /// Roots whose latest inbound message was a voice note, including
-    /// main-timeline notes that can receive their first threaded reply.
-    thread_voice: HashSet<String>,
-    /// #277: `(room_id, Matrix user)` -> whether that user's latest non-own
-    /// *main-timeline* message in that room was a voice note — the unthreaded
-    /// counterpart, consulted when an agent replies to `@user:server` with no
-    /// thread to look in.
-    main_voice: HashMap<(String, String), bool>,
+    /// Only the `voice_reply` policy needs inbound media history (#277).
+    voice_history: Option<VoiceHistory>,
     /// #308: `room_id` -> the envelope `to` each recent event in that room
     /// resolved to. A human's edit with no `@persona` of its own goes where
     /// the message it replaces went (§5.4), and nothing else here can say
     /// where that was: `thread_target` holds a thread's *current* agent,
     /// which a later reply may have changed.
     recipients: HashMap<String, RoomRecipients>,
+}
+
+#[derive(Default)]
+struct VoiceHistory {
+    /// Roots whose latest inbound message was a voice note, including
+    /// main-timeline notes that can receive their first threaded reply.
+    roots: HashSet<String>,
+    /// (room, Matrix user) pairs whose latest main-timeline message was audio.
+    main_senders: HashSet<(String, String)>,
 }
 
 /// One room's share of [`ThreadState::recipients`]: at most
@@ -280,6 +281,13 @@ impl RoomRecipients {
 }
 
 impl ThreadState {
+    pub fn for_tts(when: Option<tts::SpeakWhen>) -> Self {
+        Self {
+            voice_history: (when == Some(tts::SpeakWhen::VoiceReply)).then(VoiceHistory::default),
+            ..Self::default()
+        }
+    }
+
     /// The thread root already recorded for `task_id` in `room_id`, if any.
     /// A root seen for the same `task_id` in another room is never returned.
     pub fn root_for_task(&self, room_id: &str, task_id: &str) -> Option<String> {
@@ -340,12 +348,9 @@ impl ThreadState {
         }
     }
 
-    /// #277: record whether the latest inbound (non-own) message — `sender`'s
-    /// `event_id` in `thread_root`, or on the main timeline when
-    /// `threaded` is false — was a voice note (`is_audio`). Called for every
-    /// non-own `m.room.message` the daemon observes, audio or not, so a
-    /// typed message resets its thread (or sender's main-timeline slot) to
-    /// "not spoken": the next reply to it stays text-only.
+    /// Live delivery and replay both record the latest non-own turn for
+    /// `voice_reply`. A typed main-timeline message clears the sender's
+    /// entry but leaves earlier voice notes available as thread roots.
     pub fn observe_inbound_media(
         &mut self,
         room_id: &str,
@@ -354,15 +359,21 @@ impl ThreadState {
         sender: &str,
         is_audio: bool,
     ) {
-        // A main-timeline event can become a thread root on the first reply.
+        let Some(history) = &mut self.voice_history else {
+            return;
+        };
         if is_audio {
-            self.thread_voice.insert(thread_root.to_owned());
+            history.roots.insert(thread_root.to_owned());
         } else {
-            self.thread_voice.remove(thread_root);
+            history.roots.remove(thread_root);
         }
         if !threaded {
-            self.main_voice
-                .insert((room_id.to_owned(), sender.to_owned()), is_audio);
+            let key = (room_id.to_owned(), sender.to_owned());
+            if is_audio {
+                history.main_senders.insert(key);
+            } else {
+                history.main_senders.remove(&key);
+            }
         }
     }
 
@@ -373,13 +384,14 @@ impl ThreadState {
     /// message in `room_id`. A broadcast, or a reply to another persona,
     /// answers no one's voice note.
     pub fn inbound_was_voice(&self, room_id: &str, thread_root: Option<&str>, to: &str) -> bool {
+        let Some(history) = &self.voice_history else {
+            return false;
+        };
         match thread_root {
-            Some(root) => self.thread_voice.contains(root),
-            None if tts::is_matrix_user(to) => self
-                .main_voice
-                .get(&(room_id.to_owned(), to.to_owned()))
-                .copied()
-                .unwrap_or(false),
+            Some(root) => history.roots.contains(root),
+            None if tts::is_matrix_user(to) => history
+                .main_senders
+                .contains(&(room_id.to_owned(), to.to_owned())),
             None => false,
         }
     }
@@ -546,13 +558,24 @@ impl Drop for PushRegistration<'_> {
 }
 
 impl Registry {
+    #[cfg(test)]
     pub fn new(personas: Vec<String>, mailbox: Mailbox) -> Arc<Self> {
+        Self::with_voice(personas, mailbox, None, None)
+    }
+
+    pub fn with_voice(
+        personas: Vec<String>,
+        mailbox: Mailbox,
+        voice: Option<Arc<VoiceNotes>>,
+        tts: Option<Arc<Synthesizer>>,
+    ) -> Arc<Self> {
+        let threads = ThreadState::for_tts(tts.as_deref().map(Synthesizer::when));
         Arc::new(Self {
             conns: std::sync::Mutex::new(HashMap::new()),
             next_id: std::sync::atomic::AtomicU64::new(1),
             personas,
             surfaced_unsupported: Mutex::new(HashSet::new()),
-            threads: Mutex::default(),
+            threads: Mutex::new(threads),
             root_claims: RootClaims::default(),
             mailbox,
             last_event_received_at: std::sync::Mutex::new(None),
@@ -560,19 +583,9 @@ impl Registry {
             unfilled_sync_gaps: Default::default(),
             undecryptable_waiting: Default::default(),
             retry_state: std::sync::Mutex::new(None),
-            voice: std::sync::OnceLock::new(),
-            tts: std::sync::OnceLock::new(),
+            voice,
+            tts,
         })
-    }
-
-    /// Hand the `read` op the transcript store (#231). Called once at boot.
-    pub fn set_voice_notes(&self, voice: Arc<VoiceNotes>) {
-        let _ = self.voice.set(voice);
-    }
-
-    /// Hand the `send` op the speech synthesizer (#277). Called once at boot.
-    pub fn set_tts(&self, tts: Arc<Synthesizer>) {
-        let _ = self.tts.set(tts);
     }
 
     /// Record that a room event (message, invite, redaction, or
@@ -1113,7 +1126,7 @@ async fn handle_op(
                         Ok(claim) => {
                             // A new inbound turn can arrive while Matrix is accepting the text.
                             // Decide speech from the same snapshot as the rich-reply fallback.
-                            let should_speak = match registry.tts.get() {
+                            let should_speak = match &registry.tts {
                                 Some(synth) => tts::should_speak(
                                     synth.when(),
                                     speak,
@@ -1741,7 +1754,7 @@ pub(super) async fn read_messages(
         .collect();
     // #414: the lookup borrows the page as it is, so a page with no audio on
     // it (most pages) is not copied body by body to find that out.
-    let transcripts = match registry.voice.get() {
+    let transcripts = match &registry.voice {
         Some(voice) => voice.bodies_for_read(&parsed_messages).await,
         None => HashMap::new(),
     };
@@ -1910,7 +1923,7 @@ async fn speak_reply(
     env: &Envelope,
     text_event_id: &str,
 ) -> std::result::Result<String, String> {
-    let synth = registry.tts.get().ok_or("tts is not configured")?;
+    let synth = registry.tts.as_deref().ok_or("tts is not configured")?;
     let spoken = tts::spoken_text(&env.body, synth.max_chars());
     let bytes = synth.synthesize(&spoken).await?;
     let relation = reply_relation(known_root, env.task_id.is_some(), text_event_id);
@@ -7160,7 +7173,6 @@ mod tests {
                 invite_allowlist: Arc::new(None),
                 unknown_persona_ack: true,
                 egress: None,
-                transcriber: None,
                 alone_watch: None,
             };
             let mut rooms = crate::timeline::RoomTracking::default();
@@ -7979,12 +7991,12 @@ mod tests {
             content_type: tts::DEFAULT_CONTENT_TYPE.to_owned(),
         })
         .unwrap();
-        let registry = Registry::new(
+        Registry::with_voice(
             vec!["writer_agent".into()],
             Mailbox::open_in_memory().unwrap(),
-        );
-        registry.set_tts(synth);
-        registry
+            None,
+            Some(synth),
+        )
     }
 
     /// The human's latest inbound message in `FAKE_ROOM` was a voice note
@@ -7997,6 +8009,45 @@ mod tests {
             "@alice:example.org",
             audio,
         );
+    }
+
+    #[tokio::test]
+    async fn only_voice_reply_keeps_inbound_voice_history() {
+        use tts::SpeakWhen::{Always, Explicit, VoiceReply};
+
+        let mut events = Vec::new();
+        for n in 0..250 {
+            events.push(voice_event(&format!("$voice{n}")));
+            events.push(message_event(
+                &format!("$text{n}"),
+                json!({"msgtype": "m.text", "body": "hello"}),
+            ));
+        }
+        for when in [None, Some(Explicit), Some(Always), Some(VoiceReply)] {
+            let registry = match when {
+                Some(when) => tts_registry("cat", when, 10),
+                None => Registry::new(vec![], Mailbox::open_in_memory().unwrap()),
+            };
+            let mut threads = registry.threads.lock().await;
+            crate::replay_thread_events(
+                &mut threads,
+                &registry.personas,
+                None,
+                FAKE_ROOM,
+                &events,
+                &HashMap::new(),
+            );
+            let enabled = when == Some(VoiceReply);
+            assert_eq!(threads.voice_history.is_some(), enabled, "{when:?}");
+            if let Some(history) = &threads.voice_history {
+                assert_eq!(history.roots.len(), 250);
+                assert!(history.main_senders.is_empty());
+            }
+            assert_eq!(
+                threads.inbound_was_voice(FAKE_ROOM, Some("$voice0"), "*"),
+                enabled
+            );
+        }
     }
 
     async fn send_and_recv(
@@ -8200,11 +8251,12 @@ mod tests {
             content_type: tts::DEFAULT_CONTENT_TYPE.to_owned(),
         })
         .unwrap();
-        let registry = Registry::new(
+        let registry = Registry::with_voice(
             vec!["writer_agent".into()],
             Mailbox::open_in_memory().unwrap(),
+            None,
+            Some(synth),
         );
-        registry.set_tts(synth);
         let (mut write, mut read) = spawn_live_conn_with(&hs, registry).await;
         let reply = send_and_recv(
             &mut write,
@@ -8373,7 +8425,7 @@ mod tests {
         // `to: "*"` and `to: <persona>` name no one whose voice note could be
         // answered, so `voice_reply` has nothing to go on — even right after
         // a voice note from alice.
-        let mut threads = ThreadState::default();
+        let mut threads = ThreadState::for_tts(Some(tts::SpeakWhen::VoiceReply));
         threads.observe_inbound_media(FAKE_ROOM, "$human", false, "@alice:example.org", true);
         assert!(threads.inbound_was_voice(FAKE_ROOM, None, "@alice:example.org"));
         assert!(!threads.inbound_was_voice(FAKE_ROOM, None, "*"));
@@ -8514,8 +8566,12 @@ mod tests {
             matrix_sdk_store_encryption::StoreCipher::new().unwrap(),
         );
         let (voice, rx) = VoiceNotes::new(transcriber, store);
-        let registry = Registry::new(vec!["writer".into()], Mailbox::open_in_memory().unwrap());
-        registry.set_voice_notes(voice.clone());
+        let registry = Registry::with_voice(
+            vec!["writer".into()],
+            Mailbox::open_in_memory().unwrap(),
+            Some(voice.clone()),
+            None,
+        );
         (registry, voice, rx)
     }
 

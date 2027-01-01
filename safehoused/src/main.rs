@@ -73,12 +73,6 @@ use crate::{
 /// Optional egress shared by the message and redaction handlers.
 type EgressHandle = Option<Arc<Egress>>;
 
-/// Voice-note transcription (#200) is optional the same way egress is: absent
-/// from config means `None` threads through `on_message` and not one line of
-/// `transcribe.rs` executes. When present it also carries the stored
-/// transcripts and the `read` backfill queue (#231, `transcripts.rs`).
-type TranscribeHandle = Option<Arc<VoiceNotes>>;
-
 /// `leave_when_alone` (#201) is optional the same way egress and transcription
 /// are: absent (the default) means `None` threads through the membership
 /// handler, no watcher task is spawned, and the daemon stays in every room it
@@ -541,7 +535,6 @@ async fn run() -> Result<()> {
         .unwrap_or_else(|| config.state_dir.join("mailbox.sqlite3"));
     let mailbox = Mailbox::open(&mailbox_path)
         .with_context(|| format!("opening mailbox store {}", mailbox_path.display()))?;
-    let registry = Registry::new(config.personas.clone(), mailbox);
     let socket_path = config
         .socket_path
         .clone()
@@ -563,15 +556,9 @@ async fn run() -> Result<()> {
         None => None,
     };
 
-    // Optional local voice-note transcription (#200). Same shape as egress:
-    // built (and its boot guard enforced) only when configured, otherwise
-    // `None` threads through `on_message` and the daemon behaves exactly as
-    // it did before this feature existed.
-    //
-    // #231: with it comes the encrypted per-event transcript store (in the
-    // state store opened with `store_passphrase`) and the background worker
-    // that transcribes old voice notes the `read` op queues, one at a time.
-    let transcriber: TranscribeHandle = match config.transcribe.clone() {
+    // Optional local transcription (#200) shares the encrypted transcript
+    // store with the worker that backfills older notes for `read` (#231).
+    let voice = match config.transcribe {
         Some(cfg) => {
             let transcriber = Transcriber::open(cfg).context("initializing transcription")?;
             println!(
@@ -586,21 +573,21 @@ async fn run() -> Result<()> {
             tokio::spawn(voice.clone().run_backfill(backfill, move |content| {
                 fetch_audio(media_client.clone(), content)
             }));
-            registry.set_voice_notes(voice.clone());
             Some(voice)
         }
         None => None,
     };
 
-    // Optional local text-to-speech (#277). Same shape once more: built (and
-    // its boot guard enforced) only when configured, and handed to the
-    // registry for the `send` op; otherwise `Registry::tts` stays unset and
-    // no reply is ever synthesized.
-    if let Some(cfg) = config.tts.clone() {
+    // Speech is independent of transcription. Its policy must be known
+    // before startup replay decides which inbound turns to remember.
+    let tts = if let Some(cfg) = config.tts {
         let synth = Synthesizer::open(cfg).context("initializing text-to-speech")?;
         println!("safehoused: text-to-speech enabled: {}", synth.describe());
-        registry.set_tts(synth);
-    }
+        Some(synth)
+    } else {
+        None
+    };
+    let registry = Registry::with_voice(config.personas, mailbox, voice, tts);
 
     // Optional `leave_when_alone` watching (#201). Same shape again: `None`
     // unless the operator turned it on, in which case `on_member_change`
@@ -622,7 +609,6 @@ async fn run() -> Result<()> {
         invite_allowlist: Arc::new(config.invite_allowlist.clone()),
         unknown_persona_ack: config.unknown_persona_ack,
         egress,
-        transcriber,
         alone_watch,
     };
     let mut rooms = start_routing(&client, &contexts, catch_up).await;
@@ -720,7 +706,6 @@ struct HandlerContexts {
     invite_allowlist: Arc<Option<Vec<String>>>,
     unknown_persona_ack: bool,
     egress: EgressHandle,
-    transcriber: TranscribeHandle,
     alone_watch: AloneWatchHandle,
 }
 
@@ -1648,7 +1633,7 @@ async fn on_message(
     // rather than introducing a second, divergent notion of "will this reach
     // an agent". Transcription stays off entirely unless configured.
     let transcript_to_post = transcribe_audio_body(
-        contexts.transcriber.as_ref(),
+        registry.voice.as_deref(),
         client,
         &event,
         room.room_id().as_str(),
@@ -1925,7 +1910,7 @@ async fn post_transcript_notice(
 /// body (a `read` backfilled it first, or the event is seen again) reuses it
 /// and is not transcribed a second time; its transcript is not re-posted.
 async fn transcribe_audio_body(
-    voice: Option<&Arc<VoiceNotes>>,
+    voice: Option<&VoiceNotes>,
     client: &Client,
     event: &OriginalSyncRoomMessageEvent,
     room_id: &str,
@@ -3370,7 +3355,7 @@ mod replay_tests {
 
     #[test]
     fn replay_records_voice_turns_for_threads_and_main_timeline_per_user() {
-        let mut threads = rpc::ThreadState::default();
+        let mut threads = rpc::ThreadState::for_tts(Some(tts::SpeakWhen::VoiceReply));
         replay_thread_events(
             &mut threads,
             &personas(),
@@ -3405,7 +3390,7 @@ mod replay_tests {
 
     #[test]
     fn replay_skips_own_events_and_tts_voice_replies() {
-        let mut threads = rpc::ThreadState::default();
+        let mut threads = rpc::ThreadState::for_tts(Some(tts::SpeakWhen::VoiceReply));
         let own_reply = human_event("$own", "@safehoused:x", true, None);
         // A daemon voice reply, by this account or a peer's.
         let mut tts_reply = human_event("$tts", "@peer-bot:y", true, Some("$v"));
@@ -4816,12 +4801,12 @@ mod catch_up_tests {
         /// and recovery steps of `boot` need a real homeserver and are not
         /// part of what is under test.
         async fn start(hs: &Homeserver, dir: &Path) -> Self {
-            Self::start_with(hs, dir, personas(), None, None, None).await
+            Self::start_with(hs, dir, personas(), None, None, None, None).await
         }
 
         /// [`Self::start`] for a daemon configured with public-feed egress.
         async fn start_with_egress(hs: &Homeserver, dir: &Path, egress: EgressHandle) -> Self {
-            Self::start_with(hs, dir, personas(), egress, None, None).await
+            Self::start_with(hs, dir, personas(), egress, None, None, None).await
         }
 
         /// [`Self::start`] for a daemon whose `invite_allowlist` is `allowlist`.
@@ -4830,7 +4815,7 @@ mod catch_up_tests {
             dir: &Path,
             allowlist: Vec<&str>,
         ) -> Self {
-            Self::start_with(hs, dir, personas(), None, Some(allowlist), None).await
+            Self::start_with(hs, dir, personas(), None, Some(allowlist), None, None).await
         }
 
         async fn start_with(
@@ -4839,7 +4824,8 @@ mod catch_up_tests {
             personas: Vec<String>,
             egress: EgressHandle,
             invite_allowlist: Option<Vec<&str>>,
-            voice: Option<&Gate>,
+            gate: Option<&Gate>,
+            tts: Option<Arc<Synthesizer>>,
         ) -> Self {
             let client = Client::builder()
                 .homeserver_url(&hs.url)
@@ -4856,8 +4842,7 @@ mod catch_up_tests {
             let catch_up = initial_sync(&client).await.expect("initial sync");
 
             let mailbox = Mailbox::open(&dir.join("mailbox.sqlite3")).expect("mailbox");
-            let registry = Registry::new(personas, mailbox);
-            let transcriber = match voice {
+            let voice = match gate {
                 Some(gate) => {
                     let store = TranscriptStore::open(client.clone(), "passphrase")
                         .await
@@ -4868,13 +4853,12 @@ mod catch_up_tests {
                 None => None,
             };
             let contexts = HandlerContexts {
-                registry,
+                registry: Registry::with_voice(personas, mailbox, voice, tts),
                 invite_allowlist: Arc::new(
                     invite_allowlist.map(|list| list.into_iter().map(str::to_owned).collect()),
                 ),
                 unknown_persona_ack: true,
                 egress,
-                transcriber,
                 alone_watch: None,
             };
             let rooms = start_routing(&client, &contexts, catch_up).await;
@@ -6139,7 +6123,8 @@ mod catch_up_tests {
 
         let mut configured = personas();
         configured.push("editor_agent".to_owned());
-        let mut daemon = Daemon::start_with(&hs, &dir, configured.clone(), None, None, None).await;
+        let mut daemon =
+            Daemon::start_with(&hs, &dir, configured.clone(), None, None, None, None).await;
         let edit = json!({
             "type": "m.room.message", "event_id": "$edit", "sender": HUMAN,
             "origin_server_ts": 5,
@@ -6303,7 +6288,8 @@ mod catch_up_tests {
         // Replaying the same handoff now directs ordinary replies to the editor.
         let mut configured = personas();
         configured.push("editor_agent".to_owned());
-        let mut daemon = Daemon::start_with(&hs, &dir, configured.clone(), None, None, None).await;
+        let mut daemon =
+            Daemon::start_with(&hs, &dir, configured.clone(), None, None, None, None).await;
         for (id, body) in [("$original", "use 2024"), ("$retained", "first appendix")] {
             hs.post(human(id, Some("$root"), body));
             daemon.sync_until_caught_up(&hs).await;
@@ -6328,7 +6314,8 @@ mod catch_up_tests {
         assert_eq!(saved["$retained"].persona, "editor_agent");
         drop(daemon);
 
-        let mut daemon = Daemon::start_with(&hs, &dir, configured.clone(), None, None, None).await;
+        let mut daemon =
+            Daemon::start_with(&hs, &dir, configured.clone(), None, None, None, None).await;
         for (id, original, body, to) in [
             ("$edit", "$original", "use 2025", "*"),
             (
@@ -6409,7 +6396,8 @@ mod catch_up_tests {
         }));
         let mut configured = personas();
         configured.push("editor_agent".to_owned());
-        let mut daemon = Daemon::start_with(&hs, &dir, configured.clone(), None, None, None).await;
+        let mut daemon =
+            Daemon::start_with(&hs, &dir, configured.clone(), None, None, None, None).await;
         for persona in &configured {
             let notifications = daemon.check(persona).await;
             assert_eq!(notifications.len(), 1);

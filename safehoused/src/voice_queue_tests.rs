@@ -86,7 +86,7 @@ impl Homeserver {
 
 impl Daemon {
     async fn start_voice(hs: &Homeserver, dir: &Path, gate: &Gate, egress: EgressHandle) -> Self {
-        Self::start_with(hs, dir, personas(), egress, None, Some(gate)).await
+        Self::start_with(hs, dir, personas(), egress, None, Some(gate), None).await
     }
 
     /// Run the sync loop until `writer_agent` has `count` unread entries.
@@ -144,6 +144,65 @@ async fn voice_daemon(name: &str) -> (Homeserver, PathBuf, Gate, Daemon) {
 
 fn finish(daemon: Daemon, gate: &Gate, dir: &Path) {
     assert!(!gate.overlapped(), "two transcribers ran at once");
+    drop(daemon);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn transcription_without_tts_gives_check_and_read_the_same_body() {
+    let (hs, dir, gate, mut daemon) = voice_daemon("safehoused-voice-read").await;
+    let event = note("$note");
+    hs.post(event.clone());
+    daemon.sync_until_caught_up(&hs).await;
+    assert!(daemon.bodies().await.is_empty());
+
+    gate.release();
+    daemon.sync_until_mail(1).await;
+    assert_eq!(daemon.bodies().await, pairs(&[("$note", HEARD)]));
+    assert_eq!(read_one(&daemon, &event).await["envelope"]["body"], HEARD);
+    finish(daemon, &gate, &dir);
+}
+
+#[tokio::test]
+async fn enabling_voice_reply_on_restart_rebuilds_recent_voice_roots() {
+    let hs = Homeserver::start().await;
+    let dir = test_support::tempdir("safehoused-voice-policy");
+    // Together with the live note, enough for replay to need a second page.
+    for n in 0..100 {
+        hs.post(note(&format!("$note{n}")));
+    }
+    let mut daemon = Daemon::start(&hs, &dir).await;
+    hs.post(note("$live"));
+    daemon.sync_until_caught_up(&hs).await;
+    assert_eq!(daemon.bodies().await, pairs(&[("$live", "voice.ogg")]));
+    {
+        let threads = daemon.contexts.registry.threads.lock().await;
+        assert!(!threads.inbound_was_voice(ROOM, None, HUMAN));
+        assert!(!threads.inbound_was_voice(ROOM, Some("$note0"), HUMAN));
+        assert!(!threads.inbound_was_voice(ROOM, Some("$live"), HUMAN));
+    }
+    drop(daemon);
+
+    hs.post(handoff("$down", "writer_agent", "while down"));
+    let config = toml::from_str("command = ['/bin/cat']").unwrap();
+    let synth = Synthesizer::open(config).unwrap();
+    let mut daemon = Daemon::start_with(&hs, &dir, personas(), None, None, None, Some(synth)).await;
+    assert_eq!(daemon.bodies().await, pairs(&[("$down", "while down")]));
+    {
+        let threads = daemon.contexts.registry.threads.lock().await;
+        assert!(threads.inbound_was_voice(ROOM, None, HUMAN));
+        assert!(threads.inbound_was_voice(ROOM, Some("$live"), HUMAN));
+        for n in 0..100 {
+            assert!(threads.inbound_was_voice(ROOM, Some(&format!("$note{n}")), HUMAN));
+        }
+    }
+    hs.post(human("$typed", None, "one more thing"));
+    daemon.sync_until_caught_up(&hs).await;
+    {
+        let threads = daemon.contexts.registry.threads.lock().await;
+        assert!(!threads.inbound_was_voice(ROOM, None, HUMAN));
+        assert!(threads.inbound_was_voice(ROOM, Some("$note0"), HUMAN));
+    }
     drop(daemon);
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -355,7 +414,7 @@ async fn queued_audio_keeps_the_edit_and_rechecks_for_stored_transcripts() {
     assert!(daemon.bodies().await.is_empty());
 
     // A backfill completed while the second note waited. The gate stays shut.
-    let voice = daemon.contexts.transcriber.as_ref().unwrap();
+    let voice = daemon.contexts.registry.voice.as_ref().unwrap();
     let saved = Transcription::Transcribed {
         body: "🎙 (audio) already done".into(),
         transcript: "already done".into(),
