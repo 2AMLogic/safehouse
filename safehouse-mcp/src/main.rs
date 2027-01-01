@@ -855,8 +855,8 @@ fn tool_result(op_name: &str, reply: Value) -> Result<Value> {
 /// this process — past it, it is in the daemon, the homeserver, and every
 /// member's key backup, and nothing sent can be un-sent. A malformed `check`
 /// argument is refused here too (#313): it never reaches the daemon, whose
-/// default for an omitted `peek` is a consuming read. Likewise, a malformed
-/// `fetch_media` room must never become an implicit single-room selection.
+/// default for an omitted `peek` is a consuming read. Older daemons also
+/// treat malformed room selectors as omitted and may pick the wrong room.
 ///
 /// #364: a consuming `check` against a daemon that lists `ack` is sent as a
 /// peek, and the returned token is what the caller must [`acknowledge`] once
@@ -864,11 +864,19 @@ fn tool_result(op_name: &str, reply: Value) -> Result<Value> {
 fn daemon_call(mut op: Value) -> Result<(Value, Option<String>)> {
     guard::check_outbound_op(&op)?;
     validate_check_args(&op)?;
-    if op["op"] == "fetch_media" && op.get("room").is_some_and(|room| !room.is_string()) {
-        bail!("fetch_media `room` must be a string");
+    let op_name = op["op"].as_str().unwrap_or_default();
+    let room_fields: &[&str] = match op_name {
+        "create_room" => &["parent"], // `space` here is a boolean.
+        "add_to_space" => &["space", "room"],
+        _ => &["room"],
+    };
+    for &field in room_fields {
+        if op.get(field).is_some_and(|value| !value.is_string()) {
+            bail!("{op_name} `{field}` must be a string");
+        }
     }
     let socket = env::var("SAFEHOUSED_SOCKET").context("SAFEHOUSED_SOCKET must be set")?;
-    let persona = if op.get("op").and_then(Value::as_str) == Some("status") {
+    let persona = if op_name == "status" {
         None
     } else {
         Some(env::var("SAFEHOUSE_PERSONA").context("SAFEHOUSE_PERSONA must be set")?)
@@ -900,7 +908,7 @@ fn daemon_call(mut op: Value) -> Result<(Value, Option<String>)> {
             .is_some_and(|ops| ops.iter().any(|name| name == "ack"));
     }
 
-    let is_check = op.get("op").and_then(Value::as_str) == Some("check");
+    let is_check = op_name == "check";
     let deferred = is_check && can_ack && op.get("peek") != Some(&Value::Bool(true));
     if deferred {
         op["peek"] = json!(true);
@@ -3112,6 +3120,11 @@ mod tests {
                 ),
                 Some(json!({"id": 1, "op": "send", "to": "*", "body": "hello"})),
             ),
+            (
+                "safehouse_send",
+                Some(json!({"to": "*", "body": "hello", "room": {"room_id": "!other:x"}})),
+                None,
+            ),
             // The daemon, not the shim, reports what a send is missing.
             ("safehouse_send", None, Some(json!({"id": 1, "op": "send"}))),
             (
@@ -3147,9 +3160,24 @@ mod tests {
                 Some(json!({"id": 1, "op": "create_room", "name": "ops", "invite": []})),
             ),
             (
+                "safehouse_create_room",
+                Some(json!({"name": "ops", "parent": {"room_id": "!space:x"}})),
+                None,
+            ),
+            (
                 "safehouse_add_to_space",
                 Some(json!({"space": "fleet", "room": "ops", "op": "leave"})),
                 Some(json!({"id": 1, "op": "add_to_space", "space": "fleet", "room": "ops"})),
+            ),
+            (
+                "safehouse_add_to_space",
+                Some(json!({"space": "fleet", "room": false})),
+                None,
+            ),
+            (
+                "safehouse_add_to_space",
+                Some(json!({"space": 1, "room": "ops"})),
+                None,
             ),
             (
                 "safehouse_list_rooms",
@@ -3161,6 +3189,7 @@ mod tests {
                 Some(json!({"room": null, "limit": 5, "peek": false})),
                 Some(json!({"id": 1, "op": "read", "limit": 5})),
             ),
+            ("safehouse_read", Some(json!({"room": ["ops"]})), None),
             (
                 "safehouse_read",
                 Some(Value::Null),

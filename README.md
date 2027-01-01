@@ -661,8 +661,13 @@ Every op the daemon answers, one row per entry in `OPS` (`safehoused/src/rpc.rs`
 (`readme_lists_every_advertised_op`) fails if this table and `OPS` disagree, naming the op. Fields are
 taken from the request parsers in `rpc.rs`. Every op takes an optional `id`, echoed on the reply.
 **`hello`** column: `yes` means the connection must have sent `hello` first (otherwise the reply is
-`hello first`); `status` alone does not need it. `room` is an id, name or alias of a joined room.
-Where the table allows `room` to be omitted, the daemon selects its sole joined room.
+`hello first`). Only `status` can run before `hello`.
+
+Pass a joined room's id, name or alias as a string in `room`, in `space` on `add_to_space`, or in
+`parent` on `create_room`. The daemon rejects a whole `list_rooms` row or any other non-string value
+except `null` for an optional room selector. Where the table allows `room` to be omitted, omitting it
+or passing `null` selects the sole joined room. The same applies to `space` on `add_to_space`.
+An omitted or `null` `parent` creates the room outside any Space.
 
 After `hello`, each socket receives one push per eligible live event, even when several sockets
 share a persona. A subsequent successful `hello` updates the persona for that socket. A rejected
