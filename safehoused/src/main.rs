@@ -60,7 +60,6 @@ use serde_json::{json, value::RawValue, Value};
 
 use crate::{
     egress::{Egress, EgressConfig},
-    leave::AloneWatch,
     mailbox::{Mailbox, UndecryptableEvent},
     rpc::Registry,
     state_lock::StateDirLock,
@@ -78,12 +77,6 @@ type EgressHandle = Option<Arc<Egress>>;
 /// `transcribe.rs` executes. When present it also carries the stored
 /// transcripts and the `read` backfill queue (#231, `transcripts.rs`).
 type TranscribeHandle = Option<Arc<VoiceNotes>>;
-
-/// `leave_when_alone` (#201) is optional the same way egress and transcription
-/// are: absent (the default) means `None` threads through the membership
-/// handler, no watcher task is spawned, and the daemon stays in every room it
-/// has joined exactly as before.
-type AloneWatchHandle = Option<Arc<AloneWatch>>;
 
 /// The current config schema version (issue #101, provisioning parity).
 /// Bump this whenever a new field is added to [`Config`] that would
@@ -602,20 +595,16 @@ async fn run() -> Result<()> {
         registry.set_tts(synth);
     }
 
-    // Optional `leave_when_alone` watching (#201). Same shape again: `None`
-    // unless the operator turned it on, in which case `on_member_change`
-    // records when the daemon becomes a room's last member and the spawned
-    // enforcer acts on it once the grace period passes.
-    let alone_watch: AloneWatchHandle = if config.leave_when_alone {
+    // Optional `leave_when_alone` (#201): off unless the operator turned it
+    // on, in which case `start_routing` sweeps for rooms the daemon is alone
+    // in once at boot and then on a timer.
+    if config.leave_when_alone {
         println!(
             "safehoused: leave_when_alone enabled (grace {:?}, re-checked every {:?})",
             leave::ALONE_GRACE,
             leave::ALONE_SWEEP_INTERVAL
         );
-        Some(Arc::new(AloneWatch::new()))
-    } else {
-        None
-    };
+    }
 
     let contexts = HandlerContexts {
         registry: registry.clone(),
@@ -623,7 +612,7 @@ async fn run() -> Result<()> {
         unknown_persona_ack: config.unknown_persona_ack,
         egress,
         transcriber,
-        alone_watch,
+        leave_when_alone: config.leave_when_alone,
     };
     let mut rooms = start_routing(&client, &contexts, catch_up).await;
     let transcription = rooms.deferred.stopper();
@@ -721,7 +710,9 @@ struct HandlerContexts {
     unknown_persona_ack: bool,
     egress: EgressHandle,
     transcriber: TranscribeHandle,
-    alone_watch: AloneWatchHandle,
+    /// `leave_when_alone` (#201): off (the default) means no sweep ever runs
+    /// and the daemon stays in every room it has joined.
+    leave_when_alone: bool,
 }
 
 /// Take a booted client to the point where the live sync loop can start:
@@ -741,7 +732,6 @@ async fn start_routing(
     client.add_event_handler(on_member_change);
     client.add_event_handler_context(contexts.registry.clone());
     client.add_event_handler_context(contexts.invite_allowlist.clone());
-    client.add_event_handler_context(contexts.alone_watch.clone());
 
     // Evict rooms the server no longer considers joined before anything walks
     // the store's room list — otherwise the stale entries below would also be
@@ -755,12 +745,13 @@ async fn start_routing(
     // #201: the one-time boot check, before the thread replay below — a room
     // that emptied while this daemon was down is left here rather than having
     // its history replayed and its threads kept alive. The sweep reads each
-    // room's own newest leave event, so a long-empty room is past the grace
+    // room's own newest departure, so a long-empty room is past the grace
     // period immediately instead of waiting it out from startup. Then the
-    // enforcer task takes over for the life of the process.
-    if let Some(watch) = contexts.alone_watch.clone() {
-        leave::sweep_alone_rooms(client, &watch).await;
-        tokio::spawn(leave::watch_alone_rooms(client.clone(), watch));
+    // timer takes over for the life of the process.
+    if contexts.leave_when_alone {
+        let mut declined = Default::default();
+        leave::sweep_alone_rooms(client, &mut declined).await;
+        tokio::spawn(leave::watch_alone_rooms(client.clone(), declined));
     }
 
     // Rebuild thread state and deliver downtime mail before the first RPC
@@ -1489,66 +1480,18 @@ async fn on_invite(
     accept_invite(&room, &event.sender, &invite_allowlist).await;
 }
 
-/// Membership changes in rooms the daemon is already **joined** to (#201).
+/// Membership changes in rooms the daemon is already **joined** to: the joins
+/// and leaves of the people in them, which `on_invite` above — the *stripped*
+/// member events that arrive with an invite — never sees.
 ///
-/// `on_invite` above handles the *stripped* member events that arrive with an
-/// invite; this is the other half, which had no handler at all until now: joins
-/// and leaves in a room the daemon is in. Its only job is to record whether the
-/// daemon has just become the room's last joined member, stamped with the
-/// *event's* own `origin_server_ts` rather than the time this handler ran, so
-/// the grace period is measured from when the room actually emptied.
-///
-/// Acting on that record is `leave::sweep_alone_rooms`'s job, on a timer — a
-/// leave fired straight from here could not tell "they are gone" from "they are
-/// coming right back", which is exactly what the grace period exists to
-/// distinguish. With `leave_when_alone` off (the default) the context is `None`
-/// and this returns immediately after the liveness bookkeeping.
-async fn on_member_change(
-    event: OriginalSyncRoomMemberEvent,
-    room: Room,
-    client: Client,
-    Ctx(alone_watch): Ctx<AloneWatchHandle>,
-    Ctx(registry): Ctx<Arc<Registry>>,
-) {
+/// Liveness bookkeeping is all this does. `leave_when_alone` deliberately does
+/// not listen here (#445): a handler runs once the store already holds the
+/// whole sync response, so it cannot tell what the room looked like when its
+/// own event happened — the first of several departures in one response
+/// already looks like the last. `leave::sweep_alone_rooms` reads the store.
+async fn on_member_change(_event: OriginalSyncRoomMemberEvent, Ctx(registry): Ctx<Arc<Registry>>) {
     // #85: counts as liveness too — see `on_message`'s doc comment.
     registry.record_event_received();
-    let Some(watch) = alone_watch.as_ref() else {
-        return;
-    };
-    if room.state() != RoomState::Joined {
-        // Includes the daemon's own leave (automatic or via the `leave` op):
-        // stop tracking a room it is no longer in, so the watch cannot
-        // accumulate entries for rooms the sweep will never visit again.
-        watch.clear(room.room_id().as_str());
-        return;
-    }
-    let Some(own_user) = client.user_id() else {
-        return;
-    };
-    let room_id = room.room_id().to_string();
-    let alone = match leave::daemon_is_alone(&room, own_user).await {
-        Ok(alone) => alone,
-        Err(err) => {
-            eprintln!("safehoused: alone-check for {room_id} skipped: {err:#}");
-            return;
-        }
-    };
-    let was_tracked = watch.alone_since(&room_id).is_some();
-    let observation = alone.then(|| leave::systime_from_ms(event.origin_server_ts));
-    let since = watch.observe(&room_id, observation);
-    match (since, was_tracked) {
-        // Newly alone: say so now, with the deadline, rather than only
-        // reporting the leave ten minutes later.
-        (Some(since), false) => println!(
-            "safehoused: now the only member of {room_id} (alone since {}) — leaving in {:?} \
-             unless someone rejoins",
-            leave::rfc3339_utc(since),
-            watch.grace()
-        ),
-        // Someone came back inside the window; the clock is reset.
-        (None, true) => println!("safehoused: no longer alone in {room_id} — not leaving"),
-        _ => {}
-    }
 }
 
 /// The live `{"event":"message"}` line pushed to every connected agent for
@@ -4312,9 +4255,16 @@ mod live_transcript_tests {
 /// the same harness covers the invites [`start_routing`] finds in the store.
 #[cfg(test)]
 mod catch_up_tests {
-    use std::path::Path;
+    use std::{
+        collections::HashSet,
+        path::Path,
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    use matrix_sdk::ruma::OwnedRoomId;
 
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::sync::oneshot;
 
     use std::path::PathBuf;
 
@@ -4379,6 +4329,18 @@ mod catch_up_tests {
         /// Whether `/join` is refused, as it is for an invite the server has
         /// revoked.
         refuse_joins: bool,
+        /// [`ROOM`] is a Space: its create event says `m.space`.
+        space: bool,
+        /// [`ROOM`] carries the `m.server_notice` tag.
+        server_notice: bool,
+        /// How many times `/members` has been asked for.
+        member_requests: usize,
+        /// Signal when the next `/members` snapshot is taken, then wait to send it.
+        hold_members: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
+        /// The body of every `/leave` the daemon has sent.
+        leaves: Vec<Value>,
+        /// How many times the daemon has asked for a room to be forgotten.
+        forgets: usize,
     }
 
     enum Item {
@@ -4426,6 +4388,32 @@ mod catch_up_tests {
             }
             history
         }
+
+        /// [`ROOM`]'s membership as `/members` serves it: the newest
+        /// `m.room.member` event of each user.
+        fn members(&self) -> Vec<Value> {
+            let mut members = vec![own_join()];
+            let changes = self
+                .events()
+                .filter(|event| event["type"] == "m.room.member");
+            for event in changes {
+                members.retain(|member| member["state_key"] != event["state_key"]);
+                members.push(event.clone());
+            }
+            for member in &mut members {
+                member["room_id"] = json!(ROOM);
+            }
+            members
+        }
+    }
+
+    /// [`BOT`]'s join, as [`ROOM`]'s state carries it.
+    fn own_join() -> Value {
+        json!({
+            "type": "m.room.member", "state_key": BOT, "sender": BOT,
+            "event_id": "$join", "origin_server_ts": 2,
+            "content": {"membership": "join"},
+        })
     }
 
     /// One room on a loopback homeserver (the daemon's *outbound* Matrix
@@ -4434,7 +4422,8 @@ mod catch_up_tests {
     /// is running, and answers `/sync` the way a real one does: everything
     /// after `since`, one empty reply when there is nothing new, then a long
     /// poll held for the request's `timeout`. A `/join` is recorded and
-    /// answered.
+    /// answered, and so are a `/leave` and a `/forget`; `/members` serves the
+    /// membership the timeline adds up to.
     struct Homeserver {
         url: String,
         log: Arc<std::sync::Mutex<RoomLog>>,
@@ -4494,6 +4483,23 @@ mod catch_up_tests {
         /// The `since` of every `/sync` request so far.
         fn syncs(&self) -> Vec<Option<String>> {
             self.log.lock().unwrap().syncs.clone()
+        }
+
+        /// Whether the daemon has left [`ROOM`], which it only ever does
+        /// together with having it forgotten.
+        fn left(&self) -> bool {
+            let log = self.log.lock().unwrap();
+            assert_eq!(
+                log.leaves.is_empty(),
+                log.forgets == 0,
+                "left and forgotten together"
+            );
+            !log.leaves.is_empty()
+        }
+
+        /// How many times the daemon has asked for [`ROOM`]'s member list.
+        fn member_requests(&self) -> usize {
+            self.log.lock().unwrap().member_requests
         }
 
         /// The `timeout` of every `/sync` request so far.
@@ -4588,18 +4594,20 @@ mod catch_up_tests {
             "prev_batch": format!("t{start}"),
         }});
         if since.is_none() || seen == 0 {
-            room["state"] = json!({"events": [
-                {
-                    "type": "m.room.create", "state_key": "", "sender": BOT,
-                    "event_id": "$create", "origin_server_ts": 1,
-                    "content": {"room_version": "10", "creator": BOT},
-                },
-                {
-                    "type": "m.room.member", "state_key": BOT, "sender": BOT,
-                    "event_id": "$join", "origin_server_ts": 2,
-                    "content": {"membership": "join"},
-                },
-            ]});
+            let mut create = json!({
+                "type": "m.room.create", "state_key": "", "sender": BOT,
+                "event_id": "$create", "origin_server_ts": 1,
+                "content": {"room_version": "10", "creator": BOT},
+            });
+            if log.space {
+                create["content"]["type"] = json!("m.space");
+            }
+            room["state"] = json!({"events": [create, own_join()]});
+            if log.server_notice {
+                room["account_data"] = json!({"events": [
+                    {"type": "m.tag", "content": {"tags": {"m.server_notice": {}}}},
+                ]});
+            }
         }
         let mut rooms = json!({"join": {}});
         if !log.before_join && !(log.omit_quiet_room && fresh_is_empty) {
@@ -4719,6 +4727,29 @@ mod catch_up_tests {
                 } else {
                     (200, json!({"room_id": room}))
                 }
+            }
+            ("GET", p) if p.ends_with("/members") => {
+                let (members, hold) = {
+                    let mut log = log.lock().unwrap();
+                    log.member_requests += 1;
+                    (log.members(), log.hold_members.take())
+                };
+                if let Some((captured, release)) = hold {
+                    captured.send(()).unwrap();
+                    release.await.unwrap();
+                }
+                (200, json!({"chunk": members}))
+            }
+            // `/leave` and `/forget`: recorded, so a test sees whether the
+            // daemon walked out of the room, and with what reason.
+            ("POST", p) if p.ends_with("/leave") => {
+                let body = serde_json::from_slice(&body).expect("leave body");
+                log.lock().unwrap().leaves.push(body);
+                (200, json!({}))
+            }
+            ("POST", p) if p.ends_with("/forget") => {
+                log.lock().unwrap().forgets += 1;
+                (200, json!({}))
             }
             ("GET", "/_matrix/client/v3/sync") => {
                 let param = |name: &str| query.split('&').find_map(|kv| kv.strip_prefix(name));
@@ -4846,12 +4877,12 @@ mod catch_up_tests {
         /// and recovery steps of `boot` need a real homeserver and are not
         /// part of what is under test.
         async fn start(hs: &Homeserver, dir: &Path) -> Self {
-            Self::start_with(hs, dir, personas(), None, None, None).await
+            Self::start_with(hs, dir, personas(), None, None, None, false).await
         }
 
         /// [`Self::start`] for a daemon configured with public-feed egress.
         async fn start_with_egress(hs: &Homeserver, dir: &Path, egress: EgressHandle) -> Self {
-            Self::start_with(hs, dir, personas(), egress, None, None).await
+            Self::start_with(hs, dir, personas(), egress, None, None, false).await
         }
 
         /// [`Self::start`] for a daemon whose `invite_allowlist` is `allowlist`.
@@ -4860,7 +4891,7 @@ mod catch_up_tests {
             dir: &Path,
             allowlist: Vec<&str>,
         ) -> Self {
-            Self::start_with(hs, dir, personas(), None, Some(allowlist), None).await
+            Self::start_with(hs, dir, personas(), None, Some(allowlist), None, false).await
         }
 
         async fn start_with(
@@ -4870,6 +4901,7 @@ mod catch_up_tests {
             egress: EgressHandle,
             invite_allowlist: Option<Vec<&str>>,
             voice: Option<&Gate>,
+            leave_when_alone: bool,
         ) -> Self {
             let client = Client::builder()
                 .homeserver_url(&hs.url)
@@ -4905,7 +4937,7 @@ mod catch_up_tests {
                 unknown_persona_ack: true,
                 egress,
                 transcriber,
-                alone_watch: None,
+                leave_when_alone,
             };
             let rooms = start_routing(&client, &contexts, catch_up).await;
             Daemon {
@@ -6467,7 +6499,8 @@ mod catch_up_tests {
 
         let mut configured = personas();
         configured.push("editor_agent".to_owned());
-        let mut daemon = Daemon::start_with(&hs, &dir, configured.clone(), None, None, None).await;
+        let mut daemon =
+            Daemon::start_with(&hs, &dir, configured.clone(), None, None, None, false).await;
         let edit = json!({
             "type": "m.room.message", "event_id": "$edit", "sender": HUMAN,
             "origin_server_ts": 5,
@@ -6631,7 +6664,8 @@ mod catch_up_tests {
         // Replaying the same handoff now directs ordinary replies to the editor.
         let mut configured = personas();
         configured.push("editor_agent".to_owned());
-        let mut daemon = Daemon::start_with(&hs, &dir, configured.clone(), None, None, None).await;
+        let mut daemon =
+            Daemon::start_with(&hs, &dir, configured.clone(), None, None, None, false).await;
         for (id, body) in [("$original", "use 2024"), ("$retained", "first appendix")] {
             hs.post(human(id, Some("$root"), body));
             daemon.sync_until_caught_up(&hs).await;
@@ -6656,7 +6690,8 @@ mod catch_up_tests {
         assert_eq!(saved["$retained"].persona, "editor_agent");
         drop(daemon);
 
-        let mut daemon = Daemon::start_with(&hs, &dir, configured.clone(), None, None, None).await;
+        let mut daemon =
+            Daemon::start_with(&hs, &dir, configured.clone(), None, None, None, false).await;
         for (id, original, body, to) in [
             ("$edit", "$original", "use 2025", "*"),
             (
@@ -6737,7 +6772,8 @@ mod catch_up_tests {
         }));
         let mut configured = personas();
         configured.push("editor_agent".to_owned());
-        let mut daemon = Daemon::start_with(&hs, &dir, configured.clone(), None, None, None).await;
+        let mut daemon =
+            Daemon::start_with(&hs, &dir, configured.clone(), None, None, None, false).await;
         for persona in &configured {
             let notifications = daemon.check(persona).await;
             assert_eq!(notifications.len(), 1);
@@ -6991,7 +7027,8 @@ mod catch_up_tests {
             sink_url_file: None,
         };
         let egress = Egress::open(config, &dir.join("egress.sqlite3")).expect("egress");
-        let mut daemon = Daemon::start_with(&hs, &dir, Vec::new(), Some(egress), None, None).await;
+        let mut daemon =
+            Daemon::start_with(&hs, &dir, Vec::new(), Some(egress), None, None, false).await;
 
         let mut completion = handoff("$done", "*", "done");
         let mut meta = test_support::completion_meta();
@@ -7341,5 +7378,560 @@ mod catch_up_tests {
         );
         drop(daemon);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `user`'s membership in [`ROOM`] becoming `membership` at `at`, as a
+    /// timeline carries it.
+    fn member(event_id: &str, user: &str, membership: &str, at: SystemTime) -> Value {
+        let at = at.duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
+        json!({
+            "type": "m.room.member", "event_id": event_id, "sender": user,
+            "state_key": user, "origin_server_ts": at, "content": {"membership": membership},
+        })
+    }
+
+    /// A membership change [`BOT`] made to someone else: an invite, or one
+    /// taken back.
+    fn by_bot(mut event: Value) -> Value {
+        event["sender"] = json!(BOT);
+        event
+    }
+
+    /// What a sweep logs when it leaves [`ROOM`], alone since `since`.
+    fn leaving(since: SystemTime) -> String {
+        format!(
+            "safehoused: leaving {ROOM} (alone since {})",
+            leave::rfc3339_utc(since)
+        )
+    }
+
+    const NOTHING: [String; 0] = [];
+
+    impl Daemon {
+        /// [`Self::start`] for a daemon configured with `leave_when_alone`.
+        async fn start_leaving_when_alone(hs: &Homeserver, dir: &Path) -> Self {
+            Self::start_with(hs, dir, personas(), None, None, None, true).await
+        }
+
+        /// One `leave_when_alone` sweep as of `now`, as the timer runs it:
+        /// what it logged.
+        async fn sweep(&self, now: SystemTime, declined: &mut HashSet<OwnedRoomId>) -> Vec<String> {
+            let mut logged = Vec::new();
+            leave::sweep_at(&self.client, now, declined, &mut |line| logged.push(line)).await;
+            logged
+        }
+    }
+
+    /// #445: someone who leaves, comes back and leaves again is gone since
+    /// the *last* time they left, whether the three events arrive one at a
+    /// time or — as after a network outage — in a single response. The
+    /// daemon stays for the whole grace period after that departure, and
+    /// leaves (and forgets) the room when it ends.
+    async fn left_rejoined_and_left_again(one_response: bool) {
+        let hs = Homeserver::start().await;
+        let dir = test_support::tempdir("safehoused-alone");
+        let now = SystemTime::now();
+        let ago = |secs| now - Duration::from_secs(secs);
+        hs.post(member("$came", HUMAN, "join", ago(5_000)));
+        let mut daemon = Daemon::start_leaving_when_alone(&hs, &dir).await;
+        daemon.sync_until_caught_up(&hs).await;
+
+        for (event_id, membership, secs) in [
+            ("$went", "leave", 610),
+            ("$back", "join", 60),
+            ("$gone", "leave", 30),
+        ] {
+            hs.post(member(event_id, HUMAN, membership, ago(secs)));
+            if !one_response {
+                daemon.sync_until_caught_up(&hs).await;
+            }
+        }
+        if one_response {
+            daemon.sync_until_caught_up(&hs).await;
+        }
+
+        assert_grace_period(&daemon, &hs, now, ago(30)).await;
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    async fn assert_grace_period(
+        daemon: &Daemon,
+        hs: &Homeserver,
+        now: SystemTime,
+        since: SystemTime,
+    ) {
+        let mut declined = HashSet::new();
+        assert_eq!(daemon.sweep(now, &mut declined).await, NOTHING);
+        assert!(!hs.left(), "the first sweep after the departure");
+        let due = since + Duration::from_secs(600);
+        let early = due - Duration::from_secs(1);
+        assert_eq!(daemon.sweep(early, &mut declined).await, NOTHING);
+        assert!(!hs.left(), "a second short of the grace period");
+        assert_eq!(daemon.sweep(due, &mut declined).await, [leaving(since)]);
+        assert!(hs.left());
+        assert_eq!(
+            hs.log.lock().unwrap().leaves[0],
+            json!({"reason": leave::ALONE_LEAVE_REASON})
+        );
+    }
+
+    #[tokio::test]
+    async fn a_leave_rejoin_and_leave_in_one_response_is_timed_from_the_last_departure() {
+        left_rejoined_and_left_again(true).await;
+    }
+
+    #[tokio::test]
+    async fn a_leave_rejoin_and_leave_across_responses_is_timed_from_the_last_departure() {
+        left_rejoined_and_left_again(false).await;
+    }
+
+    #[tokio::test]
+    async fn a_redacted_leave_still_starts_the_grace_period() {
+        let hs = Homeserver::start().await;
+        let dir = test_support::tempdir("safehoused-alone");
+        let now = SystemTime::now();
+        let went = now - Duration::from_secs(30);
+        hs.post(member("$came", HUMAN, "join", UNIX_EPOCH));
+        let mut daemon = Daemon::start_leaving_when_alone(&hs, &dir).await;
+        hs.post(member("$went", HUMAN, "leave", went));
+        daemon.sync_until_caught_up(&hs).await;
+        hs.post(redaction("$redacted", "$went"));
+        daemon.sync_until_caught_up(&hs).await;
+
+        assert_grace_period(&daemon, &hs, now, went).await;
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_knock_replacing_a_recent_leave_bounds_the_grace_period() {
+        let hs = Homeserver::start().await;
+        let dir = test_support::tempdir("safehoused-alone");
+        let now = SystemTime::now();
+        let knock = now - Duration::from_secs(5);
+        hs.post(json!({
+            "type": "m.room.join_rules", "state_key": "", "sender": BOT,
+            "event_id": "$rules", "origin_server_ts": 3, "content": {"join_rule": "knock"},
+        }));
+        hs.post(member("$came", HUMAN, "join", UNIX_EPOCH));
+        let mut daemon = Daemon::start_leaving_when_alone(&hs, &dir).await;
+        hs.post(member(
+            "$went",
+            HUMAN,
+            "leave",
+            now - Duration::from_secs(30),
+        ));
+        hs.post(member("$knock", HUMAN, "knock", knock));
+        daemon.sync_until_caught_up(&hs).await;
+
+        assert_grace_period(&daemon, &hs, now, knock).await;
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A daemon in a room it joined while running, which [`HUMAN`], the only
+    /// other member, left at `went`. Nothing has fetched its member list yet.
+    async fn room_without_member_list(went: SystemTime) -> (Homeserver, PathBuf, Daemon) {
+        let hs = Homeserver::start().await;
+        hs.log.lock().unwrap().before_join = true;
+        let dir = test_support::tempdir("safehoused-alone");
+        let mut daemon = Daemon::start_leaving_when_alone(&hs, &dir).await;
+        hs.post(member("$came", HUMAN, "join", UNIX_EPOCH));
+        hs.log.lock().unwrap().before_join = false;
+        daemon.sync_until_caught_up(&hs).await;
+        hs.post(member("$went", HUMAN, "leave", went));
+        daemon.sync_until_caught_up(&hs).await;
+        assert_eq!(hs.member_requests(), 0);
+        (hs, dir, daemon)
+    }
+
+    /// [`HUMAN`]'s latest event in [`ROOM`], as the daemon has it stored:
+    /// membership and time.
+    async fn stored_human(daemon: &Daemon) -> (String, SystemTime) {
+        let room = daemon
+            .client
+            .get_room(<&RoomId>::try_from(ROOM).unwrap())
+            .unwrap();
+        let human = room
+            .get_member_no_sync(<&UserId>::try_from(HUMAN).unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        let at = human.event().origin_server_ts().unwrap();
+        (human.membership().to_string(), at.to_system_time().unwrap())
+    }
+
+    /// Hold the reply to the next `/members` request until the daemon has
+    /// synced and stored `changes`, which the reply therefore predates. To be
+    /// joined with, and polled before, whatever makes that request.
+    async fn sync_overtakes_member_list(daemon: &Daemon, hs: &Homeserver, changes: Vec<Value>) {
+        let (captured, ready) = oneshot::channel();
+        let (release, held) = oneshot::channel();
+        hs.log.lock().unwrap().hold_members = Some((captured, held));
+        tokio::time::timeout(Duration::from_secs(10), ready)
+            .await
+            .expect("members were never fetched")
+            .unwrap();
+        let newest = changes.last().unwrap()["content"]["membership"].clone();
+        for change in changes {
+            hs.post(change);
+        }
+        daemon
+            .client
+            .sync_once(SyncSettings::default())
+            .await
+            .unwrap();
+        assert_eq!(json!(stored_human(daemon).await.0), newest);
+        release.send(()).unwrap();
+    }
+
+    /// A new room needs its first full member list after live sync has started.
+    /// Hold that list until the SDK has stored a more recent rejoin.
+    async fn rejoin_during_member_fetch(departure_age_secs: u64, restart: bool) {
+        let now = SystemTime::now();
+        let went = now - Duration::from_secs(departure_age_secs);
+        let (hs, dir, mut daemon) = room_without_member_list(went).await;
+
+        let mut declined = HashSet::new();
+        let back = vec![member("$back", HUMAN, "join", now)];
+        let ((), logged) = tokio::join!(
+            sync_overtakes_member_list(&daemon, &hs, back),
+            daemon.sweep(now, &mut declined),
+        );
+        assert!(!hs.left(), "the old snapshot cannot authorize a leave");
+        assert_eq!(logged, NOTHING);
+
+        if restart {
+            drop(daemon);
+            daemon = Daemon::start_leaving_when_alone(&hs, &dir).await;
+        }
+        let later = now + Duration::from_secs(600);
+        let logged = daemon.sweep(later, &mut declined).await;
+        assert!(!hs.left(), "the rejoined member is still present");
+        assert_eq!(logged, NOTHING);
+        assert_eq!(
+            hs.member_requests(),
+            2,
+            "a fresh list replaced the stale one"
+        );
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_rejoin_during_the_first_member_fetch_keeps_the_room_on_later_sweeps() {
+        rejoin_during_member_fetch(30, false).await;
+    }
+
+    #[tokio::test]
+    async fn a_rejoin_during_the_first_member_fetch_keeps_the_room_across_restart() {
+        // The stale snapshot would authorize a leave even on the first sweep.
+        rejoin_during_member_fetch(610, true).await;
+    }
+
+    /// The `members` op for [`ROOM`], asked over the agent socket.
+    async fn members_over_socket(daemon: &Daemon) -> Value {
+        // A long TMPDIR can exceed the Unix socket address limit.
+        let dir = test_support::tempdir_in(Path::new("/tmp"), "sh-members");
+        let path = dir.join("sock");
+        let (_running, stop) = tokio::sync::watch::channel(());
+        let registry = daemon.contexts.registry.clone();
+        let serve = rpc::serve(daemon.client.clone(), registry, path.clone(), stop);
+        let ask = async {
+            let stream = loop {
+                match tokio::net::UnixStream::connect(&path).await {
+                    Ok(stream) => break stream,
+                    Err(_) => tokio::time::sleep(Duration::from_millis(5)).await,
+                }
+            };
+            let mut stream = BufReader::new(stream);
+            let mut reply = Value::Null;
+            for request in [
+                json!({"op": "hello", "persona": "writer_agent"}),
+                json!({"op": "members", "room": ROOM}),
+            ] {
+                let request = format!("{request}\n");
+                stream.write_all(request.as_bytes()).await.unwrap();
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                reply = serde_json::from_str(&line).unwrap();
+                assert_eq!(reply["ok"], true, "{reply}");
+            }
+            reply
+        };
+        let reply = tokio::select! {
+            result = serve => panic!("the socket closed: {result:?}"),
+            reply = tokio::time::timeout(Duration::from_secs(30), ask) => reply.expect("no reply"),
+        };
+        let _ = std::fs::remove_dir_all(dir);
+        reply
+    }
+
+    /// The sweep is not the only one to fetch a member list. Here the
+    /// `members` op does, and its reply, overtaken by sync, puts a departure
+    /// that is long out of date back in the store, marked complete. Since
+    /// then [`HUMAN`] has come back and, if `gone_again`, left again.
+    async fn outdated_member_list_from_rpc(gone_again: bool, restart: bool) {
+        let now = SystemTime::now();
+        let ago = |secs| now - Duration::from_secs(secs);
+        let (hs, dir, mut daemon) = room_without_member_list(ago(610)).await;
+        let outdated = stored_human(&daemon).await;
+        let mut changes = vec![member("$back", HUMAN, "join", ago(20))];
+        if gone_again {
+            changes.push(member("$gone", HUMAN, "leave", ago(5)));
+        }
+        tokio::join!(
+            sync_overtakes_member_list(&daemon, &hs, changes),
+            members_over_socket(&daemon),
+        );
+        assert_eq!(stored_human(&daemon).await, outdated);
+        assert_eq!(hs.member_requests(), 1);
+
+        if restart {
+            drop(daemon);
+            daemon = Daemon::start_leaving_when_alone(&hs, &dir).await;
+            assert!(!hs.left(), "kept by the check at boot");
+        }
+        if gone_again {
+            assert_grace_period(&daemon, &hs, now, ago(5)).await;
+        } else {
+            let mut declined = HashSet::new();
+            for minute in 0..20 {
+                let at = now + minute * leave::ALONE_SWEEP_INTERVAL;
+                assert_eq!(daemon.sweep(at, &mut declined).await, NOTHING);
+                assert!(!hs.left(), "the rejoined member is still present");
+            }
+            assert_eq!(
+                hs.member_requests(),
+                3,
+                "asked before leaving, then once more to replace the stored list"
+            );
+        }
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn an_outdated_list_from_the_members_op_does_not_hide_a_rejoin() {
+        outdated_member_list_from_rpc(false, false).await;
+    }
+
+    #[tokio::test]
+    async fn an_outdated_list_from_the_members_op_does_not_hide_a_rejoin_across_restart() {
+        outdated_member_list_from_rpc(false, true).await;
+    }
+
+    #[tokio::test]
+    async fn an_outdated_list_from_the_members_op_does_not_hide_a_later_departure() {
+        outdated_member_list_from_rpc(true, false).await;
+    }
+
+    #[tokio::test]
+    async fn an_outdated_list_from_the_members_op_does_not_hide_a_later_departure_across_restart() {
+        outdated_member_list_from_rpc(true, true).await;
+    }
+
+    /// The last look at the member list before leaving can be overtaken by
+    /// sync like any other.
+    #[tokio::test]
+    async fn a_rejoin_during_the_last_check_before_leaving_keeps_the_room() {
+        let hs = Homeserver::start().await;
+        let dir = test_support::tempdir("safehoused-alone");
+        let now = SystemTime::now();
+        hs.post(member("$came", HUMAN, "join", UNIX_EPOCH));
+        let mut daemon = Daemon::start_leaving_when_alone(&hs, &dir).await;
+        assert_eq!(hs.member_requests(), 1, "the list, fetched at boot");
+        let went = now - Duration::from_secs(610);
+        hs.post(member("$went", HUMAN, "leave", went));
+        daemon.sync_until_caught_up(&hs).await;
+
+        let mut declined = HashSet::new();
+        let back = vec![member("$back", HUMAN, "join", now)];
+        let ((), logged) = tokio::join!(
+            sync_overtakes_member_list(&daemon, &hs, back),
+            daemon.sweep(now, &mut declined),
+        );
+        assert_eq!(logged, NOTHING);
+        assert!(!hs.left(), "the reply predates the rejoin");
+        let later = now + Duration::from_secs(600);
+        assert_eq!(daemon.sweep(later, &mut declined).await, NOTHING);
+        assert!(!hs.left(), "the rejoined member is still present");
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Whether a sweep leaves [`ROOM`] once [`HUMAN`], its only other member,
+    /// left `ago` seconds earlier.
+    async fn left_after_being_alone_for(ago: u64) -> bool {
+        let hs = Homeserver::start().await;
+        let dir = test_support::tempdir("safehoused-alone");
+        let now = SystemTime::now();
+        hs.post(member("$came", HUMAN, "join", UNIX_EPOCH));
+        let mut daemon = Daemon::start_leaving_when_alone(&hs, &dir).await;
+        hs.post(member(
+            "$went",
+            HUMAN,
+            "leave",
+            now - Duration::from_secs(ago),
+        ));
+        daemon.sync_until_caught_up(&hs).await;
+        daemon.sweep(now, &mut HashSet::new()).await;
+        let left = hs.left();
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(dir);
+        left
+    }
+
+    #[tokio::test]
+    async fn a_room_is_left_ten_minutes_after_its_last_other_member() {
+        assert!(!left_after_being_alone_for(590).await);
+        assert!(left_after_being_alone_for(610).await);
+    }
+
+    /// An invite nobody has answered yet keeps the daemon in a room it is
+    /// otherwise long alone in, and taking the invite back starts the grace
+    /// period rather than ending the stay.
+    #[tokio::test]
+    async fn a_pending_invite_keeps_the_room_and_its_withdrawal_starts_the_clock() {
+        let hs = Homeserver::start().await;
+        let dir = test_support::tempdir("safehoused-alone");
+        let now = SystemTime::now();
+        let ago = |secs| now - Duration::from_secs(secs);
+        hs.post(by_bot(member("$invited", HUMAN, "invite", ago(5_000))));
+        let mut daemon = Daemon::start_leaving_when_alone(&hs, &dir).await;
+        assert!(!hs.left(), "kept by the check at boot");
+        let mut declined = HashSet::new();
+        assert_eq!(daemon.sweep(now, &mut declined).await, NOTHING);
+        assert!(!hs.left());
+
+        hs.post(by_bot(member("$withdrawn", HUMAN, "leave", ago(60))));
+        daemon.sync_until_caught_up(&hs).await;
+        assert_eq!(daemon.sweep(now, &mut declined).await, NOTHING);
+        assert!(!hs.left(), "60 s after the invite was withdrawn");
+        let due = now + Duration::from_secs(540);
+        assert_eq!(daemon.sweep(due, &mut declined).await, [leaving(ago(60))]);
+        assert!(hs.left());
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Whether the check at boot leaves a [`ROOM`] that [`HUMAN`], its only
+    /// other member, left `ago` seconds before the daemon was started again.
+    async fn left_at_boot_after_emptying_while_stopped(ago: u64) -> bool {
+        let hs = Homeserver::start().await;
+        let dir = test_support::tempdir("safehoused-alone");
+        hs.post(member("$came", HUMAN, "join", UNIX_EPOCH));
+        let mut daemon = Daemon::start_leaving_when_alone(&hs, &dir).await;
+        daemon.sync_until_caught_up(&hs).await;
+        assert!(!hs.left());
+        drop(daemon);
+
+        let went = SystemTime::now() - Duration::from_secs(ago);
+        hs.post(member("$went", HUMAN, "leave", went));
+        let daemon = Daemon::start_leaving_when_alone(&hs, &dir).await;
+        let left = hs.left();
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(dir);
+        left
+    }
+
+    #[tokio::test]
+    async fn a_room_that_emptied_while_the_daemon_was_stopped_is_timed_from_the_departure() {
+        assert!(!left_at_boot_after_emptying_while_stopped(60).await);
+        assert!(left_at_boot_after_emptying_while_stopped(5_000).await);
+    }
+
+    /// A room nobody else ever joined is timed from the daemon's own join, and
+    /// the sync loop asks the homeserver nothing about who is in it: the
+    /// member list is the sweep's to fetch.
+    #[tokio::test]
+    async fn a_room_nobody_else_joined_is_timed_from_the_daemons_own_join() {
+        let hs = Homeserver::start().await;
+        hs.log.lock().unwrap().before_join = true;
+        let dir = test_support::tempdir("safehoused-alone");
+        let mut daemon = Daemon::start_leaving_when_alone(&hs, &dir).await;
+        let now = SystemTime::now();
+        let joined = now - Duration::from_secs(590);
+        hs.post(member("$joined", BOT, "join", joined));
+        hs.log.lock().unwrap().before_join = false;
+        daemon.sync_until_caught_up(&hs).await;
+        assert_eq!(hs.member_requests(), 0, "none while handling the sync");
+
+        let mut declined = HashSet::new();
+        assert_eq!(daemon.sweep(now, &mut declined).await, NOTHING);
+        assert!(!hs.left(), "590 s after joining");
+        assert_eq!(hs.member_requests(), 1, "fetched by the sweep, once");
+        let due = now + Duration::from_secs(10);
+        assert_eq!(daemon.sweep(due, &mut declined).await, [leaving(joined)]);
+        assert!(hs.left());
+        assert_eq!(hs.member_requests(), 2, "asked again just before leaving");
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A room the daemon is alone in by design is never left, however long
+    /// it has been so, and each sweep after the first keeps quiet about it.
+    async fn never_left(mark: fn(&mut RoomLog), why: &str) {
+        let hs = Homeserver::start().await;
+        mark(&mut hs.log.lock().unwrap());
+        let dir = test_support::tempdir("safehoused-alone");
+        // Alone since the fixture's join in 1970.
+        let daemon = Daemon::start_leaving_when_alone(&hs, &dir).await;
+        assert!(!hs.left(), "kept by the check at boot");
+
+        let mut declined = HashSet::new();
+        let now = SystemTime::now();
+        assert_eq!(
+            daemon.sweep(now, &mut declined).await,
+            [format!(
+                "safehoused: not leaving {ROOM} despite being its only member ({why})"
+            )]
+        );
+        let next = now + leave::ALONE_SWEEP_INTERVAL;
+        assert_eq!(daemon.sweep(next, &mut declined).await, NOTHING);
+        assert!(!hs.left());
+        assert_eq!(hs.member_requests(), 1, "not asked about once a minute");
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_space_is_never_left_and_is_reported_once() {
+        never_left(
+            |room| room.space = true,
+            "Space (m.space) — a container, not a conversation",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_server_notices_room_is_never_left_and_is_reported_once() {
+        never_left(|room| room.server_notice = true, "server-notices room").await;
+    }
+
+    /// `leave_when_alone` off, the default: a room that the check at boot
+    /// would leave is not even looked at, and a membership change still
+    /// counts as an event received (#85).
+    #[tokio::test]
+    async fn without_leave_when_alone_no_room_is_checked_and_membership_still_counts_as_liveness() {
+        let hs = Homeserver::start().await;
+        let dir = test_support::tempdir("safehoused-alone");
+        let went = SystemTime::now() - Duration::from_secs(5_000);
+        hs.post(member("$came", HUMAN, "join", UNIX_EPOCH));
+        hs.post(member("$went", HUMAN, "leave", went));
+        let mut daemon = Daemon::start(&hs, &dir).await;
+        let received = |daemon: &Daemon| {
+            daemon.contexts.registry.status()["last_event_received_secs_ago"].clone()
+        };
+        assert_eq!(received(&daemon), Value::Null);
+
+        hs.post(member("$back", HUMAN, "join", SystemTime::now()));
+        daemon.sync_until_caught_up(&hs).await;
+        assert_ne!(received(&daemon), Value::Null);
+        assert!(!hs.left());
+        assert_eq!(hs.member_requests(), 0);
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

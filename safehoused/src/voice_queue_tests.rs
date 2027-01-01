@@ -86,7 +86,7 @@ impl Homeserver {
 
 impl Daemon {
     async fn start_voice(hs: &Homeserver, dir: &Path, gate: &Gate, egress: EgressHandle) -> Self {
-        Self::start_with(hs, dir, personas(), egress, None, Some(gate)).await
+        Self::start_with(hs, dir, personas(), egress, None, Some(gate), false).await
     }
 
     /// Run the sync loop until `writer_agent` has `count` unread entries.

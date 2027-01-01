@@ -169,11 +169,10 @@ recovery_passphrase = "change-me-as-well"
 # else has left: it keeps syncing it, replays its history at every start, and
 # keeps that room's thread state alive, with nothing telling an agent the room
 # is empty. Set true and the daemon leaves AND forgets such a room after a
-# 10-minute grace period, measured from the membership event that emptied it,
-# so a quick leave-and-rejoin never pushes the bot out behind someone. It
-# checks once at startup too, so a room that emptied while the daemon was down
-# is left on the next boot. Never applies to a room with a pending invite
-# (something the operator is still setting up) or to a server-notices room
+# 10-minute grace period. A rejoin cancels the countdown. A knock to rejoin
+# can replace the record of a departure, so it restarts the countdown.
+# The daemon checks at startup and once a minute thereafter. It always keeps
+# Spaces, rooms with pending invites and server-notices rooms
 # (tagged `m.server_notice` — the homeserver owns it). Each automatic leave is
 # logged as `safehoused: leaving <room> (alone since <ts>)`. Getting the daemon
 # out of a specific room by hand is the `leave` socket op instead:
