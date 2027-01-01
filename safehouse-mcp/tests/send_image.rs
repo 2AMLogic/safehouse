@@ -6,7 +6,7 @@ use std::{
     fs,
     io::{BufRead, BufReader, ErrorKind, Write},
     os::unix::net::UnixListener,
-    path::Path,
+    path::{Path, PathBuf},
     process::Command,
     thread,
 };
@@ -16,24 +16,36 @@ use common::{finish, shim};
 use serde_json::{json, Value};
 use tempfile::tempdir;
 
+/// Seconds for each daemon call, which only a call that gets no reply waits
+/// out. It is what the stalled upload in `deadline.rs` gets: an unoptimized
+/// shim needs a good part of a second to write a full-size request.
+const DEADLINE: &str = "5";
+
 fn cli(socket: &Path, args: &[&str]) -> (bool, String) {
-    let output = finish(shim(socket, "3", args).spawn().unwrap());
+    let output = finish(shim(socket, DEADLINE, args).spawn().unwrap());
     let text = String::from_utf8([output.stdout, output.stderr].concat()).unwrap();
     (output.status.success(), text)
 }
 
+/// One tool call, after which the server must still answer a ping.
 fn tool(socket: &Path, arguments: Value) -> (bool, String) {
-    let mut child = shim(socket, "3", &[]).spawn().unwrap();
+    let mut child = shim(socket, DEADLINE, &[]).spawn().unwrap();
     let call = json!({
         "jsonrpc": "2.0", "id": 7, "method": "tools/call",
         "params": {"name": "safehouse_send_image", "arguments": arguments}
     });
-    writeln!(child.stdin.take().unwrap(), "{call}").unwrap();
+    let ping = json!({"jsonrpc": "2.0", "id": 8, "method": "ping"});
+    writeln!(child.stdin.take().unwrap(), "{call}\n{ping}").unwrap();
     let output = finish(child);
     assert!(output.status.success(), "{output:?}");
-    let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(reply["id"], 7);
-    let result = &reply["result"];
+    let replies: Vec<Value> = serde_json::Deserializer::from_slice(&output.stdout)
+        .into_iter()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(replies.len(), 2, "{replies:?}");
+    assert_eq!(replies[0]["id"], 7);
+    assert_eq!(replies[1], json!({"jsonrpc": "2.0", "id": 8, "result": {}}));
+    let result = &replies[0]["result"];
     (
         !result["isError"].as_bool().unwrap(),
         result["content"][0]["text"].as_str().unwrap().into(),
@@ -45,7 +57,11 @@ fn assert_no_connection(listener: &UnixListener) {
     assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
 }
 
-fn expect_upload(socket: &Path, reply: Value) -> thread::JoinHandle<Value> {
+/// A daemon for one upload. It reads the request to the end of its line and
+/// only then sends `answer` as given, which need not be a whole reply. The
+/// shim must send nothing more. The listener comes back with the request so
+/// that a second attempt can be ruled out once the shim has exited.
+fn expect_upload(socket: &Path, answer: String) -> thread::JoinHandle<(Value, UnixListener)> {
     let listener = UnixListener::bind(socket).unwrap();
     thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
@@ -58,12 +74,23 @@ fn expect_upload(socket: &Path, reply: Value) -> thread::JoinHandle<Value> {
             json!({"id":0, "ok":true, "ops":["send_image"]})
         )
         .unwrap();
-        let request: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
-        writeln!(stream, "{reply}").unwrap();
+        let request = lines.next().unwrap().unwrap();
+        stream.write_all(answer.as_bytes()).unwrap();
         assert!(lines.next().is_none());
-        assert_no_connection(&listener);
-        request
+        (serde_json::from_str(&request).unwrap(), listener)
     })
+}
+
+/// An image of exactly the 10 MiB that the daemon accepts. Every eight-byte
+/// word in it differs, so a lost, repeated or misplaced piece shows.
+fn full_size_image(dir: &Path) -> (PathBuf, Vec<u8>) {
+    let mut bytes = b"GIF89a\0\0".to_vec();
+    for word in 1..10 * 1024 * 1024 / 8_u64 {
+        bytes.extend_from_slice(&word.to_le_bytes());
+    }
+    let path = dir.join("plot.gif");
+    fs::write(&path, &bytes).unwrap();
+    (path, bytes)
 }
 
 #[test]
@@ -93,7 +120,7 @@ fn image_calls_round_trip_through_the_persona_handshake() {
             };
             let socket_dir = tempdir().unwrap();
             let socket = socket_dir.path().join("daemon.sock");
-            let daemon = expect_upload(&socket, daemon_reply.clone());
+            let daemon = expect_upload(&socket, format!("{daemon_reply}\n"));
 
             let (ok, message) = if via_cli {
                 let mut flags = vec!["send-image", "--file", image.to_str().unwrap()];
@@ -124,7 +151,8 @@ fn image_calls_round_trip_through_the_persona_handshake() {
                 serde_json::from_str::<Value>(&message).unwrap(),
                 daemon_reply
             );
-            let mut request = daemon.join().unwrap();
+            let (mut request, listener) = daemon.join().unwrap();
+            assert_no_connection(&listener);
             let encoded = request
                 .as_object_mut()
                 .unwrap()
@@ -261,4 +289,142 @@ fn firewall_refuses_image_sends_from_a_denied_directory() {
         assert!(err.contains("invention firewall: refusing"), "{err}");
     }
     assert_no_connection(&listener);
+}
+
+/// #530: the shim gives up its copy of the image as soon as the request is
+/// written, and waits for the reply with the rest of the request alone. Here a
+/// daemon reads a full-size request to the end of its line before it answers
+/// in each of the ways it can. The image must be whole by then, and the shim
+/// must report each answer as it always has, in one attempt.
+///
+/// Memory is not measured here, because the figure belongs to the allocator
+/// as much as to the shim: see `a_sender_awaiting_its_reply_no_longer_holds_the_image`.
+fn a_full_size_image_arrives_whole_before_any_answer(via_cli: bool) {
+    let dir = tempdir().unwrap();
+    let (image, bytes) = full_size_image(dir.path());
+    let file = image.to_str().unwrap();
+    let posted = json!({"id":1, "ok":true, "room_id":"!r:x", "event_id":"$plot:x"});
+    let refused = json!({"id":1, "ok":false, "error":"send_image refuses unencrypted room !r:x"});
+    let pushed = json!({"event":"message", "room_id":"!r:x"});
+    for (answer, reply) in [
+        (format!("{posted}\n"), Some(&posted)),
+        (format!("{refused}\n"), Some(&refused)),
+        (format!("{pushed}\n{pushed}\n{posted}\n"), Some(&posted)),
+        // A reply that stops part-way leaves the call to run out of time.
+        ("{\"id\":1,\"ok\":".to_owned(), None),
+    ] {
+        let socket_dir = tempdir().unwrap();
+        let socket = socket_dir.path().join("daemon.sock");
+        let daemon = expect_upload(&socket, answer);
+        let (ok, message) = if via_cli {
+            cli(&socket, &["send-image", "--file", file])
+        } else {
+            tool(&socket, json!({"file": file}))
+        };
+        match reply {
+            Some(reply) => {
+                assert_eq!(ok, reply["ok"] == true, "{message}");
+                assert_eq!(serde_json::from_str::<Value>(&message).unwrap(), *reply);
+            }
+            None => {
+                assert!(!ok, "{message}");
+                for expected in [
+                    &format!("timed out after {DEADLINE}s"),
+                    "the image may have posted. Check room history before retrying",
+                ] {
+                    assert!(message.contains(expected), "{message}");
+                }
+            }
+        }
+        let (mut request, listener) = daemon.join().unwrap();
+        assert_no_connection(&listener);
+        let encoded = request
+            .as_object_mut()
+            .unwrap()
+            .remove("image_base64")
+            .unwrap();
+        // Not `assert_eq!`, which would print both images.
+        assert!(STANDARD.decode(encoded.as_str().unwrap()).unwrap() == bytes);
+        assert_eq!(
+            request,
+            json!({"id":1, "op":"send_image", "content_type":"image/gif", "filename":"plot.gif"})
+        );
+    }
+}
+
+#[test]
+fn the_cli_sends_a_full_size_image_whole_before_any_answer() {
+    a_full_size_image_arrives_whole_before_any_answer(true);
+}
+
+#[test]
+fn the_mcp_tool_sends_a_full_size_image_whole_before_any_answer() {
+    a_full_size_image_arrives_whole_before_any_answer(false);
+}
+
+/// #530: what each sender still holds once a daemon has read a full-size
+/// request to the end of its line and has yet to answer, as the median
+/// resident memory of seven fresh processes. They are fresh because glibc's
+/// default is to return a freed buffer of this size to the system only the
+/// first time, and afterwards to keep it for reuse. It is not for CI, because
+/// the figure depends on the allocator and the build. Run it by hand, on
+/// Linux, against a release build:
+///
+/// `cargo test --release -p safehouse-mcp --test send_image -- --ignored --nocapture`
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "a memory measurement to run by hand"]
+fn a_sender_awaiting_its_reply_no_longer_holds_the_image() {
+    let dir = tempdir().unwrap();
+    let (image, bytes) = full_size_image(dir.path());
+    let file = image.to_str().unwrap();
+    let call = json!({
+        "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+        "params": {"name": "safehouse_send_image", "arguments": {"file": file}}
+    });
+    let encoded_kib = bytes.len().div_ceil(3) * 4 / 1024;
+    let socket = dir.path().join("daemon.sock");
+    for via_cli in [true, false] {
+        let mut resident_kib: Vec<usize> = Vec::new();
+        for _ in 0..7 {
+            let listener = UnixListener::bind(&socket).unwrap();
+            let args: &[&str] = if via_cli {
+                &["send-image", "--file", file]
+            } else {
+                &[]
+            };
+            let mut child = shim(&socket, "30", args).spawn().unwrap();
+            // Held open, so that the MCP server stays up after its one call.
+            let mut stdin = child.stdin.take().unwrap();
+            if !via_cli {
+                writeln!(stdin, "{call}").unwrap();
+            }
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+            lines.next().unwrap().unwrap();
+            writeln!(stream, "{}", json!({"id":0, "ok":true})).unwrap();
+            let request = lines.next().unwrap().unwrap();
+            assert!(request.len() > encoded_kib * 1024);
+            // The line can be read before the shim is back from writing it.
+            thread::sleep(std::time::Duration::from_millis(120));
+            let rollup = fs::read_to_string(format!("/proc/{}/smaps_rollup", child.id())).unwrap();
+            let rss = rollup.lines().find_map(|line| line.strip_prefix("Rss:"));
+            resident_kib.push(
+                rss.and_then(|kib| kib.trim().strip_suffix("kB"))
+                    .and_then(|kib| kib.trim().parse().ok())
+                    .unwrap_or_else(|| panic!("no Rss in {rollup}")),
+            );
+            child.kill().unwrap();
+            child.wait().unwrap();
+            fs::remove_file(&socket).unwrap();
+        }
+        resident_kib.sort_unstable();
+        let median = resident_kib[resident_kib.len() / 2];
+        let sender = if via_cli { "CLI" } else { "MCP" };
+        println!("{sender}: {median} KiB resident, of {resident_kib:?}");
+        assert!(
+            median < encoded_kib,
+            "{sender}: {median} KiB resident could still hold the {encoded_kib} KiB of Base64"
+        );
+    }
 }

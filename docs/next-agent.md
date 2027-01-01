@@ -190,6 +190,14 @@ evictions are counted). Contract: envelope-v1 §7d. `safehouse_check` supports `
 supplies it (`safehouse_send`'s new `wake` argument) and round-trips through into `check` output
 unchanged, per D16 (the daemon never acts on it — only optional external wakers would).
 
+**Mailbox cleanup (#538).** Each delivery drops the persona's read mail and applies the retention
+cap in the transaction that files the new row: one commit per persona, not two. A cleanup that fails
+must not cost the message, because the callers log a delivery error and carry on and the routing
+position then passes the event. So when the cleanup or the shared commit fails, `file_row` commits
+the row again on its own and still returns the cleanup's error. Keep that fallback: a savepoint
+around the cleanup does not survive an error on which SQLite rolls back the whole transaction (a
+full disk, an I/O error).
+
 **Warm-start catch-up (#302).** `boot` has to sync once before the daemon can register a handler
 (the mailbox and the rest are built from a booted client), and matrix-sdk only hands a sync response
 to the handlers registered at that moment — so everything sent while the daemon was down, which is

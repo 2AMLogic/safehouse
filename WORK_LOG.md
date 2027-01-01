@@ -7,6 +7,96 @@ triage agent. Newest first.
 
 ### 2027-01-01
 
+- **PR #515**: rpc: build JSON only for the reactions the reply returns
+- **PR #550**: Invite the account provision-host created, not one built from the homeserver URL
+- **PR #541**: fix: preview an explicitly empty invite list in room-cutover.sh
+- **PR #496**: Check Safehouse skill names against the shim’s CLI and MCP declarations
+- **PR #519**: Check the voice queue against a threshold instead of counting it (#462)
+- **PR #504**: Stop allocating twice per ordinary word in safehouse-mcp's credential scan
+- **PR #532**: Remove the 30-second idle wait when safehoused restarts
+- **PR #514**: perf: fill mailbox delivery flags in one pass over the timeline (#480)
+- **PR #534**: perf: select one retention cutoff per query in the mailbox store
+- **PR #526**: Resolve each redaction target once during safehoused dispatch
+- **PR #502**: perf: move finished rows into list_rooms and members replies
+- **PR #517**: Feed speech-command stdin from the runner instead of a spawned task
+- **PR #508**: Keep only the first admin-room reply to the provisioner's command
+- **PR #511**: Decode safehoused envelopes and completion meta without cloning the JSON tree
+- **PR #522**: Stream Markdown events straight into safehoused's HTML writer
+- **PR #501**: Write safehouse-mcp requests to the socket without a full-line copy (#457)
+- **PR #512**: Stop copying message content and finished rows in safehoused history reads
+- **PR #495**: test: bound the installer handoff run with a subprocess timeout
+- **PR #472**: Release each completion payload after safehoused publishes it
+- **PR #503**: refactor: share mailbox writes for messages and redactions
+- **PR #499**: perf: move fetch_media replies into safehouse-mcp results
+- **PR #497**: Limit whitespace normalization to the spoken prefix in safehoused
+- **PR #494**: Mark untrusted room and member names with one loop in safehouse-mcp
+- **PR #500**: Parse safehouse-mcp command flags with one helper instead of eight copied loops
+- **PR #456**: perf: skip Matrix metadata when recovering mailbox recipients
+- **PR #491**: CI: Reuse the workspace test binary for the installer socket check
+- **PR #468**: perf: serialize mailbox entries once in check replies
+- **PR #469**: Render each live push once and share the line between sockets (#440)
+- **PR #476**: Release request buffers before safehoused uploads a file or image
+- **PR #464**: Filter the joined-room list in place when resolving a room
+- **PR #467**: Move MCP tool arguments into daemon requests and remove copy_fields
+- **PR #459**: Keep thread roots out of safehoused's reply cache
+- **PR #453**: Prepare incoming mail once per event in safehoused
+- **PR #452**: Avoid copying Base64 payloads in safehoused download replies
+- **PR #451**: Avoid two full text copies in fenced MCP replies
+- **PR #444**: Avoid saving the last routing position twice during sync
+- **PR #433**: perf: borrow room history for the voice transcript lookup
+- **PR #431**: Keep one push registration per safehoused RPC socket
+- **PR #432**: Drop mailbox rows past the check reply budget as they are read
+- **PR #428**: refactor(safehoused): borrow timeline inputs for messages and redactions
+- **PR #429**: safehoused: reuse the parsed event in the voice-note queue check
+- **PR #427**: Reuse the verified SHA-256 in fetch_file replies
+- **PR #424**: perf(mcp): move tool results into JSON-RPC replies without copying
+- **PR #425**: perf: reuse the validated Base64 for inline images in safehouse_fetch_media
+- **PR #423**: fix: send the room cutover request as one JSON line
+- **Issue #460** (closed): Build JSON only for the reactions safehoused returns
+- **Issue #510** (closed): Stop building fleet invite IDs from the homeserver URL in provision-host
+- **Issue #520** (closed): Use one invite check so room-cutover.sh previews an empty list correctly
+- **Issue #489** (closed): Remove the hard-coded command list from the Safehouse skill test
+- **Issue #462** (closed): Stop recounting the whole voice queue for each message in safehoused
+- **Issue #475** (closed): Stop allocating twice per ordinary word in safehouse-mcp’s credential scan
+- **Issue #486** (closed): Remove the 30-second idle wait when safehoused restarts
+- **Issue #480** (closed): Remove the second membership scan from safehoused mailbox routing
+- **Issue #434** (closed): Replace three SQLite retention lists with one cutoff per query in safehoused
+- **Issue #470** (closed): Resolve each redaction target once during safehoused dispatch
+- **Issue #484** (closed): Avoid a second JSON array in safehoused’s list_rooms and members handlers
+- **Issue #481** (closed): Remove the extra stdin writer task from safehoused speech commands
+- **Issue #493** (closed): Remove the unbounded admin reply queue from provision-host
+- **Issue #479** (closed): Deserialize safehoused envelopes and completion metadata without cloning the JSON trees
+- **Issue #471** (closed): Remove two Markdown event buffers from safehoused’s message renderer
+- **Issue #457** (closed): Remove the full JSON request buffer from safehouse-mcp socket writes
+- **Issue #465** (closed): Stop copying message content and finished rows in safehoused history reads
+- **Issue #487** (closed): Remove the one-second polling loop from the installer handoff test
+- **Issue #439** (closed): Release each completion payload after safehoused publishes it
+- **Issue #482** (closed): Use one mailbox write path for messages and redaction notices in safehoused
+- **Issue #463** (closed): Stop copying image data and rebuilding fetch_media errors in safehouse-mcp
+- **Issue #478** (closed): Remove the full word list and extra text buffer from safehoused voice replies
+- **Issue #477** (closed): Use one loop to mark untrusted room and member names in safehouse-mcp
+- **Issue #454** (closed): Parse safehouse-mcp command flags with one helper instead of eight copied loops
+- **Issue #449** (closed): Recover the original recipient from the mailbox envelope alone
+- **Issue #458** (closed): Stop recompiling safehoused in CI to rerun one installer test
+- **Issue #435** (closed): Serialize mailbox entries once in safehoused check replies
+- **Issue #440** (closed): Skip unused live pushes and share one JSON line across safehoused sockets
+- **Issue #443** (closed): Release request buffers before safehoused uploads a file or image
+- **Issue #447** (closed): Stop copying every room address on each safehoused lookup
+- **Issue #446** (closed): Move MCP tool arguments into daemon requests and remove copy_fields
+- **Issue #436** (closed): Omit redundant root IDs from safehoused’s thread reply cache
+- **Issue #438** (closed): Prepare incoming mail once per event in safehoused
+- **Issue #430** (closed): Remove the extra Base64 copy from safehoused download replies
+- **Issue #437** (closed): Remove two full text copies from fenced safehouse-mcp replies
+- **Issue #418** (closed): Avoid committing the last sync event’s routing position twice in safehoused
+- **Issue #414** (closed): Borrow room history for voice transcript lookup in safehoused
+- **Issue #421** (closed): Remove per-handshake IDs so safehoused keeps one push registration per socket
+- **Issue #413** (closed): Stop buffering mailbox rows beyond the check reply budget
+- **Issue #415** (closed): Remove obsolete Matrix SDK wrappers from safehoused timeline dispatch
+- **Issue #422** (closed): Reuse the parsed event in safehoused’s voice-note queue check
+- **Issue #408** (closed): Hash each fetch_file download once and return the verified SHA-256
+- **Issue #419** (closed): Move MCP results into one JSON-RPC reply without copying the payload
+- **Issue #412** (closed): Reuse validated Base64 for inline images in safehouse_fetch_media
+- **Issue #417** (closed): Build the room cutover request with one compact jq call so safehouse-mcp can read it
 - **PR #410**: test: share one Cargo stub between the installer suites
 - **PR #409**: perf: reuse owned daemon replies in safehouse-mcp guards
 - **PR #407**: Use unique event IDs in the mailbox pagination test
