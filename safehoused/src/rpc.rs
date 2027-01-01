@@ -154,7 +154,8 @@ pub struct Registry {
     /// second root. See [`RootClaims`].
     root_claims: RootClaims,
     /// The durable per-persona mailbox (D16/D17) — populated as the room
-    /// stream is dispatched (`mailbox_deliver`), consumed via the `check` op.
+    /// stream is dispatched (`on_message` files for [`Self::mailbox_recipients`]),
+    /// consumed via the `check` op.
     /// Delivery to a live connection above is a low-latency convenience; the
     /// mailbox is what makes receipt independent of being connected at all.
     pub(super) mailbox: Mailbox,
@@ -717,14 +718,9 @@ impl Registry {
         }
     }
 
-    /// Route one inbound envelope into the durable mailbox of every
-    /// locally-hosted persona it's addressed to, per envelope-v1 §7's
-    /// resolution rules — a broadcast (`to: "*"`) fans out to every
-    /// registered persona; a direct `to:` lands only in that persona's
-    /// mailbox; anything else (a persona hosted elsewhere, or a Matrix user
-    /// id) is not ours to keep. This is what makes receipt independent of
-    /// whether any agent is connected right now (D16/D17) — unlike the live
-    /// `dispatch` above, this always runs, for every event.
+    /// The durable mailbox write `on_message` makes for one inbound
+    /// envelope — [`Self::mailbox_recipients`] handed to
+    /// [`Mailbox::deliver_with_matrix`] — with no Matrix metadata.
     #[cfg(test)]
     pub async fn mailbox_deliver(
         &self,
@@ -734,36 +730,31 @@ impl Registry {
         sender: &str,
         env: &Envelope,
     ) -> anyhow::Result<()> {
-        self.mailbox_deliver_with_matrix(own_event, room_id, event_id, sender, env, None)
+        self.mailbox
+            .deliver_with_matrix(
+                &self.mailbox_recipients(own_event, env),
+                room_id,
+                event_id,
+                sender,
+                env,
+                std::future::ready(crate::envelope::MatrixMeta::default()),
+            )
             .await
     }
 
-    /// [`Self::mailbox_deliver`] plus the event's Matrix addressing metadata
-    /// (#194). The same `matrix` goes to every recipient: it describes the
-    /// underlying Matrix event, not the addressing resolution, so a broadcast
-    /// recipient sees exactly what a directly-addressed one would.
-    pub async fn mailbox_deliver_with_matrix(
-        &self,
-        own_event: bool,
-        room_id: &str,
-        event_id: &str,
-        sender: &str,
-        env: &Envelope,
-        matrix: Option<&crate::envelope::MatrixMeta>,
-    ) -> anyhow::Result<()> {
-        for persona in self.mailbox_recipients(own_event, env) {
-            self.mailbox
-                .deliver_with_matrix(persona, room_id, event_id, sender, env, matrix)
-                .await?;
-        }
-        Ok(())
-    }
-
-    /// The set of locally-registered personas that should receive `env` in
-    /// their mailbox (§7). Same-host loop-back rule: when the Matrix sender
-    /// is this daemon's own user, the authoring persona is skipped — same
-    /// nuance as `dispatch`'s `own_event`/`author` handling.
-    fn mailbox_recipients(&self, own_event: bool, env: &Envelope) -> Vec<&str> {
+    /// The locally-registered personas that should receive `env` in their
+    /// durable mailbox, per envelope-v1 §7's resolution rules — a broadcast
+    /// (`to: "*"`) fans out to every registered persona; a direct `to:` lands
+    /// only in that persona's mailbox; anything else (a persona hosted
+    /// elsewhere, or a Matrix user id) is not ours to keep. Filing for these
+    /// is what makes receipt independent of whether any agent is connected
+    /// right now (D16/D17) — unlike the live `dispatch` above, `on_message`
+    /// resolves this for every event.
+    ///
+    /// Same-host loop-back rule: when the Matrix sender is this daemon's own
+    /// user, the authoring persona is skipped — same nuance as `dispatch`'s
+    /// `own_event`/`author` handling.
+    pub fn mailbox_recipients(&self, own_event: bool, env: &Envelope) -> Vec<&str> {
         if env.to == "*" {
             self.personas
                 .iter()
@@ -4770,14 +4761,16 @@ mod tests {
             joined_members: Some(2),
             ..Default::default()
         };
+        let env = env_to("@robb:x", "*");
         registry
-            .mailbox_deliver_with_matrix(
-                false,
+            .mailbox
+            .deliver_with_matrix(
+                &registry.mailbox_recipients(false, &env),
                 "!room:x",
                 "$1",
                 "@robb:x",
-                &env_to("@robb:x", "*"),
-                Some(&meta),
+                &env,
+                std::future::ready(meta),
             )
             .await
             .unwrap();
@@ -4824,13 +4817,14 @@ mod tests {
             panic!("expected Envelope");
         };
         registry
-            .mailbox_deliver_with_matrix(
-                false,
+            .mailbox
+            .deliver_with_matrix(
+                &registry.mailbox_recipients(false, &env),
                 "!room:x",
                 "$1",
                 "@safehoused-hostb:x",
                 &env,
-                Some(&envelope::matrix_meta_from_content(&content)),
+                std::future::ready(envelope::matrix_meta_from_content(&content)),
             )
             .await
             .unwrap();
