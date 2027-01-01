@@ -21,6 +21,15 @@
 //!   a native Matrix edit (`m.replace`) or redaction (`m.room.redaction`) of the
 //!   source event suppresses it entirely ([`Egress::retract`]).
 //!
+//! **A finished row keeps its key, not its content (#585).** Rows are never
+//! deleted: the `(room_id, event_id)` key is what stops a re-observed event
+//! from being queued again. The stored payload has no such use once a row is
+//! published or retracted — nothing reads it again — so it is cleared at that
+//! point, and on open for rows an earlier version left behind. A `failed` row
+//! keeps its payload for the operator to inspect. This is a logical clear, not
+//! secure erasure: SQLite may leave the old bytes in the file's free space
+//! until it reuses them.
+//!
 //! ## Transport (#31)
 //!
 //! The sink is one of two mutually-exclusive targets, chosen at boot from
@@ -413,6 +422,15 @@ impl Egress {
             "failed",
             "INTEGER NOT NULL DEFAULT 0",
         )?;
+        // #585: a store written before published/retracted rows gave up their
+        // payload still holds every one of them. Nothing reads those again, so
+        // clear them here; `failed` rows keep theirs for inspection.
+        conn.execute(
+            "UPDATE pending_publish SET payload_json = '' \
+             WHERE (published = 1 OR retracted = 1) AND payload_json != ''",
+            [],
+        )
+        .context("clearing payloads of published and retracted pending_publish rows")?;
 
         // `resolve_sink_url` turns a `sink_url_file` into `sink_url` before the
         // daemon gets here; an unresolved one must not silently fall back to
@@ -519,10 +537,14 @@ impl Egress {
     /// Callers must not check the room against `[egress].rooms` first (#535).
     /// That list decides what may be queued; a row queued before its room was
     /// taken off it is still pending, and `publish_due` will still send it.
+    ///
+    /// The row stays as the `(room_id, event_id)` dedup key, but the withdrawn
+    /// payload does not stay with it (#585). That covers every unpublished
+    /// row, so a `failed` one whose source is redacted later is cleared too.
     pub async fn retract(&self, room_id: &str, event_id: &str) -> Result<()> {
         let conn = self.conn.lock().await;
         conn.execute(
-            "UPDATE pending_publish SET retracted = 1 \
+            "UPDATE pending_publish SET retracted = 1, payload_json = '' \
              WHERE room_id = ?1 AND event_id = ?2 AND published = 0",
             params![room_id, event_id],
         )
@@ -534,7 +556,8 @@ impl Egress {
     /// neither retracted, already published, nor given up on (`failed`):
     /// publish each to the sink and mark the outcome. Returns the key of each
     /// row actually published, in publish order. Idempotent across calls — a
-    /// published row is never re-emitted.
+    /// published row is never re-emitted, and its stored payload is cleared in
+    /// the same update that marks it published.
     ///
     /// Shape: **select due rows under the lock, release it, publish (the only
     /// part that may hit the network), then re-acquire the lock per row just
@@ -576,8 +599,11 @@ impl Egress {
             match self.publish_to_sink(&room_id, &event_id, payload).await {
                 Ok(()) => {
                     let conn = self.conn.lock().await;
+                    // The sink has it now; the buffer keeps only the key
+                    // that stops this event being queued again (#585).
                     conn.execute(
-                        "UPDATE pending_publish SET published = 1 WHERE id = ?1",
+                        "UPDATE pending_publish SET published = 1, payload_json = '' \
+                         WHERE id = ?1",
                         params![id],
                     )
                     .context("marking pending_publish row published")?;
@@ -1128,7 +1154,8 @@ mod tests {
     }
 
     /// The `payload_json` buffered for one source event, exactly as stored —
-    /// what is at rest in the delay buffer, whether or not it has published.
+    /// what is at rest in the delay buffer. Read it before the row publishes
+    /// or is retracted: either one clears it (#585).
     async fn queued_payload_json(egress: &Egress, room_id: &str, event_id: &str) -> String {
         let conn = egress.conn.lock().await;
         conn.query_row(
@@ -1137,6 +1164,21 @@ mod tests {
             |row| row.get(0),
         )
         .unwrap()
+    }
+
+    /// `(event_id, payload_json)` for every buffered row, in queue order —
+    /// what is at rest for each one, whatever state it is in.
+    async fn stored_payloads(egress: &Egress) -> Vec<(String, String)> {
+        let conn = egress.conn.lock().await;
+        let mut stmt = conn
+            .prepare("SELECT event_id, payload_json FROM pending_publish ORDER BY id")
+            .unwrap();
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        rows
     }
 
     /// `(event_id, published, failed, attempts)` for every buffered row, in
@@ -1718,6 +1760,11 @@ mod tests {
         let completion = env("completion", Some(nested_public_completion_meta()));
         for egress in [&to_file, &to_http] {
             assert!(egress.consider("!r:x", "$1", &completion).await.unwrap());
+        }
+        // Read before the send: publishing clears the buffered copy (#585).
+        let queued: Value =
+            serde_json::from_str(&queued_payload_json(&to_file, "!r:x", "$1").await).unwrap();
+        for egress in [&to_file, &to_http] {
             let due = egress.publish_due(unix_now() + 10).await.unwrap();
             assert_eq!(
                 due,
@@ -1729,8 +1776,6 @@ mod tests {
         }
 
         // Redaction reached the nested fields of the buffered payload...
-        let queued: Value =
-            serde_json::from_str(&queued_payload_json(&to_file, "!r:x", "$1").await).unwrap();
         assert_eq!(
             queued["detail"],
             json!({
@@ -1769,6 +1814,18 @@ mod tests {
             due.iter().map(|r| r.event_id.clone()).collect()
         };
 
+        // Each row's own three-field body, read before the send: publishing
+        // clears the buffered copy (#585).
+        let mut expected = Vec::new();
+        for n in 0..5 {
+            let event_id = format!("${n}");
+            let queued: Value =
+                serde_json::from_str(&queued_payload_json(&egress, "!r:x", &event_id).await)
+                    .unwrap();
+            assert!(!queued.to_string().contains("rjwalters"), "{queued}");
+            expected.push(json!({ "room_id": "!r:x", "event_id": event_id, "payload": queued }));
+        }
+
         let now = unix_now() + 10;
         let due = egress.publish_due(now).await.unwrap();
         assert_eq!(event_ids(&due), ["$0", "$3", "$4"]);
@@ -1782,16 +1839,7 @@ mod tests {
                 ("$4".to_owned(), true, false, 0),
             ]
         );
-        // Every row was attempted once, each with its own three-field body.
-        let mut expected = Vec::new();
-        for n in 0..5 {
-            let event_id = format!("${n}");
-            let queued: Value =
-                serde_json::from_str(&queued_payload_json(&egress, "!r:x", &event_id).await)
-                    .unwrap();
-            assert!(!queued.to_string().contains("rjwalters"), "{queued}");
-            expected.push(json!({ "room_id": "!r:x", "event_id": event_id, "payload": queued }));
-        }
+        // Every row was attempted once, each with its own body.
         assert_eq!(*received.lock().await, expected);
 
         // A later poll (past any backoff) retries only the 500, which now lands.
@@ -1849,6 +1897,153 @@ mod tests {
                     ("$good".to_owned(), true, false, 0),
                     ("$bad".to_owned(), false, false, 0),
                 ]
+            );
+        }
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    // ---- payloads at rest once a row is done (#585) -------------------------
+
+    #[tokio::test]
+    async fn published_and_retracted_rows_keep_their_key_but_not_their_payload() {
+        let dir = crate::test_support::tempdir("safehoused-egress-test");
+        let db = dir.join("egress.sqlite3");
+        // One response per request, in queue order: `$published`, `$failed`.
+        // The last status repeats, so any request past those two is counted.
+        let (url, received) = spawn_mock_sink(vec![200, 400]).await;
+        let cfg = http_config(&["!r:x"], &["rjwalters"], 0, url);
+        let egress = Egress::open(cfg.clone(), &db).unwrap();
+        let completion = env("completion", Some(nested_public_completion_meta()));
+        let event_ids = ["$retracted", "$published", "$failed"];
+        for event_id in event_ids {
+            assert!(egress
+                .consider("!r:x", event_id, &completion)
+                .await
+                .unwrap());
+        }
+        // While all three wait, each holds the whole redacted payload.
+        let full = queued_payload_json(&egress, "!r:x", "$failed").await;
+        assert!(full.contains("completion-v1"), "{full}");
+        let stored = |retracted: &str, published: &str, failed: &str| {
+            [
+                ("$retracted".to_owned(), retracted.to_owned()),
+                ("$published".to_owned(), published.to_owned()),
+                ("$failed".to_owned(), failed.to_owned()),
+            ]
+        };
+        assert_eq!(stored_payloads(&egress).await, stored(&full, &full, &full));
+
+        // One is withdrawn, one is delivered, one is rejected by the sink.
+        egress.retract("!r:x", "$retracted").await.unwrap();
+        let now = unix_now() + 10;
+        let due = egress.publish_due(now).await.unwrap();
+        assert_eq!(
+            due,
+            [PublishedRecord {
+                room_id: "!r:x".to_owned(),
+                event_id: "$published".to_owned(),
+            }]
+        );
+        let sent: Value = serde_json::from_str(&full).unwrap();
+        let delivered = [
+            json!({ "room_id": "!r:x", "event_id": "$published", "payload": sent }),
+            json!({ "room_id": "!r:x", "event_id": "$failed", "payload": sent }),
+        ];
+        assert_eq!(*received.lock().await, delivered);
+        // The two finished rows no longer hold their payload; the `failed`
+        // one keeps it for inspection (docs/design.md).
+        assert_eq!(stored_payloads(&egress).await, stored("", "", &full));
+
+        // The rows themselves stay, so the same three events seen again queue
+        // nothing new, restore nothing, and send nothing.
+        for event_id in event_ids {
+            assert!(egress
+                .consider("!r:x", event_id, &completion)
+                .await
+                .unwrap());
+        }
+        assert_eq!(pending_publish_row_count(&egress).await, 3);
+        assert!(egress
+            .publish_due(now + 1_000_000)
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(stored_payloads(&egress).await, stored("", "", &full));
+        assert_eq!(*received.lock().await, delivered);
+
+        // A store written before #585 still has all three payloads. Opening
+        // it clears the two finished rows and leaves the `failed` one alone.
+        egress
+            .conn
+            .lock()
+            .await
+            .execute("UPDATE pending_publish SET payload_json = ?1", [&full])
+            .unwrap();
+        assert_eq!(stored_payloads(&egress).await, stored(&full, &full, &full));
+        drop(egress);
+        let reopened = Egress::open(cfg, &db).unwrap();
+        assert_eq!(stored_payloads(&reopened).await, stored("", "", &full));
+        assert_eq!(
+            row_outcomes(&reopened).await,
+            [
+                ("$retracted".to_owned(), false, false, 0),
+                ("$published".to_owned(), true, false, 0),
+                ("$failed".to_owned(), false, true, 0),
+            ]
+        );
+        assert!(reopened
+            .publish_due(now + 2_000_000)
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(*received.lock().await, delivered);
+
+        // A `failed` row whose source message is redacted later is withdrawn
+        // like any other unpublished row, so its payload goes too.
+        reopened.retract("!r:x", "$failed").await.unwrap();
+        assert_eq!(stored_payloads(&reopened).await, stored("", "", ""));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn opening_a_store_keeps_the_payloads_still_waiting_to_publish() {
+        // The clean-up on open is for finished rows only. A row still inside
+        // its delay, and one rescheduled after a 5xx, must keep the payload
+        // they have yet to deliver across a restart.
+        let dir = crate::test_support::tempdir("safehoused-egress-test");
+        let db = dir.join("egress.sqlite3");
+        let (url, received) = spawn_mock_sink(vec![500, 200]).await;
+        let cfg = http_config(&["!r:x"], &["nothing"], 0, url);
+        let payload = json!({"schema": "completion-v1", "ref": "kept"});
+        let stored = [
+            ("$retrying".to_owned(), payload.to_string()),
+            ("$waiting".to_owned(), payload.to_string()),
+        ];
+        {
+            let egress = Egress::open(cfg.clone(), &db).unwrap();
+            egress
+                .enqueue("!r:x", "$retrying", 1_000, &payload)
+                .await
+                .unwrap();
+            egress
+                .enqueue("!r:x", "$waiting", 5_000_000, &payload)
+                .await
+                .unwrap();
+            // 500: `$retrying` is rescheduled; `$waiting` is not due yet.
+            assert!(egress.publish_due(1_000).await.unwrap().is_empty());
+            assert_eq!(stored_payloads(&egress).await, stored);
+        }
+        let reopened = Egress::open(cfg, &db).unwrap();
+        assert_eq!(stored_payloads(&reopened).await, stored);
+        let due = reopened.publish_due(6_000_000).await.unwrap();
+        let due: Vec<&str> = due.iter().map(|r| r.event_id.as_str()).collect();
+        assert_eq!(due, ["$retrying", "$waiting"]);
+        let bodies = received.lock().await;
+        assert_eq!(bodies.len(), 3, "one 500, then one delivery per row");
+        for (body, event_id) in bodies[1..].iter().zip(["$retrying", "$waiting"]) {
+            assert_eq!(
+                *body,
+                json!({ "room_id": "!r:x", "event_id": event_id, "payload": payload })
             );
         }
         std::fs::remove_dir_all(dir).ok();
