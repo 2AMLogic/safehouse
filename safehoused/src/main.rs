@@ -1945,13 +1945,21 @@ async fn transcribe_audio_body(
     }
     // A note that had to wait was transcribed already (`deferred.rs`); this
     // runs the transcriber only if the queue could not take it.
-    let outcome = match ready {
-        Some(outcome) => outcome,
+    //
+    // #678: the backfill is then held off until the outcome is stored below,
+    // not only while the transcriber runs. A backfill job for this same note
+    // (a `read` met it meanwhile) looks the store up the moment no live note
+    // is in flight, and must find this body there rather than transcribe the
+    // note again. A note that waited is held the same way by the queue.
+    let (outcome, _until_stored) = match ready {
+        Some(outcome) => (outcome, None),
         None => {
+            let held = transcriber.hold_backfill();
             let audio_content = content.clone();
-            transcriber
+            let outcome = transcriber
                 .transcribe(&note, || fetch_audio(client.clone(), audio_content))
-                .await
+                .await;
+            (outcome, Some(held))
         }
     };
 
@@ -4331,6 +4339,8 @@ mod catch_up_tests {
         stall_send_containing: Option<String>,
         /// Messages the daemon has sent.
         sends: usize,
+        /// Media downloads the daemon has asked for.
+        downloads: usize,
         /// Report [`ROOM`] as left.
         leaving: bool,
         /// Whether `/join` is refused, as it is for an invite the server has
@@ -4705,7 +4715,10 @@ mod catch_up_tests {
                 403,
                 json!({"errcode": "M_FORBIDDEN", "error": "history inaccessible"}),
             ),
-            ("GET", p) if p.contains("/download/") => (200, json!("audio")),
+            ("GET", p) if p.contains("/download/") => {
+                log.lock().unwrap().downloads += 1;
+                (200, json!("audio"))
+            }
             // A backward page ending before `from`, with redactions applied.
             ("GET", p) if p.ends_with("/messages") => {
                 let param = |name: &str| query.split('&').find_map(|kv| kv.strip_prefix(name));
@@ -4794,6 +4807,9 @@ mod catch_up_tests {
         client: Client,
         contexts: HandlerContexts,
         rooms: RoomTracking,
+        /// The `read` backfill queue of a daemon that transcribes. No worker
+        /// runs here: a test takes the jobs and runs them itself.
+        backfill: Option<tokio::sync::mpsc::Receiver<transcripts::BackfillJob>>,
     }
 
     impl Daemon {
@@ -4844,15 +4860,16 @@ mod catch_up_tests {
 
             let mailbox = Mailbox::open(&dir.join("mailbox.sqlite3")).expect("mailbox");
             let registry = Registry::new(personas, mailbox);
-            let transcriber = match voice {
+            let (transcriber, backfill) = match voice {
                 Some(gate) => {
                     let store = TranscriptStore::open(client.clone(), "passphrase")
                         .await
                         .expect("transcript store");
                     let transcriber = Transcriber::open(gate.config()).expect("transcriber");
-                    Some(VoiceNotes::new(transcriber, store).0)
+                    let (voice, backfill) = VoiceNotes::new(transcriber, store);
+                    (Some(voice), Some(backfill))
                 }
-                None => None,
+                None => (None, None),
             };
             let contexts = HandlerContexts {
                 registry,
@@ -4869,6 +4886,7 @@ mod catch_up_tests {
                 client,
                 contexts,
                 rooms,
+                backfill,
             }
         }
 

@@ -241,6 +241,13 @@ When configured (`safehoused/src/transcribe.rs`, applied in `on_message` *before
     the group is gone, at most `TERM_GRACE` = 2s later). The cancelled note
     is not stored and not counted as an attempt; a later `read` queues it again. So the backfill
     delays no live note and can never cause its slot timeout.
+  - *The backfill defers to a live outcome (#678).* A `read` can queue a note that is still being
+    transcribed live, and the worker then waits for that very note. The worker looks the store up
+    only once that wait is over, as the first step of its run, and the live path stores its
+    outcome before it lets the backfill go. A final live outcome therefore ends the job with
+    nothing downloaded, run or written (no attempt is counted), and history keeps the body the
+    mailbox got. Only a transient live failure, which stores nothing, leaves the job to run: it is
+    the retry.
   - *A transcriber is stopped as a process group.* The command is spawned as the leader of its own
     process group. When it is cut short (the `timeout_seconds` cap on any run, live or backfill, or
     a cancelled backfill run), the whole group gets SIGTERM, then SIGKILL once the leader exits or

@@ -241,6 +241,68 @@ async fn a_note_holds_up_its_own_room_only() {
     finish(daemon, &gate, &dir);
 }
 
+/// #678: a `read` that meets a note while it is being transcribed queues it
+/// for the backfill, and the worker waits for the live note. That is the same
+/// note, so once it is delivered the job ends there: the audio is not
+/// downloaded or transcribed a second time, and history keeps the body the
+/// mailbox got. The job is run as `run_backfill` runs it.
+#[tokio::test]
+async fn a_read_during_a_live_transcription_does_not_transcribe_the_note_again() {
+    let (hs, dir, gate, mut daemon) = voice_daemon("safehoused-voice-read-live").await;
+    hs.post(note("$note"));
+    daemon.sync_until_caught_up(&hs).await;
+    assert!(daemon.bodies().await.is_empty());
+
+    // The transcriber is running. A `read` of the room gets the file name
+    // and queues the note, and the worker takes the job.
+    let voice = daemon.contexts.transcriber.clone().unwrap();
+    let page = [note("$note")];
+    assert!(voice.bodies_for_read(&page).await.is_empty());
+    let queue = daemon.backfill.as_mut().unwrap();
+    let job = queue.try_recv().expect("the read queued the note");
+    let worker = {
+        let (voice, client) = (voice.clone(), daemon.client.clone());
+        tokio::spawn(async move {
+            voice
+                .backfill_one(job, |content| fetch_audio(client, content))
+                .await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while voice.transcriber().backfill_runs() == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the worker never got to waiting for the live note");
+    assert!(!worker.is_finished(), "the job ran beside the live note");
+
+    gate.release();
+    daemon.sync_until_mail(1).await;
+    assert_eq!(daemon.bodies().await, pairs(&[("$note", HEARD)]));
+    // The sync loop lets the backfill go once the note has been delivered.
+    tokio::select! {
+        result = resilient_sync(&daemon.client, &daemon.contexts, &mut daemon.rooms) => {
+            panic!("the sync loop exited: {result:?}")
+        }
+        done = tokio::time::timeout(Duration::from_secs(30), worker) => {
+            done.expect("the backfill job never ended").expect("the backfill job");
+        }
+    }
+
+    assert_eq!(
+        hs.log.lock().unwrap().downloads,
+        1,
+        "the note was downloaded again"
+    );
+    assert_eq!(voice.stored("$note").await.as_deref(), Some(HEARD));
+    let bodies = voice.bodies_for_read(&page).await;
+    assert_eq!(bodies.get("$note").map(String::as_str), Some(HEARD));
+    let queue = daemon.backfill.as_mut().unwrap();
+    assert!(queue.try_recv().is_err(), "a delivered note was queued again");
+    finish(daemon, &gate, &dir);
+}
+
 /// The wait after a failed sync is far longer than the test, so the note can
 /// only arrive during it.
 #[tokio::test]
