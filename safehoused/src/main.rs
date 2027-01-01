@@ -5672,6 +5672,81 @@ mod catch_up_tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// #538: the mailbox cleanup shares each delivery's transaction, and here
+    /// it fails for every persona while `event` is routed. The room's
+    /// position still passes the event, so nothing delivers it again: it has
+    /// to be in the mailbox already, once, when the daemon comes back.
+    /// Returns what each of [`personas`] then has to read.
+    async fn routed_while_the_cleanup_fails(
+        event: Value,
+    ) -> Vec<Vec<(String, String, String, Option<String>)>> {
+        let hs = Homeserver::start().await;
+        let dir = test_support::tempdir("safehoused-cleanup-fault");
+        let mut daemon = Daemon::start(&hs, &dir).await;
+        // Read mail, for each persona's next delivery to collect.
+        hs.post(handoff("$read", "*", "read"));
+        daemon.sync_until_caught_up(&hs).await;
+        for persona in personas() {
+            assert_eq!(daemon.check(&persona).await.len(), 1);
+        }
+        let db = rusqlite::Connection::open(dir.join("mailbox.sqlite3")).unwrap();
+        let stored = |event_id: &str| -> i64 {
+            let count = "SELECT COUNT(*) FROM messages WHERE event_id = ?1";
+            db.query_row(count, [event_id], |row| row.get(0)).unwrap()
+        };
+        db.execute_batch(
+            "CREATE TRIGGER refuse BEFORE DELETE ON messages
+             BEGIN SELECT RAISE(FAIL, 'injected'); END",
+        )
+        .unwrap();
+        hs.post(event);
+        daemon.sync_until_caught_up(&hs).await;
+        assert_eq!(stored("$read"), 2, "the cleanup went through");
+        db.execute_batch("DROP TRIGGER refuse").unwrap();
+        drop(daemon);
+
+        let mut daemon = Daemon::start(&hs, &dir).await;
+        hs.post(handoff("$after", "*", "after"));
+        daemon.sync_until_caught_up(&hs).await;
+        assert_eq!(stored("$read"), 0, "a later delivery did not clean up");
+        let mut unread = Vec::new();
+        for persona in personas() {
+            unread.push(daemon.check(&persona).await);
+        }
+        drop(db);
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(dir);
+        unread
+    }
+
+    #[tokio::test]
+    async fn mail_routed_while_the_cleanup_fails_survives_a_restart() {
+        let unread = routed_while_the_cleanup_fails(handoff("$new", "writer_agent", "new")).await;
+        let after = mail("$after", "*", "after");
+        assert_eq!(
+            unread,
+            [
+                vec![mail("$new", "writer_agent", "new"), after.clone()],
+                vec![after],
+            ]
+        );
+    }
+
+    /// Every persona is notified of a redaction, each behind its own failing
+    /// cleanup.
+    #[tokio::test]
+    async fn a_redaction_routed_while_the_cleanup_fails_survives_a_restart() {
+        let unread = routed_while_the_cleanup_fails(redaction("$gone", "$read")).await;
+        let notice = (
+            "$gone".to_owned(),
+            "*".to_owned(),
+            format!("redaction: {HUMAN} redacted $read in {ROOM}"),
+            Some("$read".to_owned()),
+        );
+        let each = vec![notice, mail("$after", "*", "after")];
+        assert_eq!(unread, [each.clone(), each]);
+    }
+
     /// A message whose unknown-persona ack the daemon can be stopped in.
     fn stopper(event_id: &str) -> Value {
         human(event_id, None, "@nobody are you there")
