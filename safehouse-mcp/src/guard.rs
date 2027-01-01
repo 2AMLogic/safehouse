@@ -178,33 +178,34 @@ pub fn annotate_reply(op: &str, mut reply: Value) -> Value {
 /// escapes) and every invisible/bidi formatting character becomes a space,
 /// whitespace runs collapse to one space, and the result is capped at
 /// [`ROOM_NAME_DISPLAY_MAX`] characters with a trailing `…`.
+///
+/// One pass, one buffer: a separator run is only remembered, and is written as
+/// a single space when the next visible character turns out to fit. So leading
+/// and trailing separators never appear, the copy stops at the first character
+/// that would pass the cap, and the `…` never follows a space.
 pub fn sanitize_display_text(name: &str) -> String {
-    let mut flat = String::with_capacity(name.len());
-    let mut last_space = true; // drops leading whitespace
+    // Reserved in bytes but capped in characters, so this is an estimate: a
+    // name of wide characters grows the buffer.
+    let mut flat = String::with_capacity(name.len().min(ROOM_NAME_DISPLAY_MAX + '…'.len_utf8()));
+    let mut shown = 0; // characters in `flat`
+    let mut pending_space = false;
     for c in name.chars() {
-        let c = if c.is_control() || is_invisible_format(c) || c.is_whitespace() {
-            ' '
-        } else {
-            c
-        };
-        if c == ' ' {
-            if !last_space {
-                flat.push(' ');
-            }
-            last_space = true;
-        } else {
-            flat.push(c);
-            last_space = false;
+        if c.is_control() || is_invisible_format(c) || c.is_whitespace() {
+            pending_space = !flat.is_empty(); // drops leading separators
+            continue;
         }
+        shown += 1 + usize::from(pending_space);
+        if shown > ROOM_NAME_DISPLAY_MAX {
+            flat.push('…');
+            break;
+        }
+        if pending_space {
+            flat.push(' ');
+            pending_space = false;
+        }
+        flat.push(c);
     }
-    let flat = flat.trim_end();
-    if flat.chars().count() <= ROOM_NAME_DISPLAY_MAX {
-        return flat.to_owned();
-    }
-    let mut capped: String = flat.chars().take(ROOM_NAME_DISPLAY_MAX).collect();
-    capped.truncate(capped.trim_end().len());
-    capped.push('…');
-    capped
+    flat
 }
 
 /// Zero-width, bidi-override, and line/paragraph-separator characters: none
@@ -391,33 +392,17 @@ pub fn scan_secret(body: &str) -> Option<SecretFinding> {
         if word.is_empty() {
             continue;
         }
-        // The vendor-prefix rules match a *whole* token, so an illustrative
-        // value (`AKIAIOSFODNN7EXAMPLE`) is recognizable from the token alone
-        // and skipped. The URL rule deliberately does not use this check on
-        // the whole word — `https://user:real-token@git.example.com/x` has a
-        // live credential in it no matter what the host is called — and does
-        // its own placeholder check on the password instead.
-        let illustrative = looks_like_placeholder(word);
-        if let Some(rule) = aws_access_key_id(word).filter(|_| !illustrative) {
+        // These rules match a *whole* token, so an illustrative value
+        // (`AKIAIOSFODNN7EXAMPLE`) is recognizable from the token alone and
+        // skipped. The placeholder check allocates, so it runs only on a
+        // token a rule already matched — never on an ordinary word (#475).
+        // The URL rule deliberately does not use this check on the whole
+        // word — `https://user:real-token@git.example.com/x` has a live
+        // credential in it no matter what the host is called — and does its
+        // own placeholder check on the password instead.
+        if let Some(rule) = whole_token_rule(word).filter(|_| !looks_like_placeholder(word)) {
             return Some(SecretFinding {
                 rule,
-                excerpt: mask(word),
-            });
-        }
-        for (prefix, min_suffix, name) in PREFIXED_TOKENS.iter().filter(|_| !illustrative) {
-            if let Some(rest) = word.strip_prefix(prefix) {
-                let rest = rest.trim_end_matches(|c: char| !is_token_char(c));
-                if rest.len() >= *min_suffix && rest.chars().all(is_token_char) {
-                    return Some(SecretFinding {
-                        rule: name,
-                        excerpt: mask(word),
-                    });
-                }
-            }
-        }
-        if is_jwt(word) && !illustrative {
-            return Some(SecretFinding {
-                rule: "JSON Web Token",
                 excerpt: mask(word),
             });
         }
@@ -473,36 +458,46 @@ fn pem_private_key(body: &str) -> Option<&'static str> {
     None
 }
 
-fn aws_access_key_id(word: &str) -> Option<&'static str> {
-    if word.len() != 20
-        || !word
+/// The first rule that takes the whole of `word` for a credential: an AWS
+/// access key id, then a vendor prefix, then a JWT. Allocates nothing, so it
+/// is cheap to ask of every word in a body (#475).
+fn whole_token_rule(word: &str) -> Option<&'static str> {
+    let is_aws_key_id = word.len() == 20
+        && word
             .chars()
             .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
-    {
+        && AWS_KEY_PREFIXES.iter().any(|p| word.starts_with(p));
+    if is_aws_key_id {
+        return Some("AWS access key id");
+    }
+
+    let prefixed = PREFIXED_TOKENS.iter().find(|(prefix, min_suffix, _)| {
+        word.strip_prefix(prefix).is_some_and(|rest| {
+            let rest = rest.trim_end_matches(|c: char| !is_token_char(c));
+            rest.len() >= *min_suffix && rest.chars().all(is_token_char)
+        })
+    });
+    if let Some((_, _, name)) = prefixed {
+        return Some(name);
+    }
+
+    // A JWT: three base64url segments, the first one a JSON header (`eyJ…`).
+    // A fourth segment leaves its dot in `signature`, which the alphabet
+    // rejects.
+    if !word.starts_with("eyJ") {
         return None;
     }
-    AWS_KEY_PREFIXES
-        .iter()
-        .any(|p| word.starts_with(p))
-        .then_some("AWS access key id")
-}
-
-/// Three base64url segments, the first one a JSON header (`eyJ…`).
-fn is_jwt(word: &str) -> bool {
-    let parts: Vec<&str> = word.split('.').collect();
-    if parts.len() != 3 {
-        return false;
-    }
-    if !parts[0].starts_with("eyJ") {
-        return false;
-    }
-    parts[0].len() >= 10
-        && parts[1].len() >= 10
-        && parts[2].len() >= 8
-        && parts.iter().all(|p| {
-            p.chars()
+    let (header, rest) = word.split_once('.')?;
+    let (payload, signature) = rest.split_once('.')?;
+    let is_jwt = header.len() >= 10
+        && payload.len() >= 10
+        && signature.len() >= 8
+        && [header, payload, signature].iter().all(|segment| {
+            segment
+                .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '=')
-        })
+        });
+    is_jwt.then_some("JSON Web Token")
 }
 
 /// `scheme://user:password@host` — a password in a URL is still a password.
@@ -980,6 +975,11 @@ pub fn enforce_firewall() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        alloc::{GlobalAlloc, Layout, System},
+        cell::Cell,
+    };
+
     use super::*;
     use serde_json::json;
 
@@ -1163,6 +1163,48 @@ mod tests {
         // Exactly at the cap: no ellipsis.
         let at_cap = "b".repeat(ROOM_NAME_DISPLAY_MAX);
         assert_eq!(sanitize_display_text(&at_cap), at_cap);
+    }
+
+    #[test]
+    fn display_cap_counts_a_separator_with_the_character_after_it() {
+        // A separator run (here a tab and a bidi override) costs one space,
+        // charged together with the visible character that follows it.
+        let capped = |prefix_len: usize, tail: &str| {
+            let prefix = "b".repeat(prefix_len);
+            (sanitize_display_text(&format!("{prefix}{tail}")), prefix)
+        };
+
+        // 62 + the space + `x` is exactly the cap: both fit, no ellipsis.
+        let (display, prefix) = capped(ROOM_NAME_DISPLAY_MAX - 2, "\t\u{202E}x");
+        assert_eq!(display, format!("{prefix} x"));
+        assert_eq!(display.chars().count(), ROOM_NAME_DISPLAY_MAX);
+
+        // 63 + the space + `x` is one over: the ellipsis replaces both, so it
+        // never trails a space.
+        let (display, prefix) = capped(ROOM_NAME_DISPLAY_MAX - 1, "\t\u{202E}x");
+        assert_eq!(display, format!("{prefix}…"));
+
+        // At the cap with nothing visible after it: separators alone are
+        // dropped, not truncated — the name is unchanged and gets no ellipsis.
+        let (display, prefix) = capped(ROOM_NAME_DISPLAY_MAX, "\t\u{202E} \n");
+        assert_eq!(display, prefix);
+
+        // One visible character past the cap is what triggers the ellipsis.
+        let (display, prefix) = capped(ROOM_NAME_DISPLAY_MAX, "\t\u{202E}x");
+        assert_eq!(display, format!("{prefix}…"));
+        assert_eq!(display.chars().count(), ROOM_NAME_DISPLAY_MAX + 1);
+
+        // The cap is in characters, not bytes.
+        let wide = "界".repeat(ROOM_NAME_DISPLAY_MAX);
+        assert_eq!(sanitize_display_text(&wide), wide);
+        assert_eq!(
+            sanitize_display_text(&format!("{wide}界")),
+            format!("{wide}…")
+        );
+
+        // Nothing visible at all flattens to nothing.
+        assert_eq!(sanitize_display_text(" \t\u{202E}\n"), "");
+        assert_eq!(sanitize_display_text(""), "");
     }
 
     #[test]
@@ -1488,6 +1530,184 @@ mod tests {
             "uuid 3f2504e0-4f89-11d3-9a0c-0305e82c3301 is the fixture id",
         ] {
             assert_eq!(scan_secret(body), None, "false positive on: {body}");
+        }
+    }
+
+    #[test]
+    fn reports_the_first_matching_rule_and_its_masked_excerpt() {
+        let aws = "AKIAIOSFODNN7ABCDEFG";
+        let github = "ghp_AbCdEfGhIjKlMnOpQrStUvWxYz0123456";
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dBjftJeZ4CVPmB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+        let url = "https://robb:s3cr3tpassw0rd@git.example.com/x.git";
+        let assignment = "password: hs7Kd93mZq1Xv8Lt";
+        let pem = "-----BEGIN RSA PRIVATE KEY-----";
+
+        for (body, rule, excerpt) in [
+            // Between tokens, the first word that matches decides.
+            (
+                format!("{aws} {github} {jwt} {url}"),
+                "AWS access key id",
+                "AKIA… (20 chars)",
+            ),
+            (
+                format!("see ({github}), {jwt} {url} {aws}"),
+                "GitHub personal access token",
+                "ghp_… (37 chars)",
+            ),
+            (
+                format!("`{jwt}`, {url} {aws} {github}"),
+                "JSON Web Token",
+                "eyJh… (91 chars)",
+            ),
+            (
+                format!("{url} {aws} {github} {jwt}"),
+                "URL with embedded credentials",
+                "https://…@git.example.com",
+            ),
+            // An assignment is reported only when no token matched, even
+            // when it comes first in the body.
+            (
+                format!("{assignment}\n{github}"),
+                "GitHub personal access token",
+                "ghp_… (37 chars)",
+            ),
+            (
+                format!("{assignment}\nbuild green on main"),
+                "credential-shaped assignment",
+                "hs7K… (16 chars)",
+            ),
+            // A PEM block wins from anywhere in the body.
+            (
+                format!("{aws} {assignment}\n{pem}"),
+                "PEM private key block",
+                "-----BEGIN … PRIVATE KEY-----",
+            ),
+        ] {
+            assert_eq!(
+                scan_secret(&body),
+                Some(SecretFinding {
+                    rule,
+                    excerpt: excerpt.into()
+                }),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_illustrative_token_is_skipped_without_hiding_a_live_one() {
+        // Each whole-token rule leaves its documented-example shape alone…
+        for body in [
+            "AKIAIOSFODNN7EXAMPLE",
+            "ghp_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJleGFtcGxlIn0.REDACTED-SIGNATURE",
+            "https://robb:<password>@git.example.com/x.git",
+        ] {
+            assert_eq!(scan_secret(body), None, "false positive on: {body}");
+        }
+        // …but the scan carries on past one to a live value.
+        assert_eq!(
+            scan_secret("not AKIAIOSFODNN7EXAMPLE but AKIAIOSFODNN7ABCDEFG").map(|f| f.rule),
+            Some("AWS access key id")
+        );
+        assert_eq!(
+            scan_secret("ghp_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx password: hs7Kd93mZq1Xv8Lt")
+                .map(|f| f.rule),
+            Some("credential-shaped assignment")
+        );
+        // A host or user that merely looks illustrative hides nothing: only
+        // the password is checked.
+        for url in [
+            "https://robb:s3cr3tpassw0rd@example.com/sample",
+            "https://your-user:s3cr3tpassw0rd@git.example.com/x.git",
+        ] {
+            assert_eq!(
+                scan_secret(url).map(|f| f.rule),
+                Some("URL with embedded credentials"),
+                "{url}"
+            );
+        }
+    }
+
+    #[test]
+    fn jwt_rule_needs_exactly_three_well_formed_segments() {
+        let header = "eyJhbGciOiJIUzI1NiJ9";
+        let payload = "eyJzdWIiOiIxMjM0NTY3ODkwIn0";
+        let signature = "dBjftJeZ4CVPmB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+        let jwt = Some("JSON Web Token");
+
+        for (word, expected) in [
+            (format!("{header}.{payload}.{signature}"), jwt),
+            // The shortest segments the rule accepts: 10, 10 and 8.
+            ("eyJhbGciOi.eyJzdWIiOi.dBjftJeZ".to_owned(), jwt),
+            // Sentence punctuation after the token is not a fourth segment.
+            (format!("{header}.{payload}.{signature}."), jwt),
+            (format!("{header}.{payload}"), None),
+            (format!("{header}.{payload}.{signature}.{signature}"), None),
+            (format!("{header}.{payload}..{signature}"), None),
+            (format!("{header}..{signature}"), None),
+            ("eyJhbGciO.eyJzdWIiOi.dBjftJeZ".to_owned(), None),
+            ("eyJhbGciOi.eyJzdWIiO.dBjftJeZ".to_owned(), None),
+            ("eyJhbGciOi.eyJzdWIiOi.dBjftJe".to_owned(), None),
+            // Not a JSON header, and a character outside base64url.
+            (format!("abJhbGciOiJIUzI1NiJ9.{payload}.{signature}"), None),
+            (format!("{header}.{payload}.dBjftJeZ4CVP+B92K27u"), None),
+        ] {
+            assert_eq!(scan_secret(&word).map(|f| f.rule), expected, "{word}");
+        }
+    }
+
+    /// Counts the calling thread's allocator requests, so a test can pin how
+    /// many a scan makes without seeing the tests running beside it.
+    struct CountingAllocator;
+
+    thread_local! {
+        static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[global_allocator]
+    static ALLOCATOR: CountingAllocator = CountingAllocator;
+
+    // SAFETY: every request is forwarded unchanged to `System`; the counter
+    // is a thread-local `Cell` with no destructor, so touching it allocates
+    // nothing and is valid for the whole life of the thread.
+    unsafe impl GlobalAlloc for CountingAllocator {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            ALLOCATIONS.set(ALLOCATIONS.get() + 1);
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            unsafe { System.dealloc(ptr, layout) }
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            ALLOCATIONS.set(ALLOCATIONS.get() + 1);
+            unsafe { System.alloc_zeroed(layout) }
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            ALLOCATIONS.set(ALLOCATIONS.get() + 1);
+            unsafe { System.realloc(ptr, layout, new_size) }
+        }
+    }
+
+    #[test]
+    fn scanning_ordinary_words_does_not_allocate_per_word() {
+        // The send example in `skills/safehouse/SKILL.md`, and a long log line.
+        let skill_example = "build green on main; PR #42 ready for review";
+        let log_line = "build succeeded ".repeat(1024);
+        for body in [skill_example, &log_line] {
+            let before = ALLOCATIONS.get();
+            let finding = scan_secret(body);
+            let allocations = ALLOCATIONS.get() - before;
+            assert_eq!(finding, None);
+            // What is left is the assignment rule's lowercase copy of the line.
+            assert!(
+                allocations <= 1,
+                "{allocations} allocations scanning {} words",
+                body.split_whitespace().count()
+            );
         }
     }
 

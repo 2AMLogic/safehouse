@@ -25,6 +25,13 @@
 //! provision-host.sh` performs via `safehouse-mcp invite` (README "Running
 //! it" > step 4, "Onboarding a new fleet host into an existing room").
 //!
+//! What it does hand that step is the invitee: `create` prints the new
+//! account's full Matrix ID as `USER_ID=`, the bot's localpart on the server
+//! name of the admin account's own ID as the login returned it (issue #510).
+//! `PROVISION_HOMESERVER` is an HTTP endpoint and is never used for this — it
+//! can be a delegated host, carry a port or end in a slash, and none of that
+//! is the Matrix server name.
+//!
 //! Two modes, selected by the first CLI argument:
 //!
 //! - `create` (onboarding): mints `safehoused-<host>` (or an explicit
@@ -80,7 +87,7 @@ use matrix_sdk::{
     event_handler::Ctx,
     ruma::{
         events::room::message::{OriginalSyncRoomMessageEvent, Relation},
-        OwnedEventId, OwnedRoomAliasId, OwnedRoomId, UserId,
+        OwnedEventId, OwnedRoomAliasId, OwnedRoomId, ServerName, UserId,
     },
     Client, Room,
 };
@@ -218,12 +225,24 @@ fn redact_reply(body: &str, secret: &str) -> String {
         .join("\n")
 }
 
-/// The create-mode summary block: bot localpart (a public Matrix identifier, not a secret) and the path of the file holding
-/// the minted password — never the value itself.
-fn create_summary(homeserver: &str, localpart: &str, password_file: &Path) -> String {
+/// The create-mode summary block: bot localpart (a public Matrix identifier,
+/// not a secret), the account's full Matrix ID, and the path of the file
+/// holding the minted password — never the value itself.
+///
+/// `USER_ID` is the localpart on `server_name`, the server name of the admin
+/// account that created it: the account is minted on the homeserver that
+/// admin belongs to, so the two share one. It is what the fleet-room invite
+/// must address; the homeserver URL is only where HTTP requests go (#510).
+fn create_summary(
+    homeserver: &str,
+    localpart: &str,
+    server_name: &ServerName,
+    password_file: &Path,
+) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "HOMESERVER={homeserver}");
     let _ = writeln!(out, "USERNAME={localpart}");
+    let _ = writeln!(out, "USER_ID=@{localpart}:{server_name}");
     let _ = writeln!(out, "PASSWORD_FILE={}", password_file.display());
     out
 }
@@ -474,7 +493,9 @@ async fn main() -> Result<()> {
         .await
         .context("building Matrix client")?;
 
-    client
+    // The server's answer names the admin account in full; its server name is
+    // the one the new account is created on (see `create_summary`).
+    let admin_user_id = client
         .matrix_auth()
         .login_username(&admin_username, &admin_password)
         .initial_device_display_name("provision-host (one-shot)")
@@ -482,7 +503,8 @@ async fn main() -> Result<()> {
         .context(
             "login failed — check PROVISION_ADMIN_USERNAME/PROVISION_ADMIN_PASSWORD/\
              PROVISION_HOMESERVER",
-        )?;
+        )?
+        .user_id;
     println!("provision-host: logged in as {admin_username}");
 
     // Populate the room list before we can resolve the admin room by id or
@@ -611,7 +633,15 @@ async fn main() -> Result<()> {
         let file = password_file_path
             .as_deref()
             .expect("create mode always writes a password file");
-        print!("{}", create_summary(&homeserver, &bot_localpart, file));
+        print!(
+            "{}",
+            create_summary(
+                &homeserver,
+                &bot_localpart,
+                admin_user_id.server_name(),
+                file
+            )
+        );
         println!("==================================================================");
         println!(
             "Deliver USERNAME and the password file at {} to the new host out of band — \
@@ -900,9 +930,11 @@ mod tests {
     /// a downstream consumer could grep the credential out of.
     #[test]
     fn create_summary_prints_the_file_path_and_never_the_value() {
+        let admin = UserId::parse("@admin:example.com").unwrap();
         let summary = create_summary(
             "https://matrix.example.com",
             "safehoused-studio",
+            admin.server_name(),
             Path::new("/tmp/pw-file"),
         );
         assert!(summary.contains("HOMESERVER=https://matrix.example.com"));
@@ -912,6 +944,30 @@ mod tests {
             !summary.contains("PASSWORD="),
             "summary carries a PASSWORD= line: {summary}"
         );
+    }
+
+    /// #510: the invitee is the localpart on the admin account's server name.
+    /// The homeserver URL — here a delegated host with a port and a trailing
+    /// slash — contributes nothing to it, and a server name's own port stays.
+    #[test]
+    fn create_summary_user_id_uses_the_admin_server_name_not_the_url() {
+        for (admin, user_id) in [
+            ("@admin:example.com", "@fleet-bot:example.com"),
+            ("@admin:example.com:8448", "@fleet-bot:example.com:8448"),
+        ] {
+            let admin = UserId::parse(admin).unwrap();
+            let summary = create_summary(
+                "https://matrix.example.com:443/",
+                "fleet-bot",
+                admin.server_name(),
+                Path::new("/tmp/pw-file"),
+            );
+            let ids: Vec<&str> = summary
+                .lines()
+                .filter_map(|line| line.strip_prefix("USER_ID="))
+                .collect();
+            assert_eq!(ids, [user_id], "{summary}");
+        }
     }
 
     #[test]

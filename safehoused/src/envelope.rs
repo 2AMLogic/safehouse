@@ -372,9 +372,29 @@ pub fn valid_persona(s: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
 }
 
-/// §8: `<from> → <to> · <type>` over the body. Personas render hyphenated;
-/// the wire form stays underscored. `chat` omits the type suffix.
+/// §8: `<from> → <to> · <type>` over the body, as (plain, HTML). Personas
+/// render hyphenated; the wire form stays underscored. `chat` omits the type
+/// suffix.
 pub fn render(env: &Envelope) -> (String, String) {
+    render_parts(&env.from, Some(&env.to), &env.kind, Some(&env.body))
+}
+
+/// [`render`] over borrowed parts, for a caller that has no [`Envelope`].
+///
+/// That is an upload's caption (D4): a `send_image` or `send_file` event
+/// carries no envelope, so its caption carries the header [`render`] puts
+/// over a text body, with `kind` `image` or `file`, letting a human or agent
+/// in the room tell which persona posted it.
+///
+/// A missing `to` is the broadcast `*`. A missing `body` is the header alone,
+/// with nothing after it; a present one, empty included, follows the header's
+/// newline (plain) and `<br/>` (HTML).
+pub fn render_parts(
+    from: &str,
+    to: Option<&str>,
+    kind: &str,
+    body: Option<&str>,
+) -> (String, String) {
     let display = |s: &str| {
         if s == "*" {
             "everyone".to_owned()
@@ -384,31 +404,28 @@ pub fn render(env: &Envelope) -> (String, String) {
             s.replace('_', "-")
         }
     };
-    let (from, to) = (display(&env.from), display(&env.to));
-    let suffix = if env.kind == "chat" {
-        String::new()
-    } else {
-        format!(" · {}", env.kind)
+    let (from, to) = (display(from), display(to.unwrap_or("*")));
+    let mut plain = format!("{from} → {to}");
+    let mut html = format!("<b>{} → {}</b>", html_escape(&from), html_escape(&to));
+    if kind != "chat" {
+        plain.push_str(" · ");
+        plain.push_str(kind);
+        html.push_str(" · <i>");
+        html.push_str(&html_escape(kind));
+        html.push_str("</i>");
+    }
+    let Some(body) = body else {
+        return (plain, html);
     };
-    let (plain_body, html_body) = render_body(&env.body);
-    let plain = format!("{from} → {to}{suffix}\n{plain_body}");
-    let html_suffix = if env.kind == "chat" {
-        String::new()
-    } else {
-        format!(" · <i>{}</i>", html_escape(&env.kind))
-    };
-    let html = format!(
-        "<b>{} → {}</b>{}<br/>{}",
-        html_escape(&from),
-        html_escape(&to),
-        html_suffix,
-        html_body
-    );
+    plain.push('\n');
+    html.push_str("<br/>");
+    push_body(body, &mut plain, &mut html);
     (plain, html)
 }
 
-/// The body as (plain, HTML): agents (and people) write Markdown, and a
-/// plain-escaped body loses every line break and shows `**bold**` literally.
+/// Appends the body to the header [`render_parts`] has written into `plain`
+/// and `html`: agents (and people) write Markdown, and a plain-escaped body
+/// loses every line break and shows `**bold**` literally.
 /// Raw HTML in the body is escaped rather than passed through. A body can
 /// carry text an agent read from anywhere, so it must never inject markup into
 /// the room.
@@ -436,15 +453,15 @@ pub fn render(env: &Envelope) -> (String, String) {
 /// The parsed events are collected once, because a colour opener can only be
 /// accepted after its closer has been seen ([`pair_color_tags`]). Everything
 /// after that is one lazy pass straight into the HTML writer.
-fn render_body(body: &str) -> (String, String) {
-    use pulldown_cmark::{html, CowStr, Event, Options, Parser};
+fn push_body(body: &str, plain: &mut String, html: &mut String) {
+    use pulldown_cmark::{html::push_html, CowStr, Event, Options, Parser};
     let parsed: Vec<(Event<'_>, std::ops::Range<usize>)> =
         Parser::new_ext(body, Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES)
             .into_offset_iter()
             .collect();
     let colors = pair_color_tags(&parsed);
 
-    let mut plain = String::with_capacity(body.len());
+    plain.reserve(body.len());
     let mut copied_to = 0;
     let mut open_links = Vec::new();
     let events = parsed
@@ -461,12 +478,15 @@ fn render_body(body: &str) -> (String, String) {
             (Event::Html(raw) | Event::InlineHtml(raw), _) => Some(Event::Text(raw)),
             (other, _) => sanitize_link_event(&mut open_links, other),
         });
-    let mut out = String::new();
-    html::push_html(&mut out, events);
+    let body_start = html.len();
+    push_html(html, events);
     // The closure above fills `plain` as the writer pulls events, so the text
     // after the last colour wrapper can only be added once the writer is done.
     plain.push_str(&body[copied_to..]);
-    (plain, out.trim_end().to_owned())
+    // The writer ends its last block with a newline. Trim the body alone: the
+    // header before it is not this function's to shorten.
+    let body_end = body_start + html[body_start..].trim_end().len();
+    html.truncate(body_end);
 }
 
 /// The two tag names a colour wrapper may use. Matrix v1.16 prefers `span`
@@ -725,45 +745,6 @@ fn sanitize_link_event<'a>(
             .unwrap_or(false)
             .then_some(Event::End(TagEnd::Link)),
         other => Some(other),
-    }
-}
-
-/// D4 attribution for `send_image`: the image event carries no envelope, so
-/// its caption carries the same `<from> → <to> · image` header [`render`]
-/// puts over a text body, letting a human or agent in the room tell which
-/// persona posted it. Returns (plain, html).
-pub fn image_caption(from: &str, to: Option<&str>, caption: Option<&str>) -> (String, String) {
-    attachment_caption(from, to, "image", caption)
-}
-
-/// [`image_caption`] for any attachment `kind` (`send_file`'s is `file`).
-pub fn attachment_caption(
-    from: &str,
-    to: Option<&str>,
-    kind: &str,
-    caption: Option<&str>,
-) -> (String, String) {
-    let env = Envelope {
-        v: 1,
-        from: from.to_owned(),
-        to: to.unwrap_or("*").to_owned(),
-        kind: kind.to_owned(),
-        task_id: None,
-        body: caption.unwrap_or("").to_owned(),
-        wake: None,
-        meta: None,
-        in_reply_to: None,
-        extra: Map::new(),
-    };
-    let (plain, html) = render(&env);
-    if caption.is_some() {
-        (plain, html)
-    } else {
-        // No caption: the header alone, without render's trailing newline/break.
-        (
-            plain.trim_end_matches('\n').to_owned(),
-            html.trim_end_matches("<br/>").to_owned(),
-        )
     }
 }
 
@@ -1749,9 +1730,10 @@ mod tests {
 
     #[test]
     fn color_in_send_image_caption() {
-        let (plain, html) = image_caption(
+        let (plain, html) = render_parts(
             "writer_agent",
             Some("@alice:x"),
+            "image",
             Some("<span data-mx-color=\"#21918c\">●</span> <span style=\"x\">no</span>"),
         );
         assert!(
@@ -1944,9 +1926,10 @@ mod tests {
     fn sanitize_links_in_send_image_caption() {
         // #212: send_image captions route through the same `render` path —
         // a malicious caption must be sanitized exactly like a chat body.
-        let (_, html) = image_caption(
+        let (_, html) = render_parts(
             "writer_agent",
             Some("@alice:x"),
+            "image",
             Some("see [this](javascript:alert(1))"),
         );
         assert!(!html.contains("<a "), "{html}");
@@ -3343,9 +3326,11 @@ mod tests {
         assert!(!is_rfc3339("last tuesday"));
     }
 
+    // ---- #533 — render_parts: the header without an Envelope ---------------
+
     #[test]
-    fn image_caption_attributes_the_persona() {
-        let (plain, html) = image_caption("writer_agent", Some("@alice:x"), Some("a cat"));
+    fn upload_caption_attributes_the_persona() {
+        let (plain, html) = render_parts("writer_agent", Some("@alice:x"), "image", Some("a cat"));
         assert_eq!(plain, "writer-agent → @alice:x · image\na cat");
         // The caption's HTML is whatever `render` makes of a body (escaped
         // text today, Markdown once #199 lands): assert the header, not that.
@@ -3354,13 +3339,52 @@ mod tests {
                 && html.contains("a cat"),
             "{html}"
         );
-        let (plain, html) = image_caption("writer_agent", None, None);
-        assert_eq!(plain, "writer-agent → everyone · image");
-        assert_eq!(html, "<b>writer-agent → everyone</b> · <i>image</i>");
-        let (_, html) = image_caption("w", None, Some("<script>"));
+        let (_, html) = render_parts("w", None, "image", Some("<script>"));
         assert!(
             html.contains("&lt;script&gt;") && !html.contains("<script>"),
             "{html}"
+        );
+    }
+
+    #[test]
+    fn render_parts_without_a_body_is_the_header_alone() {
+        for kind in ["image", "file"] {
+            let (plain, html) = render_parts("writer_agent", None, kind, None);
+            assert_eq!(plain, format!("writer-agent → everyone · {kind}"));
+            assert_eq!(
+                html,
+                format!("<b>writer-agent → everyone</b> · <i>{kind}</i>")
+            );
+        }
+        // `chat` has no type suffix to end on either.
+        let (plain, html) = render_parts("writer_agent", Some("@a<b:x"), "chat", None);
+        assert_eq!(plain, "writer-agent → @a<b:x");
+        assert_eq!(html, "<b>writer-agent → @a&lt;b:x</b>");
+    }
+
+    #[test]
+    fn render_parts_keeps_the_separators_for_a_present_body() {
+        // An empty or blank body is still a body. `render` passes every
+        // envelope's, so only `None` drops the newline and the break.
+        for body in ["", " ", "\n"] {
+            let (plain, html) = render_parts("writer_agent", None, "file", Some(body));
+            assert_eq!(plain, format!("writer-agent → everyone · file\n{body}"));
+            assert_eq!(html, "<b>writer-agent → everyone</b> · <i>file</i><br/>");
+        }
+    }
+
+    #[test]
+    fn render_is_render_parts_with_every_part_present() {
+        let e = env("writer_agent", "*", "handoff", "Hi **there**.\n\n- one\n");
+        assert_eq!(
+            render(&e),
+            render_parts("writer_agent", None, "handoff", Some(&e.body))
+        );
+        // The body's HTML ends at its last tag, not the writer's newline.
+        assert_eq!(
+            render(&e).1,
+            "<b>writer-agent → everyone</b> · <i>handoff</i><br/>\
+             <p>Hi <strong>there</strong>.</p>\n<ul>\n<li>one</li>\n</ul>"
         );
     }
 

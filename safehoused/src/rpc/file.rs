@@ -100,7 +100,7 @@ pub(super) async fn send_file(req: Value, persona: &str, client: &Client) -> Res
     // D4: one Matrix account speaks for every persona, so the caption names
     // the sender.
     let (plain, html) =
-        envelope::attachment_caption(persona, file.to.as_deref(), "file", file.caption.as_deref());
+        envelope::render_parts(persona, file.to.as_deref(), "file", file.caption.as_deref());
     let config = AttachmentConfig::new()
         .info(AttachmentInfo::File(BaseFileInfo {
             size: UInt::new(size as u64),

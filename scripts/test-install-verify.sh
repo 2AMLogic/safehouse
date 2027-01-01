@@ -45,8 +45,8 @@ setup_case() {
 
 	# Stand-in daemon: prints the real boot lines, waits for the installer's
 	# SIGINT, then exits STANDIN_SHUTDOWN_RC — with the daemon's fatal-error
-	# shape on stderr when that is non-zero. If the file STANDIN_EXIT_WHEN
-	# appears first, it ends on its own with exit 0 instead, the way the daemon
+	# shape on stderr when that is non-zero. USR1, or STANDIN_EXIT_AFTER_BOOT
+	# as soon as it has booted, ends it with exit 0 instead, the way the daemon
 	# would if its sync loop returned: no shutdown was requested.
 	cat >"$dir/standin-daemon" <<'PERL'
 #!/usr/bin/env perl
@@ -57,7 +57,6 @@ $| = 1;
 if (@ARGV && $ARGV[0] eq '--schema-version') { print "1\n"; exit 0; }
 
 my $shutdown_rc = $ENV{STANDIN_SHUTDOWN_RC} // 0;
-my $exit_when = $ENV{STANDIN_EXIT_WHEN} // '';
 my $late_boot = $ENV{STANDIN_LATE_BOOT} // '';
 if (defined $ENV{STANDIN_PIDFILE}) {
 	open(my $fh, '>', $ENV{STANDIN_PIDFILE}) or die "stand-in: $ENV{STANDIN_PIDFILE}: $!\n";
@@ -74,6 +73,11 @@ $SIG{INT} = sub {
 	}
 	exit $shutdown_rc;
 };
+sub exit_unasked {
+	print "safehoused: room-key backup flushed; bye\n";
+	exit 0;
+}
+$SIG{USR1} = \&exit_unasked;
 
 # Write the report before the boot lines so the startup probe can find both
 # together. The two late cases log the same lines and differ only in the NUL
@@ -90,14 +94,9 @@ sub report_boot {
 	print "safehoused: rpc listening on /run/standin/safehoused.sock\n";
 }
 report_boot() unless $late_boot;
+exit_unasked() if $ENV{STANDIN_EXIT_AFTER_BOOT};
 # Bounded (120s), so a missed signal can never leave a stand-in running.
-for (1 .. 12000) {
-	if ($exit_when ne '' && -e $exit_when) {
-		print "safehoused: room-key backup flushed; bye\n";
-		exit 0;
-	}
-	select(undef, undef, undef, 0.01);
-}
+sleep 120;
 print STDERR "stand-in: no SIGINT within 120s\n";
 exit 97;
 PERL
@@ -120,51 +119,56 @@ STUB
 	chmod +x "$dir/stubs/cargo" "$dir/stubs/systemctl" "$dir/stubs/launchctl" "$dir/stubs/loginctl"
 }
 
-# exit_before_shutdown_request NAME — make the case's stand-in end on its own in
-# the gap between the installer seeing the startup line and the installer
-# asking it to stop. The gap is a few shell statements wide, so it is hit with
-# a `grep` wrapper rather than with timing: when the installer's startup probe
-# finds the sync-loop line, the wrapper tells the stand-in to exit and returns
-# only once it is gone.
+# exit_before_shutdown_request NAME — write the case's BASH_ENV file, which the
+# installer's bash sources before its first statement. It makes the stand-in
+# end on its own in the gap between the installer seeing the startup line and
+# the installer asking it to stop. That gap is a few shell statements wide, so
+# it is hooked rather than timed: the file replaces `kill` in the installer's
+# own shell, and the stand-in is ended just before the shutdown request is
+# forwarded. run_case hands the file to the installer through BASH_ENV.
 exit_before_shutdown_request() {
-	local dir="$T/$1"
-	# The real grep is resolved here, before the stubs directory is on PATH.
-	printf '#!/usr/bin/env bash\nreal_grep=%q\n' "$(command -v grep)" >"$dir/stubs/grep"
-	cat >>"$dir/stubs/grep" <<'STUB'
-here=$(cd "$(dirname "$0")" && pwd)
-rc=0
-"$real_grep" "$@" || rc=$?
-if [ "$rc" -eq 0 ] && [ ! -e "$here/../exit-now" ]; then
-	for arg in "$@"; do
-		[ "$arg" = "entering sync loop" ] || continue
-		: >"$here/../exit-now"
-		pid=$(cat "$here/../standin.pid")
+	cat >"$T/$1/bash-env" <<'HOOK'
+# Read once, by the installer's bash: unset first, so the installer's child
+# shells — the stub cargo, the stub service managers — do not load this too.
+unset BASH_ENV
+kill() {
+	# Only the shutdown request is intercepted, and only when it targets the
+	# stand-in; the installer's `kill -0` liveness probes are only forwarded.
+	if [ "${1:-}" = -INT ] && [ "$(cat "${STANDIN_PIDFILE:-}" 2>/dev/null)" = "${2:-}" ]; then
 		# Signal 0 still reaches an exited child until its parent — the
-		# installer's shell — has collected it, so this waits for exactly the
-		# state in which the installer's own signal cannot be delivered.
+		# installer's shell, which is this shell — has collected it, so waiting
+		# for `kill -0` to fail waits for exactly the state in which the
+		# installer's own signal cannot be delivered. Collecting it here is
+		# what leaves its exit status for the installer's own `wait`.
+		builtin kill -USR1 "$2"
 		i=0
-		while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 1000 ]; do
+		while builtin kill -0 "$2" 2>/dev/null && [ "$i" -lt 1000 ]; do
 			sleep 0.01
 			i=$((i + 1))
 		done
-		kill -0 "$pid" 2>/dev/null || : >"$here/../standin-gone"
-	done
-fi
-exit "$rc"
-STUB
-	chmod +x "$dir/stubs/grep"
+		# The proof the case's setup guard looks for, next to the PID file.
+		builtin kill -0 "$2" 2>/dev/null || : >"${STANDIN_PIDFILE%/*}/standin-gone"
+	fi
+	builtin kill "$@"
+}
+HOOK
 }
 
-# run_case NAME SHUTDOWN_RC — run the case's installer against a stand-in that
-# exits SHUTDOWN_RC when asked to stop. Sets RC, OUT, ERR, CALLS, CASE_HOME.
+# run_case NAME SHUTDOWN_RC [BASH_ENV_FILE] — run the case's installer against
+# a stand-in that exits SHUTDOWN_RC when asked to stop. BASH_ENV_FILE, when
+# given, is sourced by the installer's own shell. Sets RC, OUT, ERR, CALLS,
+# CASE_HOME.
 run_case() {
 	local dir="$T/$1"
 	OUT="$dir/stdout" ERR="$dir/stderr" CALLS="$dir/service-calls.log" CASE_HOME="$dir/home"
 	: >"$CALLS"
 	RC=0
-	STANDIN_SHUTDOWN_RC="$2" STANDIN_PIDFILE="$dir/standin.pid" STANDIN_EXIT_WHEN="$dir/exit-now" \
-		STUB_DAEMON="$dir/standin-daemon" HOME="$CASE_HOME" TMPDIR="$dir/tmp" PATH="$dir/stubs:$PATH" \
-		"$dir/$CHECKOUT/scripts/install.sh" <"$dir/stdin" >"$OUT" 2>"$ERR" || RC=$?
+	(
+		[ -z "${3:-}" ] || export BASH_ENV="$3"
+		STANDIN_SHUTDOWN_RC="$2" STANDIN_PIDFILE="$dir/standin.pid" \
+			STUB_DAEMON="$dir/standin-daemon" HOME="$CASE_HOME" TMPDIR="$dir/tmp" PATH="$dir/stubs:$PATH" \
+			"$dir/$CHECKOUT/scripts/install.sh" <"$dir/stdin" >"$OUT" 2>"$ERR"
+	) || RC=$?
 	# Every exit path must remove the private directories the installer made.
 	[ -z "$(ls -A "$dir/tmp")" ] ||
 		fail "the installer left temporary files behind: $(ls -A "$dir/tmp")$(transcript)"
@@ -267,11 +271,10 @@ pass "an unterminated late report still fails as a missing socket"
 
 # --- the daemon boots, then exits on its own between two installer polls ------
 setup_case exit-between-polls
-# The file the stand-in's exit waits for is already there, so it ends as soon
-# as it has booted, long before the installer (which polls once a second)
-# looks again. The installer can judge it only by what it left behind.
-: >"$T/exit-between-polls/exit-now"
-run_case exit-between-polls 0
+# The stand-in ends as soon as it has booted, long before the installer (which
+# polls once a second) looks again. The installer can judge it only by what it
+# left behind.
+STANDIN_EXIT_AFTER_BOOT=1 run_case exit-between-polls 0
 [ "$RC" -ne 0 ] ||
 	fail "installer exited 0 although the daemon exited without being asked to stop$(transcript)"
 grep -q "exited on its own with status 0 before it was asked to stop" "$ERR" ||
@@ -285,7 +288,7 @@ pass "a daemon that boots and exits between two polls fails as an exit that was 
 # --- the daemon boots, then exits cleanly before it is asked to stop ----------
 setup_case early-clean-exit
 exit_before_shutdown_request early-clean-exit
-run_case early-clean-exit 0
+run_case early-clean-exit 0 "$T/early-clean-exit/bash-env"
 # Guard the case itself: without this the stand-in would simply take the SIGINT
 # and the run would be a second clean-shutdown case.
 [ -e "$T/early-clean-exit/standin-gone" ] ||
