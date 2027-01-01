@@ -1704,29 +1704,35 @@ async fn on_message(
 
     // D16/D17: the durable mailbox write. Unlike the live push above, this
     // always runs — receipt must not depend on any agent being connected.
-    // Resolution (direct address / broadcast / not-ours-to-keep) happens
-    // inside `mailbox_deliver`, per envelope-v1 §7.
+    // Resolution (direct address / broadcast / not-ours-to-keep) is
+    // `mailbox_recipients`, per envelope-v1 §7.
     // #194: Matrix addressing metadata (mentions, pills, reply-to, thread
     // root) from the raw content, plus room-state facts the content lacks.
     // `joined_members` is the SDK's cached room summary (kept current by
     // sync), not a live query; the display name comes from the local member
     // store only (`get_member_no_sync`, no network on the delivery path).
-    let mut matrix = envelope::matrix_meta_from_content(&content);
-    matrix.joined_members = Some(room.joined_members_count());
-    matrix.sender_display_name = room
-        .get_member_no_sync(&event.sender)
-        .await
-        .ok()
-        .flatten()
-        .and_then(|m| m.display_name().map(str::to_owned));
+    // #438: it exists only for the mailbox, which builds it once, and only
+    // for an event it files — not for one no local persona receives.
+    let matrix = async {
+        let mut matrix = envelope::matrix_meta_from_content(&content);
+        matrix.joined_members = Some(room.joined_members_count());
+        matrix.sender_display_name = room
+            .get_member_no_sync(&event.sender)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|m| m.display_name().map(str::to_owned));
+        matrix
+    };
     if let Err(err) = registry
-        .mailbox_deliver_with_matrix(
-            own_event,
+        .mailbox
+        .deliver_with_matrix(
+            &registry.mailbox_recipients(own_event, &env),
             room.room_id().as_str(),
             event.event_id.as_str(),
             event.sender.as_str(),
             &env,
-            Some(&matrix),
+            matrix,
         )
         .await
     {
@@ -3086,7 +3092,36 @@ mod replay_tests {
             threads.target_for_thread("$root").as_deref(),
             Some("research_agent")
         );
-        assert_eq!(threads.latest_in_thread("$root").as_deref(), Some("$root"));
+        assert_eq!(threads.latest_in_thread("$root"), "$root");
+    }
+
+    /// #436: a standalone message in a room's history is a thread root
+    /// nobody replied to, and replaying it records no reply. A thread with
+    /// replies is one entry, and its fallback is the last of them.
+    #[test]
+    fn replay_records_replies_only_and_one_per_thread() {
+        let mut threads = rpc::ThreadState::default();
+        let standalone: Vec<Value> = (0..250)
+            .flat_map(|n| {
+                [
+                    human_event(&format!("$human{n}"), "@robb:x", false, None),
+                    agent_event(&format!("$agent{n}"), None, "research_agent", None),
+                ]
+            })
+            .collect();
+        replay_thread_events(&mut threads, &personas(), None, ROOM, &standalone);
+        assert_eq!(threads.threads_with_replies(), 0);
+        assert_eq!(threads.latest_in_thread("$human0"), "$human0");
+        assert_eq!(threads.latest_in_thread("$agent249"), "$agent249");
+
+        let replies = [
+            human_thread_reply("$reply1", "$agent0", "one"),
+            agent_event("$reply2", Some("$agent0"), "writer_agent", None),
+            human_thread_reply("$reply3", "$agent0", "three"),
+        ];
+        replay_thread_events(&mut threads, &personas(), None, ROOM, &replies);
+        assert_eq!(threads.threads_with_replies(), 1);
+        assert_eq!(threads.latest_in_thread("$agent0"), "$reply3");
     }
 
     #[test]
@@ -3112,10 +3147,7 @@ mod replay_tests {
             threads.target_for_thread("$root").as_deref(),
             Some("writer_agent")
         );
-        assert_eq!(
-            threads.latest_in_thread("$root").as_deref(),
-            Some("$reply2")
-        );
+        assert_eq!(threads.latest_in_thread("$root"), "$reply2");
         assert_eq!(
             threads.root_for_task(ROOM, "t").as_deref(),
             Some("$root"),
@@ -3366,7 +3398,7 @@ mod replay_tests {
                 tts_reply,
             ],
         );
-        assert_eq!(threads.latest_in_thread("$v").as_deref(), Some("$text"));
+        assert_eq!(threads.latest_in_thread("$v"), "$text");
         assert!(threads.inbound_was_voice(ROOM, Some("$v"), "@alice:x"));
         // The bot's own `m.audio` and the peer's voice reply never reset
         // alice's "spoken" slot — only a message from alice does.
@@ -3429,7 +3461,7 @@ mod replay_tests {
             threads.target_for_thread("$root").as_deref(),
             Some("research_agent")
         );
-        assert_eq!(threads.latest_in_thread("$root").as_deref(), Some("$reply"));
+        assert_eq!(threads.latest_in_thread("$root"), "$reply");
     }
 
     #[test]
@@ -6672,6 +6704,60 @@ mod catch_up_tests {
                 Some("$retracted".to_owned()),
             )]
         );
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #438: with the default empty `personas` allowlist no event has a
+    /// mailbox to go to, and nothing else it sets off waits on one. A public
+    /// completion is still published to the feed, and a human who addresses
+    /// a persona still gets the unknown-persona ack.
+    #[tokio::test]
+    async fn an_empty_allowlist_still_feeds_and_acknowledges() {
+        let hs = Homeserver::start().await;
+        let dir = test_support::tempdir("safehoused-empty-allowlist");
+        let sink = dir.join("sink.jsonl");
+        let config = EgressConfig {
+            rooms: vec![ROOM.to_owned()],
+            deny_patterns: vec!["secret".to_owned()],
+            delay_seconds: 0,
+            sink_path: Some(sink.clone()),
+            sink_url: None,
+            sink_url_file: None,
+        };
+        let egress = Egress::open(config, &dir.join("egress.sqlite3")).expect("egress");
+        let mut daemon = Daemon::start_with(&hs, &dir, Vec::new(), Some(egress), None, None).await;
+
+        let mut completion = handoff("$done", "*", "done");
+        let mut meta = test_support::completion_meta();
+        meta["visibility"] = json!("public");
+        let env = &mut completion["content"][envelope::ENVELOPE_KEY];
+        env["type"] = json!("completion");
+        env["meta"] = meta;
+        hs.post(completion);
+        hs.post(human("$who", None, "@nobody are you there"));
+        daemon.sync_until_caught_up(&hs).await;
+
+        assert_eq!(hs.log.lock().unwrap().sends, 1, "the unknown-persona ack");
+        let published = || std::fs::read_to_string(&sink).unwrap_or_default();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !published().ends_with('\n') {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the completion never reached the feed");
+        let fed: Vec<Value> = published()
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("sink line"))
+            .collect();
+        assert_eq!(fed.len(), 1, "{fed:?}");
+        assert_eq!(fed[0]["event_id"], "$done");
+        let filed: i64 = rusqlite::Connection::open(dir.join("mailbox.sqlite3"))
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM messages", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(filed, 0, "there is no persona to file for");
         drop(daemon);
         let _ = std::fs::remove_dir_all(&dir);
     }

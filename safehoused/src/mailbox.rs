@@ -601,14 +601,7 @@ impl Mailbox {
         })
     }
 
-    /// Record one delivery of `env` into `persona`'s mailbox. Called once per
-    /// (envelope, recipient persona) pair as the room stream is dispatched
-    /// (mirrors the addressing rules in envelope-v1 §7); a broadcast fans out
-    /// to one row per locally-hosted persona.
-    ///
-    /// A no-op when `env.body` matches [`is_ephemeral_body`] — see the module
-    /// doc for why (#60). Otherwise inserts, then runs [`gc_persona`] to keep
-    /// `persona`'s mailbox bounded.
+    /// [`Self::deliver_with_matrix`] to one persona, with no Matrix metadata.
     #[cfg(test)]
     pub async fn deliver(
         &self,
@@ -618,46 +611,78 @@ impl Mailbox {
         sender: &str,
         env: &Envelope,
     ) -> Result<()> {
-        self.deliver_with_matrix(persona, room_id, event_id, sender, env, None)
-            .await
+        self.deliver_with_matrix(
+            &[persona],
+            room_id,
+            event_id,
+            sender,
+            env,
+            std::future::ready(MatrixMeta::default()),
+        )
+        .await
     }
 
-    /// [`Self::deliver`] plus the event's Matrix addressing metadata (#194),
-    /// stored as JSON in the nullable `matrix` column. An empty `matrix` is
-    /// stored as NULL.
+    /// File one inbound envelope into the mailbox of each of `personas`: the
+    /// local recipients envelope-v1 §7 resolves for it
+    /// (`Registry::mailbox_recipients`), one row each. A broadcast fans out
+    /// to every locally-hosted persona; a direct `to:` has one recipient.
+    ///
+    /// Nothing is filed for an empty `personas`, or when `env.body` matches
+    /// [`is_ephemeral_body`] — see the module doc for why (#60). That holds
+    /// for a direct message as much as for a broadcast.
+    ///
+    /// `matrix` resolves to the event's Matrix addressing metadata (#194),
+    /// stored as JSON in the nullable `matrix` column; empty metadata is
+    /// stored as NULL. It is awaited only when there is something to file,
+    /// so an event nobody here receives costs no lookup to describe. The same
+    /// metadata goes to every recipient: it describes the underlying Matrix
+    /// event, not the addressing resolution, so a broadcast recipient sees
+    /// exactly what a directly-addressed one would.
+    ///
+    /// What the recipients share is prepared once (#438). Each persona's row
+    /// is still committed on its own, together with its delivery record, and
+    /// followed by [`gc_persona`] to keep that mailbox bounded. A persona the
+    /// event was already filed for is skipped, not an end to the delivery: a
+    /// stop part way through a broadcast leaves the later personas without
+    /// it, and routing the event again files it for exactly those. The first
+    /// error stops the delivery and is returned.
     pub async fn deliver_with_matrix(
         &self,
-        persona: &str,
+        personas: &[&str],
         room_id: &str,
         event_id: &str,
         sender: &str,
         env: &Envelope,
-        matrix: Option<&MatrixMeta>,
+        matrix: impl std::future::Future<Output = MatrixMeta>,
     ) -> Result<()> {
-        if is_ephemeral_body(&env.body) {
+        if personas.is_empty() || is_ephemeral_body(&env.body) {
             return Ok(());
         }
         let payload = serde_json::to_string(env).context("serializing envelope for mailbox")?;
-        let matrix_json = match matrix.filter(|m| !m.is_empty()) {
-            Some(m) => Some(serde_json::to_string(m).context("serializing matrix metadata")?),
-            None => None,
+        let matrix = matrix.await;
+        let matrix_json = if matrix.is_empty() {
+            None
+        } else {
+            Some(serde_json::to_string(&matrix).context("serializing matrix metadata")?)
         };
-        let conn = self.conn.lock().await;
-        let tx = conn
-            .unchecked_transaction()
-            .context("beginning mailbox delivery transaction")?;
-        if !mark_filed(&tx, persona, room_id, event_id)? {
-            return Ok(());
+        for persona in personas {
+            let conn = self.conn.lock().await;
+            let tx = conn
+                .unchecked_transaction()
+                .context("beginning mailbox delivery transaction")?;
+            if !mark_filed(&tx, persona, room_id, event_id)? {
+                continue;
+            }
+            tx.execute(
+                "INSERT INTO messages (persona, room_id, event_id, sender, envelope, matrix) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![persona, room_id, event_id, sender, payload, matrix_json],
+            )
+            .context("inserting mailbox row")?;
+            tx.commit().context("committing mailbox delivery")?;
+            gc_persona(&conn, persona, MAX_UNCONSUMED_PER_PERSONA)
+                .context("garbage-collecting mailbox after delivery")?;
         }
-        tx.execute(
-            "INSERT INTO messages (persona, room_id, event_id, sender, envelope, matrix) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![persona, room_id, event_id, sender, payload, matrix_json],
-        )
-        .context("inserting mailbox row")?;
-        tx.commit().context("committing mailbox delivery")?;
-        gc_persona(&conn, persona, MAX_UNCONSUMED_PER_PERSONA)
-            .context("garbage-collecting mailbox after delivery")?;
         Ok(())
     }
 
@@ -1515,6 +1540,146 @@ mod tests {
         assert!(repeat.is_empty());
     }
 
+    /// The fleet's documented allowlist: five personas on one host.
+    const FLEET: [&str; 5] = [
+        "loom_daemon",
+        "loom_builder_1",
+        "loom_builder_2",
+        "loom_builder_3",
+        "loom_builder_4",
+    ];
+
+    /// Each persona's `messages` rows for `event_id`, in `FLEET` order.
+    async fn rows_per_persona(mailbox: &Mailbox, event_id: &str) -> Vec<i64> {
+        let conn = mailbox.conn.lock().await;
+        FLEET
+            .iter()
+            .map(|persona| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM messages WHERE persona = ?1 AND event_id = ?2",
+                    params![persona, event_id],
+                    |row| row.get(0),
+                )
+                .unwrap()
+            })
+            .collect()
+    }
+
+    /// #438: a broadcast that failed at its third recipient is finished by
+    /// routing the event again — the recipients already filed for are passed
+    /// over, not taken as the end of it — and a further replay files nothing.
+    /// The first recipient's copy, consumed in between, does not come back.
+    #[tokio::test]
+    async fn a_replay_finishes_a_broadcast_that_failed_part_way() {
+        let dir = crate::test_support::tempdir("safehoused-mailbox-test");
+        let path = dir.join("mailbox.sqlite3");
+        async fn route(mailbox: &Mailbox) -> Result<()> {
+            mailbox
+                .deliver_with_matrix(
+                    &FLEET,
+                    "!room:x",
+                    "$all",
+                    "@robb:x",
+                    &env("@robb:x", "*", "all hands"),
+                    std::future::ready(MatrixMeta::default()),
+                )
+                .await
+        }
+        {
+            let mailbox = Mailbox::open(&path).unwrap();
+            // A TEMP trigger lasts as long as this connection does.
+            mailbox
+                .conn
+                .lock()
+                .await
+                .execute_batch(
+                    "CREATE TEMP TRIGGER fail_third BEFORE INSERT ON messages \
+                     WHEN NEW.persona = 'loom_builder_2' \
+                     BEGIN SELECT RAISE(ABORT, 'no room for it'); END;",
+                )
+                .unwrap();
+            let err = route(&mailbox).await.unwrap_err();
+            assert!(format!("{err:#}").contains("no room for it"), "{err:#}");
+            assert_eq!(
+                rows_per_persona(&mailbox, "$all").await,
+                [1, 1, 0, 0, 0],
+                "an ordinary delivery stops at its first error"
+            );
+            let first = mailbox.check(FLEET[0], true, None).await.unwrap();
+            assert_eq!(first.len(), 1);
+        }
+
+        let mailbox = Mailbox::open(&path).unwrap();
+        for _ in 0..2 {
+            route(&mailbox).await.unwrap();
+        }
+        assert_eq!(rows_per_persona(&mailbox, "$all").await, [1, 1, 1, 1, 1]);
+        let consumed = mailbox.check(FLEET[0], true, None).await.unwrap();
+        assert!(consumed.is_empty(), "consumed mail was filed again");
+        for persona in &FLEET[1..] {
+            let got = mailbox.check(persona, true, None).await.unwrap();
+            assert_eq!(got.len(), 1, "{persona}");
+            assert_eq!(got[0].event_id, "$all");
+        }
+        drop(mailbox);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #438: the Matrix metadata is built once per event, and only for an
+    /// event that is filed: not when no persona here receives it, and not
+    /// for an ephemeral body, broadcast or direct.
+    #[tokio::test]
+    async fn matrix_metadata_is_built_once_and_only_for_mail_that_is_filed() {
+        let mailbox = Mailbox::open_in_memory().unwrap();
+        let built = std::cell::Cell::new(0);
+        let meta = || async {
+            built.set(built.get() + 1);
+            MatrixMeta {
+                joined_members: Some(6),
+                ..Default::default()
+            }
+        };
+        let direct_claim = Envelope {
+            to: FLEET[1].to_owned(),
+            ..claim_env(60)
+        };
+        for (personas, event_id, env) in [
+            (
+                &[][..],
+                "$elsewhere",
+                &env("@robb:x", "research_agent", "hi"),
+            ),
+            (&FLEET[..], "$claim", &claim_env(60)),
+            (&FLEET[1..2], "$direct_claim", &direct_claim),
+        ] {
+            mailbox
+                .deliver_with_matrix(personas, "!room:x", event_id, "@robb:x", env, meta())
+                .await
+                .unwrap();
+        }
+        assert_eq!(built.get(), 0, "metadata was built for mail nobody keeps");
+        let rows: i64 = mailbox
+            .conn
+            .lock()
+            .await
+            .query_row("SELECT COUNT(*) FROM messages", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 0);
+
+        let all = env("@robb:x", "*", "all hands");
+        mailbox
+            .deliver_with_matrix(&FLEET, "!room:x", "$all", "@robb:x", &all, meta())
+            .await
+            .unwrap();
+        assert_eq!(built.get(), 1, "once for the event, not once per recipient");
+        assert_eq!(rows_per_persona(&mailbox, "$all").await, [1, 1, 1, 1, 1]);
+        for persona in FLEET {
+            let got = mailbox.check(persona, true, None).await.unwrap();
+            assert_eq!(got[0].envelope.body, "all hands", "{persona}");
+            assert_eq!(got[0].matrix.as_ref().unwrap().joined_members, Some(6));
+        }
+    }
+
     /// #190: a backlog of large envelopes is bounded by the byte budget well
     /// before the row cap, with the truncation reported through the same
     /// `more_available`/`remaining` signal, and nothing is skipped across
@@ -2301,12 +2466,12 @@ mod tests {
             let mailbox = Mailbox::open(&db_path).unwrap();
             mailbox
                 .deliver_with_matrix(
-                    "research_agent",
+                    &["research_agent"],
                     "!room:x",
                     "$1",
                     "@safehoused-hostb:x",
                     &env,
-                    Some(&matrix),
+                    std::future::ready(matrix),
                 )
                 .await
                 .unwrap();
@@ -2394,20 +2559,38 @@ mod tests {
         };
         let e = env("@robb:x", "writer_agent", "hi");
         mailbox
-            .deliver_with_matrix("writer_agent", "!r:x", "$1", "@robb:x", &e, Some(&meta))
+            .deliver_with_matrix(
+                &["writer_agent"],
+                "!r:x",
+                "$1",
+                "@robb:x",
+                &e,
+                std::future::ready(meta.clone()),
+            )
             .await
             .unwrap();
         mailbox
             .deliver_with_matrix(
-                "writer_agent",
+                &["writer_agent"],
                 "!r:x",
                 "$2",
                 "@robb:x",
                 &e,
-                Some(&MatrixMeta::default()),
+                std::future::ready(MatrixMeta::default()),
             )
             .await
             .unwrap();
+        let stored_null: bool = mailbox
+            .conn
+            .lock()
+            .await
+            .query_row(
+                "SELECT matrix IS NULL FROM messages WHERE event_id = '$2'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(stored_null, "empty metadata is stored as NULL");
         let got = mailbox.check("writer_agent", true, None).await.unwrap();
         assert_eq!(got[0].matrix.as_ref(), Some(&meta));
         assert!(got[1].matrix.is_none());
@@ -2677,12 +2860,12 @@ mod tests {
         let mailbox = Mailbox::open(&path).unwrap();
         mailbox
             .deliver_with_matrix(
-                "writer_agent",
+                &["writer_agent"],
                 "!r:x",
                 "$new",
                 "@robb:x",
                 &e,
-                Some(&MatrixMeta {
+                std::future::ready(MatrixMeta {
                     mentions: vec!["@bot:x".to_owned()],
                     ..Default::default()
                 }),

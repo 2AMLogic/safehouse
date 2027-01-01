@@ -154,7 +154,8 @@ pub struct Registry {
     /// second root. See [`RootClaims`].
     root_claims: RootClaims,
     /// The durable per-persona mailbox (D16/D17) — populated as the room
-    /// stream is dispatched (`mailbox_deliver`), consumed via the `check` op.
+    /// stream is dispatched (`on_message` files for [`Self::mailbox_recipients`]),
+    /// consumed via the `check` op.
     /// Delivery to a live connection above is a low-latency convenience; the
     /// mailbox is what makes receipt independent of being connected at all.
     pub(super) mailbox: Mailbox,
@@ -225,8 +226,11 @@ pub struct ThreadState {
     /// an `m.thread` relation to an event that doesn't exist in its own room
     /// (clients render that as an orphaned or top-level message).
     task_roots: HashMap<(String, String), String>,
-    /// thread root event id -> the most recent event id observed in that
-    /// thread, for the `m.in_reply_to` rich-reply fallback (§2).
+    /// thread root event id -> the most recent reply observed in that
+    /// thread, for the `m.in_reply_to` rich-reply fallback (§2). A thread
+    /// nobody has replied to has no entry: its root is its own fallback
+    /// (`ThreadState::latest_in_thread`), so a standalone message costs
+    /// nothing here.
     latest_in_thread: HashMap<String, String>,
     /// thread root event id -> the persona most recently addressed within
     /// that thread, so a human's un-tokened in-thread reply (§5.2) still
@@ -289,9 +293,18 @@ impl ThreadState {
     }
 
     /// The most recent event id observed in the thread rooted at
-    /// `root_event_id`, if any.
-    pub fn latest_in_thread(&self, root_event_id: &str) -> Option<String> {
-        self.latest_in_thread.get(root_event_id).cloned()
+    /// `root_event_id`: its latest reply, or the root itself while it has
+    /// none.
+    pub fn latest_in_thread<'a>(&'a self, root_event_id: &'a str) -> &'a str {
+        self.latest_in_thread
+            .get(root_event_id)
+            .map_or(root_event_id, String::as_str)
+    }
+
+    /// How many threads have a reply on record.
+    #[cfg(test)]
+    pub fn threads_with_replies(&self) -> usize {
+        self.latest_in_thread.len()
     }
 
     /// The persona currently addressed within the thread rooted at
@@ -415,8 +428,14 @@ impl ThreadState {
         if let Some(recipient) = recipient {
             self.record_recipient(room_id, event_id, recipient);
         }
-        self.latest_in_thread
-            .insert(thread_root.to_owned(), event_id.to_owned());
+        // #436: only a reply is recorded. A root is already its own fallback,
+        // and it is observed again after its replies (a send's sync echo, a
+        // replay): that is not new thread activity, and must leave the reply
+        // on record in place.
+        if event_id != thread_root {
+            self.latest_in_thread
+                .insert(thread_root.to_owned(), event_id.to_owned());
+        }
         if let Some(task_id) = &env.task_id {
             self.task_roots
                 .entry((room_id.to_owned(), task_id.clone()))
@@ -717,14 +736,9 @@ impl Registry {
         }
     }
 
-    /// Route one inbound envelope into the durable mailbox of every
-    /// locally-hosted persona it's addressed to, per envelope-v1 §7's
-    /// resolution rules — a broadcast (`to: "*"`) fans out to every
-    /// registered persona; a direct `to:` lands only in that persona's
-    /// mailbox; anything else (a persona hosted elsewhere, or a Matrix user
-    /// id) is not ours to keep. This is what makes receipt independent of
-    /// whether any agent is connected right now (D16/D17) — unlike the live
-    /// `dispatch` above, this always runs, for every event.
+    /// The durable mailbox write `on_message` makes for one inbound
+    /// envelope — [`Self::mailbox_recipients`] handed to
+    /// [`Mailbox::deliver_with_matrix`] — with no Matrix metadata.
     #[cfg(test)]
     pub async fn mailbox_deliver(
         &self,
@@ -734,36 +748,31 @@ impl Registry {
         sender: &str,
         env: &Envelope,
     ) -> anyhow::Result<()> {
-        self.mailbox_deliver_with_matrix(own_event, room_id, event_id, sender, env, None)
+        self.mailbox
+            .deliver_with_matrix(
+                &self.mailbox_recipients(own_event, env),
+                room_id,
+                event_id,
+                sender,
+                env,
+                std::future::ready(crate::envelope::MatrixMeta::default()),
+            )
             .await
     }
 
-    /// [`Self::mailbox_deliver`] plus the event's Matrix addressing metadata
-    /// (#194). The same `matrix` goes to every recipient: it describes the
-    /// underlying Matrix event, not the addressing resolution, so a broadcast
-    /// recipient sees exactly what a directly-addressed one would.
-    pub async fn mailbox_deliver_with_matrix(
-        &self,
-        own_event: bool,
-        room_id: &str,
-        event_id: &str,
-        sender: &str,
-        env: &Envelope,
-        matrix: Option<&crate::envelope::MatrixMeta>,
-    ) -> anyhow::Result<()> {
-        for persona in self.mailbox_recipients(own_event, env) {
-            self.mailbox
-                .deliver_with_matrix(persona, room_id, event_id, sender, env, matrix)
-                .await?;
-        }
-        Ok(())
-    }
-
-    /// The set of locally-registered personas that should receive `env` in
-    /// their mailbox (§7). Same-host loop-back rule: when the Matrix sender
-    /// is this daemon's own user, the authoring persona is skipped — same
-    /// nuance as `dispatch`'s `own_event`/`author` handling.
-    fn mailbox_recipients(&self, own_event: bool, env: &Envelope) -> Vec<&str> {
+    /// The locally-registered personas that should receive `env` in their
+    /// durable mailbox, per envelope-v1 §7's resolution rules — a broadcast
+    /// (`to: "*"`) fans out to every registered persona; a direct `to:` lands
+    /// only in that persona's mailbox; anything else (a persona hosted
+    /// elsewhere, or a Matrix user id) is not ours to keep. Filing for these
+    /// is what makes receipt independent of whether any agent is connected
+    /// right now (D16/D17) — unlike the live `dispatch` above, `on_message`
+    /// resolves this for every event.
+    ///
+    /// Same-host loop-back rule: when the Matrix sender is this daemon's own
+    /// user, the authoring persona is skipped — same nuance as `dispatch`'s
+    /// `own_event`/`author` handling.
+    pub fn mailbox_recipients(&self, own_event: bool, env: &Envelope) -> Vec<&str> {
         if env.to == "*" {
             self.personas
                 .iter()
@@ -1871,15 +1880,9 @@ fn resolve_send_thread(
         (None, Some(task_id)) => threads.root_for_task(room_id, task_id),
         (None, None) => None,
     };
-    let relates_to = match &known_root {
-        Some(root) => {
-            let latest = threads
-                .latest_in_thread(root)
-                .unwrap_or_else(|| root.clone());
-            Some(envelope::thread_relation(root, &latest))
-        }
-        None => None,
-    };
+    let relates_to = known_root
+        .as_deref()
+        .map(|root| envelope::thread_relation(root, threads.latest_in_thread(root)));
     (known_root, relates_to)
 }
 
@@ -4169,7 +4172,7 @@ mod tests {
             "$root",
             &thread_env("research_agent", Some("t")),
         );
-        assert_eq!(threads.latest_in_thread("$root").as_deref(), Some("$root"));
+        assert_eq!(threads.latest_in_thread("$root"), "$root");
 
         threads.observe(
             TEST_ROOM,
@@ -4177,10 +4180,48 @@ mod tests {
             "$reply1",
             &thread_env("writer_agent", Some("t")),
         );
+        assert_eq!(threads.latest_in_thread("$root"), "$reply1");
+    }
+
+    /// #436: a standalone event is its own thread root and its own fallback,
+    /// so observing it records no reply. A thread holds one entry however
+    /// many replies it has, and seeing its root again is not one of them.
+    #[test]
+    fn thread_state_records_replies_only_and_one_per_thread() {
+        let mut threads = ThreadState::default();
+        for n in 0..300 {
+            let (id, task) = (format!("${n}"), format!("task_{n}"));
+            // Broadcasts, addressed messages and new tasks alike.
+            let env = match n % 3 {
+                0 => thread_env("*", None),
+                1 => thread_env("research_agent", None),
+                _ => thread_env("research_agent", Some(&task)),
+            };
+            threads.observe(TEST_ROOM, &id, &id, &env);
+            assert_eq!(threads.latest_in_thread(&id), id);
+        }
+        assert_eq!(threads.threads_with_replies(), 0);
+        // Everything else an observation records is still there.
+        assert_eq!(threads.recipient_of(TEST_ROOM, "$0").as_deref(), Some("*"));
         assert_eq!(
-            threads.latest_in_thread("$root").as_deref(),
-            Some("$reply1")
+            threads.target_for_thread("$1").as_deref(),
+            Some("research_agent")
         );
+        assert_eq!(
+            threads.root_for_task(TEST_ROOM, "task_2").as_deref(),
+            Some("$2")
+        );
+
+        let env = thread_env("writer_agent", Some("task_2"));
+        for reply in ["$reply1", "$reply2", "$reply3"] {
+            threads.observe(TEST_ROOM, "$2", reply, &env);
+            assert_eq!(threads.latest_in_thread("$2"), reply);
+            assert_eq!(threads.threads_with_replies(), 1);
+        }
+        // The root comes round again (a send's sync echo, a replay).
+        threads.observe(TEST_ROOM, "$2", "$2", &env);
+        assert_eq!(threads.latest_in_thread("$2"), "$reply3");
+        assert_eq!(threads.threads_with_replies(), 1);
     }
 
     #[test]
@@ -4770,14 +4811,16 @@ mod tests {
             joined_members: Some(2),
             ..Default::default()
         };
+        let env = env_to("@robb:x", "*");
         registry
-            .mailbox_deliver_with_matrix(
-                false,
+            .mailbox
+            .deliver_with_matrix(
+                &registry.mailbox_recipients(false, &env),
                 "!room:x",
                 "$1",
                 "@robb:x",
-                &env_to("@robb:x", "*"),
-                Some(&meta),
+                &env,
+                std::future::ready(meta),
             )
             .await
             .unwrap();
@@ -4824,13 +4867,14 @@ mod tests {
             panic!("expected Envelope");
         };
         registry
-            .mailbox_deliver_with_matrix(
-                false,
+            .mailbox
+            .deliver_with_matrix(
+                &registry.mailbox_recipients(false, &env),
                 "!room:x",
                 "$1",
                 "@safehoused-hostb:x",
                 &env,
-                Some(&envelope::matrix_meta_from_content(&content)),
+                std::future::ready(envelope::matrix_meta_from_content(&content)),
             )
             .await
             .unwrap();
@@ -9060,6 +9104,123 @@ mod tests {
 
             first.accept("$first");
             assert_eq!(writer.reply().await["event_id"], "$first");
+        })
+        .await;
+    }
+
+    /// #436: a send records its own event at once, and sync hands the same
+    /// event back later. By then the task's root can have a reply, and the
+    /// root coming round again is not a newer event: the next send still
+    /// falls back to the reply (§2), before that reply's own echo arrives.
+    #[tokio::test]
+    async fn a_root_echo_leaves_the_newer_reply_as_the_thread_fallback() {
+        within_ten_seconds(async {
+            let (hs, mut sends) = FakeHomeserver::with_held_text_sends().await;
+            let client = hs.logged_in_client().await;
+            let registry = Registry::new(
+                vec!["writer_agent".to_owned(), "research_agent".to_owned()],
+                Mailbox::open_in_memory().unwrap(),
+            );
+            let mut writer = AgentConn::open(&client, &registry, "writer_agent").await;
+            let mut researcher = AgentConn::open(&client, &registry, "research_agent").await;
+
+            writer.send(task_send(FAKE_ROOM, "first")).await;
+            let root = next_held(&mut sends).await.accept("$root");
+            assert_eq!(root.body.get("m.relates_to"), None);
+            assert_eq!(writer.reply().await["event_id"], "$root");
+
+            researcher.send(task_send(FAKE_ROOM, "second")).await;
+            let reply = next_held(&mut sends).await.accept("$reply");
+            assert_eq!(
+                reply.body["m.relates_to"],
+                json!({
+                    "rel_type": "m.thread",
+                    "event_id": "$root",
+                    "is_falling_back": true,
+                    "m.in_reply_to": {"event_id": "$root"},
+                })
+            );
+            assert_eq!(researcher.reply().await["event_id"], "$reply");
+
+            // Sync delivers the root, exactly as the homeserver accepted it.
+            // The reply's echo is still to come.
+            let echo = serde_json::from_value(json!({
+                "type": "m.room.message", "event_id": "$root", "sender": FAKE_BOT,
+                "origin_server_ts": 1, "content": root.body,
+            }))
+            .expect("raw event");
+            let contexts = crate::HandlerContexts {
+                registry,
+                invite_allowlist: Arc::new(None),
+                unknown_persona_ack: true,
+                egress: None,
+                transcriber: None,
+                alone_watch: None,
+            };
+            let room = client
+                .get_room(<&RoomId>::try_from(FAKE_ROOM).unwrap())
+                .expect("joined room");
+            crate::route_timeline_event(&client, &room, &contexts, &echo, crate::Turn::default())
+                .await;
+            // It was routed as the daemon's own event: the other agent hears it.
+            let heard = researcher.reply().await;
+            assert_eq!(heard["event"], "message", "{heard}");
+            assert_eq!(heard["event_id"], "$root", "{heard}");
+
+            writer.send(task_send(FAKE_ROOM, "third")).await;
+            let third = next_held(&mut sends).await.accept("$third");
+            assert_eq!(
+                third.body["m.relates_to"],
+                json!({
+                    "rel_type": "m.thread",
+                    "event_id": "$root",
+                    "is_falling_back": true,
+                    "m.in_reply_to": {"event_id": "$reply"},
+                })
+            );
+            assert_eq!(writer.reply().await["event_id"], "$third");
+        })
+        .await;
+    }
+
+    /// #436: a `thread_root` the daemon has never observed is its own
+    /// fallback. #194: it wins over the root its `task_id` already has, and
+    /// that task keeps its root and its latest reply.
+    #[tokio::test]
+    async fn an_unseen_explicit_thread_root_leaves_an_established_task_thread_alone() {
+        within_ten_seconds(async {
+            let (mut writer, mut researcher, mut sends, _hs) = two_agents_and_held_sends().await;
+
+            writer.send(task_send(FAKE_ROOM, "first")).await;
+            next_held(&mut sends).await.accept("$root");
+            assert_eq!(writer.reply().await["event_id"], "$root");
+            researcher.send(task_send(FAKE_ROOM, "second")).await;
+            next_held(&mut sends).await.accept("$reply");
+            assert_eq!(researcher.reply().await["event_id"], "$reply");
+
+            let mut explicit = task_send(FAKE_ROOM, "in the human's thread");
+            explicit["thread_root"] = json!("$human-thread");
+            researcher.send(explicit).await;
+            let threaded = next_held(&mut sends).await.accept("$threaded");
+            assert_eq!(
+                threaded.body["m.relates_to"],
+                json!({
+                    "rel_type": "m.thread",
+                    "event_id": "$human-thread",
+                    "is_falling_back": true,
+                    "m.in_reply_to": {"event_id": "$human-thread"},
+                })
+            );
+            assert_eq!(researcher.reply().await["event_id"], "$threaded");
+
+            // The task's own thread is where it was.
+            writer.send(task_send(FAKE_ROOM, "third")).await;
+            let third = next_held(&mut sends).await.accept("$third");
+            assert_eq!(
+                third.body["m.relates_to"],
+                envelope::thread_relation("$root", "$reply")
+            );
+            assert_eq!(writer.reply().await["event_id"], "$third");
         })
         .await;
     }
