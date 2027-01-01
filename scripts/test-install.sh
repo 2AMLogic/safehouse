@@ -391,16 +391,22 @@ stub_od "printf ' ab%.0s' {1..33}"
 expect_nothing_created "od prints 33 bytes" "did not return 32 bytes"
 stub_od "printf ' ab%.0s' {1..31}; printf ' AB'"
 expect_nothing_created "od prints uppercase hex" "did not return 32 bytes"
+# The same bytes under a caller whose Bash matches patterns case-insensitively.
+# BASH_ENV rather than BASHOPTS, which macOS's Bash 3.2 does not read.
+printf 'shopt -s nocasematch\n' >"$T/nocasematch.sh"
+EXTRA_ENV=("${ADMIN_ENV[@]}" BASH_ENV="$T/nocasematch.sh")
+expect_nothing_created "od prints uppercase hex, nocasematch inherited" "did not return 32 bytes"
 
 # The real od, given the installer's own arguments but a source of 32 equal
 # bytes in place of the device it names last. Without -v od would print the
 # second of the two identical lines as "*". The passphrase is therefore known
-# here, so its value can be searched for, not only its name.
+# here, so its value can be searched for, not only its name. The caller also
+# has allexport on, which exports a variable each time it is assigned.
 printf 'a%.0s' {1..32} >"$T/repeated"
 REPEATED=$(printf '61%.0s' {1..32})
 # shellcheck disable=SC2016  # the stand-in expands these, not this suite
 stub_od 'exec "$REAL_OD" "${@:1:$#-1}" "$OD_SOURCE"'
-EXTRA_ENV=("${ADMIN_ENV[@]}" REAL_OD="$(command -v od)" OD_SOURCE="$T/repeated")
+EXTRA_ENV=("${ADMIN_ENV[@]}" SHELLOPTS=allexport REAL_OD="$(command -v od)" OD_SOURCE="$T/repeated")
 fresh_home
 run_installer >/dev/null || fail "automated onboarding: installer run failed (output above)"
 check_generated_config "automated onboarding"

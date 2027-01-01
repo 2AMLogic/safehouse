@@ -46,6 +46,12 @@
 #                     Safe to use at any time to refresh an installed pair.
 
 set -euo pipefail
+# Bash options can also arrive from the caller (SHELLOPTS, BASHOPTS, BASH_ENV,
+# `bash -a`). Two of them would undo guarantees made below: allexport exports
+# every variable as it is assigned, secrets included, and nocasematch makes the
+# store passphrase check accept uppercase.
+set +a
+shopt -u nocasematch
 
 # ---------------------------------------------------------------------------
 # Cosmetics + small helpers
@@ -305,7 +311,8 @@ else
 	#
 	# Un-export first: if the caller's environment exported a variable of this
 	# name, the assignment would otherwise hand the new value to every child
-	# process below, the provisioner included.
+	# process below, the provisioner included. (allexport would do the same; it
+	# is turned off at the top.)
 	export -n STORE_PASSPHRASE
 	STORE_PASSPHRASE=$(LC_ALL=C od -A n -v -N 32 -t x1 /dev/urandom) ||
 		die "could not generate the store passphrase — 'od' must be able to read
