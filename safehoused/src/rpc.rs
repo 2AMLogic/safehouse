@@ -5892,6 +5892,68 @@ mod tests {
         assert_eq!(pending().await, 0);
     }
 
+    /// #601: a consuming `check` that fails replies `ok: false` and has
+    /// marked nothing read. A client shows no mail for that reply, so a
+    /// cursor that had already moved would cost it the page, and the count
+    /// of what the retention cap dropped along with it.
+    #[tokio::test]
+    async fn a_failed_consuming_check_leaves_its_mail_for_the_next_check() {
+        let dir = crate::test_support::Scratch::new("sh-rpc-store-id");
+        let db_path = dir.join("mailbox.sqlite3");
+        let registry = Registry::new(
+            vec!["writer_agent".to_owned()],
+            Mailbox::open(&db_path).unwrap(),
+        );
+        let (server, client_side) = UnixStream::pair().expect("socketpair");
+        let client = offline_client().await;
+        let conn_registry = registry.clone();
+        tokio::spawn(async move {
+            let _ = handle_conn(server, client, conn_registry).await;
+        });
+        let (read_half, mut write) = client_side.into_split();
+        let mut read = BufReader::new(read_half);
+        let hello = json!({"op": "hello", "persona": "writer_agent"});
+        call(&mut write, &mut read, hello).await;
+        for i in 0..5 {
+            deliver(&registry, "writer_agent", &format!("$e{i}")).await;
+        }
+        let gc = registry.mailbox.gc_with_cap("writer_agent", 3);
+        gc.await.unwrap();
+
+        // A reply with mail carries a token built from the store id. Make
+        // the id unreadable, as it is in a damaged store, from outside the
+        // daemon's own connection.
+        let store = rusqlite::Connection::open(&db_path).unwrap();
+        let id: String = store
+            .query_row("SELECT value FROM store_identity", [], |row| row.get(0))
+            .unwrap();
+        store
+            .execute("UPDATE store_identity SET value = x'00'", [])
+            .unwrap();
+        // Three unread rows, one to a page: a cursor that moved with each
+        // failure would leave the fourth check an empty mailbox to report.
+        for attempt in 1..=4 {
+            let check = json!({"op": "check", "limit": 1});
+            let reply = call(&mut write, &mut read, check).await;
+            assert_eq!(reply["ok"], false, "attempt {attempt}: {reply}");
+            assert!(
+                reply["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("reading mailbox store identity"),
+                "attempt {attempt}: {reply}"
+            );
+        }
+        store
+            .execute("UPDATE store_identity SET value = ?1", [id])
+            .unwrap();
+
+        let reply = call(&mut write, &mut read, json!({"op": "check"})).await;
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(event_ids(&reply), ["$e2", "$e3", "$e4"]);
+        assert_eq!(reply["evicted_unread"], 2, "{reply}");
+    }
+
     #[test]
     fn read_undecryptable_counts_only_hidden_messages() {
         let sealed = |id: &str| {
