@@ -181,7 +181,7 @@ pub struct Registry {
     undecryptable_waiting: std::sync::atomic::AtomicU64,
     /// The in-progress sync retry/backoff attempt, if any (#85) — mirrors the
     /// existing `"sync error (attempt N), retrying in Ms"` log line
-    /// (`main.rs`'s `retry_sync_attempts`). Cleared back to `None` the moment
+    /// (`main.rs`'s `resilient_sync`). Cleared back to `None` the moment
     /// a sync cycle completes successfully, so `status`'s `connected` field
     /// reflects live reality, not a stale in-backoff snapshot.
     retry_state: std::sync::Mutex<Option<RetryState>>,
@@ -635,7 +635,7 @@ impl Registry {
     /// Record that the sync loop is about to sleep before retry attempt
     /// `attempt`, backing off for `backoff_secs` (#85) — called alongside the
     /// existing `"sync error (attempt N), retrying in Ms"` log line in
-    /// `main.rs::retry_sync_attempts`, so the two never drift apart.
+    /// `main.rs::resilient_sync`, so the two never drift apart.
     pub fn record_retry_attempt(&self, attempt: u32, backoff_secs: u64) {
         *self.retry_state.lock().unwrap() = Some(RetryState {
             attempt,
