@@ -422,13 +422,15 @@ config entirely with the `*_file` references described in "Running it" step 2.
 
 A homeserver-side room-DAG corruption — every send failing
 `500 M_UNKNOWN "cannot create a non-create event in a room with no forward extremities"` — has no
-client-side fix; the room is permanently wedged. `scripts/room-cutover.sh` scripts the recovery: it
-creates a replacement room and invites every publisher/consumer identity you pass, over an
-already-running daemon's socket (the normal, always-encrypted `create_room` RPC), then prints the
-new room ID plus the per-host rollout commands (launchd vs systemd env-layer rollout and the
-egress-allowlist step). Run it with `--dry-run` first to render them without touching the socket.
-Full runbook, including the re-enable order, the dead-room registry and the traps from the incident
-this was built from: [`docs/runbooks/room-cutover.md`](docs/runbooks/room-cutover.md).
+client-side fix. Use `scripts/room-cutover.sh` to create a replacement through the running daemon's
+socket. One `create_room` call requests encryption and invites the publishers and consumers you
+specify. The script prints the new room ID and per-host rollout commands (launchd or systemd and
+the egress allowlist). Run it with `--dry-run` first to preview the commands without touching the
+socket.
+
+Before rollout, confirm that `safehouse-mcp list-rooms` shows `"encrypted": true` for the new room ID.
+See the [cutover runbook](docs/runbooks/room-cutover.md) for the re-enable order, the dead-room
+registry and lessons from the incident.
 
 ## Agent skill (Claude Code, Codex, pi, opencode)
 

@@ -45,11 +45,15 @@ scripts/room-cutover.sh \
   --invite "@safehouse-bot:example.com @safehoused-worker1:example.com @safehoused-worker2:example.com"
 ```
 
-This creates the replacement room (always encrypted — the same `create_room`
-op every other room on the fleet uses) and invites every identity you passed
-in one call, then prints the new room ID plus the per-host rollout commands
-with that ID already substituted in. Every invited bot's own `safehoused`
-auto-joins on its next sync.
+The `create_room` request includes `m.room.encryption` in the replacement
+room's initial state and invites every identity you passed. The script prints
+the new room ID and the per-host rollout commands with that ID substituted in.
+Every invited bot's own `safehoused` auto-joins on its next sync.
+
+**Before rollout**, run `safehouse-mcp list-rooms` and confirm that the new
+room ID shows `"encrypted": true`. A homeserver can accept creation but ignore
+the encryption event (for example, Tuwunel with `allow_encryption = false`).
+The daemon refuses to send to an unencrypted room.
 
 **Live runs require confirmation.** Before calling `create_room` for real, the
 script prints the exact socket/persona/room name it is about to act against
