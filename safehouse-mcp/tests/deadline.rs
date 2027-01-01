@@ -248,7 +248,9 @@ fn mcp_reports_timed_out_calls_and_keeps_serving() {
 }
 
 /// #457: the daemon stops reading after `hello`, so the write of the request
-/// is what runs out of time, part-way through the image.
+/// is what runs out of time, part-way through the image. The deadline is a
+/// long one because an unoptimized shim on a busy machine can take most of a
+/// second to reach its first write of a request this large.
 #[test]
 fn a_stalled_image_upload_is_reported_and_not_retried() {
     let socket = Socket::new("stalled-upload");
@@ -263,7 +265,7 @@ fn a_stalled_image_upload_is_reported_and_not_retried() {
     image.write_all(b"GIF89a").unwrap();
     image.as_file().set_len(10 * 1024 * 1024).unwrap();
 
-    let mut child = shim(&socket.0, "0.5", &[]).spawn().unwrap();
+    let mut child = shim(&socket.0, "5", &[]).spawn().unwrap();
     let mut stdin = child.stdin.take().unwrap();
     for frame in [
         json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params":
@@ -283,7 +285,7 @@ fn a_stalled_image_upload_is_reported_and_not_retried() {
     assert_eq!(replies.len(), 2, "{replies:?}");
     assert_eq!(replies[0]["result"]["isError"], true, "{}", replies[0]);
     let text = replies[0]["result"]["content"][0]["text"].as_str().unwrap();
-    assert!(text.contains("timed out after 0.5s"), "{text}");
+    assert!(text.contains("timed out after 5s"), "{text}");
     assert!(text.contains("the image may have posted"), "{text}");
     assert_eq!(replies[1], json!({"jsonrpc": "2.0", "id": 2, "result": {}}));
 
@@ -291,7 +293,11 @@ fn a_stalled_image_upload_is_reported_and_not_retried() {
     let (mut reader, listener) = daemon.join().unwrap();
     let mut sent = Vec::new();
     reader.read_to_end(&mut sent).unwrap();
-    assert!(sent.starts_with(b"{") && !sent.contains(&b'\n'));
+    assert!(
+        sent.starts_with(b"{") && !sent.contains(&b'\n'),
+        "{} bytes arrived",
+        sent.len()
+    );
     listener.set_nonblocking(true).unwrap();
     assert_eq!(
         listener.accept().unwrap_err().kind(),
