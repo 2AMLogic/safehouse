@@ -1792,7 +1792,7 @@ mod tests {
         // was compared against the resolved cwd `<root>/real/notebook/...`,
         // never matched, and the invocation was **allowed** — a firewall that
         // fails open on exactly the spelling an operator types every day.
-        let tmp = TempDir::new("firewall-symlink");
+        let tmp = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(tmp.path()).unwrap();
         let real = root.join("real");
         fs::create_dir_all(real.join("notebook/src")).unwrap();
@@ -1828,7 +1828,7 @@ mod tests {
         // Fail closed: a rule naming a directory that doesn't exist (yet)
         // cannot be canonicalized, and must keep being matched verbatim rather
         // than being dropped from the rule set.
-        let tmp = TempDir::new("firewall-missing");
+        let tmp = tempfile::tempdir().unwrap();
         let missing = tmp.path().join("not-created-yet");
         assert!(fs::canonicalize(&missing).is_err());
         let rules = vec![Rule::Path(missing.to_string_lossy().into_owned())];
@@ -1899,7 +1899,7 @@ mod tests {
 
     #[test]
     fn git_config_path_finds_plain_repos_worktrees_and_nothing() {
-        let tmp = TempDir::new("git-config");
+        let tmp = tempfile::tempdir().unwrap();
         let repo = tmp.path().join("repo");
         fs::create_dir_all(repo.join(".git")).unwrap();
         fs::write(repo.join(".git/config"), "[remote \"origin\"]\n\turl = x\n").unwrap();
@@ -1933,33 +1933,5 @@ mod tests {
                 .is_none_or(|path| !path.starts_with(tmp.path())),
             "unexpected git config under the temp root: {found:?}"
         );
-    }
-
-    /// Minimal self-cleaning temp directory — the crate is dependency-light on
-    /// purpose (`main.rs` module docs), so no `tempfile` dev-dependency.
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(tag: &str) -> Self {
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
-            let path = env::temp_dir().join(format!(
-                "safehouse-guard-{tag}-{}-{nanos}",
-                std::process::id()
-            ));
-            fs::create_dir_all(&path).unwrap();
-            TempDir(path)
-        }
-        fn path(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
     }
 }
