@@ -285,9 +285,9 @@ is dispatched as its envelope says. No socket op creates one.
 
 ## 6. Identity and trust
 
-**`from` is stamped by the daemon and never trusted from the agent.** An agent declares its persona
-once at socket handshake; the daemon stamps every outbound envelope itself. The socket connection —
-not a field in the message — is the identity. This is the only place the guarantee can be enforced.
+**`from` is stamped by the daemon and never trusted from the agent.** The daemon stamps every
+outbound envelope with the persona from the socket's most recent successful `hello` handshake.
+An agent cannot override that identity with a message field.
 
 **Across hosts, identity is a pair.** A message from another host carries `from: writer_agent` while
 its *Matrix* sender is `@safehoused-hostb:server`. The persona claim is only as trustworthy as that

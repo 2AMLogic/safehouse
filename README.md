@@ -642,6 +642,10 @@ taken from the request parsers in `rpc.rs`. Every op takes an optional `id`, ech
 `hello first`); `status` alone does not need it. `room` is an id, name or alias of a joined room.
 Where the table allows `room` to be omitted, the daemon selects its sole joined room.
 
+After `hello`, each socket receives one push per eligible live event, even when several sockets
+share a persona. A subsequent successful `hello` updates the persona for that socket. A rejected
+`hello` leaves the previous persona in effect. Push lines carry an `event` field and omit `id`.
+
 | Op | Required fields | Optional fields | `hello` | CLI | Documented in |
 |----|-----------------|-----------------|---------|-----|---------------|
 | `hello` | `persona` | | n/a (it is the handshake) | | [Scripting the socket](#scripting-the-socket), [which ops a daemon answers](#scripting-the-socket) (#220) |

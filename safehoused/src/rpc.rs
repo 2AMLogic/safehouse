@@ -1,11 +1,11 @@
 //! Unix-socket RPC — the only door agents have into the room.
 //!
-//! JSON lines, one object per line. First request must be
-//! `{"op":"hello","persona":"..."}`; the daemon gates the persona against the
-//! configured allowlist and stamps it into every outbound envelope (§6 — the
-//! socket connection, not a message field, is the identity). After hello, the
-//! daemon also pushes inbound room events to the connection as
-//! `{"event":"message", ...}` lines (no `id`).
+//! JSON lines, one object per line. Before any op except `status`, send
+//! `{"op":"hello","persona":"..."}`. The daemon checks the persona against
+//! the configured allowlist and stamps it into every outbound envelope (§6).
+//! After hello, the daemon also pushes inbound room events to the connection
+//! as `{"event":"message", ...}` lines (no `id`). Another accepted hello
+//! replaces the connection's persona. A rejected hello leaves it unchanged.
 
 mod file;
 mod socket;
@@ -136,7 +136,9 @@ use crate::{
 };
 
 pub struct Registry {
-    conns: Mutex<HashMap<u64, ConnHandle>>,
+    /// One entry per authenticated socket. Only synchronous map operations
+    /// and unbounded channel sends run under this lock, so Drop can take it.
+    conns: std::sync::Mutex<HashMap<u64, ConnHandle>>,
     next_id: std::sync::atomic::AtomicU64,
     pub personas: Vec<String>,
     /// `(matrix_sender, version)` pairs already surfaced to the human for an
@@ -529,10 +531,24 @@ struct ConnHandle {
     tx: mpsc::UnboundedSender<String>,
 }
 
+/// Held by the connection from its first successful hello until EOF, an
+/// I/O error, or cancellation drops the handler.
+struct PushRegistration<'a> {
+    registry: &'a Registry,
+    id: u64,
+    persona: &'a str,
+}
+
+impl Drop for PushRegistration<'_> {
+    fn drop(&mut self) {
+        self.registry.lock_conns().remove(&self.id);
+    }
+}
+
 impl Registry {
     pub fn new(personas: Vec<String>, mailbox: Mailbox) -> Arc<Self> {
         Arc::new(Self {
-            conns: Mutex::new(HashMap::new()),
+            conns: std::sync::Mutex::new(HashMap::new()),
             next_id: std::sync::atomic::AtomicU64::new(1),
             personas,
             surfaced_unsupported: Mutex::new(HashSet::new()),
@@ -648,13 +664,52 @@ impl Registry {
             .insert((sender.to_owned(), version))
     }
 
+    fn lock_conns(&self) -> std::sync::MutexGuard<'_, HashMap<u64, ConnHandle>> {
+        self.conns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn register_push<'a>(
+        &'a self,
+        req: &Value,
+        tx: &mpsc::UnboundedSender<String>,
+        registration: &mut Option<PushRegistration<'a>>,
+    ) -> Result<()> {
+        let name = req
+            .get("persona")
+            .and_then(Value::as_str)
+            .context("hello requires persona")?;
+        let persona = self
+            .personas
+            .iter()
+            .find(|p| *p == name && envelope::valid_persona(p))
+            .with_context(|| format!("persona {name:?} not in allowlist (config `personas`)"))?;
+
+        let conn = registration.get_or_insert_with(|| PushRegistration {
+            registry: self,
+            id: self
+                .next_id
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            persona,
+        });
+        conn.persona = persona;
+        self.lock_conns().insert(
+            conn.id,
+            ConnHandle {
+                persona: persona.clone(),
+                tx: tx.clone(),
+            },
+        );
+        Ok(())
+    }
+
     /// Deliver an inbound envelope to connected agents. The author persona is
     /// excluded when the event came from this daemon's own Matrix user — that
     /// is the loop-back rule (§7) refined for same-host traffic: local agents
     /// still hear each other; only the author is skipped.
-    pub async fn dispatch(&self, line: &str, own_event: bool, author: &str) {
-        let conns = self.conns.lock().await;
-        for handle in conns.values() {
+    pub fn dispatch(&self, line: &str, own_event: bool, author: &str) {
+        for handle in self.lock_conns().values() {
             if own_event && handle.persona == author {
                 continue;
             }
@@ -917,8 +972,7 @@ async fn handle_conn(stream: UnixStream, client: Client, registry: Arc<Registry>
     let (read_half, mut write_half) = stream.into_split();
     let mut lines = BufReader::new(read_half).lines();
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
-    let mut conn_id: Option<u64> = None;
-    let mut persona: Option<String> = None;
+    let mut registration = None;
 
     loop {
         tokio::select! {
@@ -943,19 +997,8 @@ async fn handle_conn(stream: UnixStream, client: Client, registry: Arc<Registry>
                 let op = req.get("op").and_then(Value::as_str).unwrap_or("");
 
                 let mut reply = if op == "hello" {
-                    match req.get("persona").and_then(Value::as_str) {
-                        Some(p) if envelope::valid_persona(p)
-                            && registry.personas.iter().any(|x| x == p) =>
-                        {
-                            let cid = registry
-                                .next_id
-                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            registry.conns.lock().await.insert(cid, ConnHandle {
-                                persona: p.to_owned(),
-                                tx: tx.clone(),
-                            });
-                            conn_id = Some(cid);
-                            persona = Some(p.to_owned());
+                    match registry.register_push(&req, &tx, &mut registration) {
+                        Ok(()) => {
                             json!({
                                 "ok": true,
                                 "user_id": client.user_id().map(|u| u.to_string()),
@@ -980,11 +1023,7 @@ async fn handle_conn(stream: UnixStream, client: Client, registry: Arc<Registry>
                                 "max_file_bytes": file::MAX_FILE_BYTES,
                             })
                         }
-                        Some(p) => json!({
-                            "ok": false,
-                            "error": format!("persona {p:?} not in allowlist (config `personas`)"),
-                        }),
-                        None => json!({"ok": false, "error": "hello requires persona"}),
+                        Err(e) => json!({"ok": false, "error": e.to_string()}),
                     }
                 } else if op == "status" {
                     // #85: deliberately queryable *before* `hello` — unlike
@@ -1005,14 +1044,13 @@ async fn handle_conn(stream: UnixStream, client: Client, registry: Arc<Registry>
                         .collect();
                     status["rooms"] = rooms_json(&summaries);
                     status
-                } else if persona.is_none() {
-                    json!({"ok": false, "error": "hello first"})
-                } else {
-                    match handle_op(op, &req, persona.as_deref().unwrap(), &client, &registry).await
-                    {
+                } else if let Some(conn) = &registration {
+                    match handle_op(op, &req, conn.persona, &client, &registry).await {
                         Ok(v) => v,
                         Err(e) => json!({"ok": false, "error": format!("{e:#}")}),
                     }
+                } else {
+                    json!({"ok": false, "error": "hello first"})
                 };
                 if let Some(obj) = reply.as_object_mut() {
                     obj.insert("id".into(), id);
@@ -1021,9 +1059,6 @@ async fn handle_conn(stream: UnixStream, client: Client, registry: Arc<Registry>
                 write_half.write_all(b"\n").await?;
             }
         }
-    }
-    if let Some(cid) = conn_id {
-        registry.conns.lock().await.remove(&cid);
     }
     Ok(())
 }
@@ -2907,6 +2942,10 @@ mod tests {
             use std::io::Read;
             let (mut peer, _unanswered_send) = peer.await.unwrap();
             assert!(
+                registry.lock_conns().is_empty(),
+                "cancelled handler still registered"
+            );
+            assert!(
                 registry.root_claims.claim(FAKE_ROOM, NEW_TASK).is_ok(),
                 "send still holds the task's root claim"
             );
@@ -3077,7 +3116,7 @@ mod tests {
 
     #[tokio::test]
     async fn hello_rejects_persona_not_in_allowlist() {
-        let (mut write, mut read, _registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
+        let (mut write, mut read, registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
         send(
             &mut write,
             json!({"op": "hello", "persona": "research_agent"}),
@@ -3089,6 +3128,7 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("not in allowlist"));
+        assert!(registry.lock_conns().is_empty());
     }
 
     #[tokio::test]
@@ -3178,10 +3218,11 @@ mod tests {
         // authenticated persona — a wedged daemon reachable enough to accept
         // a connection but never getting to persona auth is exactly the case
         // liveness checking needs to survive.
-        let (mut write, mut read, _registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
+        let (mut write, mut read, registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
         send(&mut write, json!({"op": "status"})).await;
         let reply = recv(&mut read).await;
         assert_eq!(reply["ok"], true);
+        assert!(registry.lock_conns().is_empty());
     }
 
     #[tokio::test]
@@ -3545,23 +3586,111 @@ mod tests {
         .await;
         recv(&mut read).await;
 
-        registry
-            .dispatch(r#"{"event":"from-self"}"#, true, "writer_agent")
-            .await;
+        registry.dispatch(r#"{"event":"from-self"}"#, true, "writer_agent");
         let nothing = tokio::time::timeout(Duration::from_millis(200), recv(&mut read)).await;
         assert!(
             nothing.is_err(),
             "the authoring persona must not hear its own event"
         );
 
-        registry
-            .dispatch(r#"{"event":"from-other"}"#, true, "research_agent")
-            .await;
+        registry.dispatch(r#"{"event":"from-other"}"#, true, "research_agent");
         let pushed = tokio::time::timeout(Duration::from_millis(200), recv(&mut read))
             .await
             .expect("a different author's own-event should still be delivered");
         assert_eq!(pushed["event"], "from-other");
         assert!(pushed.get("id").is_none(), "pushed events carry no `id`");
+    }
+
+    #[tokio::test]
+    async fn repeated_hello_keeps_one_push_per_socket_until_eof() {
+        within_ten_seconds(async {
+            let client = offline_client().await;
+            let registry = Registry::new(
+                vec!["writer_agent".into()],
+                Mailbox::open_in_memory().unwrap(),
+            );
+            let mut first = AgentConn::open(&client, &registry, "writer_agent").await;
+            let mut second = AgentConn::open(&client, &registry, "writer_agent").await;
+            first
+                .send(json!({"op": "hello", "persona": "writer_agent", "id": 7}))
+                .await;
+            let reply = first.reply().await;
+            assert_eq!(reply["ok"], true);
+            assert_eq!(reply["id"], 7);
+
+            // A second distinct event exposes duplicate pushes without a sleep.
+            registry.dispatch(r#"{"event":"one"}"#, false, "writer_agent");
+            registry.dispatch(r#"{"event":"two"}"#, false, "writer_agent");
+            for conn in [&mut first, &mut second] {
+                assert_eq!(conn.reply().await, json!({"event":"one"}));
+                assert_eq!(conn.reply().await, json!({"event":"two"}));
+            }
+            first.write.shutdown().await.unwrap();
+            first.handler.await.unwrap().unwrap();
+            assert_eq!(registry.lock_conns().len(), 1);
+            registry.dispatch(r#"{"event":"three"}"#, false, "writer_agent");
+            assert_eq!(second.reply().await, json!({"event":"three"}));
+            second.write.shutdown().await.unwrap();
+            second.handler.await.unwrap().unwrap();
+            assert!(registry.lock_conns().is_empty());
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn only_an_accepted_hello_changes_push_filter_and_mailbox() {
+        within_ten_seconds(async {
+            let registry = Registry::new(
+                vec!["writer_agent".into(), "research_agent".into()],
+                Mailbox::open_in_memory().unwrap(),
+            );
+            let mut agent =
+                AgentConn::open(&offline_client().await, &registry, "writer_agent").await;
+            agent
+                .send(json!({"op": "hello", "persona": "research_agent"}))
+                .await;
+            assert_eq!(agent.reply().await["ok"], true);
+            agent
+                .send(json!({"op": "hello", "persona": "unknown"}))
+                .await;
+            assert_eq!(agent.reply().await["ok"], false);
+
+            deliver(&registry, "research_agent", "$research").await;
+            agent.send(json!({"op": "check", "peek": true})).await;
+            assert_eq!(event_ids(&agent.reply().await), ["$research"]);
+            registry.dispatch(r#"{"event":"self"}"#, true, "research_agent");
+            registry.dispatch(r#"{"event":"other"}"#, true, "writer_agent");
+            assert_eq!(agent.reply().await, json!({"event":"other"}));
+            assert_eq!(registry.lock_conns().len(), 1);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn failed_reply_after_client_disconnect_unregisters_socket() {
+        within_ten_seconds(async {
+            let (hs, mut sends) = FakeHomeserver::with_held_text_sends().await;
+            let client = hs.logged_in_client().await;
+            let registry = Registry::new(
+                vec!["writer_agent".into()],
+                Mailbox::open_in_memory().unwrap(),
+            );
+            let mut agent = AgentConn::open(&client, &registry, "writer_agent").await;
+            agent.send(task_send(FAKE_ROOM, "in flight")).await;
+            let held = next_held(&mut sends).await;
+            // Disconnect before the reply, even if another test has forked
+            // a child that briefly holds a copy of the descriptor.
+            let peer = agent.read.into_inner().reunite(agent.write).unwrap();
+            peer.into_std()
+                .unwrap()
+                .shutdown(std::net::Shutdown::Both)
+                .unwrap();
+            held.accept("$accepted");
+            let err = agent.handler.await.unwrap().unwrap_err();
+            assert!(err.is::<io::Error>(), "{err:#}");
+            assert!(registry.lock_conns().is_empty());
+        })
+        .await;
     }
 
     // ---- build_send_envelope — `from` stamping (§6) -----------------------
@@ -8652,7 +8781,7 @@ mod tests {
     struct AgentConn {
         write: tokio::net::unix::OwnedWriteHalf,
         read: BufReader<tokio::net::unix::OwnedReadHalf>,
-        handler: tokio::task::JoinHandle<()>,
+        handler: tokio::task::JoinHandle<Result<()>>,
     }
 
     impl AgentConn {
@@ -8660,10 +8789,7 @@ mod tests {
         /// handler gets a clone of the daemon's one `Client` and `Registry`.
         async fn open(client: &Client, registry: &Arc<Registry>, persona: &str) -> Self {
             let (server, client_side) = UnixStream::pair().expect("socketpair");
-            let (client, registry) = (client.clone(), registry.clone());
-            let handler = tokio::spawn(async move {
-                let _ = handle_conn(server, client, registry).await;
-            });
+            let handler = tokio::spawn(handle_conn(server, client.clone(), registry.clone()));
             let (read_half, mut write) = client_side.into_split();
             let mut read = BufReader::new(read_half);
             send(&mut write, json!({"op": "hello", "persona": persona})).await;
