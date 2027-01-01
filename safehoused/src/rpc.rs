@@ -34,11 +34,12 @@ use matrix_sdk::{
         api::Direction,
         events::reaction::ReactionEventContent,
         events::relation::{Annotation, RelationType},
+        events::room::encryption::RoomEncryptionEventContent,
         events::room::member::MembershipState,
         events::room::message::{AddMentions, TextMessageEventContent},
         events::{
             space::{child::SpaceChildEventContent, parent::SpaceParentEventContent},
-            SyncStateEvent,
+            InitialStateEvent, SyncStateEvent,
         },
         room::RoomType,
         serde::Raw,
@@ -880,18 +881,6 @@ impl Registry {
     }
 }
 
-/// Serialize `(room_id, joined_member_count)` pairs as the `status` reply's
-/// additive `rooms` array. Counts are the SDK's cached values and may be 0
-/// when no room summary has been populated yet.
-fn rooms_json(rooms: &[(String, u64)]) -> Value {
-    Value::Array(
-        rooms
-            .iter()
-            .map(|(id, n)| json!({"room_id": id, "joined_member_count": n}))
-            .collect(),
-    )
-}
-
 fn bind_listener(socket_path: &Path, install_report: Option<&Path>) -> Result<BoundListener> {
     let listener = BoundListener::bind(socket_path)
         .with_context(|| format!("binding {}", socket_path.display()))?;
@@ -1054,14 +1043,22 @@ async fn handle_conn(stream: UnixStream, client: Client, registry: Arc<Registry>
                     // that can open the unix socket at all.
                     //
                     // `rooms` is read from the SDK's local cache only — no
-                    // network request, no wait for a sync.
+                    // network request, no wait for a sync. The counts are the
+                    // SDK's cached values and may be 0 when no room summary
+                    // has been populated yet.
                     let mut status = registry.status();
-                    let summaries: Vec<(String, u64)> = client
-                        .joined_rooms()
-                        .iter()
-                        .map(|r| (r.room_id().to_string(), r.joined_members_count()))
-                        .collect();
-                    status["rooms"] = rooms_json(&summaries);
+                    status["rooms"] = Value::Array(
+                        client
+                            .joined_rooms()
+                            .iter()
+                            .map(|room| {
+                                json!({
+                                    "room_id": room.room_id().as_str(),
+                                    "joined_member_count": room.joined_members_count(),
+                                })
+                            })
+                            .collect(),
+                    );
                     status
                 } else if let Some(conn) = &registration {
                     match handle_op(req, conn.persona, &client, &registry).await {
@@ -1245,21 +1242,19 @@ async fn handle_op(
             }))
         }
         "fetch_media" => {
-            let event_id = req
-                .get("event_id")
-                .and_then(Value::as_str)
-                .context("fetch_media requires `event_id`")?;
-            let event_id = matrix_sdk::ruma::OwnedEventId::try_from(event_id)
-                .map_err(|_| anyhow::anyhow!("event_id {event_id:?} is not an event id"))?;
+            let event_id = parse_event_id("fetch_media", &req)?;
             let room = resolve_room(client, req.get("room").and_then(Value::as_str))?;
             let event = room
                 .event(&event_id, None)
                 .await
                 .context("fetching the event")?;
-            let raw: Value =
-                serde_json::from_str(event.raw().json().get()).context("event json")?;
-            let content = raw.get("content").cloned().unwrap_or(Value::Null);
-            let attachment = envelope::attachment_from_content(&content)
+            // #531: the parsed event is a temporary of this statement, so it
+            // is gone before the download; only the short description of the
+            // attachment outlives it.
+            let attachment = serde_json::from_str::<Value>(event.raw().json().get())
+                .context("event json")?
+                .get("content")
+                .and_then(envelope::attachment_from_content)
                 .context("that event carries no image or file")?;
             let advertised = attachment.get("size").and_then(Value::as_u64).unwrap_or(0);
             anyhow::ensure!(
@@ -1420,7 +1415,8 @@ async fn handle_op(
                 .get("name")
                 .and_then(Value::as_str)
                 .context("create_room requires `name`")?;
-            // A Space (`m.space`) is a container of rooms, not a message room.
+            // We use Spaces for `m.space.child`/`m.space.parent` links.
+            // They carry no messages, so we leave them unencrypted (#27, D6).
             let is_space = req.get("space").and_then(Value::as_bool).unwrap_or(false);
             // Optionally create the room already linked under an existing space,
             // resolved through the same id/name/alias path as everything else.
@@ -1448,6 +1444,15 @@ async fn handle_op(
                 creation.room_type = Some(RoomType::Space);
                 request.creation_content =
                     Some(Raw::new(&creation).context("serializing creation_content")?);
+            } else {
+                // A separate encryption write can fail after invites go out,
+                // leaving an unencrypted room and no room ID in the reply (#521).
+                request.initial_state.push(
+                    InitialStateEvent::with_empty_state_key(
+                        RoomEncryptionEventContent::with_recommended_defaults(),
+                    )
+                    .to_raw_any(),
+                );
             }
             if let Some(invites) = req.get("invite").and_then(Value::as_array) {
                 for user in invites {
@@ -1460,14 +1465,6 @@ async fn handle_op(
                 }
             }
             let room = client.create_room(request).await?;
-            // Encryption decision (see issue #27 / D5): a Space carries no
-            // messages — only `m.space.child`/`m.space.parent` state — so D5's
-            // "every meaningful message goes through the encrypted room"
-            // rationale does not apply, and Element's own convention leaves
-            // Spaces unencrypted. Only message rooms get encryption enabled.
-            if !is_space {
-                room.enable_encryption().await?;
-            }
             let reply = json!({
                 "ok": true,
                 "room_id": room.room_id(),
@@ -2457,8 +2454,8 @@ fn reaction_rows(
     }
 }
 
-/// The `event_id` of a `react`/`redact`/`reactions` request, parsed as a
-/// Matrix event id.
+/// The `event_id` of a `react`/`redact`/`reactions`/`fetch_media`/`fetch_file`
+/// request, parsed as a Matrix event id.
 fn parse_event_id(op: &str, req: &Value) -> Result<OwnedEventId> {
     let event_id = req
         .get("event_id")
@@ -3207,20 +3204,58 @@ mod tests {
         assert_eq!(reply["rooms"], json!([]));
     }
 
-    #[test]
-    fn rooms_json_serializes_ids_and_counts_including_zero() {
-        assert_eq!(rooms_json(&[]), json!([]));
-        let v = rooms_json(&[
-            ("!a:example.org".to_owned(), 3),
-            ("!b:example.org".to_owned(), 0),
-        ]);
-        assert_eq!(
-            v,
-            json!([
-                {"room_id": "!a:example.org", "joined_member_count": 3},
-                {"room_id": "!b:example.org", "joined_member_count": 0},
-            ])
+    #[tokio::test]
+    async fn status_reports_each_joined_room_with_its_cached_member_count() {
+        // The fake sync summarises `FAKE_OTHER_ROOM` as three joined members
+        // and sends no summary for `FAKE_ROOM`, whose count stays zero.
+        let hs = FakeHomeserver::serving(&[FAKE_ROOM, FAKE_OTHER_ROOM], None, None, None).await;
+        let client = hs.logged_in_client().await;
+        // The SDK's own startup requests are over, so any request from here
+        // on would be one `status` made.
+        client
+            .encryption()
+            .wait_for_e2ee_initialization_tasks()
+            .await;
+        let requests_before = hs.requests.lock().unwrap().len();
+        let registry = Registry::new(
+            vec!["writer_agent".to_owned()],
+            Mailbox::open_in_memory().expect("in-memory mailbox for tests"),
         );
+        let (server, client_side) = UnixStream::pair().expect("socketpair");
+        tokio::spawn(async move {
+            let _ = handle_conn(server, client, registry).await;
+        });
+        let (read_half, mut write) = client_side.into_split();
+        let mut read = BufReader::new(read_half);
+
+        // Asked before `hello`, as the health check does.
+        send(&mut write, json!({"op": "status"})).await;
+        let before_hello = recv(&mut read).await;
+        assert_eq!(before_hello["ok"], true, "{before_hello}");
+        let mut rooms = before_hello["rooms"]
+            .as_array()
+            .expect("rooms array")
+            .clone();
+        rooms.sort_by_key(|room| room["room_id"].as_str().map(str::to_owned));
+        assert_eq!(
+            rooms,
+            [
+                json!({"room_id": FAKE_OTHER_ROOM, "joined_member_count": 3}),
+                json!({"room_id": FAKE_ROOM, "joined_member_count": 0}),
+            ]
+        );
+
+        // The handshake changes nothing about it.
+        send(
+            &mut write,
+            json!({"op": "hello", "persona": "writer_agent"}),
+        )
+        .await;
+        assert_eq!(recv(&mut read).await["ok"], true);
+        send(&mut write, json!({"op": "status"})).await;
+        assert_eq!(recv(&mut read).await["rooms"], before_hello["rooms"]);
+
+        assert_eq!(hs.requests.lock().unwrap().len(), requests_before);
     }
 
     #[tokio::test]
@@ -6801,6 +6836,11 @@ mod tests {
                                 "content": {"algorithm": "m.megolm.v1.aes-sha2"},
                             }));
                     }
+                    // #524: only this room gets a summary, so `status` has one
+                    // cached member count to report and one room without any.
+                    if *room == FAKE_OTHER_ROOM {
+                        entry["summary"] = json!({"m.joined_member_count": 3});
+                    }
                     join.insert((*room).to_owned(), entry);
                 }
                 let mut sync = json!({"next_batch": "s1", "rooms": {"join": join}});
@@ -6970,6 +7010,16 @@ mod tests {
                         FAKE_BOT,
                         json!({"membership": "join"}),
                     );
+                    if let Some(events) = body["initial_state"].as_array() {
+                        for event in events {
+                            self.put(
+                                FAKE_CHILD,
+                                event["type"].as_str().expect("initial state event type"),
+                                event["state_key"].as_str().unwrap_or_default(),
+                                event["content"].clone(),
+                            );
+                        }
+                    }
                     self.put(FAKE_CHILD, "m.room.name", "", json!({"name": body["name"]}));
                     Some((200, json!({"room_id": FAKE_CHILD})))
                 }
@@ -7224,9 +7274,8 @@ mod tests {
         ///
         /// Against a `with_space` homeserver (#303) the joined room is
         /// `FAKE_SPACE` instead, and the client keeps syncing in the
-        /// background as the daemon's sync loop does: `create_room` waits on
-        /// a sync twice (the SDK's `enable_encryption`, and #58's wait for the
-        /// new room's name), and would sit out both timeouts without one.
+        /// background as the daemon's sync loop does. `create_room` waits
+        /// for the new room's name to arrive via sync (#58).
         async fn logged_in_client(&self) -> Client {
             let client = Client::builder()
                 .homeserver_url(&self.url)
@@ -7898,6 +7947,36 @@ mod tests {
         assert_eq!(rows[3]["envelope"]["body"], "corrected");
     }
 
+    /// #521: encryption must be part of creation. A later state write can
+    /// fail after the room exists and its invites have gone out.
+    #[tokio::test]
+    async fn create_room_encrypts_only_message_rooms_in_the_create_request() {
+        for (space, kind) in [(false, "room"), (true, "space")] {
+            let hs = FakeHomeserver::with_space(FakeSpaceState::new()).await;
+            let (mut write, mut read) = spawn_live_conn(&hs).await;
+            let reply = ask(
+                &mut write,
+                &mut read,
+                json!({"op": "create_room", "name": "ops", "space": space}),
+            )
+            .await;
+            assert_eq!(reply["ok"], true, "{reply}");
+            assert_eq!(reply["type"], kind);
+            let creates = hs.requests_matching("POST", "/createRoom");
+            assert_eq!(creates.len(), 1, "{creates:?}");
+            assert!(hs
+                .requests_matching("PUT", "/state/m.room.encryption")
+                .is_empty());
+
+            let encryption = hs.space_state(FAKE_CHILD, "m.room.encryption", "");
+            if space {
+                assert!(encryption.is_none());
+            } else {
+                assert_eq!(encryption.unwrap()["algorithm"], "m.megolm.v1.aes-sha2");
+            }
+        }
+    }
+
     /// `create_room` for a message room under `FAKE_SPACE` (#303).
     fn create_under_space() -> Value {
         json!({"op": "create_room", "id": 1, "name": "ops", "parent": FAKE_SPACE})
@@ -8389,6 +8468,89 @@ mod tests {
                 "size": data.len(), "data_base64": encoded,
             })
         );
+        assert_eq!(hs.requests_matching("GET", "/download/").len(), 1);
+    }
+
+    /// #531: what `fetch_media` refuses from the request alone, and from the
+    /// event's own description of its attachment.
+    #[tokio::test]
+    async fn fetch_media_refuses_a_bad_id_and_an_oversized_attachment_undownloaded() {
+        let hs = FakeHomeserver::with_files().await;
+        let (mut write, mut read) = spawn_live_conn(&hs).await;
+        for (req, error) in [
+            (
+                json!({"op": "fetch_media", "id": 1}),
+                "fetch_media requires `event_id`",
+            ),
+            (
+                json!({"op": "fetch_media", "id": 1, "event_id": 7}),
+                "fetch_media requires `event_id`",
+            ),
+            (
+                json!({"op": "fetch_media", "id": 1, "event_id": "nope"}),
+                "event_id \"nope\" is not an event id",
+            ),
+        ] {
+            let reply = ask(&mut write, &mut read, req).await;
+            assert_eq!(reply, json!({"ok": false, "id": 1, "error": error}));
+        }
+        assert!(hs.requests_matching("GET", "/event/").is_empty());
+
+        // Neither `m.file` has the `body` the typed event requires, so which
+        // error comes back shows which check ran first.
+        let file = |size: usize| {
+            json!({"msgtype": "m.file", "filename": "big.bin",
+                   "url": "mxc://example.org/0", "info": {"size": size}})
+        };
+        hs.files.lock().unwrap().as_mut().unwrap().events.extend([
+            (
+                "$over".to_owned(),
+                "m.room.message".to_owned(),
+                file(super::MAX_FETCH_BYTES + 1),
+            ),
+            (
+                "$within".to_owned(),
+                "m.room.message".to_owned(),
+                file(super::MAX_FETCH_BYTES),
+            ),
+            (
+                "$text".to_owned(),
+                "m.room.message".to_owned(),
+                json!({"msgtype": "m.text", "body": "hi"}),
+            ),
+        ]);
+        let reply = ask(
+            &mut write,
+            &mut read,
+            json!({"op": "fetch_media", "id": 2, "event_id": "$over"}),
+        )
+        .await;
+        assert_eq!(
+            reply,
+            json!({
+                "ok": false, "id": 2,
+                "error": "attachment is 10485761 bytes; fetch_media returns at most 10 MiB",
+            })
+        );
+        let reply = ask(
+            &mut write,
+            &mut read,
+            json!({"op": "fetch_media", "event_id": "$within"}),
+        )
+        .await;
+        assert!(
+            refusal(&reply).starts_with("deserializing the event"),
+            "{reply}"
+        );
+        let reply = ask(
+            &mut write,
+            &mut read,
+            json!({"op": "fetch_media", "event_id": "$text"}),
+        )
+        .await;
+        assert_eq!(refusal(&reply), "that event carries no image or file");
+        assert_eq!(hs.requests_matching("GET", "/event/").len(), 3);
+        assert!(hs.requests_matching("GET", "/download/").is_empty());
     }
 
     #[tokio::test]

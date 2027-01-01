@@ -82,7 +82,7 @@
 //! [`Mailbox::deliver_redaction`]). A missing or undecryptable message is
 //! never a deletion signal — only these explicit rows are.
 
-use std::path::Path;
+use std::{collections::HashSet, path::Path};
 
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
@@ -844,17 +844,18 @@ impl Mailbox {
             .context("reading the next queued event")
     }
 
-    /// The queued events of a room as JSON, oldest first.
-    pub async fn deferred_events(&self, room_id: &str) -> Result<Vec<String>> {
+    /// The IDs of a room's queued events, mail and history alike. Answered
+    /// from the `(room_id, event_id)` index, so no event body is read.
+    pub async fn deferred_event_ids(&self, room_id: &str) -> Result<HashSet<String>> {
         let conn = self.conn.lock().await;
         let mut stmt = conn
-            .prepare("SELECT event FROM deferred WHERE room_id = ?1 ORDER BY seq")
-            .context("preparing queued events query")?;
+            .prepare("SELECT event_id FROM deferred WHERE room_id = ?1")
+            .context("preparing queued event IDs query")?;
         let rows = stmt
             .query_map([room_id], |row| row.get(0))
-            .context("reading queued events")?;
+            .context("reading queued event IDs")?;
         rows.collect::<rusqlite::Result<_>>()
-            .context("reading queued event row")
+            .context("reading queued event ID row")
     }
 
     /// Whether more than `limit` events are queued in `room_id`, history rows
@@ -1366,6 +1367,7 @@ impl Mailbox {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::Scratch;
 
     fn env(from: &str, to: &str, body: &str) -> Envelope {
         crate::test_support::envelope(from, to, "chat", body)
@@ -1426,6 +1428,20 @@ mod tests {
         assert_eq!(kept.len() as i64, MAX_UNDECRYPTABLE);
         assert_eq!(kept[0], waiting("!b", "$e1"));
         assert_eq!(kept.last(), Some(&waiting("!b", "$new")));
+    }
+
+    /// #442: thread replay stops at whatever is queued, mail or history.
+    #[tokio::test]
+    async fn deferred_event_ids_cover_one_room_and_both_kinds_of_event() {
+        let mb = Mailbox::open_in_memory().unwrap();
+        mb.defer("!r", "$mail", "{}", true, None).await.unwrap();
+        mb.defer("!r", "$history", "{}", false, None).await.unwrap();
+        mb.defer("!other", "$elsewhere", "{}", true, None)
+            .await
+            .unwrap();
+        let ids = mb.deferred_event_ids("!r").await.unwrap();
+        assert_eq!(ids, HashSet::from(["$mail", "$history"].map(String::from)));
+        assert!(mb.deferred_event_ids("!quiet").await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -3346,10 +3362,8 @@ mod tests {
 
     #[tokio::test]
     async fn pre_existing_mailbox_db_without_redacts_column_is_upgraded() {
-        let dir = std::env::temp_dir().join(format!("sh-mbx-redacts-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = Scratch::new("sh-mbx-redacts");
         let path = dir.join("mailbox.db");
-        let _ = std::fs::remove_file(&path);
         let e = env("@robb:x", "writer_agent", "old row");
         {
             let conn = Connection::open(&path).unwrap();
@@ -3384,7 +3398,6 @@ mod tests {
         // The new redaction row targets it explicitly.
         assert_eq!(got[1].event_id, "$redaction1");
         assert_eq!(got[1].redaction.as_ref().unwrap().redacts, "$old");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -3408,10 +3421,8 @@ mod tests {
 
     #[tokio::test]
     async fn pre_existing_mailbox_db_without_matrix_column_is_upgraded() {
-        let dir = std::env::temp_dir().join(format!("sh-mbx-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = Scratch::new("sh-mbx");
         let path = dir.join("mailbox.db");
-        let _ = std::fs::remove_file(&path);
         let e = env("@robb:x", "writer_agent", "old row");
         {
             let conn = Connection::open(&path).unwrap();
@@ -3451,7 +3462,6 @@ mod tests {
         assert_eq!(got.len(), 2);
         assert!(got[0].matrix.is_none());
         assert_eq!(got[1].matrix.as_ref().unwrap().mentions, vec!["@bot:x"]);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// #364: a store written before `evicted.acked` existed keeps its pending
