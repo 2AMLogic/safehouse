@@ -64,6 +64,12 @@ to skip the prompt for scripted/non-interactive use; without a tty on stdin
 and without `--yes`, the script refuses to proceed rather than run
 unattended against a live socket.
 
+**A flag is never a value.** `--room-name` and `--invite` refuse `--dry-run`,
+`--help` and `-h` as their value and stop before anything is sent. A scripted
+call that loses its room name (`--yes --room-name --dry-run --invite ""`)
+would otherwise create a live room named `--dry-run` with the prompt already
+skipped. Any other value is kept as given, leading dashes included.
+
 **Try it dry first.** `scripts/room-cutover.sh --dry-run` (with or without
 `--room-name`/`--invite`) renders the exact JSON-RPC frame that would be sent
 and the rollout commands, without opening the daemon socket at all — this is

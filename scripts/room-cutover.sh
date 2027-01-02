@@ -55,6 +55,12 @@
 #                       non-dry-run invocation.
 #   -h, --help         Show this help.
 #
+# --room-name and --invite take the next word as their value. The words
+# --dry-run, --help and -h are refused there: `--room-name --dry-run` is an
+# error that names both, not a room called "--dry-run", so a scripted call that
+# loses a value cannot go live under --yes in place of the preview it asked
+# for. Any other value is kept as given, leading dashes included.
+#
 # Safety gate on the live path: a non-dry-run invocation prints the exact
 # SAFEHOUSED_SOCKET / SAFEHOUSE_PERSONA / room name it is about to act
 # against and then requires you to type the room name back before
@@ -99,8 +105,11 @@ usage() {
 
 DRY_RUN=0
 ROOM_NAME=""
-INVITE_LIST=""
-INVITE_GIVEN=0
+# INVITE_LIST stays unset until --invite is given: that is how an omitted
+# --invite is told apart from an explicitly empty --invite "" further down.
+# Unsetting it here also drops an INVITE_LIST inherited from the environment,
+# which would otherwise pass for a list the operator chose.
+unset INVITE_LIST
 CONFIRMED=0
 
 while [ $# -gt 0 ]; do
@@ -114,15 +123,24 @@ while [ $# -gt 0 ]; do
 		CONFIRMED=1
 		shift
 		;;
-	--room-name)
-		[ $# -ge 2 ] || die "--room-name requires a value"
-		ROOM_NAME="$2"
-		shift 2
-		;;
-	--invite)
-		[ $# -ge 2 ] || die "--invite requires a value"
-		INVITE_LIST="$2"
-		INVITE_GIVEN=1
+	--room-name | --invite)
+		# Both options take the next word as their value, so both go through
+		# the one check. A word that asks for a preview or for help is never
+		# that value: taking it literally would turn
+		# `--yes --room-name --dry-run --invite ""` into a live create_room
+		# for a room named "--dry-run". Any other value is kept as given,
+		# leading dashes included.
+		[ $# -ge 2 ] || die "$1 requires a value"
+		case "$2" in
+		--dry-run | --help | -h)
+			die "$1 requires a value, but the next argument is the flag $2 — nothing was sent"
+			;;
+		esac
+		if [ "$1" = "--room-name" ]; then
+			ROOM_NAME="$2"
+		else
+			INVITE_LIST="$2"
+		fi
 		shift 2
 		;;
 	*) die "unknown argument: $1 (try --help)" ;;
@@ -140,7 +158,7 @@ fi
 # Only an omitted --invite is missing. An explicitly empty --invite "" is the
 # operator's choice of zero invitees (a scratch room is a legitimate live-run
 # test) and is kept as given, in the preview too.
-if [ "$INVITE_GIVEN" -eq 0 ]; then
+if [ -z "${INVITE_LIST+x}" ]; then
 	[ "$DRY_RUN" -eq 1 ] || die "--invite is required (or pass --dry-run)"
 	INVITE_LIST="@safehouse-bot:example.com @safehoused-worker1:example.com"
 	warn "--invite not given — using sample identities for this dry run"
