@@ -447,9 +447,18 @@ fn fetch_media_prints_the_path_of_the_file_it_saved() {
 
 #[test]
 fn a_fetch_media_refusal_is_printed_and_exits_1() {
-    let daemon = media_daemon(Some("no attachment on $pdf:x"));
+    let diagnostic = r#"attachment type "application/zip" isn't served"#;
+    let daemon = media_daemon(Some(diagnostic));
     let scratch = scratch();
-    let healthy = run(fetch_media(&daemon, scratch.path(), &[]), Reader::Stays);
+    let output = scratch.path().join("out.bin");
+    let healthy = run(
+        fetch_media(
+            &daemon,
+            scratch.path(),
+            &["--output", output.to_str().unwrap()],
+        ),
+        Reader::Stays,
+    );
     let closed = run(
         fetch_media(&daemon, scratch.path(), &[]),
         Reader::GoneBeforeStart,
@@ -457,11 +466,15 @@ fn a_fetch_media_refusal_is_printed_and_exits_1() {
 
     for run in [&healthy, &closed] {
         assert_eq!(run.status.code(), Some(1), "{}", run.stderr);
-        assert_eq!(run.json()["ok"], false);
-        assert_eq!(run.json()["error"], "no attachment on $pdf:x");
+        let printed = run.json();
+        assert_eq!(printed["ok"], false);
+        assert_eq!(printed["error"], diagnostic);
+        let notice = printed["untrusted_content"].as_str().unwrap();
+        assert!(notice.contains("UNTRUSTED ROOM CONTENT"), "{notice}");
     }
     assert!(closed.stdout == healthy.stdout);
-    assert!(files_under(scratch.path()).is_empty());
+    assert_eq!(daemon.ops(), ["fetch_media", "fetch_media"]);
+    assert_eq!(fs::read_dir(scratch.path()).unwrap().count(), 0);
 }
 
 /// The file a caller never heard of is removed, as it is with stderr open.
