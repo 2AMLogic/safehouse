@@ -9681,7 +9681,7 @@ mod tests {
         // /bin/cat "speaks" its stdin verbatim.
         let registry = tts_registry("cat", tts::SpeakWhen::VoiceReply, 10);
         human_sent(&registry, true).await;
-        let (mut write, mut read) = spawn_live_conn_with(&hs, registry).await;
+        let (mut write, mut read) = spawn_live_conn_with(&hs, registry.clone()).await;
         let reply = call(
             &mut write,
             &mut read,
@@ -9732,14 +9732,10 @@ mod tests {
         let spoken = tts::spoken_text("**Done.** It works.", 2000);
         assert_eq!(spoken, "Done. It works.");
         assert_eq!(audio["info"]["size"], json!(spoken.len()));
-    }
 
-    #[tokio::test]
-    async fn a_typed_message_before_the_reply_keeps_it_text_only() {
-        let hs = FakeHomeserver::start().await;
-        let registry = tts_registry("cat", tts::SpeakWhen::VoiceReply, 10);
+        // A typed message from the same sender clears the voice note's flag,
+        // so the next reply on this connection is text only.
         human_sent(&registry, false).await;
-        let (mut write, mut read) = spawn_live_conn_with(&hs, registry).await;
         let reply = call(
             &mut write,
             &mut read,
@@ -9750,7 +9746,7 @@ mod tests {
         assert_eq!(reply["event_id"], json!(FAKE_TEXT_ID));
         assert!(reply.get("audio_event_id").is_none(), "{reply}");
         assert!(reply.get("audio_error").is_none(), "{reply}");
-        assert_eq!(send_order(&hs), ["text"]);
+        assert_eq!(send_order(&hs), ["text", "upload", "audio", "text"]);
     }
 
     #[tokio::test]
