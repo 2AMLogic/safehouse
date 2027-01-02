@@ -508,37 +508,34 @@ impl ThreadState {
 /// and a claim is released from `Drop`, which cannot await.
 #[derive(Default)]
 struct RootClaims {
-    /// `(room_id, task_id)` -> the far end of the claim held by the send
-    /// establishing that root. An entry exists exactly as long as its claim.
-    in_flight: std::sync::Mutex<HashMap<(String, String), watch::Receiver<()>>>,
+    /// `(room_id, task_id)` -> the channel that closes when the send
+    /// establishing that root releases its claim. Nothing is ever sent on it.
+    /// An entry exists exactly as long as its claim.
+    in_flight: std::sync::Mutex<HashMap<(String, String), watch::Sender<()>>>,
 }
 
 impl RootClaims {
     /// Claim the right to establish `task_id`'s root in `room_id`. `Err`
-    /// means another send already holds it: wait for
-    /// [`RootInFlight::released`], then look the root up again.
+    /// means another send already holds it: wait for the receiver's
+    /// `changed()`, which returns once that claim is released, then look the
+    /// root up again.
     ///
     /// Call this while holding the `threads` lock that just showed no root.
     /// The claimant records its root under that same lock before releasing,
     /// so a send that sees neither a root nor a claim really is the first.
-    fn claim(&self, room_id: &str, task_id: &str) -> Result<RootClaim<'_>, RootInFlight> {
+    fn claim(&self, room_id: &str, task_id: &str) -> Result<RootClaim<'_>, watch::Receiver<()>> {
         let key = (room_id.to_owned(), task_id.to_owned());
         let mut in_flight = self.lock();
         if let Some(held) = in_flight.get(&key) {
-            return Err(RootInFlight(held.clone()));
+            return Err(held.subscribe());
         }
-        let (released, held) = watch::channel(());
-        in_flight.insert(key.clone(), held);
-        Ok(RootClaim {
-            claims: self,
-            key,
-            _released: released,
-        })
+        in_flight.insert(key.clone(), watch::Sender::new(()));
+        Ok(RootClaim { claims: self, key })
     }
 
     /// The map is consistent after every operation, so a panic elsewhere
     /// while it was locked leaves nothing to distrust.
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<(String, String), watch::Receiver<()>>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<(String, String), watch::Sender<()>>> {
         self.in_flight
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -551,27 +548,14 @@ impl RootClaims {
 struct RootClaim<'a> {
     claims: &'a RootClaims,
     key: (String, String),
-    /// Dropped with the claim, which is what wakes the waiting sends.
-    _released: watch::Sender<()>,
 }
 
 impl Drop for RootClaim<'_> {
     fn drop(&mut self) {
-        // The entry goes first and `_released` after this body, so a send
-        // woken by the release never finds the finished claim still listed.
-        self.claims.lock().remove(&self.key);
-    }
-}
-
-/// Another send's [`RootClaim`] on the pair this send wants (#299).
-struct RootInFlight(watch::Receiver<()>);
-
-impl RootInFlight {
-    /// Wait until that claim is released, however its send ended.
-    async fn released(mut self) {
-        // A claim never publishes a value, so this ends only when the claim
-        // is dropped, which `changed` reports as an error.
-        while self.0.changed().await.is_ok() {}
+        // Dropping the sender wakes the waiting sends. It is bound so that it
+        // outlives the map lock: a send woken by it finds the entry gone and
+        // the lock free.
+        let _released = self.claims.lock().remove(&self.key);
     }
 }
 
@@ -1075,7 +1059,7 @@ async fn handle_op(
             // task at the same moment still end up in one thread.
             let room_id = room.room_id().as_str();
             let (known_root, relates_to, should_speak, root_claim) = loop {
-                let in_flight = {
+                let mut in_flight = {
                     let threads = registry.threads.lock().await;
                     let (root, relation) = resolve_send_thread(&threads, room_id, &outbound);
                     // No root with a `task_id` means no explicit `thread_root`
@@ -1104,7 +1088,9 @@ async fn handle_op(
                     }
                 };
                 // The thread-state lock is released; only this send waits.
-                in_flight.released().await;
+                // Closing is the only change a claim's channel ever sees, so
+                // the error is the release, however the other send ended.
+                let _ = in_flight.changed().await;
             };
 
             let content = envelope::to_event_content(env, relates_to);
@@ -10599,7 +10585,9 @@ mod tests {
         let Ok(first) = claims.claim(TEST_ROOM, "t") else {
             panic!("nothing else is establishing this root");
         };
-        let Err(second) = claims.claim(TEST_ROOM, "t") else {
+        let (Err(mut second), Err(mut third)) =
+            (claims.claim(TEST_ROOM, "t"), claims.claim(TEST_ROOM, "t"))
+        else {
             panic!("the pair is already claimed");
         };
         // Another room and another task are separate roots.
@@ -10607,7 +10595,7 @@ mod tests {
         let other_task = claims.claim(TEST_ROOM, "u");
         assert!(other_room.is_ok() && other_task.is_ok());
 
-        let mut released = Box::pin(second.released());
+        let mut released = Box::pin(second.changed());
         assert!(
             released.as_mut().now_or_never().is_none(),
             "a send waits for as long as the claim is held"
@@ -10615,7 +10603,11 @@ mod tests {
         // Success, failure and cancellation all end the same way: the send
         // establishing the root drops its claim.
         drop(first);
-        assert!(released.now_or_never().is_some());
+        assert!(matches!(released.now_or_never(), Some(Err(_))));
+        assert!(
+            matches!(third.changed().now_or_never(), Some(Err(_))),
+            "a send that first polls after the release still sees it"
+        );
         assert!(
             claims.claim(TEST_ROOM, "t").is_ok(),
             "once released, the pair can be claimed again"
