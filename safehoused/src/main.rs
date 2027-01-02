@@ -4355,7 +4355,7 @@ mod sync_retry_tests {
 #[cfg(test)]
 mod live_transcript_tests {
     use super::*;
-    use crate::test_support::{live_voice_notes, offline_client};
+    use crate::test_support::{live_voice_notes, model_runs, offline_client, Scratch};
 
     fn audio_event() -> (OriginalSyncRoomMessageEvent, Value) {
         audio_event_lasting(41_500)
@@ -4420,6 +4420,42 @@ mod live_transcript_tests {
         .await;
         let body = content["body"].as_str().unwrap().to_owned();
         assert!(body.contains("max_seconds"), "{body}");
+        assert_eq!(
+            voice.stored("$voice:example.org").await.as_deref(),
+            Some(body.as_str())
+        );
+    }
+
+    /// #707: 250 ms over the cap is over the cap. Rounded to the second it
+    /// read 10:00, and the whole note was downloaded and transcribed.
+    #[tokio::test]
+    async fn a_note_milliseconds_over_the_cap_is_skipped_with_no_download_or_post() {
+        let scratch = Scratch::new("safehoused-live-over-cap");
+        let runs = scratch.join("runs");
+        let client = offline_client().await;
+        // `post_transcript` is on, and the command has no placeholder.
+        let voice = live_voice_notes(&client, Some(&runs));
+        let (event, mut content) = audio_event_lasting(600_250);
+        let posted = transcribe_audio_body(
+            Some(&voice),
+            &client,
+            &event,
+            "!r:example.org",
+            &mut content,
+            None,
+        )
+        .await;
+        assert!(posted.is_none(), "nothing is posted to the room");
+        assert_eq!(model_runs(&runs), 0);
+        // The offline client cannot download: had the daemon tried, the
+        // reason would be that failure, and it would not be stored.
+        let body = content["body"].as_str().unwrap().to_owned();
+        assert_eq!(
+            body,
+            "🎙 (audio, 10:00 — not transcribed: 10:00.250 is longer than the 10:00 \
+             transcribe.max_seconds cap, and transcribe.command has no \
+             {max_seconds}/{max_millis} placeholder to trim with) voice-message-recording.ogg"
+        );
         assert_eq!(
             voice.stored("$voice:example.org").await.as_deref(),
             Some(body.as_str())
@@ -4532,6 +4568,8 @@ mod catch_up_tests {
         stall_send_containing: Option<String>,
         /// Messages the daemon has sent.
         sends: usize,
+        /// Media the daemon has downloaded.
+        downloads: usize,
         /// Report [`ROOM`] as left.
         leaving: bool,
         /// Whether `/join` is refused, as it is for an invite the server has
@@ -4906,7 +4944,10 @@ mod catch_up_tests {
                 403,
                 json!({"errcode": "M_FORBIDDEN", "error": "history inaccessible"}),
             ),
-            ("GET", p) if p.contains("/download/") => (200, json!("audio")),
+            ("GET", p) if p.contains("/download/") => {
+                log.lock().unwrap().downloads += 1;
+                (200, json!("audio"))
+            }
             // A backward page ending before `from`, with redactions applied.
             ("GET", p) if p.ends_with("/messages") => {
                 let param = |name: &str| query.split('&').find_map(|kv| kv.strip_prefix(name));

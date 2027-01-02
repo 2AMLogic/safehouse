@@ -310,10 +310,14 @@ recovery_passphrase = "change-me-as-well"
 # stream itself, so over-long audio is not transcribed at all and the body says
 # why. Defaults to 600 (10 minutes).
 #
-# The placeholder is always substituted when present — the configured cap on
-# short audio, the trim length on over-long audio — so it is the wrapper's job
-# to treat the value as a true ceiling (ffmpeg `-t`, as above) rather than a
-# duration to process.
+# The cap is exact: the event's advertised duration is compared in
+# milliseconds, so a note even 1 ms over it counts as over-long. (Durations
+# are rounded to the second only where a body shows them.)
+#
+# The placeholder is always substituted when present, and always with the
+# configured cap, on short and over-long audio alike — so it is the wrapper's
+# job to treat the value as a true ceiling (ffmpeg `-t`, as above) rather than
+# a duration to process.
 # max_seconds = 600
 #
 # Wall-clock cap on the transcriber subprocess (it is killed on expiry), on
