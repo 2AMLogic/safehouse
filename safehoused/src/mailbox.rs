@@ -247,11 +247,13 @@ fn gc_persona(tx: Transaction<'_>, persona: &str, cap: i64) -> Result<()> {
     let cursor = read_cursor(&tx, persona).context("reading mailbox cursor for gc")?;
 
     let consumed_dropped = tx
-        .execute(DROP_CONSUMED_SQL, params![persona, cursor])
+        .prepare_cached(DROP_CONSUMED_SQL)
+        .and_then(|mut stmt| stmt.execute(params![persona, cursor]))
         .context("dropping consumed mailbox rows")?;
 
     let capped_dropped = tx
-        .execute(CAP_UNCONSUMED_SQL, params![persona, cap])
+        .prepare_cached(CAP_UNCONSUMED_SQL)
+        .and_then(|mut stmt| stmt.execute(params![persona, cap]))
         .context("capping unconsumed mailbox backlog")?;
 
     if capped_dropped > 0 {
@@ -3293,6 +3295,24 @@ mod tests {
         let conn = mailbox.conn.lock().await;
         let stmt = conn.prepare_cached(READ_CURSOR_SQL).unwrap();
         assert_eq!(stmt.get_status(rusqlite::StatementStatus::Run), 4);
+    }
+
+    #[tokio::test]
+    async fn mail_and_redactions_reuse_both_cleanup_deletes() {
+        let mailbox = with_read_mail(Mailbox::open_in_memory().unwrap()).await;
+        for persona in ["research_agent", "writer_agent", "writer_agent"] {
+            deliver_one_redaction(&mailbox, persona, "$gone", "$read")
+                .await
+                .unwrap();
+        }
+        assert_eq!(events_in(&mailbox, "messages").await, ["$gone"]);
+
+        // One message and two newly filed redactions. The replay skips cleanup.
+        let conn = mailbox.conn.lock().await;
+        for sql in [DROP_CONSUMED_SQL, CAP_UNCONSUMED_SQL] {
+            let stmt = conn.prepare_cached(sql).unwrap();
+            assert_eq!(stmt.get_status(rusqlite::StatementStatus::Run), 3, "{sql}");
+        }
     }
 
     #[tokio::test]
