@@ -135,7 +135,12 @@ fn main() -> Result<()> {
     // server below — see AC "no subcommand preserves existing behavior".
     if let Some(sub) = line.sub {
         if let Some(command) = build_cli_op(&sub, line.fields)? {
-            return run_cli(&sub, command);
+            // A refusal exits non-zero, so scripts can check `$?` without
+            // parsing JSON.
+            if run_cli_to(&sub, command, &mut std::io::stdout(), &env::temp_dir())? {
+                return Ok(());
+            }
+            std::process::exit(1);
         }
         if !sub.starts_with('-') {
             eprintln!("safehouse-mcp: unknown subcommand {sub:?}");
@@ -669,10 +674,10 @@ fn acknowledge(token: String) {
     );
 }
 
-/// Runs one CLI subcommand: hello, op, print the JSON reply, exit non-zero
-/// if the daemon reported `ok: false` (so scripts can check `$?` without
-/// parsing JSON). Connection/protocol failures propagate as `Err` so `main`
-/// reports them the same way it reports any other startup error.
+/// Runs one CLI subcommand: hello, op, print the JSON reply to `stdout`.
+/// Returns the reply's `ok`, which `main` turns into the exit status.
+/// Connection/protocol failures propagate as `Err` so `main` reports them the
+/// same way it reports any other startup error.
 ///
 /// For the two ops that return someone else's words (`read`/`check`), the
 /// reply is fenced as untrusted content (#181). The fence markers go to
@@ -692,16 +697,6 @@ fn acknowledge(token: String) {
 /// same in `untrusted_content`, so a failed write there is passed over. It
 /// must not stop the reply from being printed, change the exit status or
 /// skip the `ack`. Only stdout decides whether the reply was delivered.
-fn run_cli(sub: &str, command: CliCommand) -> Result<()> {
-    let ok = run_cli_to(sub, command, &mut std::io::stdout(), &env::temp_dir())?;
-    if ok {
-        Ok(())
-    } else {
-        std::process::exit(1);
-    }
-}
-
-/// [`run_cli`] writing to `stdout`; returns the reply's `ok`.
 fn run_cli_to(
     sub: &str,
     command: CliCommand,
