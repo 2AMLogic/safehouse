@@ -12,6 +12,8 @@
 mod common;
 #[path = "../src/test_support/refused.rs"]
 mod refused;
+#[path = "../src/test_support/scratch_dir.rs"]
+mod scratch_dir;
 
 use std::{
     collections::BTreeMap,
@@ -21,11 +23,11 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
     },
     thread,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 use common::write_config;
@@ -48,20 +50,7 @@ struct Scratch(PathBuf);
 
 impl Scratch {
     fn new() -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "safehoused-first-login-{}-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-            COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
-        // `create_dir`, not `create_dir_all`: never adopt a directory an
-        // earlier run left under the same name.
-        fs::create_dir(&dir).unwrap();
-        Self(dir)
+        Self(scratch_dir::tempdir("safehoused-first-login"))
     }
 }
 
