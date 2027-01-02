@@ -12,14 +12,10 @@
 
 use std::{
     fs,
-    io::{BufRead, BufReader, Read, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
-    path::PathBuf,
     process::{Command, Output},
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc, Mutex,
-    },
+    sync::{Arc, Mutex},
 };
 
 const ROOM: &str = "!admin:example.test";
@@ -180,20 +176,21 @@ fn sent(seen: &Arc<Mutex<Seen>>) -> String {
     commands[0].clone()
 }
 
-fn create(name: &str, password: &str, replies: &[Reply]) -> (Output, PathBuf) {
-    let file = std::env::temp_dir().join(format!("ph-reply-{}-{name}", std::process::id()));
-    let _ = fs::remove_file(&file);
+fn create(password: &str, replies: &[Reply]) -> (Output, io::Result<String>) {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("pw");
     let (mut command, _) = provision("create", replies);
     let output = command
         .env("PROVISION_NEW_PASSWORD", password)
         .env("PROVISION_PASSWORD_FILE", &file)
         .output()
         .unwrap();
-    (output, file)
+    // Check the handoff before dropping the directory can hide a failed removal.
+    (output, fs::read_to_string(file))
 }
 
-fn assert_kept(name: &str, password: &str, replies: &[Reply]) {
-    let (output, file) = create(name, password, replies);
+fn assert_kept(password: &str, replies: &[Reply]) {
+    let (output, handoff) = create(password, replies);
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(output.status.success(), "{output:?}");
     assert!(stdout.contains("treating as success"), "{stdout}");
@@ -202,54 +199,56 @@ fn assert_kept(name: &str, password: &str, replies: &[Reply]) {
         .filter(|line| line.starts_with("USER_ID="))
         .collect();
     assert_eq!(user_ids, [USER_ID], "{stdout}");
-    assert_eq!(fs::read_to_string(&file).unwrap(), password);
-    fs::remove_file(file).unwrap();
+    assert_eq!(handoff.unwrap(), password);
 }
 
-fn assert_rejected(name: &str, password: &str, replies: &[Reply]) {
-    let (output, file) = create(name, password, replies);
+fn assert_rejected(password: &str, replies: &[Reply]) {
+    let (output, handoff) = create(password, replies);
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(!output.status.success(), "{output:?}");
     assert!(!stdout.contains("PASSWORD_FILE="), "{stdout}");
     assert!(!stdout.contains("USER_ID="), "{stdout}");
-    assert!(!file.exists(), "a rejected handoff must be removed");
+    assert!(
+        matches!(handoff, Err(e) if e.kind() == io::ErrorKind::NotFound),
+        "a rejected handoff must be removed"
+    );
 }
 
 #[test]
 fn another_commands_rejection_first_keeps_our_handoff() {
-    assert_kept("a", "fixture-pw", &[("$other", DUPLICATE), (OURS, CREATED)]);
+    assert_kept("fixture-pw", &[("$other", DUPLICATE), (OURS, CREATED)]);
 }
 
 #[test]
 fn another_commands_rejection_second_keeps_our_handoff() {
-    assert_kept("b", "fixture-pw", &[(OURS, CREATED), ("$other", DUPLICATE)]);
+    assert_kept("fixture-pw", &[(OURS, CREATED), ("$other", DUPLICATE)]);
 }
 
 #[test]
 fn our_rejection_after_another_commands_success_removes_the_handoff() {
-    assert_rejected("c", "fixture-pw", &[("$other", CREATED), (OURS, DUPLICATE)]);
+    assert_rejected("fixture-pw", &[("$other", CREATED), (OURS, DUPLICATE)]);
 }
 
 #[test]
 fn our_rejection_before_another_commands_success_removes_the_handoff() {
-    assert_rejected("d", "fixture-pw", &[(OURS, DUPLICATE), ("$other", CREATED)]);
+    assert_rejected("fixture-pw", &[(OURS, DUPLICATE), ("$other", CREATED)]);
 }
 
 #[test]
 fn our_success_before_our_rejection_keeps_the_handoff() {
-    assert_kept("f", "fixture-pw", &[(OURS, CREATED), (OURS, DUPLICATE)]);
+    assert_kept("fixture-pw", &[(OURS, CREATED), (OURS, DUPLICATE)]);
 }
 
 #[test]
 fn our_rejection_before_our_success_removes_the_handoff() {
-    assert_rejected("g", "fixture-pw", &[(OURS, DUPLICATE), (OURS, CREATED)]);
+    assert_rejected("fixture-pw", &[(OURS, DUPLICATE), (OURS, CREATED)]);
 }
 
 #[test]
 fn a_password_overlapping_the_rejection_wording_cannot_hide_it() {
     // Unwrapped, so that no other rejection phrase can carry the verdict.
     let bare = "User @safehoused-t:example.test already exists";
-    assert_rejected("e", "exists", &[(OURS, bare)]);
+    assert_rejected("exists", &[(OURS, bare)]);
 }
 
 #[test]
@@ -257,7 +256,7 @@ fn a_create_command_that_did_not_parse_removes_the_handoff() {
     let unparsed = "error: unexpected argument 'pw' found\n\n\
                     Usage: admin users create-user <USERNAME> [PASSWORD]\n\n\
                     For more information, try '--help'.\n";
-    assert_rejected("h", "fixture pw", &[(OURS, unparsed)]);
+    assert_rejected("fixture pw", &[(OURS, unparsed)]);
 }
 
 #[test]
@@ -319,13 +318,10 @@ fn acknowledged_deactivation_reports_success() {
     );
 }
 
-/// Distinguishes the handoff files of runs that overlap in the temp dir.
-static RUNS: AtomicUsize = AtomicUsize::new(0);
-
 /// Runs the provisioner in `mode` for the account `name` — derived from the
 /// host when `None` — with `template` as its command template, and returns
 /// its output and the command it sent. A create run mints `password` into a
-/// handoff file that is removed before returning.
+/// handoff file in a directory of its own, removed before returning.
 fn sent_command(
     mode: &str,
     name: Option<&str>,
@@ -334,17 +330,11 @@ fn sent_command(
     replies: &[Reply],
 ) -> (Output, String) {
     let (mut command, seen) = provision(mode, replies);
-    let file = (mode == "create").then(|| {
-        std::env::temp_dir().join(format!(
-            "ph-command-{}-{}.pw",
-            std::process::id(),
-            RUNS.fetch_add(1, Ordering::Relaxed)
-        ))
-    });
-    if let Some(file) = &file {
+    let dir = tempfile::tempdir().unwrap();
+    if mode == "create" {
         command
             .env("PROVISION_NEW_PASSWORD", password)
-            .env("PROVISION_PASSWORD_FILE", file);
+            .env("PROVISION_PASSWORD_FILE", dir.path().join("pw"));
     }
     if let Some(name) = name {
         command.env("PROVISION_NEW_USERNAME", name);
@@ -353,9 +343,6 @@ fn sent_command(
         command.env("PROVISION_CREATE_CMD_TEMPLATE", template);
     }
     let output = command.output().unwrap();
-    if let Some(file) = &file {
-        let _ = fs::remove_file(file);
-    }
     (output, sent(&seen))
 }
 
