@@ -356,7 +356,7 @@ async fn a_note_holds_up_its_own_room_only() {
 /// mailbox got. The job is run as `run_backfill` runs it.
 #[tokio::test]
 async fn a_read_during_a_live_transcription_does_not_transcribe_the_note_again() {
-    let (hs, dir, gate, mut daemon) = voice_daemon("safehoused-voice-read-live").await;
+    let (hs, gate, mut daemon) = voice_daemon("safehoused-voice-read-live").await;
     let audio = note("$note");
     hs.post(audio.clone());
     daemon.sync_until_caught_up(&hs).await;
@@ -410,7 +410,7 @@ async fn a_read_during_a_live_transcription_does_not_transcribe_the_note_again()
     assert_eq!(row["attachment"]["name"], "voice.ogg");
     let queue = daemon.backfill.as_mut().unwrap();
     assert!(queue.try_recv().is_err(), "a delivered note was queued again");
-    finish(daemon, &gate, &dir);
+    gate.finish(daemon);
 }
 
 /// The wait after a failed sync is far longer than the test, so the note can
