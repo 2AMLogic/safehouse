@@ -83,16 +83,15 @@ pub const DEFAULT_MAX_BYTES: u64 = 10 * 1024 * 1024;
 /// note format.
 pub const DEFAULT_CONTENT_TYPE: &str = "audio/ogg";
 
-/// The audio types a voice reply may be sent as. A closed list on purpose:
-/// what goes on the wire must be something a Matrix client will play as a
-/// voice message, and `audio/ogg` is the one `duration` can be derived for
-/// ([`ogg_opus_duration_ms`]).
-pub const ALLOWED_CONTENT_TYPES: &[&str] = &[
-    "audio/ogg",
-    "audio/mpeg",
-    "audio/mp4",
-    "audio/wav",
-    "audio/webm",
+/// Each supported voice format pairs its MIME type with the filename Matrix
+/// uses as the message `body`. Clients must be able to play each format as a
+/// voice message. Only Ogg Opus yields a duration (see [`ogg_opus_duration_ms`]).
+const VOICE_FORMATS: [(&str, &str); 5] = [
+    ("audio/ogg", "voice-reply.ogg"),
+    ("audio/mpeg", "voice-reply.mp3"),
+    ("audio/mp4", "voice-reply.m4a"),
+    ("audio/wav", "voice-reply.wav"),
+    ("audio/webm", "voice-reply.webm"),
 ];
 
 fn default_max_chars() -> usize {
@@ -159,8 +158,8 @@ pub struct TtsConfig {
     /// stdout is read, so runaway output never buffers in memory first.
     #[serde(default = "default_max_bytes")]
     pub max_bytes: u64,
-    /// The audio's MIME type, which must be one of
-    /// [`ALLOWED_CONTENT_TYPES`]. Must match what `command` writes.
+    /// The audio's MIME type must match an entry in [`VOICE_FORMATS`] exactly
+    /// and describe what `command` writes.
     #[serde(default = "default_content_type")]
     pub content_type: String,
 }
@@ -168,8 +167,9 @@ pub struct TtsConfig {
 /// Boot-time fail-safe guards, mirroring
 /// [`validate_transcribe_config`](crate::transcribe::validate_transcribe_config):
 /// a `[tts]` block that cannot possibly work must fail the boot rather than
-/// leave every spoken reply silently failing with `audio_error`.
-pub fn validate_tts_config(cfg: &TtsConfig) -> std::result::Result<(), String> {
+/// leave every spoken reply silently failing with `audio_error`. Returns
+/// the attachment filename for the validated MIME type.
+pub fn validate_tts_config(cfg: &TtsConfig) -> std::result::Result<&'static str, String> {
     let Some(program) = cfg.command.first() else {
         return Err("tts.command is empty — configure the synthesizer argv \
              (e.g. [\"/usr/local/bin/piper-wrapper\"])"
@@ -202,13 +202,16 @@ pub fn validate_tts_config(cfg: &TtsConfig) -> std::result::Result<(), String> {
                 .to_owned(),
         );
     }
-    if !ALLOWED_CONTENT_TYPES.contains(&cfg.content_type.as_str()) {
-        return Err(format!(
-            "tts.content_type {:?} is not one of {ALLOWED_CONTENT_TYPES:?}",
-            cfg.content_type
-        ));
+    for (content_type, filename) in VOICE_FORMATS {
+        if cfg.content_type == content_type {
+            return Ok(filename);
+        }
     }
-    Ok(())
+    let allowed = VOICE_FORMATS.map(|(content_type, _)| content_type);
+    Err(format!(
+        "tts.content_type {:?} is not one of {allowed:?}",
+        cfg.content_type
+    ))
 }
 
 /// Whether `speak` on a `send` resolves to speech. `speak` is the per-send
@@ -385,24 +388,13 @@ pub fn ogg_opus_duration_ms(bytes: &[u8]) -> Option<u64> {
     (samples > 0).then_some(samples as u64 / 48)
 }
 
-/// The file name on the voice message event — Matrix requires a `body` —
-/// with the extension that matches the configured type.
-fn filename_for(content_type: &str) -> &'static str {
-    match content_type {
-        "audio/mpeg" => "voice-reply.mp3",
-        "audio/mp4" => "voice-reply.m4a",
-        "audio/wav" => "voice-reply.wav",
-        "audio/webm" => "voice-reply.webm",
-        _ => "voice-reply.ogg",
-    }
-}
-
 /// The speech runtime: config plus the single-flight slot. Constructed only
 /// when `[tts]` is present in config and handed to the `Registry`, so the
 /// disabled case is a pure no-op (`Registry::tts` stays unset).
 pub struct Synthesizer {
     config: TtsConfig,
     mime: mime::Mime,
+    filename: &'static str,
     /// Single-flight slot. One synthesizer process at a time, daemon-wide —
     /// a burst of replies cannot swamp a small host. Waiting is bounded by
     /// `timeout_seconds`. Shared (`Arc`) so a stopped synthesizer's group
@@ -418,13 +410,15 @@ impl Synthesizer {
     /// `run()` calls it before the state lock and `boot()`, so that a bad
     /// `[tts]` block is refused before the daemon logs in (#687).
     pub fn open(config: TtsConfig) -> Result<Arc<Self>> {
-        validate_tts_config(&config).map_err(|e| anyhow::anyhow!("invalid tts config: {e}"))?;
+        let filename =
+            validate_tts_config(&config).map_err(|e| anyhow::anyhow!("invalid tts config: {e}"))?;
         let mime = config.content_type.parse().map_err(|e| {
             anyhow::anyhow!("invalid tts.content_type {:?}: {e}", config.content_type)
         })?;
         Ok(Arc::new(Self {
             config,
             mime,
+            filename,
             slot: Arc::new(Mutex::new(())),
         }))
     }
@@ -446,7 +440,7 @@ impl Synthesizer {
     }
 
     pub fn filename(&self) -> &'static str {
-        filename_for(&self.config.content_type)
+        self.filename
     }
 
     /// One-line boot summary for the startup log.
@@ -564,8 +558,17 @@ mod tests {
     }
 
     #[test]
-    fn disallowed_content_types_are_boot_errors() {
+    fn only_supported_content_types_get_a_voice_filename() {
+        let expected = [
+            ("audio/ogg", "voice-reply.ogg"),
+            ("audio/mpeg", "voice-reply.mp3"),
+            ("audio/mp4", "voice-reply.m4a"),
+            ("audio/wav", "voice-reply.wav"),
+            ("audio/webm", "voice-reply.webm"),
+        ];
+        let allowed = expected.map(|(content_type, _)| content_type);
         for bad in [
+            "Audio/Ogg",
             "audio/ogg; codecs=opus",
             "application/octet-stream",
             "image/png",
@@ -574,12 +577,17 @@ mod tests {
             let mut config = cfg(&["/bin/cat"]);
             config.content_type = bad.to_owned();
             let err = validate_tts_config(&config).unwrap_err();
-            assert!(err.contains("content_type"), "{bad:?}: {err}");
+            assert_eq!(
+                err,
+                format!("tts.content_type {bad:?} is not one of {allowed:?}")
+            );
         }
-        for ok in ALLOWED_CONTENT_TYPES {
+        for (content_type, filename) in expected {
             let mut config = cfg(&["/bin/cat"]);
-            config.content_type = (*ok).to_owned();
-            assert!(validate_tts_config(&config).is_ok(), "{ok}");
+            config.content_type = content_type.to_owned();
+            let synth = Synthesizer::open(config).unwrap();
+            assert_eq!(synth.mime().as_ref(), content_type);
+            assert_eq!(synth.filename(), filename, "{content_type}");
         }
     }
 

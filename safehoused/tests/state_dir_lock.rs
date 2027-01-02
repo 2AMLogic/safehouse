@@ -330,7 +330,7 @@ fn a_relative_tts_command_is_refused_before_boot() {
 
 #[test]
 fn an_unparseable_tts_content_type_is_refused_before_boot() {
-    // Checked by `Synthesizer::open` itself, after `validate_tts_config`.
+    // The format allowlist rejects this before `Synthesizer::open` parses the MIME type.
     assert_refused_from_the_config_alone(
         "[tts]\n\
          command = [\"/usr/local/bin/piper-wrapper\"]\n\
