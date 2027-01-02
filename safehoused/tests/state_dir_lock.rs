@@ -6,6 +6,12 @@
 //! The test process plays the running daemon: it holds the same `flock` on
 //! `<state_dir>/safehoused.lock` that a live `safehoused` does. No homeserver
 //! is needed, because a refused start never reaches one — which is the point.
+//!
+//! The same holds one step earlier (issue #687): a config the daemon can
+//! reject from the file alone — a persona name, an `[egress]`, `[transcribe]`
+//! or `[tts]` block that cannot work — is refused before the lock is taken,
+//! so a typo neither creates the state directory nor logs in and registers a
+//! device first.
 
 use std::{
     collections::BTreeSet,
@@ -43,6 +49,12 @@ fn tempdir() -> PathBuf {
 
 /// A minimal valid config pointing at `state_dir` and `homeserver`.
 fn write_config(dir: &Path, state_dir: &Path, homeserver: &str) -> PathBuf {
+    write_config_with(dir, state_dir, homeserver, "")
+}
+
+/// [`write_config`] with `extra` TOML appended: top-level keys first, then
+/// any `[table]`.
+fn write_config_with(dir: &Path, state_dir: &Path, homeserver: &str, extra: &str) -> PathBuf {
     let path = dir.join("config.toml");
     fs::write(
         &path,
@@ -52,7 +64,8 @@ fn write_config(dir: &Path, state_dir: &Path, homeserver: &str) -> PathBuf {
              password = \"pw\"\n\
              state_dir = \"{}\"\n\
              store_passphrase = \"sp\"\n\
-             recovery_passphrase = \"rp\"\n",
+             recovery_passphrase = \"rp\"\n\
+             {extra}",
             state_dir.display()
         ),
     )
@@ -220,6 +233,171 @@ fn print_config_and_schema_version_take_no_lock() {
     let out = safehoused(&["--print-config", config.to_str().unwrap()]);
     assert!(out.status.success());
     assert!(!fresh.exists(), "--print-config creates no state directory");
+
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A first start on a fresh host — no state directory yet — with `extra`
+/// appended to an otherwise valid config (issue #687).
+///
+/// Everything `extra` gets wrong can be told from the config file alone, so
+/// the start must be refused before the state lock and before `boot()`: exit
+/// code 1, an error containing each of `names`, no connection to the
+/// homeserver and no state directory. Before #687 these values were only
+/// checked after `boot()` had logged in, synced and set up recovery, so a
+/// typo registered a device and left a session and a store behind.
+fn assert_refused_from_the_config_alone(extra: &str, names: &[&str]) {
+    let dir = tempdir();
+    let state_dir = dir.join("state");
+    // Stands in for the homeserver: any connection at all is a failure.
+    let homeserver = TcpListener::bind("127.0.0.1:0").unwrap();
+    homeserver.set_nonblocking(true).unwrap();
+    let config = write_config_with(
+        &dir,
+        &state_dir,
+        &format!("http://{}", homeserver.local_addr().unwrap()),
+        extra,
+    );
+
+    let out = safehoused(&[config.to_str().unwrap()]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "an invalid config exits 1 on its own (not killed at the deadline); stderr: {stderr}"
+    );
+    for name in names {
+        assert!(
+            stderr.contains(name),
+            "the refusal names {name:?}; stderr: {stderr}"
+        );
+    }
+    assert_eq!(
+        homeserver.accept().map(|_| ()).map_err(|err| err.kind()),
+        Err(ErrorKind::WouldBlock),
+        "an invalid config never contacts the homeserver; stderr: {stderr}"
+    );
+    assert!(
+        !state_dir.exists(),
+        "an invalid config creates no state directory, lock file included; stderr: {stderr}"
+    );
+
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn an_invalid_persona_is_refused_before_boot() {
+    // The typo the installer's "add a persona, then restart" step invites:
+    // a hyphen where the wire form wants an underscore.
+    assert_refused_from_the_config_alone(
+        "personas = [\"lead\", \"research-agent\"]\n",
+        &["invalid persona", "research-agent"],
+    );
+}
+
+#[test]
+fn egress_rooms_without_deny_patterns_are_refused_before_boot() {
+    assert_refused_from_the_config_alone(
+        "[egress]\n\
+         rooms = [\"!feed:example\"]\n\
+         sink_path = \"/tmp/feed.jsonl\"\n",
+        &["invalid egress config", "egress.deny_patterns"],
+    );
+}
+
+#[test]
+fn an_egress_block_without_a_sink_is_refused_before_boot() {
+    assert_refused_from_the_config_alone(
+        "[egress]\n\
+         rooms = [\"!feed:example\"]\n\
+         deny_patterns = [\"secret\"]\n",
+        &["invalid egress config", "sink_path", "sink_url"],
+    );
+}
+
+#[test]
+fn a_relative_transcribe_command_is_refused_before_boot() {
+    assert_refused_from_the_config_alone(
+        "[transcribe]\ncommand = [\"whisper-wrapper\"]\n",
+        &["invalid transcribe config", "transcribe.command[0]"],
+    );
+}
+
+#[test]
+fn a_relative_tts_command_is_refused_before_boot() {
+    assert_refused_from_the_config_alone(
+        "[tts]\ncommand = [\"piper-wrapper\"]\n",
+        &["invalid tts config", "tts.command[0]"],
+    );
+}
+
+#[test]
+fn an_unparseable_tts_content_type_is_refused_before_boot() {
+    // Checked by `Synthesizer::open` itself, after `validate_tts_config`.
+    assert_refused_from_the_config_alone(
+        "[tts]\n\
+         command = [\"/usr/local/bin/piper-wrapper\"]\n\
+         content_type = \"not a mime type\"\n",
+        &["tts.content_type"],
+    );
+}
+
+#[test]
+fn a_federated_homeserver_without_an_allowlist_is_refused_before_boot() {
+    // Control: the one config-only check that already ran before `boot()`
+    // (#198), held to the same standard as the ones #687 moved next to it.
+    assert_refused_from_the_config_alone(
+        "homeserver_mode = \"federated\"\n",
+        &["homeserver_mode", "invite_allowlist"],
+    );
+}
+
+#[test]
+fn a_valid_config_using_every_optional_block_reaches_boot() {
+    // Control for the refusals above: the checks that moved ahead of `boot()`
+    // let a config through when personas, [egress], [transcribe] and [tts]
+    // are all valid. `boot` then stops at a store with no session.json, a
+    // failure that involves no homeserver, so the test stays offline.
+    let dir = tempdir();
+    let state_dir = dir.join("state");
+    fs::create_dir_all(state_dir.join("store")).unwrap();
+    let homeserver = TcpListener::bind("127.0.0.1:0").unwrap();
+    homeserver.set_nonblocking(true).unwrap();
+    let config = write_config_with(
+        &dir,
+        &state_dir,
+        &format!("http://{}", homeserver.local_addr().unwrap()),
+        &format!(
+            "personas = [\"lead\", \"research_agent\"]\n\
+             [egress]\n\
+             rooms = [\"!feed:example\"]\n\
+             deny_patterns = [\"secret\"]\n\
+             sink_path = \"{}\"\n\
+             [transcribe]\n\
+             command = [\"/usr/local/bin/whisper-wrapper\"]\n\
+             [tts]\n\
+             command = [\"/usr/local/bin/piper-wrapper\"]\n",
+            dir.join("feed.jsonl").display()
+        ),
+    );
+
+    let out = safehoused(&[config.to_str().unwrap()]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+
+    assert_eq!(out.status.code(), Some(1), "stderr: {stderr}");
+    assert!(
+        stderr.contains("session.json is missing"),
+        "a valid config gets past the config checks and the lock, into `boot`: {stderr}"
+    );
+    assert!(
+        entries(&state_dir).contains("safehoused.lock"),
+        "and it took the state lock on the way"
+    );
+    assert_eq!(
+        homeserver.accept().map(|_| ()).map_err(|err| err.kind()),
+        Err(ErrorKind::WouldBlock),
+    );
 
     fs::remove_dir_all(&dir).unwrap();
 }

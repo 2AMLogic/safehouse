@@ -455,16 +455,10 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::test_support::Scratch;
-    use crate::transcribe::{TranscribeConfig, DEFAULT_MAX_BYTES};
-
-    async fn offline_client() -> Client {
-        Client::builder()
-            .homeserver_url("http://127.0.0.1:1")
-            .build()
-            .await
-            .expect("building a client does not require network access")
-    }
+    use crate::{
+        test_support::{offline_client, Scratch},
+        transcribe::{TranscribeConfig, DEFAULT_MAX_BYTES},
+    };
 
     fn config(command: &[&str], backfill_per_read: usize) -> TranscribeConfig {
         TranscribeConfig {

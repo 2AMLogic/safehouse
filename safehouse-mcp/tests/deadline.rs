@@ -13,36 +13,68 @@ mod common;
 use common::{finish, shim};
 use serde_json::{json, Value};
 
-/// A temp socket path, removed on drop.
-struct Socket(PathBuf);
+/// A temp socket path and, for scripted daemons, the worker to join on drop.
+struct Socket(PathBuf, Option<thread::JoinHandle<()>>);
 
 impl Socket {
     fn new(tag: &str) -> Self {
         let path = std::env::temp_dir().join(format!("sh-dl-{tag}-{}.sock", std::process::id()));
         let _ = std::fs::remove_file(&path);
-        Self(path)
+        Self(path, None)
     }
 
     fn path(&self) -> &str {
         self.0.to_str().unwrap()
     }
 
-    /// Runs `script` on each connection, on a thread the test never joins.
-    fn serve(&self, script: fn(BufReader<UnixStream>, UnixStream)) {
-        let listener = UnixListener::bind(&self.0).unwrap();
-        thread::spawn(move || {
-            for stream in listener.incoming() {
+    /// The shim makes one connection per call, in order.
+    fn serve(tag: &str, calls: usize, script: fn(BufReader<&UnixStream>, &UnixStream)) -> Self {
+        let mut socket = Self::new(tag);
+        let listener = UnixListener::bind(&socket.0).unwrap();
+        socket.1 = Some(thread::spawn(move || {
+            for stream in listener.incoming().take(calls) {
                 let stream = stream.unwrap();
-                let reader = BufReader::new(stream.try_clone().unwrap());
-                thread::spawn(move || script(reader, stream));
+                let mut reader = BufReader::new(&stream);
+                // A wake-up from Drop has no bytes. Even silent expects a request.
+                assert!(
+                    !reader.fill_buf().unwrap().is_empty(),
+                    "missing shim request"
+                );
+                script(reader, &stream);
             }
-        });
+        }));
+        socket
     }
 }
 
 impl Drop for Socket {
     fn drop(&mut self) {
+        // The child has exited. Wake accept if it made fewer calls than expected.
+        let wake = match &self.1 {
+            Some(worker) if !worker.is_finished() => UnixStream::connect(&self.0).map(drop),
+            _ => Ok(()),
+        };
         let _ = std::fs::remove_file(&self.0);
+        let Some(worker) = self.1.take() else { return };
+        if let Err(err) = wake {
+            // The listener may have just closed. Allow the worker to finish,
+            // but never join a thread that could still be blocked in accept.
+            let start = Instant::now();
+            while !worker.is_finished() {
+                if start.elapsed() > Duration::from_secs(1) {
+                    if !thread::panicking() {
+                        panic!("could not wake stub daemon: {err}");
+                    }
+                    return;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        if let Err(panic) = worker.join() {
+            if !thread::panicking() {
+                std::panic::resume_unwind(panic);
+            }
+        }
     }
 }
 
@@ -57,41 +89,41 @@ fn stall(mut reader: impl Read) {
     let _ = reader.read_to_end(&mut Vec::new());
 }
 
-fn accept_hello(reader: &mut impl BufRead, writer: &mut UnixStream) {
+fn accept_hello(reader: &mut impl BufRead, writer: &mut impl Write) {
     assert_eq!(request(reader)["op"], "hello");
     writeln!(writer, "{}", json!({"id": 0, "ok": true})).unwrap();
 }
 
-fn silent(reader: BufReader<UnixStream>, _writer: UnixStream) {
+fn silent(reader: BufReader<&UnixStream>, _writer: &UnixStream) {
     stall(reader);
 }
 
-fn hello_then_silent(mut reader: BufReader<UnixStream>, mut writer: UnixStream) {
+fn hello_then_silent(mut reader: BufReader<&UnixStream>, mut writer: &UnixStream) {
     accept_hello(&mut reader, &mut writer);
     stall(reader);
 }
 
-fn pushes_events_for_ever(mut reader: BufReader<UnixStream>, mut writer: UnixStream) {
+fn pushes_events_for_ever(mut reader: BufReader<&UnixStream>, mut writer: &UnixStream) {
     accept_hello(&mut reader, &mut writer);
     while writeln!(writer, "{}", json!({"event": "message"})).is_ok() {
         thread::sleep(Duration::from_millis(20));
     }
 }
 
-fn partial_line_then_silent(mut reader: BufReader<UnixStream>, mut writer: UnixStream) {
+fn partial_line_then_silent(mut reader: BufReader<&UnixStream>, mut writer: &UnixStream) {
     accept_hello(&mut reader, &mut writer);
     let _ = writer.write_all(b"{\"ok\":");
     stall(reader);
 }
 
-fn trickles_for_ever(mut reader: BufReader<UnixStream>, mut writer: UnixStream) {
+fn trickles_for_ever(mut reader: BufReader<&UnixStream>, mut writer: &UnixStream) {
     accept_hello(&mut reader, &mut writer);
     while writer.write_all(b" ").is_ok() {
         thread::sleep(Duration::from_millis(20));
     }
 }
 
-fn answers_late(mut reader: BufReader<UnixStream>, mut writer: UnixStream) {
+fn answers_late(mut reader: BufReader<&UnixStream>, mut writer: &UnixStream) {
     accept_hello(&mut reader, &mut writer);
     request(&mut reader);
     thread::sleep(Duration::from_millis(1500));
@@ -112,16 +144,14 @@ fn times_out(socket: &Socket, args: &[&str]) -> String {
 
 #[test]
 fn status_against_a_silent_daemon() {
-    let socket = Socket::new("silent");
-    socket.serve(silent);
+    let socket = Socket::serve("silent", 1, silent);
     let stderr = times_out(&socket, &["status"]);
     assert!(stderr.contains("did not answer"), "{stderr}");
 }
 
 #[test]
 fn status_uses_its_short_default() {
-    let socket = Socket::new("default");
-    socket.serve(silent);
+    let socket = Socket::serve("default", 1, silent);
     let mut command = shim(&socket.0, "", &["status"]);
     command.env_remove("SAFEHOUSE_TIMEOUT_SECS");
     let output = finish(command.spawn().unwrap());
@@ -131,29 +161,25 @@ fn status_uses_its_short_default() {
 
 #[test]
 fn silence_after_hello() {
-    let socket = Socket::new("hello");
-    socket.serve(hello_then_silent);
+    let socket = Socket::serve("hello", 1, hello_then_silent);
     times_out(&socket, &["read"]);
 }
 
 #[test]
 fn pushed_events_do_not_extend_the_deadline() {
-    let socket = Socket::new("push");
-    socket.serve(pushes_events_for_ever);
+    let socket = Socket::serve("push", 1, pushes_events_for_ever);
     times_out(&socket, &["read"]);
 }
 
 #[test]
 fn a_partial_reply_does_not_extend_the_deadline() {
-    let socket = Socket::new("partial");
-    socket.serve(partial_line_then_silent);
+    let socket = Socket::serve("partial", 1, partial_line_then_silent);
     times_out(&socket, &["read"]);
 }
 
 #[test]
 fn a_trickled_reply_does_not_extend_the_deadline() {
-    let socket = Socket::new("trickle");
-    socket.serve(trickles_for_ever);
+    let socket = Socket::serve("trickle", 1, trickles_for_ever);
     times_out(&socket, &["read"]);
 }
 
@@ -183,8 +209,7 @@ fn a_full_listen_backlog_does_not_block_connect_for_ever() {
 
 #[test]
 fn a_reply_just_before_the_deadline_is_returned() {
-    let socket = Socket::new("late");
-    socket.serve(answers_late);
+    let socket = Socket::serve("late", 1, answers_late);
     let output = finish(shim(&socket.0, "3", &["list-rooms"]).spawn().unwrap());
     assert!(output.status.success(), "{output:?}");
     let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -207,8 +232,7 @@ fn an_invalid_override_is_refused() {
 
 #[test]
 fn mcp_reports_timed_out_calls_and_keeps_serving() {
-    let socket = Socket::new("mcp");
-    socket.serve(hello_then_silent);
+    let socket = Socket::serve("mcp", 3, hello_then_silent);
     let mut child = shim(&socket.0, "0.5", &[]).spawn().unwrap();
     let mut stdin = child.stdin.take().unwrap();
     let mut image = tempfile::NamedTempFile::new().unwrap();

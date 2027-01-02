@@ -202,8 +202,10 @@ When configured (`safehoused/src/transcribe.rs`, applied in `on_message` *before
 - **Never a silent drop.** Every failure path — download/decrypt error, missing binary, non-zero
   exit, timeout, empty output, over-cap audio — falls back to today's behavior (the file name) plus
   a visible note naming the reason. The message is always delivered.
-- **The event stays the source of truth.** Only the synthesized envelope's `body` is rewritten; the
-  original `m.audio` event is never modified or redacted. The wire format is unchanged
+- **The event stays the source of truth.** Transcription rewrites the synthesized envelope's `body`
+  and leaves the original `m.audio` event untouched. Both `check` and `read` use the sender's
+  `filename` for the attachment name, falling back to the message body after any edit and before
+  transcription. The usual 200-character limit applies. The wire format is unchanged
   (`protocol/envelope-v1.md` §10). Optionally (`post_transcript`) the transcript is echoed back into
   the room as a threaded `m.notice` under the voice note, addressed at the note's sender so §7
   routing matches no persona and it reaches no agent mailbox — the agents already have the

@@ -92,7 +92,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: shellcheck
-        run: shellcheck scripts/room-cutover.sh
+        run: shellcheck scripts/room-cutover.sh scripts/test-room-cutover.sh
       - name: dry run with no arguments previews the marked sample values
         run: |
           out="$(scripts/room-cutover.sh --dry-run)"
@@ -183,6 +183,58 @@ jobs:
             echo "empty --invite should pass validation and fail on missing SAFEHOUSED_SOCKET, got: $out" >&2
             exit 1
           }
+      - name: a preview or help flag is never taken as an option's value
+        run: |
+          # `--yes --room-name --dry-run --invite ""` used to confirm a live
+          # create_room for a room named "--dry-run". Exit status cannot tell
+          # the fix from that bug here: with no daemon socket in the
+          # environment the old parser failed as well, later, on
+          # SAFEHOUSED_SOCKET. Each case must stop on the value error instead,
+          # naming the option and the word, and print nothing else.
+          for word in --dry-run --help -h; do
+            for option in --room-name --invite; do
+              if [ "$option" = --room-name ]; then
+                set -- --yes --room-name "$word" --invite ""
+              else
+                set -- --yes --invite "$word" --room-name ops
+              fi
+              out="$(env -u SAFEHOUSED_SOCKET -u SAFEHOUSE_PERSONA scripts/room-cutover.sh "$@" 2>&1)" && {
+                echo "expected failure: $option was given the flag $word as its value" >&2
+                exit 1
+              }
+              [ "$out" = "fail: $option requires a value, but the next argument is the flag $word — nothing was sent" ] || {
+                echo "expected only the value error naming $option and $word, got: $out" >&2
+                exit 1
+              }
+            done
+          done
+      - name: an INVITE_LIST inherited from the environment is not an --invite
+        run: |
+          # An omitted --invite is detected by INVITE_LIST being unset, so a
+          # value exported by the caller's shell must not pass for a list the
+          # operator chose: the live run still fails, the dry run still
+          # previews the marked samples.
+          out="$(INVITE_LIST='@inherited:example.org' scripts/room-cutover.sh --room-name x 2>&1)" && {
+            echo "expected failure: --invite is required outside --dry-run" >&2
+            exit 1
+          }
+          echo "$out" | grep -qF -- "--invite is required" || {
+            echo "expected the missing-invite error, got: $out" >&2
+            exit 1
+          }
+          out="$(INVITE_LIST='@inherited:example.org' scripts/room-cutover.sh --dry-run --room-name x)"
+          printf '%s\n' "$out" | jq -Rne '
+            [inputs | select(startswith("{")) | fromjson | .params.arguments.invite] == [[
+              "@safehouse-bot:example.com", "@safehoused-worker1:example.com"
+            ]]'
+          echo "$out" | grep -qF -- '--invite not given' || {
+            echo "missing expected warning: --invite not given" >&2
+            exit 1
+          }
+      # Hermetic: a stub cargo answers as the safehouse-mcp shim, so no Rust
+      # toolchain and no daemon socket. A lost reply is not a failed create.
+      - name: rollout commands are printed only for a confirmed create_room reply
+        run: scripts/test-room-cutover.sh
 
   installer-verification:
     name: host installer boot verification (install.sh)
