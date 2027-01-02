@@ -2864,6 +2864,55 @@ mod config_tests {
     }
 
     #[test]
+    fn print_config_hides_a_transcribe_argument_that_repeats_an_overlapping_secret() {
+        // #689: `password` is the start of `recovery_passphrase`, and the
+        // passphrase rides inside a `[transcribe].command` argument. Sorted
+        // replacement printed `--unlock=REDACTED-recovery-7742`.
+        let raw = "homeserver = \"https://matrix.example.com\"\n\
+                   username = \"safehouse-bot\"\n\
+                   password = \"fleet-demo\"\n\
+                   state_dir = \"/var/lib/safehoused\"\n\
+                   recovery_passphrase = \"fleet-demo-recovery-7742\"\n\
+                   [transcribe]\n\
+                   command = [\"/usr/local/bin/wrap\", \"--unlock=fleet-demo-recovery-7742\"]\n";
+        let out = render_config(raw, true).unwrap();
+        // The passphrase contains the password, so this covers both secrets.
+        assert!(!out.contains("fleet-demo"), "{out}");
+        assert!(!out.contains("recovery-7742"), "{out}");
+        assert!(out.contains("password = \"REDACTED\""), "{out}");
+        assert!(out.contains("recovery_passphrase = \"REDACTED\""), "{out}");
+        // Only the item carrying the secret is hidden; the rest of the list stays.
+        assert!(
+            out.contains("command = [\"/usr/local/bin/wrap\", \"REDACTED\"]"),
+            "{out}"
+        );
+        assert!(toml::from_str::<toml::Value>(&out).is_ok(), "{out}");
+    }
+
+    #[test]
+    fn print_config_hides_a_passphrase_spanning_a_url_fragment_delimiter() {
+        // Masking just the token would leave the end of the passphrase visible.
+        let raw = r#"
+            homeserver = "https://matrix.example.com"
+            username = "safehouse-bot"
+            password = "fleet-demo"
+            state_dir = "/var/lib/safehoused"
+            recovery_passphrase = "fleet-demo#recovery-7742"
+            [transcribe]
+            command = ["/usr/local/bin/wrap", "--endpoint=https://h/?token=fleet-demo#recovery-7742"]
+            [egress]
+            sink_url = "https://h/?token=fleet-demo#recovery-7742"
+        "#;
+        let out = render_config(raw, true).unwrap();
+        assert!(!out.contains("recovery-7742"), "{out}");
+        assert!(
+            out.contains("command = [\"/usr/local/bin/wrap\", \"REDACTED\"]"),
+            "{out}"
+        );
+        assert!(out.contains("sink_url = \"REDACTED\""), "{out}");
+    }
+
+    #[test]
     fn the_issues_grep_filter_finds_nothing_in_redacted_output() {
         // The filter that leaked two passphrases on 2026-08-09, applied to the
         // redacted output: whatever survives it must contain no secret.
