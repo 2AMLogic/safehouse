@@ -281,23 +281,14 @@ grep -qF "invited @safehoused-t:example.test to $FLEET_ROOM" "$CASE/stdout" ||
 	{ show; fail "$label: the wrapper did not report the invite"; }
 pass "$label: the account the homeserver created is the one invited"
 
-label="trailing slash on the URL"
-run_case slash FIXTURE_URL_SUFFIX=/
-minted "$label" safehoused-t
-invited "$label" '@safehoused-t:example.test'
-pass "$label: same invitee"
-
-label="server name with its own port"
-run_case port FIXTURE_LOGIN='@admin:example.test:8448'
-minted "$label" safehoused-t
-invited "$label" '@safehoused-t:example.test:8448'
-pass "$label: the server name's port is kept, the URL's is not used"
-
-label="PROVISION_NEW_USERNAME override"
-run_case override PROVISION_NEW_USERNAME=fleet-bot
+# One run covers the three inputs that shape the invitee: the URL's trailing
+# slash, the port in the admin's server name and the username override.
+label="trailing slash, server name with its own port, PROVISION_NEW_USERNAME override"
+run_case variants FIXTURE_URL_SUFFIX=/ FIXTURE_LOGIN='@admin:example.test:8448' \
+	PROVISION_NEW_USERNAME=fleet-bot
 minted "$label" fleet-bot
-invited "$label" '@fleet-bot:example.test'
-pass "$label: the overridden localpart is the one invited"
+invited "$label" '@fleet-bot:example.test:8448'
+pass "$label: the overridden localpart is invited on the server name, port included"
 
 # --- 2. an unconfirmed account is still invited, under the same ID ------------
 label="no admin-room reply"
