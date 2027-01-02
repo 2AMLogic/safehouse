@@ -4477,8 +4477,6 @@ mod catch_up_tests {
 
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
-    use std::path::PathBuf;
-
     use super::*;
 
     include!("voice_queue_tests.rs");
