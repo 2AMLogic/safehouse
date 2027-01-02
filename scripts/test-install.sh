@@ -184,24 +184,27 @@ with socket.socket(socket.AF_UNIX) as service:
 PYCLIENT
 }
 
-# scenario <label> <expected socket> — run the installer, check
-# both handoff values, re-run and check the config survived byte-for-byte
-scenario() {
+# reinstall <label> <expected socket> — re-run the installer over the config
+# already in place, check that config survived byte-for-byte and check both
+# handoff values. The copy is taken before the installer has seen the config as
+# an existing one, so an edit it makes only the first time cannot hide.
+reinstall() {
 	local out
-	out=$(run_installer) || fail "$1: installer run failed (output above)"
-	check_handoff "$1" "$2" "$out"
 	cp "$CONFIG" "$T/config.before"
 	out=$(run_installer) || fail "$1: installer re-run failed (output above)"
 	cmp -s "$CONFIG" "$T/config.before" || fail "$1: re-run modified the existing config"
-	check_handoff "$1 (re-run)" "$2" "$out"
+	check_handoff "$1" "$2" "$out"
 	pass "$1: JSON + export carry the daemon's socket; re-run left the config intact"
 }
 
 # --- 1. default config, written by the installer itself ----------------------
+# The only case that starts without a config, so the only one with a fresh run.
 DEFAULT_SOCKET="$T/home/.local/state/safehoused/safehoused.sock"
-scenario "default config" "$DEFAULT_SOCKET"
+out=$(run_installer) || fail "default config: fresh run failed (output above)"
+check_handoff "default config (fresh run)" "$DEFAULT_SOCKET" "$out"
 grep -q "^state_dir = \"$T/home/.local/state/safehoused\"$" "$CONFIG" ||
 	fail "fresh run did not write the default state_dir"
+reinstall "default config" "$DEFAULT_SOCKET"
 
 # --- 2. custom state_dir (operator-edited config, with a space and a ') ------
 # The daemon puts the socket under the configured state_dir when socket_path
@@ -214,18 +217,18 @@ password = "stub-password"
 state_dir = "$CUSTOM_STATE"
 schema_version = 7
 EOF
-scenario "custom state_dir" "$CUSTOM_STATE/safehoused.sock"
+reinstall "custom state_dir" "$CUSTOM_STATE/safehoused.sock"
 
 # --- 3. explicit socket_path, unlike either default, with a space, " and \ ---
 OVERRIDE="$T/home/agent sock \"end\\point\"/safehoused.sock"
 printf "socket_path = '%s'\n" "$OVERRIDE" >>"$CONFIG"
-scenario "explicit socket_path" "$OVERRIDE"
+reinstall "explicit socket_path" "$OVERRIDE"
 
 # --- embedded and trailing LF must survive the report, JSON and shell ---------
 sed '/^socket_path =/d' "$CONFIG" >"$T/state-config"
 cp "$T/state-config" "$CONFIG"
 printf '%s\n' "socket_path = \"$T/home/agent\\nrpc.sock\\n\"" >>"$CONFIG"
-scenario "newline socket_path" "$T/home/"$'agent\nrpc.sock\n'
+reinstall "newline socket_path" "$T/home/"$'agent\nrpc.sock\n'
 
 expect_rejected() {
 	local label=$1 diagnostic=$2
