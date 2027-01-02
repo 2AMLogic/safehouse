@@ -53,6 +53,8 @@ mod media;
 mod send_image;
 
 #[cfg(test)]
+mod counting_alloc;
+#[cfg(test)]
 #[path = "../tests/common/media_fixture.rs"]
 mod media_fixture;
 
@@ -232,13 +234,15 @@ fn serve_stdio(input: impl BufRead, output: &mut impl Write, temp_dir: &Path) ->
         reply[key] = response.value;
         // Delivered means written and flushed, and nothing less (#364).
         send_line(output, &reply)?;
+        // The client has the reply, so give it up before an acknowledgement
+        // can wait on the daemon (#784). An image reply may still own its
+        // inline Base64, which the trim below can only return once freed.
+        drop(reply);
         response.after_delivery.finish();
 
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
         if image_call {
             // glibc can keep tens of MiB on the heap after repeated images.
-            // Drop the reply first as it may still own the inline Base64.
-            drop(reply);
             // SAFETY: malloc_trim takes only a padding size. Zero asks glibc
             // to release as many free pages as possible before we go idle.
             unsafe { libc::malloc_trim(0) };
@@ -745,7 +749,13 @@ fn run_cli_to(
             eprintln!("{notice}");
         }
     }
+    // Each buffer goes at its last use (#784), so neither the parsed reply
+    // nor its text is held while an acknowledgement waits on the daemon.
+    // Only the payload is given up: a failed write or flush below still
+    // drops `after_delivery` unfinished.
+    drop(response.value);
     writeln!(stdout, "{text}")?;
+    drop(text);
     stdout.flush()?;
     if let Some(fence) = fence {
         eprint!("{}", fence.close);
@@ -1122,6 +1132,7 @@ fn tool_definitions() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::counting_alloc::{held, held_while};
     use std::{
         os::unix::net::{UnixListener, UnixStream},
         path::{Path, PathBuf},
@@ -2797,6 +2808,84 @@ mod tests {
         assert_eq!(daemon.ops(), ["check"]);
         assert_eq!(daemon.requests.lock().unwrap()[1].get("peek"), None);
         assert_eq!(daemon.unread(), json!([]));
+    }
+
+    // ---- nothing of the reply is held through the acknowledgement (#784) ---
+
+    /// A client that keeps nothing it is sent, so that no copy of the reply
+    /// stays on the thread that wrote it. It notes the most that thread held
+    /// while the reply arrived.
+    #[derive(Default)]
+    struct Taken {
+        held: isize,
+    }
+
+    impl Write for Taken {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.held = self.held.max(held());
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The `ack` can wait on the daemon for the whole deadline. By then the
+    /// client has the page, and this process keeps neither the reply nor the
+    /// text that was written from it.
+    #[test]
+    fn a_delivered_page_is_not_held_while_its_acknowledgement_waits() {
+        const ENTRIES: usize = 200;
+        const BODY: usize = 1024;
+        let page = (ENTRIES * BODY) as isize;
+        for cli in [false, true] {
+            let mut env = SocketEnv::new("ack-held", Some("writer_agent"));
+            let held_at_ack = Arc::new(Mutex::new(None));
+            let seen = held_at_ack.clone();
+            env.serve(move |req| match req["op"].as_str().unwrap() {
+                "hello" => json!({"ok": true, "ops": ["check", "ack"]}),
+                "check" => {
+                    let messages: Vec<Value> = (0..ENTRIES)
+                        .map(|n| json!({"event_id": format!("${n}:x"), "body": "b".repeat(BODY)}))
+                        .collect();
+                    json!({"ok": true, "messages": messages, "ack_token": "t"})
+                }
+                // The shim has sent this and now only waits for the answer.
+                "ack" => {
+                    *seen.lock().unwrap() = Some(held());
+                    json!({"ok": true})
+                }
+                other => panic!("unexpected op {other}"),
+            });
+            let mut client = Taken::default();
+
+            held_while(|| {
+                if cli {
+                    assert!(cli_check(&["--consume"], &mut client).unwrap());
+                } else {
+                    mcp_check(json!({}), &mut client).unwrap();
+                }
+            });
+
+            // The count does see the page: it is held as it is written.
+            assert!(
+                client.held >= page,
+                "cli={cli}: {} bytes held while writing",
+                client.held
+            );
+            // What the waiting `ack` holds is its own: an 8 KiB read buffer,
+            // the request, and the few small allocations that each daemon
+            // call passes to or from its connect thread, which are miscounted.
+            let held = held_at_ack
+                .lock()
+                .unwrap()
+                .expect("the page is acknowledged");
+            assert!(
+                held < page / 4,
+                "cli={cli}: {held} bytes held while waiting for the ack"
+            );
+        }
     }
 
     #[test]

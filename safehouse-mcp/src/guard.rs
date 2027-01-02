@@ -912,14 +912,10 @@ pub fn enforce_firewall() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        alloc::{GlobalAlloc, Layout, System},
-        cell::Cell,
-        ffi::OsStr,
-        os::unix::ffi::OsStrExt,
-    };
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
 
     use super::*;
+    use crate::counting_alloc::ALLOCATIONS;
     use serde_json::json;
 
     // ---- 1. untrusted fence -------------------------------------------------
@@ -1608,41 +1604,6 @@ mod tests {
             (format!("{header}.{payload}.dBjftJeZ4CVP+B92K27u"), None),
         ] {
             assert_eq!(scan_secret(&word).map(|f| f.rule), expected, "{word}");
-        }
-    }
-
-    /// Counts the calling thread's allocator requests, so a test can pin how
-    /// many a scan makes without seeing the tests running beside it.
-    struct CountingAllocator;
-
-    thread_local! {
-        static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
-    }
-
-    #[global_allocator]
-    static ALLOCATOR: CountingAllocator = CountingAllocator;
-
-    // SAFETY: every request is forwarded unchanged to `System`; the counter
-    // is a thread-local `Cell` with no destructor, so touching it allocates
-    // nothing and is valid for the whole life of the thread.
-    unsafe impl GlobalAlloc for CountingAllocator {
-        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-            ALLOCATIONS.set(ALLOCATIONS.get() + 1);
-            unsafe { System.alloc(layout) }
-        }
-
-        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-            unsafe { System.dealloc(ptr, layout) }
-        }
-
-        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-            ALLOCATIONS.set(ALLOCATIONS.get() + 1);
-            unsafe { System.alloc_zeroed(layout) }
-        }
-
-        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-            ALLOCATIONS.set(ALLOCATIONS.get() + 1);
-            unsafe { System.realloc(ptr, layout, new_size) }
         }
     }
 
