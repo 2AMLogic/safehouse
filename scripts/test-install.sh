@@ -99,7 +99,11 @@ chmod 0755 "$T/bin/"*
 ln -s "$(command -v python3)" "$T/bin/python3"
 
 CONFIG="$T/home/.config/safehoused/config.toml"
-STDIN=$'https://matrix.example.com\nstub-bot\nstub-password\nstub-recovery\n\n'
+# Both secrets are typed with surrounding spaces and tabs and must reach the
+# config byte-for-byte (#732): a plain `read` strips them.
+PASSWORD_VALUE=$'  stub-password \t'
+RECOVERY_VALUE=$'\tstub-recovery  '
+STDIN=$'https://matrix.example.com\nstub-bot\n'"$PASSWORD_VALUE"$'\n'"$RECOVERY_VALUE"$'\n\n'
 
 # Watchdog for run_installer: runs its arguments as a command for at most 120s.
 # Exits 0 if the command succeeded, 1 if it failed in any way, and 124 only if
@@ -111,16 +115,18 @@ except subprocess.TimeoutExpired:
     sys.exit(124)
 sys.exit(0 if rc == 0 else 1)'
 
-# run_installer [stub report mode] — prints the installer's
-# stdout, or dumps its stdout and stderr and returns 1. The watchdog caps the
-# run so a regression can never hang the suite. It kills a stalled installer
-# outright, which skips the installer's EXIT trap, so TMPDIR keeps the boot
-# verification directory inside the fixture this suite removes itself.
+# run_installer [stub report mode] [stdin] — prints the installer's
+# stdout, or dumps its stdout and stderr and returns 1. Stdin defaults to
+# $STDIN. The watchdog caps the run so a regression can never hang the suite.
+# It kills a stalled installer outright, which skips the installer's EXIT
+# trap, so TMPDIR keeps the boot verification directory inside the fixture
+# this suite removes itself.
 run_installer() {
 	local rc=0
+	printf '%s' "${2:-$STDIN}" >"$T/stdin"
 	(cd "$T/service" && exec env -i HOME="$T/home" PATH="$T/bin:/usr/bin:/bin" TMPDIR="$T" \
 		STUB_DAEMON="$T/stub-daemon" TEST_REPORT="${1:-}" \
-		python3 -c "$WATCHDOG" bash "$T/repo/scripts/install.sh") <<<"$STDIN" >"$T/out" 2>"$T/err" || rc=$?
+		python3 -c "$WATCHDOG" bash "$T/repo/scripts/install.sh") <"$T/stdin" >"$T/out" 2>"$T/err" || rc=$?
 	if [ "$rc" -eq 124 ]; then
 		fail "installer did not exit within 120s; last output: $(tail -n 5 "$T/out" "$T/err")"
 	fi
@@ -184,11 +190,44 @@ with socket.socket(socket.AF_UNIX) as service:
 PYCLIENT
 }
 
-# scenario <label> <expected socket> — run the installer, check
-# both handoff values, re-run and check the config survived byte-for-byte
+# check_secrets <label> <entered password> <entered recovery passphrase> —
+# the config the installer just wrote is 0600 and holds both values
+# byte-for-byte, and neither output stream contains either, typed or trimmed
+check_secrets() {
+	local problem
+	problem=$(python3 - "$CONFIG" "$T/out" "$T/err" "$2" "$3" <<'PYSECRETS'
+import os, sys, tomllib
+
+config_path, out_path, err_path, password, recovery = sys.argv[1:]
+with open(config_path, "rb") as config_file:
+    config = tomllib.load(config_file)
+problems = []
+if os.stat(config_path).st_mode & 0o777 != 0o600:
+    problems.append("mode is not 0600")
+if config.get("password") != password:
+    problems.append(f"password is {config.get('password')!r}")
+if config.get("recovery_passphrase") != recovery:
+    problems.append(f"recovery_passphrase is {config.get('recovery_passphrase')!r}")
+for stream_name, stream_path in (("stdout", out_path), ("stderr", err_path)):
+    with open(stream_path, encoding="utf-8", errors="replace") as stream_file:
+        stream = stream_file.read()
+    for secret in (password, recovery):
+        if secret in stream or secret.strip() in stream:
+            problems.append(f"{stream_name} echoes a secret")
+print("; ".join(problems))
+sys.exit(1 if problems else 0)
+PYSECRETS
+	) || fail "$1: $problem"
+}
+
+# scenario <label> <expected socket> [<entered password> <entered recovery
+# passphrase>] — run the installer, check both handoff values, re-run and
+# check the config survived byte-for-byte. Given the entered secrets, the
+# fresh config is checked first.
 scenario() {
 	local out
 	out=$(run_installer) || fail "$1: installer run failed (output above)"
+	[ $# -lt 3 ] || check_secrets "$1" "$3" "$4"
 	check_handoff "$1" "$2" "$out"
 	cp "$CONFIG" "$T/config.before"
 	out=$(run_installer) || fail "$1: installer re-run failed (output above)"
@@ -199,7 +238,7 @@ scenario() {
 
 # --- 1. default config, written by the installer itself ----------------------
 DEFAULT_SOCKET="$T/home/.local/state/safehoused/safehoused.sock"
-scenario "default config" "$DEFAULT_SOCKET"
+scenario "default config" "$DEFAULT_SOCKET" "$PASSWORD_VALUE" "$RECOVERY_VALUE"
 grep -q "^state_dir = \"$T/home/.local/state/safehoused\"$" "$CONFIG" ||
 	fail "fresh run did not write the default state_dir"
 
@@ -251,5 +290,31 @@ expect_rejected "relative state_dir" "absolute path"
 cp "$T/state-config" "$CONFIG"
 expect_rejected "empty report" "empty rpc socket" empty
 expect_rejected "unterminated report" "never reported its rpc socket" partial
+
+# expect_prompt_rejected <label> <stdin> <diagnostic> — a fresh install (no
+# config) whose secret prompt fails stops with the diagnostic, writes no
+# config and never reaches service installation or the handoff
+expect_prompt_rejected() {
+	rm -f "$CONFIG"
+	if run_installer "" "$2" >/dev/null 2>&1; then
+		fail "$1: installer succeeded"
+	fi
+	[ ! -e "$CONFIG" ] || fail "$1: installer wrote a config"
+	grep -q "$3" "$T/err" || fail "$1: wrong diagnostic: $(cat "$T/err")"
+	if grep -Eq 'Installing supervised service|loom handoff|export SAFEHOUSED_SOCKET=' "$T/out"; then
+		fail "$1: installer proceeded to service installation or handoff"
+	fi
+	pass "$1: rejected before a config was written"
+}
+
+# --- a secret prompt that fails stops the install before a config exists -----
+expect_prompt_rejected "EOF at the password" $'https://matrix.example.com\nstub-bot\n' \
+	"end of input while reading password"
+expect_prompt_rejected "password of only spaces and tabs" $'https://matrix.example.com\nstub-bot\n \t\n' \
+	"password must not be empty"
+expect_prompt_rejected "empty recovery passphrase" $'https://matrix.example.com\nstub-bot\nstub-password\n\n' \
+	"recovery passphrase must not be empty"
+expect_prompt_rejected "recovery passphrase of only spaces and tabs" \
+	$'https://matrix.example.com\nstub-bot\nstub-password\n\t \n' "recovery passphrase must not be empty"
 
 echo "all install.sh handoff tests passed"
