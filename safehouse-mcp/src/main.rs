@@ -199,6 +199,9 @@ fn serve_stdio(input: impl BufRead, output: &mut impl Write, temp_dir: &Path) ->
             Ok(v) => v,
             Err(_) => continue,
         };
+        // `msg` owns everything it needs, and a tool call can wait on the daemon
+        // for a long time: do not hold the raw frame beside it (#822).
+        drop(line);
         let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
         // Only a missing id denotes a notification. Echo an explicit null.
         let Some(id) = msg.get("id") else { continue };
@@ -3031,6 +3034,44 @@ mod tests {
                 "cli={cli}: {held} bytes held while waiting for the ack"
             );
         }
+    }
+
+    /// A tool call can wait on the daemon for the whole deadline. By then its
+    /// arguments have been moved into the request, and the frame they were
+    /// parsed from is not held beside them (#822).
+    #[test]
+    fn a_tool_call_awaiting_the_daemon_does_not_hold_its_raw_frame() {
+        const BODY: usize = 256 * 1024;
+        let mut env = SocketEnv::new("frame-held", Some("writer_agent"));
+        let held_at_send = Arc::new(Mutex::new(None));
+        let seen = held_at_send.clone();
+        env.serve(move |req| match req["op"].as_str().unwrap() {
+            "hello" => json!({"ok": true}),
+            // The shim has sent this and now only waits for the answer.
+            "send" => {
+                assert_eq!(req["body"].as_str().unwrap().len(), BODY);
+                *seen.lock().unwrap() = Some(held());
+                json!({"ok": true, "event_id": "$sent:x"})
+            }
+            other => panic!("unexpected op {other}"),
+        });
+        let frame = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": "safehouse_send",
+            "arguments": {"to": ["*"], "body": "b".repeat(BODY)},
+        }})
+        .to_string();
+        let mut out = Vec::new();
+
+        held_while(|| serve_stdio(frame.as_bytes(), &mut out, &env::temp_dir())).unwrap();
+
+        let reply: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+        let held = held_at_send.lock().unwrap().expect("the message is sent");
+        // The request keeps one copy of the body. The frame would be a second.
+        assert!(
+            held < (BODY + BODY / 2) as isize,
+            "{held} bytes held while waiting for the reply"
+        );
     }
 
     #[test]
