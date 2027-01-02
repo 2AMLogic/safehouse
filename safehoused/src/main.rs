@@ -6549,7 +6549,7 @@ mod catch_up_tests {
             .contexts
             .registry
             .mailbox
-            .thread_targets(ROOM, &["$original"])
+            .thread_targets(ROOM, vec!["$original"])
             .await
             .unwrap();
         assert_eq!(recorded["$original"].persona, "writer_agent");
@@ -6754,7 +6754,7 @@ mod catch_up_tests {
             .contexts
             .registry
             .mailbox
-            .thread_targets(ROOM, &["$original"])
+            .thread_targets(ROOM, vec!["$original"])
             .await
             .unwrap();
         assert_eq!(
@@ -6855,7 +6855,7 @@ mod catch_up_tests {
             .contexts
             .registry
             .mailbox
-            .thread_targets(ROOM, &["$root", "$original"])
+            .thread_targets(ROOM, vec!["$root", "$original"])
             .await
             .unwrap();
         assert_eq!(saved["$root"].persona, "writer_agent");
@@ -6948,7 +6948,7 @@ mod catch_up_tests {
             .contexts
             .registry
             .mailbox
-            .thread_targets(ROOM, &["$handoff", "$before", "$original", "$retained"])
+            .thread_targets(ROOM, vec!["$handoff", "$before", "$original", "$retained"])
             .await
             .unwrap();
         assert_eq!(saved["$handoff"].persona, "*");
