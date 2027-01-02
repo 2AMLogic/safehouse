@@ -4587,6 +4587,8 @@ mod catch_up_tests {
     const INVITED_ROOM: &str = "!new-room:example.org";
     /// A second room, invited to live.
     const OTHER_ROOM: &str = "!other:example.org";
+    /// A third, invited to while the daemon is stopped.
+    const LATER_ROOM: &str = "!later:example.org";
     /// The sender of an invite.
     const INVITER: &str = "@ops:example.org";
     /// An inviter no allowlist names.
@@ -7833,12 +7835,14 @@ mod catch_up_tests {
         drop(daemon);
     }
 
-    /// #326, cold start. `scripts/provision-host.sh` sends the fleet-room
-    /// invite before the daemon's first boot, so it is in the first sync's
-    /// response — which `boot` runs before `on_invite` exists — and in no
-    /// later one.
+    /// #326: an invite is in exactly one sync response, and the daemon joins
+    /// it once whichever response that is. The first sync of a cold start and
+    /// of a restart runs in `boot`, before `on_invite` exists, so those invites
+    /// are joined from the store before the live loop. The first is how
+    /// `scripts/provision-host.sh` sends the fleet-room invite. One that
+    /// arrives while syncing is joined by `on_invite`.
     #[tokio::test]
-    async fn an_invite_in_the_first_sync_of_a_cold_start_is_joined_before_the_sync_loop() {
+    async fn invites_before_a_cold_start_while_syncing_and_while_stopped_are_each_joined_once() {
         let hs = Homeserver::start().await;
         let dir = Scratch::new("safehoused-pending-invite-test");
 
@@ -7851,39 +7855,29 @@ mod catch_up_tests {
         );
         daemon.sync_until_caught_up(&hs).await;
         assert_eq!(hs.joins(), [INVITED_ROOM], "joined once");
-        drop(daemon);
 
-        // The next boot finds the room joined in the store, not invited.
-        let mut daemon = Daemon::start(&hs, dir.path()).await;
-        daemon.sync_until_caught_up(&hs).await;
+        // Returns once the store holds the room as joined, so the restart
+        // below cannot find the invite still pending.
+        daemon
+            .accept_invite_to_the_other_room(&hs, INVITER, 2)
+            .await;
         assert_eq!(
             hs.joins(),
-            [INVITED_ROOM],
-            "not joined again at the next boot"
+            [INVITED_ROOM, OTHER_ROOM],
+            "joined by the live handler"
         );
         drop(daemon);
-    }
 
-    /// #326, warm start: the invite is in the first response after the
-    /// restart, and in no later one.
-    #[tokio::test]
-    async fn an_invite_sent_while_the_daemon_was_stopped_is_joined_before_the_sync_loop() {
-        let hs = Homeserver::start().await;
-        let dir = Scratch::new("safehoused-pending-invite-test");
-
-        let mut daemon = Daemon::start(&hs, dir.path()).await;
-        daemon.sync_until_caught_up(&hs).await;
-        drop(daemon);
-
-        // The daemon is down when the invite is sent.
-        hs.invite(INVITED_ROOM, INVITER);
+        // The daemon is down when the third invite is sent.
+        hs.invite(LATER_ROOM, INVITER);
         let synced_before_restart = hs.syncs().len();
 
         let mut daemon = Daemon::start(&hs, dir.path()).await;
+        let each_once = [INVITED_ROOM, OTHER_ROOM, LATER_ROOM];
         assert_eq!(
             hs.joins(),
-            [INVITED_ROOM],
-            "joined before the live sync loop"
+            each_once,
+            "the new invite is joined before the live loop, the earlier ones not again"
         );
         daemon.sync_until_caught_up(&hs).await;
         assert_eq!(
@@ -7891,14 +7885,14 @@ mod catch_up_tests {
             [
                 // The restart's first sync resumes from the saved position
                 // and is the only response that ever carries the invite ...
-                Some("s0".to_owned()),
+                Some("s2".to_owned()),
                 // ... the live loop long-polls from there.
-                Some("s1".to_owned()),
+                Some("s3".to_owned()),
             ],
             "{:?}",
             hs.syncs()
         );
-        assert_eq!(hs.joins(), [INVITED_ROOM], "joined once");
+        assert_eq!(hs.joins(), each_once, "each joined once");
         drop(daemon);
     }
 
@@ -7935,32 +7929,6 @@ mod catch_up_tests {
             joins,
             [INVITED_ROOM, OTHER_ROOM],
             "both invites were still pending, and the next start joins them"
-        );
-        drop(daemon);
-    }
-
-    /// #326: an invite that arrives in a later response is still joined by
-    /// `on_invite` — once.
-    #[tokio::test]
-    async fn an_invite_that_arrives_in_a_later_response_is_joined_once() {
-        let hs = Homeserver::start().await;
-        let dir = Scratch::new("safehoused-pending-invite-test");
-
-        let mut daemon = Daemon::start(&hs, dir.path()).await;
-        daemon.sync_until_caught_up(&hs).await;
-
-        hs.invite(INVITED_ROOM, INVITER);
-        daemon.sync_until_caught_up(&hs).await;
-        hs.wait_for_joins(1).await;
-        assert_eq!(hs.joins(), [INVITED_ROOM], "joined by the live handler");
-        drop(daemon);
-
-        let mut daemon = Daemon::start(&hs, dir.path()).await;
-        daemon.sync_until_caught_up(&hs).await;
-        assert_eq!(
-            hs.joins(),
-            [INVITED_ROOM],
-            "not joined again at the next boot"
         );
         drop(daemon);
     }
