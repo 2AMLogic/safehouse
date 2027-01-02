@@ -283,6 +283,9 @@ Darwin)
 *)
 	unit="$CASE_HOME/.config/systemd/user/safehoused.service"
 	[ -f "$unit" ] || fail "systemd unit was not written$(transcript)"
+	if grep -qF 'network-online.target' "$unit"; then
+		fail "systemd user unit references the system manager's network-online.target"
+	fi
 	grep -qxF 'systemctl --user enable --now safehoused.service' "$CALLS" ||
 		fail "systemd unit was not enabled: $(cat "$CALLS")"
 

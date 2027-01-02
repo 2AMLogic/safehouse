@@ -594,8 +594,6 @@ install_systemd() {
 	cat >"$unit" <<-'UNIT'
 		[Unit]
 		Description=safehoused — per-host Matrix daemon (safehouse)
-		After=network-online.target
-		Wants=network-online.target
 
 		[Service]
 		Type=simple
