@@ -174,7 +174,12 @@ When configured (`safehoused/src/transcribe.rs`, applied in `on_message` *before
   upload limit, not `max_bytes`. `timeout_seconds` bounds three sequential stages (download, slot
   wait, subprocess), so one note can take up to ~3x it. A streaming download remains an open
   follow-on. The transcript folded into the body is length-clamped too — a mis-configured command
-  must not be able to push an unbounded body into every mailbox.
+  must not be able to push an unbounded body into every mailbox. Nor into the daemon's memory
+  (#739): only the first 1 MiB of the command's stdout is kept and the rest is read and discarded,
+  so the command still runs to its own exit and its status and the timeout decide the outcome.
+  The cost shows only when whitespace fills nearly all of that first 1 MiB: a transcript that
+  starts after it reads as "produced no text", and one that resumes after it ends at the padding,
+  without the truncation marker.
 - **Only the note's own room waits (#389, `safehoused/src/deferred.rs`).** The transcriber runs in
   its own task; routing stays on the sync task. A note, and everything that follows it in its
   room, is queued in the mailbox database and routed in order once the note is ready. Other rooms,
