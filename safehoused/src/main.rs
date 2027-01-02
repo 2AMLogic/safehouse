@@ -71,6 +71,18 @@ use crate::{
     tts::{Synthesizer, TtsConfig},
 };
 
+/// One JSON line: the value, then the newline that frames it. The RPC socket
+/// (pushes and replies) and the egress file sink both emit it, so each hands
+/// its writer a whole record at once.
+///
+/// #505: it takes the value, not a reference, so the value is freed when the
+/// line exists — before the caller waits on a socket. A download reply holds
+/// the whole file as base64, and a client can stall that wait as long as it
+/// likes.
+pub(crate) fn json_line(value: Value) -> String {
+    format!("{value}\n")
+}
+
 /// Optional egress shared by the message and redaction handlers.
 type EgressHandle = Option<Arc<Egress>>;
 
@@ -485,6 +497,20 @@ async fn run() -> Result<()> {
     // otherwise come up accepting invites from anyone on any server (#198).
     validate_homeserver_mode(config.homeserver_mode, &config.invite_allowlist)
         .map_err(|err| anyhow::anyhow!(err))?;
+    // #687: every other check that reads only the config fails fast up here
+    // as well — this one, and the `[egress]`, `[transcribe]` and `[tts]`
+    // guards below. They used to run after `boot()`, so a typo was reported
+    // only once the daemon had logged in and synced: on a first start that
+    // registered a device and left a session and a store behind for a daemon
+    // that never served an agent, and with the homeserver down the typo was
+    // not reported at all. A new check that needs neither the homeserver nor
+    // the state directory belongs here, not after `boot()`.
+    for persona in &config.personas {
+        anyhow::ensure!(
+            envelope::valid_persona(persona),
+            "invalid persona {persona:?} in config"
+        );
+    }
     // Before any handler or RPC can send: every envelope event this process
     // writes takes its msgtype from here.
     envelope::set_envelope_msgtype(config.envelope_msgtype);
@@ -492,12 +518,32 @@ async fn run() -> Result<()> {
     // before any homeserver I/O, so a missing/ambiguous/over-permissive
     // reference fails the boot by name instead of halfway through login.
     let secrets = BootSecrets::resolve(&config, &config_dir)?;
+    // The egress boot guard runs here too (#687), on the config `Egress::open`
+    // is handed after `boot()`. Opening the delay buffer has to wait for the
+    // state lock; refusing a feed with no deny patterns does not.
     let egress_config = config
         .egress
         .clone()
-        .map(|cfg| egress::resolve_sink_url(cfg, &config_dir))
+        .map(|cfg| {
+            let cfg = egress::resolve_sink_url(cfg, &config_dir)?;
+            egress::validate_egress_config(&cfg)?;
+            Ok::<_, String>(cfg)
+        })
         .transpose()
         .map_err(|err| anyhow::anyhow!("invalid egress config: {err}"))?;
+    // Both `open`s validate their block and build in-memory state: no disk,
+    // no homeserver. So they run here (#687) and the results are kept for the
+    // wiring after `boot()`, which is where the client they attach to exists.
+    let transcriber = config
+        .transcribe
+        .clone()
+        .map(|cfg| Transcriber::open(cfg).context("initializing transcription"))
+        .transpose()?;
+    let synthesizer = config
+        .tts
+        .clone()
+        .map(|cfg| Synthesizer::open(cfg).context("initializing text-to-speech"))
+        .transpose()?;
     // #309: one process per state directory. Taken after the checks above,
     // which only read the config and its secret files, and before `boot()`:
     // a second start on a held directory exits here, with the session, the
@@ -511,12 +557,6 @@ async fn run() -> Result<()> {
     std::mem::forget(state_lock);
     let (client, catch_up) = boot(&config, &secrets).await?;
 
-    for persona in &config.personas {
-        anyhow::ensure!(
-            envelope::valid_persona(persona),
-            "invalid persona {persona:?} in config"
-        );
-    }
     let mailbox_path = config
         .mailbox_path
         .clone()
@@ -529,9 +569,10 @@ async fn run() -> Result<()> {
         .clone()
         .unwrap_or_else(|| config.state_dir.join("safehoused.sock"));
 
-    // Optional public-feed egress (#30). Built (and its boot guard enforced)
-    // only when configured; otherwise `None` threads through every handler as a
-    // no-op, so the daemon runs exactly as it did before this feature existed.
+    // Optional public-feed egress (#30). Built only when configured (its boot
+    // guard already passed, before `boot()`); otherwise `None` threads through
+    // every handler as a no-op, so the daemon runs exactly as it did before
+    // this feature existed.
     let egress: EgressHandle = match egress_config {
         Some(cfg) => {
             let db_path = config.state_dir.join("egress.sqlite3");
@@ -546,16 +587,15 @@ async fn run() -> Result<()> {
     };
 
     // Optional local voice-note transcription (#200). Same shape as egress:
-    // built (and its boot guard enforced) only when configured, otherwise
-    // `None` threads through `on_message` and the daemon behaves exactly as
-    // it did before this feature existed.
+    // wired in only when configured (built, and its boot guard passed, before
+    // `boot()`), otherwise `None` threads through `on_message` and the daemon
+    // behaves exactly as it did before this feature existed.
     //
     // #231: with it comes the encrypted per-event transcript store (in the
     // state store opened with `store_passphrase`) and the background worker
     // that transcribes old voice notes the `read` op queues, one at a time.
-    let transcriber: TranscribeHandle = match config.transcribe.clone() {
-        Some(cfg) => {
-            let transcriber = Transcriber::open(cfg).context("initializing transcription")?;
+    let transcriber: TranscribeHandle = match transcriber {
+        Some(transcriber) => {
             println!(
                 "safehoused: voice-note transcription enabled: {}",
                 transcriber.describe()
@@ -574,12 +614,11 @@ async fn run() -> Result<()> {
         None => None,
     };
 
-    // Optional local text-to-speech (#277). Same shape once more: built (and
-    // its boot guard enforced) only when configured, and handed to the
-    // registry for the `send` op; otherwise `Registry::tts` stays unset and
-    // no reply is ever synthesized.
-    if let Some(cfg) = config.tts.clone() {
-        let synth = Synthesizer::open(cfg).context("initializing text-to-speech")?;
+    // Optional local text-to-speech (#277). Same shape once more: handed to
+    // the registry for the `send` op only when configured (built, and its
+    // boot guard passed, before `boot()`); otherwise `Registry::tts` stays
+    // unset and no reply is ever synthesized.
+    if let Some(synth) = synthesizer {
         println!("safehoused: text-to-speech enabled: {}", synth.describe());
         registry.set_tts(synth);
     }
@@ -1327,41 +1366,27 @@ async fn boot(config: &Config, secrets: &BootSecrets) -> Result<(Client, Initial
             config.state_dir.display()
         );
     }
+    // A first start makes the store before it has a session to save with it.
+    // If it fails in between, the check above would refuse what it left on
+    // every later start, so it removes the store it made (#644). Only ever
+    // that one: nothing was at the path, not even a dangling symlink, which
+    // `exists` cannot see, and the state directory lock keeps every other
+    // daemon out.
+    let store_is_new = existing_session.is_none()
+        && matches!(
+            fs::symlink_metadata(&store_dir),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound
+        );
 
-    let client = Client::builder()
-        .homeserver_url(&config.homeserver)
-        .sqlite_store(&store_dir, Some(&secrets.store_passphrase))
-        // All three default to off; a daemon missing them silently breaks when
-        // Element's insecure-device exclusion lands (~Oct 2026).
-        .with_encryption_settings(EncryptionSettings {
-            auto_enable_cross_signing: true,
-            auto_enable_backups: true,
-            backup_download_strategy: BackupDownloadStrategy::OneShot,
-        })
-        .build()
-        .await?;
-
-    if let Some(file) = existing_session {
-        let session: MatrixSession = serde_json::from_reader(std::io::BufReader::new(file))?;
-        client.restore_session(session).await?;
-        println!("safehoused: warm start");
-    } else {
-        // Password login, not token restore: it supplies AuthData::Password to
-        // the cross-signing bootstrap, so we don't depend solely on MSC3967.
-        client
-            .matrix_auth()
-            .login_username(&config.username, &secrets.password)
-            .initial_device_display_name("safehoused")
-            .await?;
-        let session = client
-            .matrix_auth()
-            .session()
-            .context("no session after login")?;
-        let session_path = state_dir::session_path(&config.state_dir);
-        state_dir::write_session(&session_path, &serde_json::to_string(&session)?)
-            .with_context(|| format!("writing {}", session_path.display()))?;
-        println!("safehoused: cold start, new device");
-    }
+    let client = match open_session(config, secrets, &store_dir, existing_session).await {
+        Ok(client) => client,
+        Err(err) => {
+            if store_is_new {
+                discard_new_store(&store_dir);
+            }
+            return Err(err);
+        }
+    };
 
     client
         .encryption()
@@ -1410,6 +1435,73 @@ async fn boot(config: &Config, secrets: &BootSecrets) -> Result<(Client, Initial
         client.encryption().backups().state()
     );
     Ok((client, catch_up))
+}
+
+/// Open the store and give the client its session: the one saved by an
+/// earlier start, or a new login whose session is saved here. Once this
+/// returns `Ok`, store and session are both on disk. On an error the client is
+/// dropped before this returns.
+async fn open_session(
+    config: &Config,
+    secrets: &BootSecrets,
+    store_dir: &std::path::Path,
+    existing_session: Option<fs::File>,
+) -> Result<Client> {
+    let client = Client::builder()
+        .homeserver_url(&config.homeserver)
+        .sqlite_store(store_dir, Some(&secrets.store_passphrase))
+        // All three default to off; a daemon missing them silently breaks when
+        // Element's insecure-device exclusion lands (~Oct 2026).
+        .with_encryption_settings(EncryptionSettings {
+            auto_enable_cross_signing: true,
+            auto_enable_backups: true,
+            backup_download_strategy: BackupDownloadStrategy::OneShot,
+        })
+        .build()
+        .await?;
+
+    if let Some(file) = existing_session {
+        let session: MatrixSession = serde_json::from_reader(std::io::BufReader::new(file))?;
+        client.restore_session(session).await?;
+        println!("safehoused: warm start");
+    } else {
+        // Password login, not token restore: it supplies AuthData::Password to
+        // the cross-signing bootstrap, so we don't depend solely on MSC3967.
+        client
+            .matrix_auth()
+            .login_username(&config.username, &secrets.password)
+            .initial_device_display_name("safehoused")
+            .await?;
+        let session = client
+            .matrix_auth()
+            .session()
+            .context("no session after login")?;
+        let session_path = state_dir::session_path(&config.state_dir);
+        state_dir::write_session(&session_path, &serde_json::to_string(&session)?)
+            .with_context(|| format!("writing {}", session_path.display()))?;
+        println!("safehoused: cold start, new device");
+    }
+    Ok(client)
+}
+
+/// Remove the store a first start created and then saved no session for, so
+/// that the next start is a first start again. The caller establishes that
+/// the store is this start's own.
+fn discard_new_store(store_dir: &std::path::Path) {
+    match fs::remove_dir_all(store_dir) {
+        Ok(()) => eprintln!(
+            "safehoused: first start failed before its session was saved; removed the \
+             store it created at {}",
+            store_dir.display()
+        ),
+        // It failed before it created one.
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => eprintln!(
+            "safehoused: warning: first start failed before its session was saved, and the \
+             store it created could not be removed ({err}); delete {} before starting again",
+            store_dir.display()
+        ),
+    }
 }
 
 /// The room is invite-only from our side: the sealed homeserver has no open
@@ -1857,18 +1949,12 @@ async fn post_transcript_notice(
     event_id: &str,
     transcript: &str,
 ) {
-    let env = envelope::Envelope {
-        v: envelope::SUPPORTED_VERSION,
-        from: envelope::DAEMON_PERSONA.to_owned(),
-        to: sender.to_owned(),
-        kind: "ack".to_owned(),
-        task_id: None,
-        body: format!("🎙 transcript: {transcript}"),
-        wake: None,
-        meta: None,
-        in_reply_to: None,
-        extra: serde_json::Map::new(),
-    };
+    let env = envelope::Envelope::new(
+        envelope::DAEMON_PERSONA,
+        sender,
+        "ack",
+        format!("🎙 transcript: {transcript}"),
+    );
     let mut content =
         envelope::to_event_content(&env, Some(envelope::thread_relation(thread_root, event_id)));
     content["msgtype"] = Value::String("m.notice".to_owned());
@@ -1936,7 +2022,7 @@ async fn transcribe_audio_body(
         }
     };
 
-    transcribe::apply_to_content(content, &outcome);
+    transcribe::apply_body(content, outcome.body());
     voice.persist(event_id, &outcome).await;
 
     match outcome {
@@ -2053,22 +2139,16 @@ async fn surface_unsupported_version(room: &Room, client: &Client, sender: &str,
         .user_id()
         .map(|u| u.to_string())
         .unwrap_or_else(|| "safehoused".to_owned());
-    let env = envelope::Envelope {
-        v: envelope::SUPPORTED_VERSION,
+    let env = envelope::Envelope::new(
         from,
-        to: "*".to_owned(),
-        kind: "ack".to_owned(),
-        task_id: None,
-        body: format!(
+        "*",
+        "ack",
+        format!(
             "Ignored a message from {sender} using unsupported safehouse envelope version {v} \
              (this daemon speaks v{}). It was not delivered to any agent.",
             envelope::SUPPORTED_VERSION
         ),
-        wake: None,
-        meta: None,
-        in_reply_to: None,
-        extra: serde_json::Map::new(),
-    };
+    );
     let content = envelope::to_event_content(&env, None);
     if let Err(err) = room.send_raw("m.room.message", content).await {
         eprintln!("safehoused: failed to surface unsupported-version notice for {sender}: {err:#}");
@@ -2336,8 +2416,9 @@ mod config_tests {
 
     #[test]
     fn egress_rooms_without_deny_patterns_is_a_boot_error() {
-        // The daemon must refuse to boot (via `Egress::open` -> the guard) when
-        // a room is opted in but no deny patterns are configured.
+        // The daemon must refuse to boot (via the guard: `run()` calls it
+        // before `boot()`, and `Egress::open` again) when a room is opted in
+        // but no deny patterns are configured.
         let config: Config = toml::from_str(&config_toml(
             "[egress]\n\
              rooms = [\"!feed:example\"]\n\
@@ -2825,6 +2906,55 @@ mod config_tests {
         assert!(out.contains("[egress]"), "{out}");
         // And the redacted output is itself valid TOML.
         assert!(toml::from_str::<toml::Value>(&out).is_ok(), "{out}");
+    }
+
+    #[test]
+    fn print_config_hides_a_transcribe_argument_that_repeats_an_overlapping_secret() {
+        // #689: `password` is the start of `recovery_passphrase`, and the
+        // passphrase rides inside a `[transcribe].command` argument. Sorted
+        // replacement printed `--unlock=REDACTED-recovery-7742`.
+        let raw = "homeserver = \"https://matrix.example.com\"\n\
+                   username = \"safehouse-bot\"\n\
+                   password = \"fleet-demo\"\n\
+                   state_dir = \"/var/lib/safehoused\"\n\
+                   recovery_passphrase = \"fleet-demo-recovery-7742\"\n\
+                   [transcribe]\n\
+                   command = [\"/usr/local/bin/wrap\", \"--unlock=fleet-demo-recovery-7742\"]\n";
+        let out = render_config(raw, true).unwrap();
+        // The passphrase contains the password, so this covers both secrets.
+        assert!(!out.contains("fleet-demo"), "{out}");
+        assert!(!out.contains("recovery-7742"), "{out}");
+        assert!(out.contains("password = \"REDACTED\""), "{out}");
+        assert!(out.contains("recovery_passphrase = \"REDACTED\""), "{out}");
+        // Only the item carrying the secret is hidden; the rest of the list stays.
+        assert!(
+            out.contains("command = [\"/usr/local/bin/wrap\", \"REDACTED\"]"),
+            "{out}"
+        );
+        assert!(toml::from_str::<toml::Value>(&out).is_ok(), "{out}");
+    }
+
+    #[test]
+    fn print_config_hides_a_passphrase_spanning_a_url_fragment_delimiter() {
+        // Masking just the token would leave the end of the passphrase visible.
+        let raw = r#"
+            homeserver = "https://matrix.example.com"
+            username = "safehouse-bot"
+            password = "fleet-demo"
+            state_dir = "/var/lib/safehoused"
+            recovery_passphrase = "fleet-demo#recovery-7742"
+            [transcribe]
+            command = ["/usr/local/bin/wrap", "--endpoint=https://h/?token=fleet-demo#recovery-7742"]
+            [egress]
+            sink_url = "https://h/?token=fleet-demo#recovery-7742"
+        "#;
+        let out = render_config(raw, true).unwrap();
+        assert!(!out.contains("recovery-7742"), "{out}");
+        assert!(
+            out.contains("command = [\"/usr/local/bin/wrap\", \"REDACTED\"]"),
+            "{out}"
+        );
+        assert!(out.contains("sink_url = \"REDACTED\""), "{out}");
     }
 
     #[test]
@@ -4907,7 +5037,9 @@ mod catch_up_tests {
                         .await
                         .expect("transcript store");
                     let transcriber = Transcriber::open(gate.config()).expect("transcriber");
-                    Some(VoiceNotes::new(transcriber, store).0)
+                    let (voice, _) = VoiceNotes::new(transcriber, store);
+                    registry.set_voice_notes(voice.clone());
+                    Some(voice)
                 }
                 None => None,
             };

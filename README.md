@@ -430,7 +430,8 @@ client-side fix. Use `scripts/room-cutover.sh` to create a replacement through t
 socket. One `create_room` call requests encryption and invites the publishers and consumers you
 specify. The script prints the new room ID and per-host rollout commands (launchd or systemd and
 the egress allowlist). Run it with `--dry-run` first to preview the commands without touching the
-socket.
+socket. If it stops with `No confirmed room ID`, the room may exist all the same, because a lost
+reply does not undo the request. Check `safehouse-mcp list-rooms` before running it again.
 
 Before rollout, confirm that `safehouse-mcp list-rooms` shows `"encrypted": true` for the new room ID.
 See the [cutover runbook](docs/runbooks/room-cutover.md) for the re-enable order, the dead-room
@@ -638,7 +639,10 @@ script or a curious human should never silently eat a real agent's unread mail. 
 and the MCP tool, a supplied `peek` must be a boolean and a supplied `limit` a non-negative
 integer. Invalid values, including explicit JSON `null`, return a field-specific error and leave
 the cursor where it was (#313). Omit `peek` for a consuming read or `limit` for the default page
-size.
+size. For the MCP tool `safehouse_check`, omit `params.arguments` or pass `{}` to consume the
+default page. To peek at one message, pass `"arguments": {"peek": true, "limit": 1}`.
+The shim rejects any non-object `arguments` value, including `null` or a JSON-encoded string,
+before contacting the daemon (#685).
 
 **Acknowledging after delivery (#364):** a consuming socket `check` marks mail as read before the
 reply is sent, so a reply that never arrives is mail lost from the mailbox. To avoid that, send
@@ -802,8 +806,9 @@ and appears inside the room-content fence in an MCP tool error.
 **Where the file goes.** Without `--output`, into a new directory of mode `0700` under the system
 temp directory (`$TMPDIR`, else `/tmp`), as `attachment.<ext>` with mode `0600`; the extension comes
 from the daemon's content type. With `--output <path>`, exactly there, mode `0600`; the directory
-must exist. The shim refuses an existing file before downloading and publishes the completed
-file only if the name is still free. A saved path
+must exist. The shim refuses a name that is already taken before downloading, and a symlink takes
+its name even when it dangles or loops. The completed file is published only if the name is still
+free. A saved path
 must be representable in UTF-8 to appear in a reply. Use a private temp directory or a sticky
 system temp directory such as `/tmp`. If a shared output directory cannot hold a staging file
 safely, `TMPDIR` must be on the output volume so the completed file can be published there.
