@@ -29,7 +29,8 @@ use crate::{
 };
 
 // In a file of their own, with no imports from the daemon, so that
-// `tests/state_dir_lock.rs` can compile the same file (#745).
+// `tests/state_dir_lock.rs` and `tests/first_login_failure.rs` can compile
+// the same file (#745, #857).
 mod scratch_dir;
 pub(crate) use scratch_dir::{tempdir, tempdir_in};
 
