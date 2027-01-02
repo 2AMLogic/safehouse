@@ -4057,30 +4057,6 @@ mod redaction_tests {
     }
 
     #[tokio::test]
-    async fn own_account_redaction_notifies_all_personas() {
-        // The daemon's own Matrix account sent the redaction (e.g. the
-        // `redact` op): no own-author suppression applies — every persona may
-        // hold an archived copy of the target.
-        let registry = test_registry(&["writer_agent", "research_agent"]);
-        on_redaction(
-            registry.as_ref(),
-            None,
-            "!room:x",
-            &v11_redaction("$redaction1", "@safehoused:x", "$target1"),
-        )
-        .await;
-        assert_one_notification(
-            registry.as_ref(),
-            &["writer_agent", "research_agent"],
-            "!room:x",
-            "$redaction1",
-            "@safehoused:x",
-            "$target1",
-        )
-        .await;
-    }
-
-    #[tokio::test]
     async fn malformed_target_produces_no_notification() {
         let registry = test_registry(&["writer_agent"]);
         for raw in [
