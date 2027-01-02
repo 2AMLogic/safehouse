@@ -11,7 +11,7 @@
 //!   `egress.rooms` are ever considered; everything else is ignored.
 //! - **Allowlist by type + strict re-validation.** Only a well-formed
 //!   `completion` envelope (§4a `completion-v1`) is ever eligible — see
-//!   [`is_allowlisted`], which re-runs [`validate_completion_meta`] as
+//!   [`allowlisted_meta`], which re-runs [`validate_completion_meta`] as
 //!   defense-in-depth even though ingest already degraded invalid completions
 //!   to `chat` (envelope-v1.md §4a / D18).
 //! - **Mandatory redaction.** Configured deny patterns are stripped from every
@@ -214,24 +214,28 @@ pub fn validate_egress_config(cfg: &EgressConfig) -> std::result::Result<(), Str
 /// **The** security-critical gate. A payload is feed-eligible **iff** it is a
 /// `completion` envelope carrying a `meta` that strictly validates as
 /// `completion-v1`. Everything else — `chat`, `task`, `handoff`, `ack`, or a
-/// `completion` whose `meta` is missing/malformed — returns `false`,
+/// `completion` whose `meta` is missing/malformed — returns `None`,
 /// unconditionally.
+///
+/// On success this returns the envelope's own `meta`, the exact value that was
+/// validated, so a caller never has to look it up again.
 ///
 /// Re-validating via [`validate_completion_meta`] here is deliberate
 /// defense-in-depth, not redundancy: ingest already degrades an invalid
 /// completion to `chat` (envelope-v1.md §4a / D18), so by the time egress sees
 /// it `meta` has validated once — this makes the egress path correct in
 /// isolation regardless of what the ingest path did.
-pub fn is_allowlisted(env: &Envelope) -> bool {
-    env.kind == "completion"
-        && env
-            .meta
-            .as_ref()
-            .is_some_and(|m| validate_completion_meta(m).is_ok())
+pub fn allowlisted_meta(env: &Envelope) -> Option<&Value> {
+    if env.kind != "completion" {
+        return None;
+    }
+    env.meta
+        .as_ref()
+        .filter(|meta| validate_completion_meta(meta).is_ok())
 }
 
 /// Whether a feed-eligible `meta` is also **publish**-eligible: the second,
-/// independent gate this issue adds on top of [`is_allowlisted`].
+/// independent gate this issue adds on top of [`allowlisted_meta`].
 ///
 /// Fails closed: only the exact JSON string `"public"` for `meta.visibility`
 /// returns `true`. Every other shape — the key absent, `null`, a non-string
@@ -240,13 +244,13 @@ pub fn is_allowlisted(env: &Envelope) -> bool {
 /// this field, or one that could not determine visibility, must never leak a
 /// private repo's completion onto the public feed by omission.
 ///
-/// This is deliberately a separate check from `is_allowlisted` rather than
+/// This is deliberately a separate check from `allowlisted_meta` rather than
 /// folded into it, so the two failure modes stay distinguishable at the
 /// [`Egress::consider`] call site: "not feed-eligible at all" (wrong room,
 /// wrong type, malformed `completion-v1` meta — silent today) vs. "eligible
 /// but withheld for visibility" (worth its own log line — see `consider`).
 pub fn is_public_visibility(meta: &Value) -> bool {
-    meta.get("visibility") == Some(&Value::String("public".to_owned()))
+    meta.get("visibility").and_then(Value::as_str) == Some("public")
 }
 
 /// Apply the deny-pattern list to every string value in `meta`, recursively.
@@ -466,7 +470,7 @@ impl Egress {
     /// withheld for visibility).
     ///
     /// This is where allowlist, visibility, and redaction compose: the room
-    /// must be opted in, [`is_allowlisted`] must pass, **and**
+    /// must be opted in, [`allowlisted_meta`] must return the `meta`, **and**
     /// [`is_public_visibility`] must pass; only then is the payload redacted
     /// and buffered. The room/type/meta checks fail silently (as before); a
     /// visibility withholding gets its own log line, since — unlike the
@@ -476,14 +480,12 @@ impl Egress {
     /// boundary this whole gate exists for). Duplicate `(room_id, event_id)`
     /// enqueues are ignored, so a re-observed event never double-publishes.
     pub async fn consider(&self, room_id: &str, event_id: &str, env: &Envelope) -> Result<bool> {
-        if !self.rooms.contains(room_id) || !is_allowlisted(env) {
+        if !self.rooms.contains(room_id) {
             return Ok(false);
         }
-        // `is_allowlisted` guarantees `meta` is present and valid.
-        let meta = env
-            .meta
-            .as_ref()
-            .expect("is_allowlisted guarantees meta is present");
+        let Some(meta) = allowlisted_meta(env) else {
+            return Ok(false);
+        };
         if !is_public_visibility(meta) {
             // Withheld for visibility, not ignored outright: the envelope is
             // still delivered to / stored in the (private) signal room
@@ -792,7 +794,7 @@ mod tests {
     };
 
     /// [`crate::test_support::completion_meta`] plus `visibility: "public"` —
-    /// the shape needed to clear both `is_allowlisted` and the new
+    /// the shape needed to clear both `allowlisted_meta` and the new
     /// [`is_public_visibility`] gate, for tests that only care about
     /// exercising the rest of `consider`/`publish_due` and would otherwise be
     /// withheld by the visibility gate this issue adds.
@@ -945,46 +947,52 @@ mod tests {
         (format!("http://{addr}"), seen)
     }
 
-    // ---- is_allowlisted — the security-critical gate (heaviest coverage) ---
+    // ---- allowlisted_meta — the security-critical gate (heaviest coverage) ---
 
     #[test]
-    fn is_allowlisted_accepts_well_formed_completion() {
-        assert!(is_allowlisted(&env(
-            "completion",
-            Some(crate::test_support::completion_meta())
-        )));
+    fn allowlisted_meta_accepts_well_formed_completion() {
+        // An extension field the schema ignores must survive: the caller gets
+        // the original metadata, not a rebuilt copy.
+        let mut meta = crate::test_support::completion_meta();
+        meta["x_extension"] = json!({"nested": ["kept"]});
+        let envelope = env("completion", Some(meta.clone()));
+
+        let allowed = allowlisted_meta(&envelope).expect("well-formed completion");
+        assert!(std::ptr::eq(allowed, envelope.meta.as_ref().unwrap()));
+        assert_eq!(allowed, &meta);
     }
 
     #[test]
-    fn is_allowlisted_rejects_completion_with_no_meta() {
-        assert!(!is_allowlisted(&env("completion", None)));
+    fn allowlisted_meta_rejects_completion_with_no_meta() {
+        assert!(allowlisted_meta(&env("completion", None)).is_none());
     }
 
     #[test]
-    fn is_allowlisted_rejects_completion_with_malformed_meta() {
+    fn allowlisted_meta_rejects_completion_with_malformed_meta() {
         let mut meta = crate::test_support::completion_meta();
         meta["schema"] = json!("something-else");
-        assert!(!is_allowlisted(&env("completion", Some(meta))));
+        assert!(allowlisted_meta(&env("completion", Some(meta))).is_none());
 
         let mut missing = crate::test_support::completion_meta();
         missing.as_object_mut().unwrap().remove("repo");
-        assert!(!is_allowlisted(&env("completion", Some(missing))));
+        assert!(allowlisted_meta(&env("completion", Some(missing))).is_none());
 
         let mut bad_ts = crate::test_support::completion_meta();
         bad_ts["started_at"] = json!("last tuesday");
-        assert!(!is_allowlisted(&env("completion", Some(bad_ts))));
+        assert!(allowlisted_meta(&env("completion", Some(bad_ts))).is_none());
     }
 
     #[test]
-    fn is_allowlisted_rejects_every_non_completion_type() {
+    fn allowlisted_meta_rejects_every_non_completion_type() {
         // Even carrying a valid completion meta, a non-`completion` type is
         // never feed-eligible — the type is the gate, not the payload.
         for kind in ["chat", "task", "handoff", "ack"] {
             assert!(
-                !is_allowlisted(&env(kind, Some(crate::test_support::completion_meta()))),
+                allowlisted_meta(&env(kind, Some(crate::test_support::completion_meta())))
+                    .is_none(),
                 "type {kind:?} must never be allowlisted"
             );
-            assert!(!is_allowlisted(&env(kind, None)));
+            assert!(allowlisted_meta(&env(kind, None)).is_none());
         }
     }
 

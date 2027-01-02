@@ -1931,7 +1931,7 @@ async fn on_message(
     }
 
     // #30: public-feed egress. Only runs when configured; the allowlist +
-    // is_allowlisted gate lives inside `consider`. A native edit (`m.replace`)
+    // allowlisted_meta gate lives inside `consider`. A native edit (`m.replace`)
     // of a source event inside its delay window suppresses the pending
     // completion — the same "undo" a human has in Element — so an edit is
     // routed to `retract` rather than treated as a fresh completion to queue.
