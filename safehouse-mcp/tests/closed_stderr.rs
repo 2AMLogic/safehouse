@@ -6,11 +6,8 @@
 
 use std::{
     fs,
-    io::{BufRead, BufReader, Read, Write},
-    os::unix::{
-        fs::PermissionsExt,
-        net::{UnixListener, UnixStream},
-    },
+    io::{BufRead, BufReader, Read},
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, ExitStatus, Stdio},
     sync::{Arc, Mutex},
@@ -18,6 +15,9 @@ use std::{
 };
 
 mod common;
+#[path = "common/socket_worker.rs"]
+mod socket_worker;
+
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use common::{finish, shim};
 use serde_json::{json, Value};
@@ -30,7 +30,7 @@ const BEGIN: &str = "===== BEGIN UNTRUSTED SAFEHOUSE ROOM CONTENT ";
 const END: &str = "===== END UNTRUSTED SAFEHOUSE ROOM CONTENT ";
 
 /// A stand-in for `safehoused` on a socket of its own. It serves one
-/// connection after another, answering each request with `reply`, and keeps
+/// connection after another, answering each request with `reply`, and reports
 /// every request but `hello` in the order it read them.
 struct Daemon {
     dir: TempDir,
@@ -41,31 +41,10 @@ struct Daemon {
 impl Daemon {
     fn serve(mut reply: impl FnMut(&Value) -> Value + Send + 'static) -> Self {
         let dir = tempdir().unwrap();
-        let listener = UnixListener::bind(dir.path().join("d.sock")).unwrap();
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let seen = requests.clone();
-        let worker = thread::spawn(move || {
-            for stream in listener.incoming() {
-                let stream = stream.unwrap();
-                let mut frames = 0;
-                for line in BufReader::new(&stream).lines() {
-                    let Ok(line) = line else { break };
-                    frames += 1;
-                    let request: Value = serde_json::from_str(&line).unwrap();
-                    let answer = reply(&request);
-                    if request["op"] != "hello" {
-                        seen.lock().unwrap().push(request);
-                    }
-                    if writeln!(&stream, "{answer}").is_err() {
-                        break;
-                    }
-                }
-                // Only the wake-up from Drop connects and says nothing.
-                if frames == 0 {
-                    return;
-                }
-            }
-        });
+        let (worker, requests) =
+            socket_worker::listen(&dir.path().join("d.sock"), false, move |request| {
+                Some(reply(request))
+            });
         Self {
             dir,
             requests,
@@ -78,7 +57,9 @@ impl Daemon {
     }
 
     fn requests(&self) -> Vec<Value> {
-        self.requests.lock().unwrap().clone()
+        let requests = self.requests.lock().unwrap();
+        let asked = requests.iter().filter(|r| r["op"] != "hello");
+        asked.cloned().collect()
     }
 
     fn ops(&self) -> Vec<String> {
@@ -89,11 +70,10 @@ impl Daemon {
 
 impl Drop for Daemon {
     fn drop(&mut self) {
-        // A refused connection means the worker has ended by itself. After
-        // any other failure it is still in `accept` and is left there.
-        let stopped = match UnixStream::connect(self.socket()).map(drop) {
-            Err(err) if err.kind() != std::io::ErrorKind::ConnectionRefused => return,
-            _ => self.worker.take().unwrap().join(),
+        let worker = self.worker.take().unwrap();
+        // A worker that cannot be reached is left where it is.
+        let Ok(stopped) = socket_worker::stop(&self.socket(), worker) else {
+            return;
         };
         if let (Err(panic), false) = (stopped, thread::panicking()) {
             std::panic::resume_unwind(panic);
