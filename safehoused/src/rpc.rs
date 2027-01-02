@@ -5520,42 +5520,39 @@ mod tests {
 
     // ---- `check` op end-to-end over the socket (acceptance criteria) ------
 
+    /// Mail filed before `hello`, as `on_message` files it whether or not an
+    /// agent is connected, drains oldest first across consuming checks. #188:
+    /// an unset `limit` is capped at `DEFAULT_CHECK_LIMIT`, and
+    /// `more_available`/`remaining` tell the caller to check again. #321:
+    /// paging leaves mail unread, which is not a retention loss.
     #[tokio::test]
-    async fn check_delivers_exactly_what_was_missed_while_disconnected() {
-        // The persona was never connected while N messages arrived — they
-        // are filed straight into the mailbox, as `on_message` files an
-        // inbound event whether or not any agent is connected.
+    async fn check_drains_a_backlog_filed_before_hello_page_by_page() {
         let (mut write, mut read, registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
-        for i in 0..3 {
-            registry
-                .mailbox
-                .deliver(
-                    "writer_agent",
-                    "!room:x",
-                    &format!("$event{i}"),
-                    "@robb:x",
-                    &env_to("@robb:x", "writer_agent"),
-                )
-                .await
-                .unwrap();
+        let cap = crate::mailbox::DEFAULT_CHECK_LIMIT as usize;
+        let filed: Vec<String> = (0..cap + 12).map(|i| format!("$event{i}")).collect();
+        for id in &filed {
+            deliver(&registry, "writer_agent", id).await;
         }
+        let hello = json!({"op": "hello", "persona": "writer_agent"});
+        assert_eq!(call(&mut write, &mut read, hello).await["ok"], true);
 
-        send(
-            &mut write,
-            json!({"op": "hello", "persona": "writer_agent"}),
-        )
-        .await;
-        recv(&mut read).await;
-
-        send(&mut write, json!({"op": "check"})).await;
-        let reply = recv(&mut read).await;
-        assert_eq!(reply["ok"], true);
-        assert_eq!(reply["messages"].as_array().unwrap().len(), 3);
-
-        // A second immediate check returns nothing — the cursor advanced.
-        send(&mut write, json!({"op": "check"})).await;
-        let reply = recv(&mut read).await;
-        assert!(reply["messages"].as_array().unwrap().is_empty());
+        let mut unread = filed.as_slice();
+        for (request, returned, remaining) in [
+            (json!({"op": "check"}), cap, 12),
+            (json!({"op": "check", "limit": 2}), 2, 10),
+            (json!({"op": "check"}), 10, 0),
+            (json!({"op": "check"}), 0, 0),
+        ] {
+            let reply = call(&mut write, &mut read, request.clone()).await;
+            let context = format!("{request} with {} unread", unread.len());
+            let (page, rest) = unread.split_at(returned);
+            assert_eq!(reply["ok"], true, "{context}");
+            assert_eq!(event_ids(&reply), page, "{context}");
+            assert_eq!(reply["remaining"], remaining, "{context}");
+            assert_eq!(reply["more_available"], remaining > 0, "{context}");
+            assert_eq!(reply["evicted_unread"], 0, "{context}");
+            unread = rest;
+        }
     }
 
     #[tokio::test]
@@ -5596,98 +5593,6 @@ mod tests {
         let reply = recv(&mut read).await;
         assert_eq!(reply["messages"].as_array().unwrap().len(), 1);
         assert_eq!(reply["advanced"], true);
-    }
-
-    #[tokio::test]
-    async fn check_respects_limit() {
-        let (mut write, mut read, registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
-        for i in 0..3 {
-            registry
-                .mailbox
-                .deliver(
-                    "writer_agent",
-                    "!room:x",
-                    &format!("$event{i}"),
-                    "@robb:x",
-                    &env_to("@robb:x", "writer_agent"),
-                )
-                .await
-                .unwrap();
-        }
-        send(
-            &mut write,
-            json!({"op": "hello", "persona": "writer_agent"}),
-        )
-        .await;
-        recv(&mut read).await;
-
-        send(&mut write, json!({"op": "check", "limit": 2})).await;
-        let reply = recv(&mut read).await;
-        assert_eq!(reply["messages"].as_array().unwrap().len(), 2);
-        assert_eq!(
-            reply["more_available"], true,
-            "#188: one row remains unread beyond the explicit limit of 2"
-        );
-        assert_eq!(reply["remaining"], 1);
-        assert_eq!(
-            reply["evicted_unread"], 0,
-            "#321: a limit pages the backlog; it reports no loss"
-        );
-
-        send(&mut write, json!({"op": "check"})).await;
-        let reply = recv(&mut read).await;
-        assert_eq!(
-            reply["messages"].as_array().unwrap().len(),
-            1,
-            "the remaining unread message must still be there"
-        );
-        assert_eq!(reply["more_available"], false);
-        assert_eq!(reply["remaining"], 0);
-    }
-
-    /// #188: an unset `limit` over the socket must not dump an unbounded
-    /// backlog — the daemon applies `DEFAULT_CHECK_LIMIT` and reports
-    /// `more_available`/`remaining` so the caller knows to check again.
-    #[tokio::test]
-    async fn check_with_no_limit_applies_the_default_cap_over_the_socket() {
-        let (mut write, mut read, registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
-        let total = crate::mailbox::DEFAULT_CHECK_LIMIT as usize + 10;
-        for i in 0..total {
-            registry
-                .mailbox
-                .deliver(
-                    "writer_agent",
-                    "!room:x",
-                    &format!("$event{i}"),
-                    "@robb:x",
-                    &env_to("@robb:x", "writer_agent"),
-                )
-                .await
-                .unwrap();
-        }
-        send(
-            &mut write,
-            json!({"op": "hello", "persona": "writer_agent"}),
-        )
-        .await;
-        recv(&mut read).await;
-
-        send(&mut write, json!({"op": "check"})).await;
-        let reply = recv(&mut read).await;
-        assert_eq!(
-            reply["messages"].as_array().unwrap().len(),
-            crate::mailbox::DEFAULT_CHECK_LIMIT as usize,
-            "an unset limit must be capped, not unbounded"
-        );
-        assert_eq!(reply["more_available"], true);
-        assert_eq!(reply["remaining"], 10);
-
-        // A follow-up check drains the rest and reports nothing left.
-        send(&mut write, json!({"op": "check"})).await;
-        let reply = recv(&mut read).await;
-        assert_eq!(reply["messages"].as_array().unwrap().len(), 10);
-        assert_eq!(reply["more_available"], false);
-        assert_eq!(reply["remaining"], 0);
     }
 
     fn event_ids(reply: &Value) -> Vec<&str> {
