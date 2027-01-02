@@ -51,6 +51,9 @@
 //! `{max_millis}` placeholders substituted, see [`render_command`]), the raw
 //! decrypted media bytes on stdin, and nothing else. Whatever it writes to
 //! stdout is the transcript; stderr is used only to explain a non-zero exit.
+//! Only the first 1 MiB of stdout is kept (the transcript is then cut to
+//! [`MAX_TRANSCRIPT_CHARS`]); the rest is read and discarded, so a command
+//! that writes more still runs to its own exit.
 //! Exit status 65 ([`EXIT_UNDECODABLE`], sysexits' `EX_DATAERR`) means "this
 //! audio cannot be decoded" and is stored as the note's final outcome (#231);
 //! any other failure is taken to be about the host and is retried by a later
@@ -111,6 +114,15 @@ const TERM_GRACE: Duration = Duration::from_secs(2);
 /// own debug log) must not be able to push an arbitrarily large body into
 /// every connected agent's mailbox.
 pub const MAX_TRANSCRIPT_CHARS: usize = 16_000;
+
+/// How much of a transcriber's stdout is kept (#739); the rest is read and
+/// discarded ([`StdoutLimit::Drain`]). [`MAX_TRANSCRIPT_CHARS`] is applied to
+/// what was collected, so alone it bounds the mailbox but not the daemon's
+/// memory. 16,000 characters are at most 64,000 bytes, so the transcript only
+/// differs from an unbounded read when whitespace fills nearly all of the
+/// first 1 MiB: leading, and the text starts too late to fit; or trailing,
+/// and text after the padding is dropped without the truncation marker.
+const MAX_STDOUT_BYTES: u64 = 1024 * 1024;
 
 /// Default download cap: 25 MiB, comfortably above any plausible voice note
 /// (minutes of Opus) and well below "someone dropped an album in the room".
@@ -758,7 +770,8 @@ impl Transcriber {
             .split_first()
             .ok_or_else(|| (FailureKind::Spawn, "transcribe.command is empty".to_owned()))?;
         let seconds = self.config.timeout_seconds;
-        let output = run_subprocess(program, args, audio, seconds, &self.slot, None)
+        let stdout = StdoutLimit::Drain(MAX_STDOUT_BYTES);
+        let output = run_subprocess(program, args, audio, seconds, &self.slot, stdout)
             .await
             .map_err(|err| match err {
                 RunError::SlotTimeout => (
@@ -795,6 +808,19 @@ pub(crate) enum RunError {
     Failed(String),
 }
 
+/// How much of a command's stdout [`run_subprocess`] keeps, and what happens
+/// to a command that writes more. Every caller picks one: there is no
+/// unlimited read.
+pub(crate) enum StdoutLimit {
+    /// Close the pipe after this many bytes. A command still writing gets
+    /// SIGPIPE, which stops it early.
+    Close(u64),
+    /// Keep this many bytes, then read and discard the rest. The command
+    /// runs to its own exit (a wrapper deletes its temporary files) and its
+    /// status and the timeout still decide the outcome.
+    Drain(u64),
+}
+
 /// Run one local speech command. The slot wait and the process each get the
 /// full timeout. Dropping this future stops the stdin write, frees `input`
 /// and stops the process group.
@@ -804,7 +830,7 @@ pub(crate) async fn run_subprocess(
     input: impl AsRef<[u8]>,
     timeout_seconds: u64,
     slot: &Arc<Mutex<()>>,
-    stdout_limit: Option<u64>,
+    stdout_limit: StdoutLimit,
 ) -> Result<Output, RunError> {
     let bound = Duration::from_secs(timeout_seconds);
     let slot = timeout(bound, Arc::clone(slot).lock_owned())
@@ -836,11 +862,17 @@ pub(crate) async fn run_subprocess(
         let _ = stdin.write_all(input.as_ref()).await;
         let _ = stdin.shutdown().await;
     };
+    let read_stdout = async {
+        match stdout_limit {
+            StdoutLimit::Close(limit) => read_capped(stdout, limit).await,
+            StdoutLimit::Drain(keep) => read_prefix(stdout, keep).await,
+        }
+    };
     let collect = async {
         let (status, stdout, stderr) = tokio::join!(
             running.child_mut().wait(),
-            read_capped(stdout, stdout_limit.unwrap_or(u64::MAX)),
-            read_diagnostic(stderr)
+            read_stdout,
+            read_prefix(stderr, DIAGNOSTIC_BYTES)
         );
         Ok::<_, std::io::Error>(Output {
             status: status?,
@@ -887,8 +919,10 @@ async fn read_capped(pipe: impl AsyncRead + Unpin, cap: u64) -> std::io::Result<
 // Keep a prefix for the error reply and drain the rest so the child can exit.
 pub(crate) const DIAGNOSTIC_BYTES: u64 = 1024;
 
-async fn read_diagnostic(mut pipe: impl AsyncRead + Unpin) -> std::io::Result<Vec<u8>> {
-    let prefix = read_capped(&mut pipe, DIAGNOSTIC_BYTES).await?;
+/// Keep the first `keep` bytes of a child's pipe, then read and discard the
+/// rest, so a child that writes more is not blocked and can still exit.
+async fn read_prefix(mut pipe: impl AsyncRead + Unpin, keep: u64) -> std::io::Result<Vec<u8>> {
+    let prefix = read_capped(&mut pipe, keep).await?;
     tokio::io::copy(&mut pipe, &mut tokio::io::sink()).await?;
     Ok(prefix)
 }
@@ -1289,6 +1323,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_transcript_over_the_kept_stdout_is_still_delivered_clamped() {
+        // 3 MiB of text, three times what is kept. The body is the one an
+        // unbounded read gave, and `tr` exits 0 only because it was not cut
+        // off: a non-zero exit here would be a fallback instead.
+        let script = "cat >/dev/null; head -c 3145728 /dev/zero | tr '\\000' x";
+        let t = Transcriber::open(cfg(&["/bin/sh", "-c", script])).unwrap();
+        let out = t
+            .transcribe(&voice_note(Some(41_500), None), || fetch_ok(b"audio"))
+            .await;
+        let transcript = format!(
+            "{}… (transcript truncated)",
+            "x".repeat(MAX_TRANSCRIPT_CHARS)
+        );
+        assert_eq!(
+            out,
+            Transcription::Transcribed {
+                body: format!("🎙 (voice note, 0:42) {transcript}"),
+                transcript,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn text_after_the_kept_stdout_is_not_read_into_the_transcript() {
+        // The cost of the bound (#739): padding fills everything that is
+        // kept, so the text after it is never seen.
+        let script = "cat >/dev/null; head -c 3145728 /dev/zero | tr '\\000' ' '; echo text";
+        let t = Transcriber::open(cfg(&["/bin/sh", "-c", script])).unwrap();
+        let out = t
+            .transcribe(&voice_note(Some(41_500), None), || fetch_ok(b"audio"))
+            .await;
+        assert!(out.body().contains("produced no text"), "{out:?}");
+        assert_eq!(kind_of(&out), Some(FailureKind::NoText));
+    }
+
+    #[tokio::test]
     async fn a_hung_transcriber_is_killed_at_the_timeout() {
         let mut config = cfg(&["/bin/sleep", "30"]);
         config.timeout_seconds = 1;
@@ -1347,15 +1417,18 @@ mod tests {
 
     // --- the runner feeds stdin itself (#481) ------------------------------
 
-    /// Run `script` under `/bin/sh` with `input` on stdin and a free slot.
+    /// Run `script` under `/bin/sh` with `input` on stdin and a free slot,
+    /// keeping the first `keep` bytes of its stdout.
     async fn run_sh(
         script: &str,
         input: impl AsRef<[u8]>,
         timeout_seconds: u64,
+        keep: u64,
     ) -> std::result::Result<Output, String> {
         let args = ["-c".to_owned(), script.to_owned()];
         let slot = Arc::new(Mutex::new(()));
-        run_subprocess("/bin/sh", &args, input, timeout_seconds, &slot, None)
+        let stdout = StdoutLimit::Drain(keep);
+        run_subprocess("/bin/sh", &args, input, timeout_seconds, &slot, stdout)
             .await
             .map_err(|err| match err {
                 RunError::SlotTimeout => "slot timeout".to_owned(),
@@ -1372,13 +1445,25 @@ mod tests {
         // timeout.
         const CHUNK: usize = 2 * 1024 * 1024;
         let script = format!("head -c {CHUNK} /dev/zero; head -c {CHUNK} /dev/zero >&2; cat");
-        let output = run_sh(&script, vec![b'a'; CHUNK], 10).await.unwrap();
+        let output = run_sh(&script, vec![b'a'; CHUNK], 10, u64::MAX)
+            .await
+            .unwrap();
         assert!(output.status.success(), "{}", output.status);
         assert_eq!(output.stdout.len(), 2 * CHUNK);
         let (zeros, echoed) = output.stdout.split_at(CHUNK);
         assert!(zeros.iter().all(|byte| *byte == 0));
         assert!(echoed.iter().all(|byte| *byte == b'a'));
         assert_eq!(output.stderr.len(), DIAGNOSTIC_BYTES as usize);
+    }
+
+    #[tokio::test]
+    async fn stdout_past_the_kept_bytes_is_drained_so_the_command_finishes() {
+        // Exit 9 only if head wrote all 8 MiB: a pipe closed at the limit
+        // makes head fail before the final command.
+        let script = "head -c 8388608 /dev/zero && exit 9";
+        let output = run_sh(script, b"", 10, MAX_STDOUT_BYTES).await.unwrap();
+        assert_eq!(output.status.code(), Some(9), "{}", output.status);
+        assert_eq!(output.stdout.len() as u64, MAX_STDOUT_BYTES);
     }
 
     #[tokio::test]
@@ -1389,7 +1474,7 @@ mod tests {
         // never finish.
         let script = "exec 3<&0; sleep 30 <&3 3<&- >/dev/null 2>&1 & echo $!";
         let input = vec![b'a'; 1024 * 1024];
-        let output = run_sh(script, input.as_slice(), 2).await.unwrap();
+        let output = run_sh(script, input.as_slice(), 2, u64::MAX).await.unwrap();
         let descendant: libc::pid_t = String::from_utf8_lossy(&output.stdout)
             .trim()
             .parse()
