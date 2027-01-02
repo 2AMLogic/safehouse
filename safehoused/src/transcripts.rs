@@ -149,6 +149,10 @@ impl TranscriptStore {
 
     /// Store `body` for `event_id`, replacing any earlier entry.
     pub async fn put(&self, event_id: &str, body: &str) -> Result<()> {
+        // Let a test poll a waiting backfill during the write (#678).
+        // The in-memory store can otherwise complete in a single poll.
+        #[cfg(test)]
+        tokio::task::yield_now().await;
         let sealed = self
             .cipher
             .encrypt_value(&Entry {
@@ -411,22 +415,22 @@ impl VoiceNotes {
                 )
                 .await;
             if let Some(outcome) = outcome {
+                attempt = Attempt::of(&outcome);
                 match &outcome {
                     Transcription::Transcribed { .. } => {
                         println!("safehoused: backfilled the transcript of {event_id}")
                     }
-                    Transcription::Fallback { reason, kind, .. } => {
-                        let retry = if kind.is_final() {
-                            ""
-                        } else {
+                    Transcription::Fallback { reason, .. } => {
+                        let retry = if matches!(attempt, Attempt::Failed) {
                             " (not stored; a later read retries)"
+                        } else {
+                            ""
                         };
                         eprintln!(
                             "safehoused: backfill of {event_id} not transcribed: {reason}{retry}"
                         )
                     }
                 }
-                attempt = Attempt::of(&outcome);
                 self.persist(&event_id, &outcome).await;
             }
         }
@@ -452,6 +456,7 @@ impl VoiceNotes {
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use futures_util::FutureExt;
     use serde_json::json;
 
     use super::*;
@@ -935,18 +940,6 @@ mod tests {
         assert!(rx.try_recv().is_err(), "a stored note is not queued again");
     }
 
-    /// Wait, bounded, until the worker's job has got as far as waiting for
-    /// the live notes to finish.
-    async fn wait_for_a_held_backfill(voice: &VoiceNotes) {
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            while voice.transcriber().backfill_runs() == 0 {
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("the backfill job never got to its wait");
-    }
-
     #[tokio::test]
     async fn a_body_stored_while_a_job_waits_for_a_live_note_is_not_overwritten() {
         // #678: a `read` queued the note while its live transcription was
@@ -966,23 +959,13 @@ mod tests {
         let job = rx.try_recv().expect("queued again");
 
         let live_note = voice.transcriber().hold_backfill();
-        let fetches = Arc::new(AtomicUsize::new(0));
-        let worker = {
-            let (voice, fetches) = (voice.clone(), fetches.clone());
-            tokio::spawn(async move {
-                voice
-                    .backfill_one(job, |_| {
-                        fetches.fetch_add(1, Ordering::SeqCst);
-                        async { Ok(b"backfill".to_vec()) }
-                    })
-                    .await
-            })
-        };
-        wait_for_a_held_backfill(&voice).await;
-        assert!(
-            !worker.is_finished(),
-            "the job did not wait for the live note"
-        );
+        let fetches = AtomicUsize::new(0);
+        let mut worker = Box::pin(voice.backfill_one(job, |_| {
+            fetches.fetch_add(1, Ordering::SeqCst);
+            async { Ok(b"backfill".to_vec()) }
+        }));
+        assert!(worker.as_mut().now_or_never().is_none());
+        assert_eq!(voice.transcriber().backfill_runs(), 1);
 
         // The live path delivers the note and stores its transcript, and
         // only then lets the backfill go (`deferred.rs`).
@@ -992,7 +975,7 @@ mod tests {
         };
         assert!(voice.persist("$late", &live).await);
         drop(live_note);
-        worker.await.unwrap();
+        worker.await;
 
         assert_eq!(fetches.load(Ordering::SeqCst), 0, "ran over a stored body");
         assert_eq!(
@@ -1027,23 +1010,13 @@ mod tests {
         let job = rx.try_recv().expect("queued");
 
         let live_note = voice.transcriber().hold_backfill();
-        let fetches = Arc::new(AtomicUsize::new(0));
-        let worker = {
-            let (voice, fetches) = (voice.clone(), fetches.clone());
-            tokio::spawn(async move {
-                voice
-                    .backfill_one(job, |_| {
-                        fetches.fetch_add(1, Ordering::SeqCst);
-                        async { Ok(b"backfill".to_vec()) }
-                    })
-                    .await
-            })
-        };
-        wait_for_a_held_backfill(&voice).await;
-        assert!(
-            !worker.is_finished(),
-            "the job did not wait for the live note"
-        );
+        let fetches = AtomicUsize::new(0);
+        let mut worker = Box::pin(voice.backfill_one(job, |_| {
+            fetches.fetch_add(1, Ordering::SeqCst);
+            async { Ok(b"backfill".to_vec()) }
+        }));
+        assert!(worker.as_mut().now_or_never().is_none());
+        assert_eq!(voice.transcriber().backfill_runs(), 1);
 
         let note = transcribe::audio_note_from_content(&audio("Voice message.ogg")).unwrap();
         let live = Transcription::abandoned(&note, "transcription failed: killed".to_owned());
@@ -1052,7 +1025,7 @@ mod tests {
             "a transient failure was stored"
         );
         drop(live_note);
-        worker.await.unwrap();
+        worker.await;
 
         assert_eq!(fetches.load(Ordering::SeqCst), 1);
         assert_eq!(

@@ -2010,23 +2010,17 @@ async fn transcribe_audio_body(
         transcribe::apply_body(content, &body);
         return None;
     }
-    // A note that had to wait was transcribed already (`deferred.rs`); this
-    // runs the transcriber only if the queue could not take it.
-    //
-    // #678: the backfill is then held off until the outcome is stored below,
-    // not only while the transcriber runs. A backfill job for this same note
-    // (a `read` met it meanwhile) looks the store up the moment no live note
-    // is in flight, and must find this body there rather than transcribe the
-    // note again. A note that waited is held the same way by the queue.
-    let (outcome, _until_stored) = match ready {
-        Some(outcome) => (outcome, None),
+    // The queue holds backfill through the store write for a ready note.
+    // If it couldn't take the note, keep the same hold here so a waiting
+    // job sees the live outcome when it checks the store (#678).
+    let _until_stored = ready.is_none().then(|| transcriber.hold_backfill());
+    let outcome = match ready {
+        Some(outcome) => outcome,
         None => {
-            let held = transcriber.hold_backfill();
             let audio_content = content.clone();
-            let outcome = transcriber
+            transcriber
                 .transcribe(&note, || fetch_audio(client.clone(), audio_content))
-                .await;
-            (outcome, Some(held))
+                .await
         }
     };
 
@@ -4400,20 +4394,36 @@ mod live_transcript_tests {
 
     #[tokio::test]
     async fn a_final_live_failure_is_stored_under_the_event_id() {
+        use futures_util::FutureExt;
+
         let client = offline_client().await;
         let voice = live_voice_notes(&client, None);
         // Twenty minutes, over the 600s cap with no placeholder to trim with:
         // no retry can change that.
         let (event, mut content) = audio_event_lasting(20 * 60 * 1000);
-        transcribe_audio_body(
+        let note = transcribe::audio_note_from_content(&content).unwrap();
+        let mut live = Box::pin(transcribe_audio_body(
             Some(&voice),
             &client,
             &event,
             "!r:example.org",
             &mut content,
             None,
-        )
-        .await;
+        ));
+        // #678: with no queue and no download, the live path first yields
+        // at the store write. Backfill must still wait for that write.
+        assert!(live.as_mut().now_or_never().is_none());
+        let mut backfill = Box::pin(voice.transcriber().transcribe_backfill(
+            &note,
+            async { voice.stored(event.event_id.as_str()).await.is_none() },
+            || async { panic!("downloaded an overlong note") },
+        ));
+        assert!(
+            backfill.as_mut().now_or_never().is_none(),
+            "backfill started before the live outcome was stored"
+        );
+        live.await;
+        assert_eq!(backfill.await, None);
         let body = content["body"].as_str().unwrap().to_owned();
         assert!(body.contains("max_seconds"), "{body}");
         assert_eq!(

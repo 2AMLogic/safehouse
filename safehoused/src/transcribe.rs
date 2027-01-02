@@ -625,8 +625,8 @@ impl Transcriber {
         )
     }
 
-    /// Keep the backfill from starting between one queued live note and the
-    /// next (#389).
+    /// Keep backfill waiting until the live outcome is stored (#678) and
+    /// across the gap between queued live notes (#389).
     pub fn hold_backfill(&self) -> LiveGuard {
         LiveGuard::enter(&self.live)
     }
@@ -1004,8 +1004,9 @@ impl Drop for Running {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::cell::Cell;
 
+    use futures_util::FutureExt;
     use serde_json::json;
 
     use super::*;
@@ -1653,37 +1654,19 @@ mod tests {
     async fn a_backfill_waits_while_a_live_note_is_in_flight() {
         let t = Transcriber::open(cfg(&["/bin/cat"])).unwrap();
         let note = voice_note(Some(1_000), None);
-        let guard = LiveGuard::enter(&t.live);
-        let backfill = {
-            let t = t.clone();
-            let note = note.clone();
-            tokio::spawn(async move {
-                t.transcribe_backfill(&note, async { true }, || fetch_ok(b"old"))
-                    .await
-            })
-        };
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        let guard = t.hold_backfill();
+        let mut backfill =
+            Box::pin(t.transcribe_backfill(&note, async { true }, || fetch_ok(b"old")));
         assert!(
-            !backfill.is_finished(),
+            backfill.as_mut().now_or_never().is_none(),
             "the backfill ran beside a live note"
         );
         drop(guard);
-        let out = backfill.await.unwrap();
+        let out = backfill.await;
         assert!(
             matches!(out, Some(Transcription::Transcribed { .. })),
             "{out:?}"
         );
-    }
-
-    /// Wait, bounded, until a backfill run is watching the live count.
-    async fn wait_for_a_backfill_run(t: &Transcriber) {
-        timeout(Duration::from_secs(10), async {
-            while t.backfill_runs() == 0 {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("the backfill run never began");
     }
 
     #[tokio::test]
@@ -1694,36 +1677,22 @@ mod tests {
         let t = Transcriber::open(cfg(&["/bin/cat"])).unwrap();
         let note = voice_note(Some(1_000), None);
         let guard = t.hold_backfill();
-        let asked = Arc::new(AtomicBool::new(false));
-        let fetched = Arc::new(AtomicBool::new(false));
-        let backfill = {
-            let (t, note) = (t.clone(), note.clone());
-            let (asked, fetched) = (asked.clone(), fetched.clone());
-            tokio::spawn(async move {
-                let wanted = async {
-                    asked.store(true, Ordering::SeqCst);
-                    false
-                };
-                t.transcribe_backfill(&note, wanted, || {
-                    fetched.store(true, Ordering::SeqCst);
-                    fetch_ok(b"old")
-                })
-                .await
-            })
+        let asked = Cell::new(false);
+        let wanted = async {
+            asked.set(true);
+            false
         };
-        wait_for_a_backfill_run(&t).await;
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        let mut backfill = Box::pin(t.transcribe_backfill(&note, wanted, || async {
+            panic!("an unwanted run downloaded the audio")
+        }));
+        assert!(backfill.as_mut().now_or_never().is_none());
         assert!(
-            !asked.load(Ordering::SeqCst),
+            !asked.get(),
             "asked while the live note was still in flight"
         );
         drop(guard);
-        assert_eq!(backfill.await.unwrap(), None);
-        assert!(asked.load(Ordering::SeqCst));
-        assert!(
-            !fetched.load(Ordering::SeqCst),
-            "an unwanted run downloaded the audio"
-        );
+        assert_eq!(backfill.await, None);
+        assert!(asked.get());
     }
 
     #[tokio::test]
@@ -1731,19 +1700,18 @@ mod tests {
         // The question is part of the run: a live note does not wait for it.
         let t = Transcriber::open(cfg(&["/bin/cat"])).unwrap();
         let note = voice_note(Some(1_000), None);
-        let backfill = {
-            let (t, note) = (t.clone(), note.clone());
-            tokio::spawn(async move {
-                t.transcribe_backfill(&note, std::future::pending::<bool>(), || fetch_ok(b"old"))
-                    .await
-            })
+        let asked = Cell::new(false);
+        let wanted = async {
+            asked.set(true);
+            std::future::pending::<bool>().await
         };
-        wait_for_a_backfill_run(&t).await;
+        let mut backfill = Box::pin(t.transcribe_backfill(&note, wanted, || fetch_ok(b"old")));
+        assert!(backfill.as_mut().now_or_never().is_none());
+        assert!(asked.get());
         let _live = t.hold_backfill();
-        let out = timeout(Duration::from_secs(10), backfill)
-            .await
-            .expect("the live note waited behind the backfill's question")
-            .unwrap();
+        let out = backfill
+            .now_or_never()
+            .expect("the live note waited behind the backfill's question");
         assert_eq!(
             out.as_ref().and_then(kind_of),
             Some(FailureKind::Preempted),
