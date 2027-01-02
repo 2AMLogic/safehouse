@@ -294,29 +294,10 @@ impl BootSecrets {
     }
 }
 
-/// Every key name a config file may contain (top level plus the nested
-/// blocks), for keeping names readable in a sanitized parse error.
-fn config_field_names() -> Vec<String> {
-    let mut names = config_secrets::struct_field_names::<Config>();
-    names.extend(config_secrets::struct_field_names::<EgressConfig>());
-    names.extend(config_secrets::struct_field_names::<TranscribeConfig>());
-    names.extend(config_secrets::struct_field_names::<TtsConfig>());
-    // Enum values are not secrets either; keep them readable in "unknown
-    // variant" errors.
-    names.extend(["sealed".to_owned(), "federated".to_owned()]);
-    names.extend([
-        "voice_reply".to_owned(),
-        "explicit".to_owned(),
-        "always".to_owned(),
-    ]);
-    names
-}
-
 /// Parse a config file's contents, with an error that never echoes a value
 /// from the file (see [`config_secrets::sanitized_parse_error`]).
 fn parse_config(raw: &str) -> std::result::Result<Config, String> {
-    toml::from_str(raw)
-        .map_err(|err| config_secrets::sanitized_parse_error(raw, &err, &config_field_names()))
+    toml::from_str(raw).map_err(|err| config_secrets::sanitized_parse_error(raw, &err))
 }
 
 /// `safehoused --print-config [--no-redact] [<config.toml>]` (issue #215):
@@ -2174,8 +2155,14 @@ async fn retry_undecryptable(
             _ => None,
         };
         // Queued before it is forgotten, so a stop cannot lose it (#389).
+        // Kept events can be from any room, so each reads its own queue.
         let queued = match (&room, &decrypted) {
-            (Some(room), Some(event)) => rooms.deferred.defer(room, contexts, event, true).await,
+            (Some(room), Some(event)) => {
+                rooms
+                    .deferred
+                    .defer(room, contexts, event, true, &mut None)
+                    .await
+            }
             _ => false,
         };
         // Forgotten first: if this fails, delivering would repeat every sync.
@@ -2730,6 +2717,32 @@ mod config_tests {
         );
     }
 
+    /// Field names a `#[serde(deny_unknown_fields)]` struct accepts, recovered
+    /// from serde's own "unknown field `x`, expected one of `a`, `b`" message.
+    /// The drift test below asserts on names it must find, so a change to that
+    /// message format fails the test rather than emptying the list unnoticed.
+    fn struct_field_names<T: serde::de::DeserializeOwned>() -> Vec<String> {
+        const PROBE: &str = "__safehoused_field_probe__";
+        let Err(err) = toml::from_str::<T>(&format!("{PROBE} = 0\n")) else {
+            return Vec::new();
+        };
+        let Some((_, expected)) = err.message().split_once("expected") else {
+            return Vec::new();
+        };
+        backtick_segments(expected)
+            .into_iter()
+            .filter(|name| name != PROBE)
+            .collect()
+    }
+
+    fn backtick_segments(s: &str) -> Vec<String> {
+        s.split('`')
+            .enumerate()
+            .filter(|(i, _)| i % 2 == 1)
+            .map(|(_, seg)| seg.to_owned())
+            .collect()
+    }
+
     /// The drift guard the issue asks for: a field whose *name* looks secret
     /// (the same key-name rule `--print-config` applies) must be declared in
     /// `SECRET_FIELDS` — directly, or as the `_file` reference of a declared
@@ -2737,20 +2750,20 @@ mod config_tests {
     /// declared secret must exist, with its `_file` sibling.
     #[test]
     fn every_sensitive_looking_field_is_a_declared_secret() {
-        let mut fields: Vec<String> = config_secrets::struct_field_names::<Config>();
+        let mut fields: Vec<String> = struct_field_names::<Config>();
         assert!(fields.contains(&"homeserver".to_owned()), "{fields:?}");
         fields.extend(
-            config_secrets::struct_field_names::<EgressConfig>()
+            struct_field_names::<EgressConfig>()
                 .into_iter()
                 .map(|f| format!("egress.{f}")),
         );
         fields.extend(
-            config_secrets::struct_field_names::<TranscribeConfig>()
+            struct_field_names::<TranscribeConfig>()
                 .into_iter()
                 .map(|f| format!("transcribe.{f}")),
         );
         fields.extend(
-            config_secrets::struct_field_names::<TtsConfig>()
+            struct_field_names::<TtsConfig>()
                 .into_iter()
                 .map(|f| format!("tts.{f}")),
         );
@@ -2875,21 +2888,57 @@ mod config_tests {
         }
     }
 
+    /// [`ALL_FOUR_SECRETS`] with `line` in place of its `personas` line, which
+    /// puts `line` at the top level. A line appended to that fixture lands
+    /// inside `[egress]` instead.
+    fn with_top_level_line(line: &str) -> String {
+        let raw = ALL_FOUR_SECRETS.replace("personas = [\"writer_agent\"]", line);
+        assert_ne!(raw, ALL_FOUR_SECRETS);
+        raw
+    }
+
     #[test]
     fn a_parse_error_does_not_echo_the_offending_value() {
         // A secret pasted where a number/enum belongs: serde quotes the value,
         // toml's Display quotes the whole source line. Neither may surface.
-        for raw in [
+        let mut cases = vec![
+            // Appended, so inside `[egress]`: an unknown field there, then a
+            // known one of the wrong type.
             format!("{ALL_FOUR_SECRETS}schema_version = \"Leaky-Value-9\"\n"),
-            ALL_FOUR_SECRETS.replace(
-                "personas = [\"writer_agent\"]",
-                "homeserver_mode = \"Leaky-Value-9\"",
-            ),
+            format!("{ALL_FOUR_SECRETS}delay_seconds = 'Leaky\"-Value-9'\n"),
             // Not even valid TOML: an unterminated string.
             "password = \"Leaky-Value-9\n".to_owned(),
+        ];
+        // At the top level, in a list, a number, a flag and two enums. #638: a
+        // quote, a backtick or serde's own `, expected ` inside the value used
+        // to end the redaction early and print what followed, so each half of
+        // the value is looked for on its own.
+        for value in [
+            "Leaky-Value-9",
+            "Leaky\"-Value-9",
+            "Leaky`-Value-9",
+            "Leaky'-Value-9",
+            "Leaky\", expected -Value-9",
+            "Leaky`, expected `-Value-9",
+            "\"Leaky-Value-9\"",
+            "`Leaky-Value-9`",
         ] {
+            let value = toml::Value::from(value);
+            for key in [
+                "personas",
+                "schema_version",
+                "unknown_persona_ack",
+                "homeserver_mode",
+                "envelope_msgtype",
+            ] {
+                cases.push(with_top_level_line(&format!("{key} = {value}")));
+            }
+        }
+        for raw in cases {
             let err = render_config(&raw, true).unwrap_err();
-            assert!(!err.contains("Leaky-Value-9"), "{err}");
+            for part in ["Leaky", "Value-9"] {
+                assert!(!err.contains(part), "{err}\n{raw}");
+            }
             for secret in FIXTURE_SECRETS {
                 assert!(!err.contains(secret), "{err}");
             }
@@ -2900,6 +2949,54 @@ mod config_tests {
         assert!(err.contains("`bogus_key`"), "{err}");
         let err = render_config(&config_toml("homeserver_mode = \"typo\"\n"), true).unwrap_err();
         assert!(err.contains("`sealed`"), "{err}");
+    }
+
+    /// With the value cut out, the error still says where, what kind, and
+    /// what the field accepts. The first three are the cases in #638.
+    #[test]
+    fn a_parse_error_names_what_the_field_accepts() {
+        for (extra, line, message) in [
+            (
+                "personas = 'correct\"horse-battery'\n",
+                7,
+                "invalid type, expected a sequence",
+            ),
+            (
+                "homeserver_mode = \"fed`erated\"\n",
+                7,
+                "unknown variant, expected `sealed` or `federated`",
+            ),
+            // The choices come from serde, so an enum added later is named
+            // here without anyone remembering to list its variants.
+            (
+                "envelope_msgtype = \"txt\"\n",
+                7,
+                "unknown variant, expected `notice` or `text`",
+            ),
+            (
+                "[tts]\ncommand = [\"/bin/true\"]\nwhen = \"never\"\n",
+                9,
+                "unknown variant, expected one of `voice_reply`, `explicit`, `always`",
+            ),
+            ("schema_version = -1\n", 7, "invalid value, expected u32"),
+            (
+                "[egress]\ndelay_seconds = \"soon\"\n",
+                8,
+                "invalid type, expected u64",
+            ),
+        ] {
+            let raw = config_toml(extra);
+            let err = render_config(&raw, true).unwrap_err();
+            let (position, said) = err.split_once(": ").unwrap_or(("", err.as_str()));
+            assert_eq!(said, message, "{err}\n{raw}");
+            assert!(
+                position.starts_with(&format!("line {line}, column ")),
+                "{err}\n{raw}"
+            );
+        }
+        // A missing key is named too.
+        let err = render_config("username = \"u\"\n", true).unwrap_err();
+        assert!(err.ends_with("missing field `homeserver`"), "{err}");
     }
 }
 

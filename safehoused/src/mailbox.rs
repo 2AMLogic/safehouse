@@ -515,6 +515,10 @@ pub struct DeferredEvent {
     pub deliver: bool,
 }
 
+/// [`Mailbox::deferred_exceeds`]: a row exists at offset `?2` of room `?1`'s
+/// queue exactly when the room holds more than that many events.
+const DEFERRED_EXCEEDS_SQL: &str = "SELECT 1 FROM deferred WHERE room_id = ?1 LIMIT 1 OFFSET ?2";
+
 /// The original recipient of an event, including `*` for a broadcast.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreadTarget {
@@ -871,7 +875,7 @@ impl Mailbox {
         let offset = i64::try_from(limit).unwrap_or(i64::MAX);
         let conn = self.conn.lock().await;
         let mut stmt = conn
-            .prepare_cached("SELECT 1 FROM deferred WHERE room_id = ?1 LIMIT 1 OFFSET ?2")
+            .prepare_cached(DEFERRED_EXCEEDS_SQL)
             .context("preparing queued events check")?;
         stmt.exists(params![room_id, offset])
             .context("checking queued events")
@@ -1371,6 +1375,19 @@ impl Mailbox {
             .unchecked_transaction()
             .context("beginning mailbox gc transaction")?;
         gc_persona(tx, persona, cap)
+    }
+
+    /// How many times [`Self::deferred_exceeds`] has asked the database since
+    /// this mailbox was opened: SQLite's own count of the runs of its cached
+    /// statement, which is how a test sees a read that changes no answer.
+    /// A run SQLite repeats because the schema changed under it counts twice.
+    #[cfg(test)]
+    pub(crate) async fn deferred_exceeds_runs(&self) -> i32 {
+        let conn = self.conn.lock().await;
+        let stmt = conn
+            .prepare_cached(DEFERRED_EXCEEDS_SQL)
+            .expect("queued events check");
+        stmt.get_status(rusqlite::StatementStatus::Run)
     }
 
     /// Overwrite one stored row's `matrix` blob verbatim — tests only.
