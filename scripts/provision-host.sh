@@ -175,17 +175,15 @@ printf 'PASSWORD_FILE=%s\n' "$PASSWORD_FILE"
 
 if [ -n "${SAFEHOUSE_INVITE_SOCKET:-}" ] && [ -n "${SAFEHOUSE_FLEET_ROOM:-}" ]; then
 	step "Inviting $NEW_USER_ID to the fleet room via an already-onboarded host's socket"
-	INVITE_STATUS=0
-	(
+	if (
 		export SAFEHOUSED_SOCKET="$SAFEHOUSE_INVITE_SOCKET"
 		export SAFEHOUSE_PERSONA="${SAFEHOUSE_INVITE_PERSONA:-operator}"
 		cd "$REPO_ROOT" && cargo run --quiet -p safehouse-mcp -- invite \
 			--room "$SAFEHOUSE_FLEET_ROOM" --user "$NEW_USER_ID"
-	) || INVITE_STATUS=$?
-	if [ "$INVITE_STATUS" -eq 0 ]; then
+	); then
 		ok "invited $NEW_USER_ID to $SAFEHOUSE_FLEET_ROOM"
 	else
-		warn "invite failed — invite $NEW_USER_ID to the fleet room manually (see below)."
+		warn "invite not confirmed — check membership and pending invites in $SAFEHOUSE_FLEET_ROOM before inviting $NEW_USER_ID manually."
 	fi
 else
 	warn "SAFEHOUSE_INVITE_SOCKET/SAFEHOUSE_FLEET_ROOM not set — account minted, but the new"

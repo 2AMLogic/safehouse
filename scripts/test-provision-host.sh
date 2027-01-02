@@ -317,8 +317,8 @@ label="invite refused by the daemon"
 run_case refused FIXTURE_INVITE=refuse
 minted "$label" safehoused-t
 invited "$label" '@safehoused-t:example.test'
-grep -qF 'invite failed — invite @safehoused-t:example.test to the fleet room manually' "$CASE/stderr" ||
-	{ show; fail "$label: the failed invite does not name the account"; }
+grep -qF "check membership and pending invites in $FLEET_ROOM before inviting @safehoused-t:example.test manually" "$CASE/stderr" ||
+	{ show; fail "$label: missing membership advice for the new account"; }
 pass "$label: the account is still minted and the warning names it"
 
 # A fleet room spelled like one of the shim's help and version flags (issue
@@ -331,8 +331,8 @@ for room in --version -V --help -h; do
 	run_case "flag-$n" SAFEHOUSE_FLEET_ROOM="$room"
 	minted "$label" safehoused-t
 	nothing_sent "$label"
-	grep -qF 'invite failed — invite @safehoused-t:example.test to the fleet room manually' "$CASE/stderr" ||
-		{ show; fail "$label: the wrapper did not warn that the invite failed"; }
+	grep -qF "check membership and pending invites in $room before inviting @safehoused-t:example.test manually" "$CASE/stderr" ||
+		{ show; fail "$label: missing membership advice for the new account"; }
 	grep -qF -- "invite: --room cannot take \"$room\" as its value" "$CASE/stderr" ||
 		{ show; fail "$label: the shim's refusal does not name the flag"; }
 	if grep -q 'invited @safehoused-t' "$CASE/stdout"; then
