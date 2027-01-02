@@ -1014,7 +1014,9 @@ mod tests {
     fn write_password_file_creates_its_own_0600_tmp_file() {
         let secret = generate_password().unwrap();
         let written = write_password_file(None, &secret).expect("self-chosen path must succeed");
-        assert!(written.starts_with(env::temp_dir()));
+        let _cleanup = tempfile::TempPath::try_from_path(&written).unwrap();
+        let tmp = std::path::absolute(env::temp_dir()).unwrap();
+        assert_eq!(written.parent(), Some(tmp.as_path()));
         let name = written.file_name().unwrap().to_str().unwrap();
         assert!(name.starts_with("provision-host-password-"), "{name}");
         assert_eq!(fs::read_to_string(&written).unwrap(), secret);
@@ -1023,6 +1025,5 @@ mod tests {
             fs::metadata(&written).unwrap().permissions().mode() & 0o777,
             0o600
         );
-        let _ = fs::remove_file(&written);
     }
 }

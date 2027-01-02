@@ -273,6 +273,29 @@ async fn dropped_connections_do_not_spin_during_the_reply_wait() {
 }
 
 #[test]
+fn a_relative_tmpdir_yields_an_absolute_password_file_for_the_caller() {
+    let dir = tempfile::tempdir().unwrap();
+    let tmp = dir.path().join("handoff");
+    fs::create_dir(&tmp).unwrap();
+    let (mut command, _) = provision("create", &[(OURS, CREATED)]);
+    let output = command
+        .current_dir(dir.path())
+        .env("TMPDIR", "handoff")
+        .env("PROVISION_NEW_PASSWORD", "fixture-pw")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let file = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("PASSWORD_FILE="))
+        .expect("missing password handoff");
+    let file = std::path::Path::new(file);
+    assert_eq!(file.parent().unwrap(), tmp.canonicalize().unwrap());
+    assert_eq!(fs::read_to_string(file).unwrap(), "fixture-pw");
+}
+
+#[test]
 fn another_commands_rejection_first_keeps_our_handoff() {
     assert_kept("fixture-pw", &[("$other", DUPLICATE), (OURS, CREATED)]);
 }
