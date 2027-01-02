@@ -65,7 +65,7 @@ use std::{
 };
 
 use anyhow::{bail, Context, Result};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 /// Message `type` values this shim can fully construct — the subset of
 /// `safehoused::envelope::KNOWN_TYPES` that needs no field the CLI has no flag
@@ -121,7 +121,7 @@ fn main() -> Result<()> {
     // bare invocation (no args) falls through unchanged to the stdio MCP
     // server below — see AC "no subcommand preserves existing behavior".
     if let Some(sub) = line.sub {
-        if let Some(command) = build_cli_op(sub, line.flags)? {
+        if let Some(command) = build_cli_op(sub, line.fields)? {
             return run_cli(sub, command);
         }
         if !sub.starts_with('-') {
@@ -464,10 +464,9 @@ fn count(flag: &str, raw: &str) -> Result<u64> {
         .with_context(|| format!("{flag} must be a non-negative integer, got {raw:?}"))
 }
 
-/// The flags of a command line in the order given: each one's name, what it
-/// does, and its value as borrowed from the command line (empty for a flag
-/// that takes none).
-type Flags<'a> = Vec<(&'a str, Flag, &'a str)>;
+/// What the flags of a command line set: each op field named by a [`Flag`],
+/// with its value already decoded. A repeated flag's last value wins.
+type Fields = Map<String, Value>;
 
 /// A command line, as [`parse_args`] read it.
 struct Parsed<'a> {
@@ -475,8 +474,8 @@ struct Parsed<'a> {
     sub: Option<&'a str>,
     /// `--help` or `--version`, if the command line asks for one.
     request: Option<Request>,
-    /// The flags after the first word, or what is wrong with them.
-    flags: Result<Flags<'a>>,
+    /// What the flags after the first word set, or what is wrong with them.
+    fields: Result<Fields>,
 }
 
 /// The one reading of the command line (#648), left to right. It touches
@@ -502,7 +501,7 @@ fn parse_args(args: &[String]) -> Parsed<'_> {
     let sub = args.next();
     let sub_name = sub.unwrap_or_default();
     let mut request = sub.and_then(Request::named);
-    let mut flags = Vec::new();
+    let mut fields = Fields::new();
     // Kept rather than returned: a later word can still be a request.
     let mut mistake = None;
     while let Some(arg) = args.next() {
@@ -514,69 +513,73 @@ fn parse_args(args: &[String]) -> Parsed<'_> {
             mistake.get_or_insert_with(|| anyhow::anyhow!("{sub_name}: unknown argument {arg:?}"));
             continue;
         };
-        let mut value = "";
-        if matches!(kind, Flag::Text(_) | Flag::Count(_)) {
-            let Some(given) = args.next() else {
-                mistake.get_or_insert_with(|| anyhow::anyhow!("{arg} requires a value"));
-                break;
-            };
-            if let Some(asked) = Request::named(given) {
-                let asked = match asked {
-                    Request::Help => "help",
-                    Request::Version => "the version",
+        let (field, value) = match kind {
+            Flag::Default => continue,
+            Flag::Set(field, on) => (field, json!(on)),
+            Flag::Text(field) | Flag::Count(field) => {
+                let Some(given) = args.next() else {
+                    mistake.get_or_insert_with(|| anyhow::anyhow!("{arg} requires a value"));
+                    break;
                 };
-                let flags = Err(anyhow::anyhow!(
-                    "{sub_name}: {arg} cannot take {given:?} as its value, because that \
-                     word asks for {asked}; nothing was run"
-                ));
-                return Parsed {
-                    sub,
-                    request: None,
-                    flags,
-                };
+                if let Some(asked) = Request::named(given) {
+                    let asked = match asked {
+                        Request::Help => "help",
+                        Request::Version => "the version",
+                    };
+                    let fields = Err(anyhow::anyhow!(
+                        "{sub_name}: {arg} cannot take {given:?} as its value, because that \
+                         word asks for {asked}; nothing was run"
+                    ));
+                    return Parsed {
+                        sub,
+                        request: None,
+                        fields,
+                    };
+                }
+                if let Flag::Count(_) = kind {
+                    // Every occurrence must be a number, not only the last.
+                    match count(arg, given) {
+                        Ok(number) => (field, json!(number)),
+                        Err(err) => {
+                            mistake.get_or_insert(err);
+                            continue;
+                        }
+                    }
+                } else {
+                    (field, json!(given))
+                }
             }
-            value = given;
-        }
-        if let Flag::Count(_) = kind {
-            if let Err(err) = count(arg, value) {
-                mistake.get_or_insert(err);
-            }
-        }
-        flags.push((arg, kind, value));
+        };
+        fields.insert(field.to_owned(), value);
     }
-    let flags = mistake.map_or(Ok(flags), Err);
+    let fields = mistake.map_or(Ok(fields), Err);
     Parsed {
         sub,
         request,
-        flags,
+        fields,
     }
 }
 
-/// Builds a CLI subcommand from its flags as [`parse_args`] read them.
+/// Builds a CLI subcommand from the fields [`parse_args`] read its flags into.
 /// Returns `Ok(None)` when `sub` isn't a recognized subcommand name, signaling
 /// the caller to fall through to stdio-MCP-server mode instead. Never opens
 /// the socket — the unit tests below exercise this directly, no daemon
 /// required — but `send-image` reads its file and `fetch-media` looks at its
 /// `--output` path here, so `main` calls this only once the firewall has let
 /// the invocation through.
-fn build_cli_op(sub: &str, flags: Result<Flags<'_>>) -> Result<Option<CliCommand>> {
+fn build_cli_op(sub: &str, fields: Result<Fields>) -> Result<Option<CliCommand>> {
     let apply_flags = |mut op: Value, required: &[&str]| -> Result<Value> {
         // Only a recognized subcommand reports flag errors.
-        let flags = flags?;
-        // A repeated flag's last value wins.
-        for &(flag, kind, value) in &flags {
-            match kind {
-                Flag::Text(field) => op[field] = json!(value),
-                Flag::Count(field) => op[field] = json!(count(flag, value)?),
-                Flag::Set(field, on) => op[field] = json!(on),
-                Flag::Default => {}
-            }
-        }
+        let fields = fields?;
         for &needed in required {
-            anyhow::ensure!(
-                flags.iter().any(|&(flag, ..)| flag == needed),
-                "{sub}: {needed} is required"
-            );
+            let given = match flag_kind(sub, needed) {
+                Some(Flag::Text(field) | Flag::Count(field)) => fields.contains_key(field),
+                _ => false,
+            };
+            anyhow::ensure!(given, "{sub}: {needed} is required");
+        }
+        for (field, value) in fields {
+            op[field] = value;
         }
         Ok(op)
     };
@@ -1181,7 +1184,7 @@ mod tests {
     /// as `main` does either side of the firewall.
     fn cli_command(sub: &str, flags: &[&str]) -> Result<Option<CliCommand>> {
         let line = args(&[&[sub], flags].concat());
-        build_cli_op(sub, parse_args(&line).flags)
+        build_cli_op(sub, parse_args(&line).fields)
     }
 
     /// The op [`cli_command`] builds for a word that is a subcommand.
@@ -1237,6 +1240,53 @@ mod tests {
     }
 
     #[test]
+    fn the_last_of_a_repeated_limit_wins_but_every_one_must_be_a_number() {
+        // One past the largest `u64`.
+        let too_big = "18446744073709551616";
+        for (sub, defaults) in [
+            ("read", json!({"op": "read"})),
+            ("check", json!({"op": "check", "peek": true})),
+        ] {
+            let max = u64::MAX.to_string();
+            for (last, number) in [("7", 7), (max.as_str(), u64::MAX)] {
+                let mut expected = defaults.clone();
+                expected["limit"] = json!(number);
+                let op = cli_op(sub, &["--limit", "5", "--limit", last]).unwrap();
+                assert_eq!(op, expected, "{sub} {last}");
+            }
+            for bad in ["many", "-1", "", too_big] {
+                for limits in [[bad, "7"], ["7", bad]] {
+                    let flags = ["--limit", limits[0], "--limit", limits[1]];
+                    let err = cli_op(sub, &flags).unwrap_err();
+                    assert_eq!(
+                        err.to_string(),
+                        format!("--limit must be a non-negative integer, got {bad:?}")
+                    );
+                    // The reason the number was refused is kept beneath it.
+                    let cause = err.downcast_ref::<std::num::ParseIntError>();
+                    assert_eq!(cause, bad.parse::<u64>().as_ref().err(), "{sub} {flags:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_first_missing_flag_is_the_one_reported() {
+        for (sub, needed) in [
+            ("send", "--to"),
+            ("invite", "--room"),
+            ("leave", "--room"),
+            ("fetch-media", "--event-id"),
+        ] {
+            let err = cli_command(sub, &[]).unwrap_err().to_string();
+            assert_eq!(err, format!("{sub}: {needed} is required"));
+        }
+        // An empty value is still a value.
+        let op = cli_op("send", &["--to", "", "--body", ""]).unwrap();
+        assert_eq!(op, json!({"op": "send", "to": "", "body": ""}));
+    }
+
+    #[test]
     fn every_subcommand_words_a_flag_mistake_the_same_way() {
         let err = |sub: &str, flags: &[&str]| cli_command(sub, flags).unwrap_err().to_string();
         assert_eq!(
@@ -1287,7 +1337,7 @@ mod tests {
     fn read(line: &[&str]) -> (Option<Request>, Result<(), String>) {
         let line = args(line);
         let parsed = parse_args(&line);
-        let flags = parsed.flags.map(drop).map_err(|err| err.to_string());
+        let flags = parsed.fields.map(drop).map_err(|err| err.to_string());
         (parsed.request, flags)
     }
 
