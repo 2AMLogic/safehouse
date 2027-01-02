@@ -506,13 +506,20 @@ fn tokens(word: &str) -> impl Iterator<Item = &str> {
         })
 }
 
-/// Try the fully trimmed run first for exact-length AWS ids. Then restore
-/// trailing underscores one segment at a time. In `payload_.________.~~`,
-/// the first dot separates JWT segments and the second ends the sentence.
-/// A JWT has only three segments. Limit the retries accordingly so even a
-/// long string of `._` pairs cannot make us rescan the run for every pair.
+/// Each place a token that closes `run` might end. `.`, `_` and `~` can belong
+/// to the token or to the text around it, and each rule needs its own answer:
+///
+/// 1. Everything trimmed, for AWS ids, which have an exact length.
+/// 2. Trailing underscores restored one segment at a time, for JWTs, whose
+///    alphabet has no `~`. In `payload_.________.~~`, the first dot separates
+///    segments and the second ends the sentence. A JWT has three segments, so
+///    there are at most three of these, and a long string of `._` pairs cannot
+///    make us rescan the run for every pair.
+/// 3. Only the sentence dots trimmed, for vendor tokens. Those have a minimum
+///    length and may end in any mix of `_` and `~`.
 fn token_endings(run: &str) -> impl Iterator<Item = &str> {
     let bare = run.trim_end_matches(['.', '_', '~']);
+    let dotless = run.trim_end_matches('.');
     iter::successors(Some(bare), move |candidate| {
         let tail = &run[candidate.len()..];
         let segment = tail.strip_prefix('.').unwrap_or(tail);
@@ -520,6 +527,7 @@ fn token_endings(run: &str) -> impl Iterator<Item = &str> {
         Some(&run[..run.len() - rest.len()])
     })
     .take(4) // The bare run plus one ending per JWT segment.
+    .chain((dotless.len() > bare.len()).then_some(dotless))
 }
 
 /// The first rule that takes the whole of `token` for a credential: an AWS
@@ -1646,7 +1654,7 @@ mod tests {
     }
 
     #[test]
-    fn a_token_keeps_the_padding_or_underscore_it_ends_in() {
+    fn a_token_keeps_the_padding_or_emphasis_characters_it_ends_in() {
         // Each is exactly the rule's minimum length, so losing its last
         // character to the `=` or emphasis handling would let it through.
         let padded = "eyJhbGciOi.eyJzdWIiOi.dBjftA==";
@@ -1654,12 +1662,14 @@ mod tests {
         let jwt = "eyJhbGciOi.eyJzdWIiOi.dBjftJe_";
         let underscore_signature = "eyJhbGciOi.eyJzdWIiOi.________";
         let underscore_segments = "eyJhbGciO_.__________.________";
+        let google = "ya29.AbCdEfGhIjKlMnOpQr~_";
         for (token, rule) in [
             (padded, "JSON Web Token"),
             (github, "GitHub personal access token"),
             (jwt, "JSON Web Token"),
             (underscore_signature, "JSON Web Token"),
             (underscore_segments, "JSON Web Token"),
+            (google, "Google OAuth access token"),
         ] {
             for body in [
                 token.to_owned(),
@@ -1705,10 +1715,12 @@ mod tests {
         let equals = |len: usize| "=".repeat(len);
         let dotted = |len: usize| "=".repeat(len / 2) + &".".repeat(len / 2);
         let segments = |len: usize| "=".repeat(len / 2) + &"._".repeat(len / 4);
+        let tildes = |len: usize| "=".repeat(len / 2) + &"~".repeat(len / 2);
         for (name, body) in [
             ("equals", &equals as &dyn Fn(usize) -> String),
             ("equals then dots", &dotted),
             ("equals then dot-underscore pairs", &segments),
+            ("equals then tildes", &tildes),
         ] {
             let small = fastest(&body(8 * 1024));
             let large = fastest(&body(64 * 1024));
