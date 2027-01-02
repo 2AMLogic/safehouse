@@ -414,6 +414,10 @@ fn sent_command(
 /// #680: a `{password}` in the account name is text, not a slot. Before the
 /// fix create put the password into the name and deactivate — which sends
 /// none — dropped it, so the two modes addressed different accounts.
+///
+/// The same runs check the log line (#274, #680): create shows where the
+/// password goes without carrying it; deactivate, which sends none, logs the
+/// command verbatim.
 #[test]
 fn both_modes_address_the_same_account_whatever_the_name() {
     for name in [
@@ -431,12 +435,35 @@ fn both_modes_address_the_same_account_whatever_the_name() {
             format!("!admin users create_user {account} fixture-pw"),
             "{account}"
         );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stdout.contains(&format!(
+                r#"sending to !admin:example.test: "!admin users create_user {account} {{password}}""#
+            )),
+            "{account}: {stdout}"
+        );
+        assert!(
+            !stdout.contains("fixture-pw"),
+            "{account}: the password reached stdout: {stdout}"
+        );
+        assert!(
+            !stderr.contains("fixture-pw"),
+            "{account}: the password reached stderr: {stderr}"
+        );
         let (output, command) = sent_command("deactivate", name, None, "", &[(OURS, DEACTIVATED)]);
         assert!(output.status.success(), "{account}: {output:?}");
         assert_eq!(
             command,
             format!("!admin users deactivate {account}"),
             "{account}"
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains(&format!(
+                r#"sending to !admin:example.test: "!admin users deactivate {account}""#
+            )),
+            "{account}: {stdout}"
         );
     }
 }
@@ -469,48 +496,5 @@ fn every_template_slot_is_filled_and_braces_in_the_values_stay_text() {
     assert_eq!(
         command,
         "!admin users deactivate worker-{password} worker-{password}"
-    );
-}
-
-/// The log line shows where the password goes without carrying it (#274,
-/// #680); deactivate, which sends none, logs the command verbatim.
-#[test]
-fn the_log_shows_the_slots_and_never_the_password() {
-    let (output, _) = sent_command(
-        "create",
-        Some("worker-{password}"),
-        None,
-        "fixture-pw",
-        &[(OURS, CREATED)],
-    );
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stdout.contains(
-            r#"sending to !admin:example.test: "!admin users create_user worker-{password} {password}""#
-        ),
-        "{stdout}"
-    );
-    assert!(
-        !stdout.contains("fixture-pw"),
-        "the password reached stdout: {stdout}"
-    );
-    assert!(
-        !stderr.contains("fixture-pw"),
-        "the password reached stderr: {stderr}"
-    );
-    let (output, _) = sent_command(
-        "deactivate",
-        Some("worker-{password}"),
-        None,
-        "",
-        &[(OURS, DEACTIVATED)],
-    );
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        stdout.contains(
-            r#"sending to !admin:example.test: "!admin users deactivate worker-{password}""#
-        ),
-        "{stdout}"
     );
 }
