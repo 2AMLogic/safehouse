@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Tests for provisioning and boot verification in scripts/install.sh. A
 # host is reported ready only when the daemon reaches the sync loop AND then
-# exits cleanly after the installer asks it to stop.
+# exits cleanly after the installer asks it to stop. Also covers what the macOS
+# branch then registers (issue #781): the launchd agent must name the verified
+# daemon and config, whatever characters the home directory's name holds.
 #
 # Hermetic: each case runs a copy of the installer from a throwaway checkout
 # with a temp HOME, a stub `cargo` that "builds" a stand-in daemon, and stub
@@ -22,6 +24,7 @@ pass() { echo "ok - $*"; }
 # ignored when it started. perl (like the daemon) installs its handler anyway.
 command -v perl >/dev/null 2>&1 || fail "perl not found (the stand-in daemon is a perl script)"
 command -v jq >/dev/null 2>&1 || fail "jq not found (the installer and the stub cargo both need it)"
+command -v python3 >/dev/null 2>&1 || fail "python3 not found (its plistlib decodes the launchd agent)"
 
 # Every case's throwaway checkout is named with a space and double quotes. The
 # build step hands the installer its binaries' paths as JSON, and a path like
@@ -286,11 +289,67 @@ esac
 grep -q "loom handoff" "$OUT" || fail "the loom handoff was not printed$(transcript)"
 pass "a daemon that shuts down cleanly is verified, registered as a service, and handed off"
 
+# --- macOS: launchd is given the executable and config that were verified -----
+# The launchd agent is an XML plist, and every path in it starts with $HOME. A
+# home whose name holds XML markup is where pasting a path into that file stops
+# working (issue #781): `R&D <lab>` leaves it malformed, and a directory
+# literally named `R&amp;D` leaves it well-formed but naming `R&D` — a different
+# directory, so launchd would be pointed at a daemon and a config other than the
+# pair that was just verified. So the plist is decoded, by a plist parser, and
+# the decoded values are what is compared.
+#
+# launchd_case NAME — a clean-shutdown run whose HOME is under a directory
+# called NAME (the case's own), on the installer's macOS branch: a stub `uname`
+# answers Darwin on any host, and the stub launchctl only records its calls.
+launchd_case() {
+	local name=$1 label=com.safehouse.safehoused plist decoded expected domain
+	setup_case "$name"
+	printf '#!/usr/bin/env bash\necho Darwin\n' >"$T/$name/stubs/uname"
+	chmod +x "$T/$name/stubs/uname"
+	run_case "$name" 0
+	[ "$RC" -eq 0 ] || fail "installer failed (exit $RC) on its macOS branch, home under '$name'$(transcript)"
+
+	plist="$CASE_HOME/Library/LaunchAgents/$label.plist"
+	[ -f "$plist" ] || fail "launchd agent was not written, home under '$name'$(transcript)"
+	decoded=$(python3 -c 'import json, plistlib, sys
+with open(sys.argv[1], "rb") as agent:
+    json.dump(plistlib.load(agent), sys.stdout)' "$plist" | jq -cS .) ||
+		fail "the launchd agent is not a well-formed plist, home under '$name': $(cat "$plist")"
+	# All eight keys, with their types: the two arguments are the installed
+	# daemon and the config it was verified with, in that order.
+	expected=$(jq -cnS --arg service "$label" --arg home "$CASE_HOME" '{
+		Label: $service,
+		ProgramArguments: [$home + "/.local/bin/safehoused", $home + "/.config/safehoused/config.toml"],
+		RunAtLoad: true,
+		KeepAlive: true,
+		ThrottleInterval: 5,
+		ProcessType: "Background",
+		StandardOutPath: ($home + "/Library/Logs/safehoused.out.log"),
+		StandardErrorPath: ($home + "/Library/Logs/safehoused.err.log")
+	}')
+	[ "$decoded" = "$expected" ] ||
+		fail "the launchd agent does not decode to the verified paths, home under '$name':
+  decoded:  $decoded
+  expected: $expected"
+	[ "$(find "$plist" -perm 0644)" = "$plist" ] || fail "the launchd agent is not 0644, home under '$name'"
+
+	# The stop that precedes verification, then the agent's (re)registration.
+	domain="gui/$(id -u)"
+	printf 'launchctl %s\n' "bootout $domain/$label" "bootout $domain/$label" \
+		"bootstrap $domain $plist" "kickstart -k $domain/$label" >"$T/$name/expected-calls"
+	cmp -s "$T/$name/expected-calls" "$CALLS" ||
+		fail "unexpected service-manager calls, home under '$name': $(cat "$CALLS")"
+	[ ! -e "$CASE_HOME/.config/systemd" ] || fail "a systemd unit was written on the macOS branch"
+	pass "macOS, home under '$name': the launchd agent decodes to the verified daemon and config"
+}
+launchd_case 'R&amp;D'
+launchd_case 'R&D <lab>'
+
 # --- fresh install through the real provisioning wrapper (issue #560) ---------
 setup_provisioning() {
 	local dir="$T/$1"
 	setup_case "$1" fresh
-	cp "$HERE/provision-host.sh" "$dir/$CHECKOUT/scripts/"
+	cp "$HERE/provision-host.sh" "$HERE/host-args.sh" "$dir/$CHECKOUT/scripts/"
 	mkdir -p "$dir/$CHECKOUT/spikes/provision-host"
 	: >"$dir/$CHECKOUT/spikes/provision-host/Cargo.toml"
 	printf '\nfixture-recovery\n\n' >"$dir/stdin"
