@@ -45,7 +45,7 @@ use matrix_sdk::{
         },
         room::RoomType,
         serde::Raw,
-        OwnedEventId, OwnedServerName, OwnedUserId, RoomId, UInt, UserId,
+        OwnedEventId, OwnedUserId, RoomId, UInt, UserId,
     },
     Client, Room, RoomMemberships, RoomState,
 };
@@ -2641,16 +2641,6 @@ async fn ensure_encrypted(op: &str, room: &Room) -> Result<()> {
     Ok(())
 }
 
-/// The server name to advertise in `m.space.child`/`m.space.parent` `via`
-/// lists — this daemon's own homeserver, the one guaranteed to be in the room.
-fn own_server_name(client: &Client) -> Result<OwnedServerName> {
-    Ok(client
-        .user_id()
-        .context("client has no user id (not logged in?)")?
-        .server_name()
-        .to_owned())
-}
-
 /// Link `child` under `space` by writing both halves of the reciprocal
 /// `m.space` relationship (spec §m.space.child / §m.space.parent): the
 /// `m.space.child` in the space keyed by the child's id, and the
@@ -2658,7 +2648,14 @@ fn own_server_name(client: &Client) -> Result<OwnedServerName> {
 /// keyed by (type, state_key), so re-writing is inherently idempotent — no
 /// duplicate rows, just an overwrite with identical content.
 async fn link_room_to_space(client: &Client, space: &Room, child: &Room) -> Result<()> {
-    let via = vec![own_server_name(client)?];
+    // The server name to advertise in `m.space.child`/`m.space.parent` `via`
+    // lists — this daemon's own homeserver, the one guaranteed to be in the room.
+    let server = client
+        .user_id()
+        .context("client has no user id (not logged in?)")?
+        .server_name()
+        .to_owned();
+    let via = vec![server];
     space
         .send_state_event_for_key(child.room_id(), SpaceChildEventContent::new(via.clone()))
         .await
