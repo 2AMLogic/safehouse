@@ -1131,11 +1131,12 @@ async fn handle_op(
                 size: UInt::new(img.data.len() as u64),
                 ..Default::default()
             }));
-            // D4: one Matrix account speaks for every persona, so the caption
-            // always names the sender, as send's header does over a body.
-            let (plain, html) =
-                envelope::render_parts(persona, img.to.as_deref(), "image", img.caption.as_deref());
-            config = config.caption(Some(TextMessageEventContent::html(plain, html)));
+            config = config.caption(Some(upload_caption(
+                persona,
+                img.to.as_deref(),
+                "image",
+                img.caption.as_deref(),
+            )));
             if let Some(event_id) = img.reply_to {
                 // Follow the original's thread if it had one, as a text reply would.
                 config = config.reply(Some(Reply {
@@ -2132,6 +2133,18 @@ fn parse_caption_to(req: &Value) -> Result<Option<String>> {
         }
         Some(t) => anyhow::bail!("to {t:?}: a persona, `*` or an @user:server"),
     }
+}
+
+/// D4: one Matrix account speaks for every persona, so the caption
+/// always names the sender, as send's header does over a body.
+fn upload_caption(
+    persona: &str,
+    to: Option<&str>,
+    kind: &str,
+    caption: Option<&str>,
+) -> TextMessageEventContent {
+    let (plain, html) = envelope::render_parts(persona, to, kind, caption);
+    TextMessageEventContent::html(plain, html)
 }
 
 /// `{"op":"send_image","image_base64":..., "content_type":"image/png",
