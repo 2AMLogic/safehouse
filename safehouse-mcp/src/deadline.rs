@@ -12,7 +12,6 @@
 //! says what is and is not known, and nothing is retried here.
 
 use std::{
-    env,
     io::{self, Read, Write},
     os::unix::net::UnixStream,
     sync::mpsc,
@@ -22,6 +21,8 @@ use std::{
 
 use anyhow::{anyhow, Context, Result};
 use serde_json::Value;
+
+use crate::daemon_env;
 
 /// Overrides every default below, in seconds.
 pub const ENV_VAR: &str = "SAFEHOUSE_TIMEOUT_SECS";
@@ -58,7 +59,7 @@ pub struct Deadline {
 impl Deadline {
     /// Starts the clock for `op`.
     pub fn for_op(op: &Value) -> Result<Self> {
-        let limit = match env::var_os(ENV_VAR) {
+        let limit = match daemon_env::var_os(ENV_VAR) {
             Some(raw) => parse_override(&raw.to_string_lossy())?,
             None => default_limit(op),
         };

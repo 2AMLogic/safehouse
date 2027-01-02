@@ -3,6 +3,8 @@
 //! [`tempdir`] lives in exactly one place instead of drifting between
 //! per-module copies (#105).
 
+pub(crate) mod refused;
+
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::Cell,
@@ -197,7 +199,7 @@ fn echo_voice_notes(
     // path with a duration placeholder in it would be logged to under another
     // name, and a test asserting that no run happened would pass regardless.
     assert_eq!(
-        render_command(&config, None),
+        render_command(&config),
         config.command,
         "the run log path {runs:?} contains a transcriber placeholder"
     );
@@ -304,6 +306,24 @@ where
 mod tests {
     use super::*;
     use crate::transcribe::{self, Transcription};
+
+    #[test]
+    fn refused_endpoint_reserves_the_port_and_refuses_connections() {
+        use std::net::{TcpListener, TcpStream};
+
+        let (socket, url) = refused::endpoint();
+        let addr = socket.local_addr().unwrap();
+        assert!(addr.ip().is_loopback());
+        assert_eq!(url, format!("http://{addr}"));
+        assert_eq!(
+            TcpListener::bind(addr).unwrap_err().kind(),
+            ErrorKind::AddrInUse
+        );
+        assert_eq!(
+            TcpStream::connect(addr).unwrap_err().kind(),
+            ErrorKind::ConnectionRefused
+        );
+    }
 
     fn mode(path: &Path) -> u32 {
         std::fs::metadata(path).unwrap().permissions().mode() & 0o7777

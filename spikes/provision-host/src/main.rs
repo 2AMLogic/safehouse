@@ -197,7 +197,10 @@ fn classify_reply(reply_body: &str, username: &str) -> ReplyOutcome {
                 .any(|marker| lower.contains(marker)))
     {
         ReplyOutcome::Rejected
-    } else if ack_mentions_user(reply_body, username) {
+    } else if reply_body.contains(username) {
+        // Reply wording varies by server version, so this best-effort
+        // acknowledgement looks for the target username as a substring; a
+        // missing match only produces a warning.
         ReplyOutcome::Acknowledged
     } else {
         ReplyOutcome::Unconfirmed
@@ -323,13 +326,6 @@ fn command_parts(template: &str, user: &str) -> Vec<String> {
         .split("{password}")
         .map(|part| part.replace("{user}", user))
         .collect()
-}
-
-/// Best-effort acknowledgement after [`classify_reply`] rules out rejection.
-/// Reply wording varies by server version, so look for the target username
-/// as a substring. A missing match only produces a warning.
-fn ack_mentions_user(reply_body: &str, username: &str) -> bool {
-    reply_body.contains(username)
 }
 
 /// Resolves `spec` — a room id (`!...:server`) or a canonical alias
@@ -695,14 +691,6 @@ mod tests {
     }
 
     #[test]
-    fn ack_mentions_user_matches_substring() {
-        assert!(ack_mentions_user(
-            "Created user with user_id: @bot-a:example.com and password: hunter2",
-            "bot-a"
-        ));
-    }
-
-    #[test]
     fn classify_flags_tuwunel_duplicate_user_as_rejected() {
         let dup = "User @bot-a:example.com already exists";
         assert_eq!(classify_reply(dup, "bot-a"), ReplyOutcome::Rejected);
@@ -831,11 +819,6 @@ mod tests {
         // A retry after a rejection removes the file and may reuse the path.
         fs::remove_file(&written).unwrap();
         write_password_file(Some(&path), &pw).unwrap();
-    }
-
-    #[test]
-    fn ack_mentions_user_rejects_unrelated_reply() {
-        assert!(!ack_mentions_user("pong", "bot-a"));
     }
 
     /// Guards against a `{user}`/`{password}` order swap or dropped

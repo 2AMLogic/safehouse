@@ -291,22 +291,6 @@ fn redact_string(text: &str, deny_patterns: &[String]) -> String {
     out
 }
 
-/// If `content` is a native Matrix edit (`m.relates_to.rel_type == "m.replace"`),
-/// the event id of the *source* event it replaces. Used to suppress a pending
-/// completion whose source message a human/agent edited inside the delay window
-/// — the same "undo" Element already gives them, reused rather than inventing a
-/// bespoke retract envelope.
-pub fn edit_target(content: &Value) -> Option<String> {
-    let relates_to = content.get("m.relates_to")?;
-    if relates_to.get("rel_type").and_then(Value::as_str) != Some("m.replace") {
-        return None;
-    }
-    relates_to
-        .get("event_id")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-}
-
 /// One row that cleared the delay buffer and was published to the sink.
 ///
 /// Only the `(room_id, event_id)` key, which is all the publisher's log line
@@ -800,6 +784,7 @@ fn unix_now() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::refused;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt, BufReader},
         net::TcpListener,
@@ -958,16 +943,6 @@ mod tests {
             }
         });
         (format!("http://{addr}"), seen)
-    }
-
-    /// A local address nothing is listening on — connecting to it fails fast
-    /// (connection refused) rather than hanging, so the "unreachable sink"
-    /// test doesn't have to wait out a full timeout.
-    fn unreachable_addr() -> String {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        drop(listener);
-        format!("http://{addr}")
     }
 
     // ---- is_allowlisted — the security-critical gate (heaviest coverage) ---
@@ -1170,11 +1145,8 @@ mod tests {
         // #215: reqwest's error Display appends the full request URL, and the
         // sink URL usually carries an ingest secret as `?key=`. Point the sink
         // at a port nothing listens on so the POST fails at the transport.
-        let port = {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            listener.local_addr().unwrap().port()
-        };
-        let url = format!("http://127.0.0.1:{port}/ingest?key=transport-secret&x=1");
+        let (_port, base) = refused::endpoint();
+        let url = format!("{base}/ingest?key=transport-secret&x=1");
         let egress = Egress::open_in_memory(http_config(&["!r:x"], &["nothing"], 0, url)).unwrap();
         let Err(err) = egress.publish_to_sink("!r:x", "$e", json!({})).await else {
             panic!("nothing listens there, the POST must fail");
@@ -1188,26 +1160,6 @@ mod tests {
     fn config_guard_accepts_sink_url_alone() {
         let cfg = http_config(&[], &[], 0, "https://example.com/feed".to_owned());
         assert!(validate_egress_config(&cfg).is_ok());
-    }
-
-    // ---- edit_target -------------------------------------------------------
-
-    #[test]
-    fn edit_target_extracts_replace_relation() {
-        let content = json!({
-            "body": "* edited",
-            "m.relates_to": { "rel_type": "m.replace", "event_id": "$orig" },
-        });
-        assert_eq!(edit_target(&content).as_deref(), Some("$orig"));
-    }
-
-    #[test]
-    fn edit_target_ignores_non_replace_relations() {
-        let thread = json!({
-            "m.relates_to": { "rel_type": "m.thread", "event_id": "$root" },
-        });
-        assert!(edit_target(&thread).is_none());
-        assert!(edit_target(&json!({ "body": "no relation" })).is_none());
     }
 
     // ---- delay buffer: timing + retraction (the core behavior) -------------
@@ -1335,7 +1287,7 @@ mod tests {
                 &["builder_agent".to_owned()],
                 None,
             ) {
-                crate::envelope::Inbound::Envelope(e, _) => e,
+                crate::envelope::Inbound::Envelope { env, .. } => env,
                 other => panic!("expected Envelope, got {other:?}"),
             };
             let queued = egress
@@ -1843,7 +1795,8 @@ mod tests {
     async fn a_redirect_error_says_what_to_fix_without_the_url_secret_or_the_target() {
         // The `Location` points at a port nothing listens on, so a client that
         // did follow it would fail at the transport rather than reach anyone.
-        let location = format!("{}/landing?token=location-secret", unreachable_addr());
+        let (_port, base) = refused::endpoint();
+        let location = format!("{base}/landing?token=location-secret");
         for status in REDIRECT_STATUSES {
             let (sink_url, _sink_seen) =
                 spawn_recording_server(status, Some(location.clone())).await;
@@ -1940,9 +1893,8 @@ mod tests {
 
     #[tokio::test]
     async fn http_sink_unreachable_does_not_hang_or_crash() {
-        let egress =
-            Egress::open_in_memory(http_config(&["!r:x"], &["nothing"], 0, unreachable_addr()))
-                .unwrap();
+        let (_port, url) = refused::endpoint();
+        let egress = Egress::open_in_memory(http_config(&["!r:x"], &["nothing"], 0, url)).unwrap();
         let payload = redact(
             &crate::test_support::completion_meta(),
             &["nothing".to_owned()],
