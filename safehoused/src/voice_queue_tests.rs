@@ -1,27 +1,49 @@
 // #389: delivery while a voice note is transcribed. Included in
 // `catch_up_tests` in main.rs, whose homeserver and daemon it drives.
 
-/// A transcriber that runs until the test releases it.
+/// A transcriber that runs until the test releases it, and the directory it
+/// leaves its markers in. The daemon under test keeps its state there too, so
+/// a test has one path for all of it across restarts, removed when the gate
+/// drops: on the unwind from a failed assertion as well.
 struct Gate {
-    dir: PathBuf,
+    dir: test_support::Scratch,
     /// Whether each transcript is also posted to the room as a notice.
     post_transcript: bool,
 }
 
 impl Gate {
-    fn new(dir: &Path) -> Self {
+    /// The directory is the script's `$1` and, from the `cd` on, where its
+    /// three markers are; it is never spliced into the text (#688). Pasted in
+    /// unquoted, a directory with a space in its path split every filename:
+    /// the wait for `release` ended at once and no overlap was ever recorded.
+    ///
+    /// stderr is closed before SIGTERM arrives, and the shell reporting its
+    /// killed child there would die of SIGPIPE.
+    const SCRIPT: &'static str = "exec 2>/dev/null; cd \"$1\" || exit 1; \
+         trap 'rmdir running; exit 1' TERM; cat >/dev/null; \
+         mkdir running 2>/dev/null || touch overlap; \
+         while [ ! -f release ]; do sleep 0.02; done; \
+         rmdir running; echo words";
+
+    /// A shut gate in a fresh directory; `name` as for [`test_support::tempdir`].
+    fn new(name: &str) -> Self {
         Gate {
-            dir: dir.to_owned(),
+            dir: test_support::Scratch::new(name),
             post_transcript: true,
         }
     }
 
     /// The default configuration: transcripts reach the agents only.
-    fn without_notices(dir: &Path) -> Self {
+    fn without_notices(name: &str) -> Self {
         Gate {
             post_transcript: false,
-            ..Gate::new(dir)
+            ..Gate::new(name)
         }
+    }
+
+    /// Where the markers are, and where the daemon's state goes.
+    fn dir(&self) -> &Path {
+        self.dir.path()
     }
 
     fn release(&self) {
@@ -45,27 +67,26 @@ impl Gate {
         self.dir.join("overlap").exists()
     }
 
+    /// `sh -c SCRIPT sh <the directory>`.
     fn config(&self) -> TranscribeConfig {
-        let dir = self.dir.display();
+        let dir = self.dir.path().to_str().expect("a UTF-8 directory");
         TranscribeConfig {
-            command: vec![
-                "/bin/sh".into(),
-                "-c".into(),
-                format!(
-                    // stderr is closed before SIGTERM arrives, and the shell
-                    // reporting its killed child there would die of SIGPIPE.
-                    "exec 2>/dev/null; trap 'rmdir {dir}/running; exit 1' TERM; cat >/dev/null; \
-                     mkdir {dir}/running 2>/dev/null || touch {dir}/overlap; \
-                     while [ ! -f {dir}/release ]; do sleep 0.02; done; \
-                     rmdir {dir}/running; echo words"
-                ),
-            ],
+            command: ["/bin/sh", "-c", Self::SCRIPT, "sh", dir]
+                .map(String::from)
+                .to_vec(),
             max_seconds: 600,
             timeout_seconds: 60,
             max_bytes: transcribe::DEFAULT_MAX_BYTES,
             post_transcript: self.post_transcript,
             backfill_per_read: 2,
         }
+    }
+
+    /// The end of a test: no two transcribers ran at once. The daemon goes
+    /// before the directory its store and its transcriber are in.
+    fn finish(self, daemon: Daemon) {
+        assert!(!self.overlapped(), "two transcribers ran at once");
+        drop(daemon);
     }
 }
 
@@ -118,8 +139,10 @@ impl Homeserver {
 }
 
 impl Daemon {
-    async fn start_voice(hs: &Homeserver, dir: &Path, gate: &Gate, egress: EgressHandle) -> Self {
-        Self::start_with(hs, dir, personas(), egress, None, Some(gate)).await
+    /// A daemon that keeps its state in `gate`'s directory and transcribes
+    /// through it.
+    async fn start_voice(hs: &Homeserver, gate: &Gate, egress: EgressHandle) -> Self {
+        Self::start_with(hs, gate.dir(), personas(), egress, None, Some(gate)).await
     }
 
     /// Wait for `writer_agent` to have `count` unread entries.
@@ -290,24 +313,17 @@ fn pairs(expected: &[(&str, &str)]) -> Vec<(String, String)> {
 }
 
 /// A daemon that has caught up with a room holding one old message.
-async fn voice_daemon(name: &str) -> (Homeserver, PathBuf, Gate, Daemon) {
+async fn voice_daemon(name: &str) -> (Homeserver, Gate, Daemon) {
     let hs = Homeserver::start().await;
-    let dir = test_support::tempdir(name);
-    let gate = Gate::new(&dir);
+    let gate = Gate::new(name);
     hs.post(human("$old", None, "before startup"));
-    let daemon = Daemon::start_voice(&hs, &dir, &gate, None).await;
-    (hs, dir, gate, daemon)
-}
-
-fn finish(daemon: Daemon, gate: &Gate, dir: &Path) {
-    assert!(!gate.overlapped(), "two transcribers ran at once");
-    drop(daemon);
-    let _ = std::fs::remove_dir_all(dir);
+    let daemon = Daemon::start_voice(&hs, &gate, None).await;
+    (hs, gate, daemon)
 }
 
 #[tokio::test]
 async fn a_note_holds_up_its_own_room_only() {
-    let (hs, dir, gate, mut daemon) = voice_daemon("safehoused-voice-other-rooms").await;
+    let (hs, gate, mut daemon) = voice_daemon("safehoused-voice-other-rooms").await;
     let audio = note("$note");
     hs.post_with(audio.clone(), human("$there", None, "same response"));
     hs.post(human("$after", None, "after"));
@@ -330,6 +346,70 @@ async fn a_note_holds_up_its_own_room_only() {
         daemon.bodies().await,
         pairs(&[("$note", HEARD), ("$after", "after"), ("$later", "later")])
     );
+    gate.finish(daemon);
+}
+
+/// #678: a `read` that meets a note while it is being transcribed queues it
+/// for the backfill, and the worker waits for the live note. That is the same
+/// note, so once it is delivered the job ends there: the audio is not
+/// downloaded or transcribed a second time, and history keeps the body the
+/// mailbox got. The job is run as `run_backfill` runs it.
+#[tokio::test]
+async fn a_read_during_a_live_transcription_does_not_transcribe_the_note_again() {
+    let (hs, dir, gate, mut daemon) = voice_daemon("safehoused-voice-read-live").await;
+    let audio = note("$note");
+    hs.post(audio.clone());
+    daemon.sync_until_caught_up(&hs).await;
+    assert!(daemon.bodies().await.is_empty());
+
+    // The transcriber is running. A `read` of the room gets the file name
+    // and queues the note, and the worker takes the job.
+    let voice = daemon.contexts.transcriber.clone().unwrap();
+    let row = read_one(&daemon, &audio).await;
+    assert_eq!(row["envelope"]["body"], "voice.ogg");
+    let queue = daemon.backfill.as_mut().unwrap();
+    let job = queue.try_recv().expect("the read queued the note");
+    let worker = {
+        let (voice, client) = (voice.clone(), daemon.client.clone());
+        tokio::spawn(async move {
+            voice
+                .backfill_one(job, |content| fetch_audio(client, content))
+                .await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while voice.transcriber().backfill_runs() == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the worker never got to waiting for the live note");
+    assert!(!worker.is_finished(), "the job ran beside the live note");
+
+    gate.release();
+    daemon.sync_until_mail(1).await;
+    assert_eq!(daemon.bodies().await, pairs(&[("$note", HEARD)]));
+    // The sync loop lets the backfill go once the note has been delivered.
+    tokio::select! {
+        result = resilient_sync(&daemon.client, &daemon.contexts, &mut daemon.rooms) => {
+            panic!("the sync loop exited: {result:?}")
+        }
+        done = tokio::time::timeout(Duration::from_secs(30), worker) => {
+            done.expect("the backfill job never ended").expect("the backfill job");
+        }
+    }
+
+    assert_eq!(
+        hs.log.lock().unwrap().downloads,
+        1,
+        "the note was downloaded again"
+    );
+    assert_eq!(voice.stored("$note").await.as_deref(), Some(HEARD));
+    let row = read_one(&daemon, &audio).await;
+    assert_eq!(row["envelope"]["body"], HEARD);
+    assert_eq!(row["attachment"]["name"], "voice.ogg");
+    let queue = daemon.backfill.as_mut().unwrap();
+    assert!(queue.try_recv().is_err(), "a delivered note was queued again");
     finish(daemon, &gate, &dir);
 }
 
@@ -337,7 +417,7 @@ async fn a_note_holds_up_its_own_room_only() {
 /// only arrive during it.
 #[tokio::test]
 async fn a_note_that_finishes_during_a_backoff_is_delivered_before_it_ends() {
-    let (hs, dir, gate, mut daemon) = voice_daemon("safehoused-voice-backoff").await;
+    let (hs, gate, mut daemon) = voice_daemon("safehoused-voice-backoff").await;
     hs.post(note("$note"));
     daemon.sync_until_caught_up(&hs).await;
     assert!(daemon.bodies().await.is_empty());
@@ -352,12 +432,12 @@ async fn a_note_that_finishes_during_a_backoff_is_delivered_before_it_ends() {
         () = arrived => {}
     }
     assert_eq!(daemon.bodies().await, pairs(&[("$note", HEARD)]));
-    finish(daemon, &gate, &dir);
+    gate.finish(daemon);
 }
 
 #[tokio::test]
 async fn waiting_events_survive_a_stop_and_do_not_delay_the_next_start() {
-    let (hs, dir, gate, mut daemon) = voice_daemon("safehoused-voice-restart").await;
+    let (hs, gate, mut daemon) = voice_daemon("safehoused-voice-restart").await;
     hs.post(note("$note"));
     daemon.sync_until_caught_up(&hs).await;
     for id in ["$a", "$b", "$c"] {
@@ -371,7 +451,7 @@ async fn waiting_events_survive_a_stop_and_do_not_delay_the_next_start() {
     hs.post(human("$down", None, "while down"));
     // Returning at all is the point: the gate is still shut, and the RPC
     // server starts once this does.
-    let mut daemon = Daemon::start_voice(&hs, &dir, &gate, None).await;
+    let mut daemon = Daemon::start_voice(&hs, &gate, None).await;
     hs.post_with(
         human("$up", None, "up again"),
         human("$there", None, "elsewhere"),
@@ -392,14 +472,14 @@ async fn waiting_events_survive_a_stop_and_do_not_delay_the_next_start() {
             ("$up", "up again"),
         ])
     );
-    finish(daemon, &gate, &dir);
+    gate.finish(daemon);
 }
 
 /// #442: the thread replay at a restart stops before what is still queued,
 /// so a handoff waiting there cannot claim the reply queued ahead of it.
 #[tokio::test]
 async fn a_queued_handoff_does_not_redirect_the_reply_queued_before_it() {
-    let (hs, dir, gate, mut daemon) = voice_daemon("safehoused-voice-replay").await;
+    let (hs, gate, mut daemon) = voice_daemon("safehoused-voice-replay").await;
     hs.post(human("$root", None, "@reviewer_agent please review"));
     daemon.sync_until_caught_up(&hs).await;
     hs.post(note("$note"));
@@ -411,7 +491,7 @@ async fn a_queued_handoff_does_not_redirect_the_reply_queued_before_it() {
     gate.idle().await;
 
     hs.post(human("$second", Some("$root"), "go ahead"));
-    let mut daemon = Daemon::start_voice(&hs, &dir, &gate, None).await;
+    let mut daemon = Daemon::start_voice(&hs, &gate, None).await;
     gate.release();
     daemon.sync_until_mail(3).await;
     assert_eq!(
@@ -422,7 +502,7 @@ async fn a_queued_handoff_does_not_redirect_the_reply_queued_before_it() {
         event_ids(&daemon.check("writer_agent").await),
         ["$note", "$handoff", "$second"]
     );
-    finish(daemon, &gate, &dir);
+    gate.finish(daemon);
 }
 
 /// #462: what waits is decided by the durable queue, not by this run's
@@ -434,7 +514,7 @@ async fn a_queued_handoff_does_not_redirect_the_reply_queued_before_it() {
 /// found nothing waiting, and what follows it still waits behind it.
 #[tokio::test]
 async fn a_restart_without_transcription_delivers_the_queue_before_new_mail() {
-    let (hs, dir, gate, mut daemon) = voice_daemon("safehoused-voice-disabled").await;
+    let (hs, gate, mut daemon) = voice_daemon("safehoused-voice-disabled").await;
     hs.post(human("$one", None, "one"));
     hs.post(human("$two", None, "two"));
     let audio = note("$note");
@@ -466,7 +546,7 @@ async fn a_restart_without_transcription_delivers_the_queue_before_new_mail() {
     hs.post(human("$down", None, "while down"));
     hs.post(human("$down2", None, "still down"));
     // No transcriber this time, and the gate stays shut.
-    let mut daemon = Daemon::start(&hs, &dir).await;
+    let mut daemon = Daemon::start(&hs, gate.dir()).await;
     // The first event found the queue; the second did not have to ask.
     assert_eq!(daemon.queue_reads().await, 1);
     daemon.assert_note_attachment(&audio, "voice.ogg").await;
@@ -495,20 +575,20 @@ async fn a_restart_without_transcription_delivers_the_queue_before_new_mail() {
         pairs(&[("$up", "up again"), ("$up2", "and again")])
     );
     assert_eq!(daemon.position().await.as_deref(), Some("$up2"));
-    finish(daemon, &gate, &dir);
+    gate.finish(daemon);
 }
 
 /// #625: a read of the queue that fails is not an answer. The event is routed
 /// now, as before, and the next one in the same response asks again.
 #[tokio::test]
 async fn a_failed_queue_read_is_retried_for_the_next_event() {
-    let (hs, dir, gate, mut daemon) = voice_daemon("safehoused-voice-read-retry").await;
+    let (hs, gate, mut daemon) = voice_daemon("safehoused-voice-read-retry").await;
     hs.post(note("$note"));
     daemon.sync_until_caught_up(&hs).await;
     assert_eq!(daemon.queued().await.1, ids(&["$note"]));
 
     let mut waiting = None;
-    let fault = QueueFault::inject(&dir);
+    let fault = QueueFault::inject(gate.dir());
     assert!(!daemon.defer("$unread", &mut waiting).await);
     assert_eq!(waiting, None);
     drop(fault);
@@ -520,7 +600,7 @@ async fn a_failed_queue_read_is_retried_for_the_next_event() {
     assert_eq!(daemon.queue_reads().await, reads);
 
     // A write the database refuses leaves the queue unknown again.
-    let fault = QueueFault::inject(&dir);
+    let fault = QueueFault::inject(gate.dir());
     assert!(!daemon.defer("$refused", &mut waiting).await);
     assert_eq!(waiting, None);
     drop(fault);
@@ -538,7 +618,7 @@ async fn a_failed_queue_read_is_retried_for_the_next_event() {
             ("$tail", "offered"),
         ])
     );
-    finish(daemon, &gate, &dir);
+    gate.finish(daemon);
 }
 
 /// #625: with nothing waiting and transcription off, no event can start a
@@ -581,13 +661,13 @@ async fn an_empty_queue_is_read_once_for_each_room_in_a_sync_response() {
 
 #[tokio::test]
 async fn a_note_in_the_warm_boot_catch_up_does_not_delay_the_start() {
-    let (hs, dir, gate, daemon) = voice_daemon("safehoused-voice-catch-up").await;
+    let (hs, gate, daemon) = voice_daemon("safehoused-voice-catch-up").await;
     drop(daemon);
 
     hs.post_with(note("$note"), human("$there", None, "elsewhere"));
     hs.post(human("$after", None, "after"));
     // The gate is shut, and the RPC server starts once this returns.
-    let mut daemon = Daemon::start_voice(&hs, &dir, &gate, None).await;
+    let mut daemon = Daemon::start_voice(&hs, &gate, None).await;
     assert_eq!(daemon.bodies().await, pairs(&[("$there", "elsewhere")]));
 
     gate.release();
@@ -596,14 +676,14 @@ async fn a_note_in_the_warm_boot_catch_up_does_not_delay_the_start() {
         daemon.bodies().await,
         pairs(&[("$note", HEARD), ("$after", "after")])
     );
-    finish(daemon, &gate, &dir);
+    gate.finish(daemon);
 }
 
 /// Stopped with a queued event filed but still queued: not filed again, even
 /// once it has been consumed and the room's position has moved on.
 #[tokio::test]
 async fn a_stop_while_the_queue_drains_files_nothing_twice() {
-    let (hs, dir, gate, mut daemon) = voice_daemon("safehoused-voice-drain-stop").await;
+    let (hs, gate, mut daemon) = voice_daemon("safehoused-voice-drain-stop").await;
     hs.post(note("$note"));
     hs.post(human("$stop", None, "@nobody hi"));
     hs.post(human("$tail", None, "tail"));
@@ -618,19 +698,19 @@ async fn a_stop_while_the_queue_drains_files_nothing_twice() {
     drop(daemon);
 
     hs.post(human("$new", None, "new"));
-    let mut daemon = Daemon::start_voice(&hs, &dir, &gate, None).await;
+    let mut daemon = Daemon::start_voice(&hs, &gate, None).await;
     daemon.sync_until_mail(2).await;
     assert_eq!(
         daemon.bodies().await,
         pairs(&[("$tail", "tail"), ("$new", "new")])
     );
-    finish(daemon, &gate, &dir);
+    gate.finish(daemon);
 }
 
 #[tokio::test]
 async fn a_late_key_message_behind_a_note_survives_a_stop() {
-    let (hs, dir, gate, mut daemon) = voice_daemon("safehoused-voice-late-key").await;
-    let key = dir.join("key");
+    let (hs, gate, mut daemon) = voice_daemon("safehoused-voice-late-key").await;
+    let key = gate.dir().join("key");
     hs.post(encrypted(&human("$late", None, "secret"), &key));
     daemon.sync_until_caught_up(&hs).await;
     hs.post(note("$note"));
@@ -644,18 +724,18 @@ async fn a_late_key_message_behind_a_note_survives_a_stop() {
     gate.idle().await;
 
     gate.release();
-    let mut daemon = Daemon::start_voice(&hs, &dir, &gate, None).await;
+    let mut daemon = Daemon::start_voice(&hs, &gate, None).await;
     daemon.sync_until_mail(3).await;
     assert_eq!(
         daemon.bodies().await,
         pairs(&[("$note", HEARD), ("$next", "next"), ("$late", "secret")])
     );
-    finish(daemon, &gate, &dir);
+    gate.finish(daemon);
 }
 
 #[tokio::test]
 async fn a_full_queue_delivers_the_note_untranscribed() {
-    let (hs, dir, gate, mut daemon) = voice_daemon("safehoused-voice-bound").await;
+    let (hs, gate, mut daemon) = voice_daemon("safehoused-voice-bound").await;
     daemon.rooms.deferred.limit = 3;
     hs.post(note("$note"));
     hs.post(human("$a", None, "a"));
@@ -668,12 +748,12 @@ async fn a_full_queue_delivers_the_note_untranscribed() {
     assert_eq!(bodies[0].0, "$note");
     assert!(bodies[0].1.contains("more than 3 events"), "{bodies:?}");
     assert_eq!(bodies[1..], pairs(&[("$a", "a"), ("$b", "b"), ("$c", "c")]));
-    finish(daemon, &gate, &dir);
+    gate.finish(daemon);
 }
 
 #[tokio::test]
 async fn notes_waiting_in_two_rooms_are_both_transcribed() {
-    let (hs, dir, gate, mut daemon) = voice_daemon("safehoused-voice-two-rooms").await;
+    let (hs, gate, mut daemon) = voice_daemon("safehoused-voice-two-rooms").await;
     hs.post_with(note("$one"), note("$two"));
     daemon.sync_until_caught_up(&hs).await;
     assert!(daemon.bodies().await.is_empty());
@@ -682,12 +762,12 @@ async fn notes_waiting_in_two_rooms_are_both_transcribed() {
     let mut bodies = daemon.bodies().await;
     bodies.sort();
     assert_eq!(bodies, pairs(&[("$one", HEARD), ("$two", HEARD)]));
-    finish(daemon, &gate, &dir);
+    gate.finish(daemon);
 }
 
 #[tokio::test]
 async fn queued_audio_keeps_the_edit_and_rechecks_for_stored_transcripts() {
-    let (hs, dir, gate, mut daemon) = voice_daemon("safehoused-voice-edit").await;
+    let (hs, gate, mut daemon) = voice_daemon("safehoused-voice-edit").await;
     let mut edit = note("$edit");
     edit["content"]["m.relates_to"] = json!({"rel_type": "m.replace", "event_id": "$old"});
     edit["content"]["m.new_content"] = json!({
@@ -738,7 +818,7 @@ async fn queued_audio_keeps_the_edit_and_rechecks_for_stored_transcripts() {
         pairs(&[("$saved", saved.body()), ("$after", "after")])
     );
     assert_eq!(hs.log.lock().unwrap().sends, 0);
-    finish(daemon, &gate, &dir);
+    gate.finish(daemon);
 }
 
 /// An edited note at the size cap is downloaded, where one over it (above)
@@ -746,7 +826,7 @@ async fn queued_audio_keeps_the_edit_and_rechecks_for_stored_transcripts() {
 /// edit is only while its `m.new_content` is still in it.
 #[tokio::test]
 async fn an_edited_note_within_the_size_cap_is_transcribed_in_order() {
-    let (hs, dir, gate, mut daemon) = voice_daemon("safehoused-voice-edit-heard").await;
+    let (hs, gate, mut daemon) = voice_daemon("safehoused-voice-edit-heard").await;
     let mut edit = note("$edit");
     edit["content"]["m.relates_to"] = json!({"rel_type": "m.replace", "event_id": "$old"});
     edit["content"]["m.new_content"] = json!({
@@ -764,12 +844,12 @@ async fn an_edited_note_within_the_size_cap_is_transcribed_in_order() {
         daemon.bodies().await,
         pairs(&[("$edit", HEARD), ("$after", "after")])
     );
-    finish(daemon, &gate, &dir);
+    gate.finish(daemon);
 }
 
 #[tokio::test]
 async fn an_edit_and_a_redaction_of_a_waiting_note_follow_it() {
-    let (hs, dir, gate, mut daemon) = voice_daemon("safehoused-voice-redacted").await;
+    let (hs, gate, mut daemon) = voice_daemon("safehoused-voice-redacted").await;
     hs.post(note("$note"));
     daemon.sync_until_caught_up(&hs).await;
     let mut edit = human("$edit", None, "* typed instead");
@@ -788,7 +868,7 @@ async fn an_edit_and_a_redaction_of_a_waiting_note_follow_it() {
     assert_eq!(mail[2].3.as_deref(), Some("$note"));
     // The transcript of something taken back is not posted to the room.
     assert_eq!(hs.log.lock().unwrap().sends, 0);
-    finish(daemon, &gate, &dir);
+    gate.finish(daemon);
 }
 
 /// #738: a note and the 99 texts that arrive behind it, with no public feed.
@@ -798,14 +878,14 @@ async fn an_edit_and_a_redaction_of_a_waiting_note_follow_it() {
 /// of the 100. All of them still arrive, in order.
 async fn a_note_and_99_texts_drain(post_transcript: bool) {
     let hs = Homeserver::start().await;
-    let dir = test_support::tempdir("safehoused-voice-lookups");
+    let name = "safehoused-voice-lookups";
     let gate = if post_transcript {
-        Gate::new(&dir)
+        Gate::new(name)
     } else {
-        Gate::without_notices(&dir)
+        Gate::without_notices(name)
     };
     hs.post(human("$old", None, "before startup"));
-    let mut daemon = Daemon::start_voice(&hs, &dir, &gate, None).await;
+    let mut daemon = Daemon::start_voice(&hs, &gate, None).await;
 
     let mut expected = pairs(&[("$note", HEARD)]);
     expected.extend((1..=99).map(|n| (format!("$text{n}"), format!("text {n}"))));
@@ -823,7 +903,7 @@ async fn a_note_and_99_texts_drain(post_transcript: bool) {
     let notices = usize::from(post_transcript);
     assert_eq!(daemon.superseded_reads(), notices);
     assert_eq!(hs.log.lock().unwrap().sends, notices);
-    finish(daemon, &gate, &dir);
+    gate.finish(daemon);
 }
 
 #[tokio::test]
@@ -843,16 +923,15 @@ async fn a_queue_drained_without_a_feed_asks_once_for_the_note_whose_transcript_
 #[tokio::test]
 async fn what_was_taken_back_while_waiting_reaches_neither_the_feed_nor_the_room() {
     let hs = Homeserver::start().await;
-    let dir = test_support::tempdir("safehoused-voice-superseded");
-    let gate = Gate::new(&dir);
-    let egress = delay_buffer(&dir, "egress.sqlite3", ROOM);
+    let gate = Gate::new("safehoused-voice-superseded");
+    let egress = delay_buffer(gate.dir(), "egress.sqlite3", ROOM);
     hs.post(human("$old", None, "before startup"));
-    let mut daemon = Daemon::start_voice(&hs, &dir, &gate, Some(egress)).await;
+    let mut daemon = Daemon::start_voice(&hs, &gate, Some(egress)).await;
     // Routed as it arrives: nothing can be waiting behind it to ask about.
     hs.post(public_completion("$direct"));
     daemon.sync_until_caught_up(&hs).await;
     assert_eq!(event_ids(&daemon.check("writer_agent").await), ["$direct"]);
-    assert_eq!(feed_queue(&dir), ["$direct"]);
+    assert_eq!(feed_queue(gate.dir()), ["$direct"]);
     assert_eq!(daemon.superseded_reads(), 0);
 
     hs.post(note("$note"));
@@ -880,16 +959,16 @@ async fn what_was_taken_back_while_waiting_reaches_neither_the_feed_nor_the_room
     // The transcript of the note that was taken back is not posted.
     assert_eq!(hs.log.lock().unwrap().sends, 0);
     // Neither completion that was taken back ever entered the feed's queue.
-    assert_eq!(feed_queue(&dir), ["$direct", "$kept"]);
+    assert_eq!(feed_queue(gate.dir()), ["$direct", "$kept"]);
     // One read for each message routed from the queue: the note, the three
     // completions and the edit. A redaction is not one.
     assert_eq!(daemon.superseded_reads(), 5);
-    finish(daemon, &gate, &dir);
+    gate.finish(daemon);
 }
 
 #[tokio::test]
 async fn leaving_and_rejoining_keep_what_was_waiting_in_order() {
-    let (hs, dir, gate, mut daemon) = voice_daemon("safehoused-voice-leave").await;
+    let (hs, gate, mut daemon) = voice_daemon("safehoused-voice-leave").await;
     hs.post(note("$note"));
     daemon.sync_until_caught_up(&hs).await;
     hs.log.lock().unwrap().leaving = true;
@@ -912,12 +991,12 @@ async fn leaving_and_rejoining_keep_what_was_waiting_in_order() {
             ("$back", "back"),
         ])
     );
-    finish(daemon, &gate, &dir);
+    gate.finish(daemon);
 }
 
 #[tokio::test]
 async fn an_absence_within_a_response_keeps_its_bounds_while_waiting() {
-    let (hs, dir, gate, mut daemon) = voice_daemon("safehoused-voice-absence").await;
+    let (hs, gate, mut daemon) = voice_daemon("safehoused-voice-absence").await;
     hs.post(note("$note"));
     daemon.sync_until_caught_up(&hs).await;
     for event in absence_within_a_response() {
@@ -939,19 +1018,18 @@ async fn an_absence_within_a_response_keeps_its_bounds_while_waiting() {
             mail("$reply", "reviewer_agent", "any news"),
         ]
     );
-    finish(daemon, &gate, &dir);
+    gate.finish(daemon);
 }
 
 #[tokio::test]
 async fn a_redaction_behind_a_note_retracts_egress_at_once() {
     let hs = Homeserver::start().await;
-    let dir = test_support::tempdir("safehoused-voice-egress");
-    let gate = Gate::new(&dir);
-    let egress = pending_completions(&dir, "egress.sqlite3").await;
+    let gate = Gate::new("safehoused-voice-egress");
+    let egress = pending_completions(gate.dir(), "egress.sqlite3").await;
     hs.post(human("$old", None, "before startup"));
-    let mut daemon = Daemon::start_voice(&hs, &dir, &gate, Some(egress)).await;
+    let mut daemon = Daemon::start_voice(&hs, &gate, Some(egress)).await;
     for id in ["$top", "$nested"] {
-        hs.post(encrypted(&human(id, None, "waiting"), &dir.join(id)));
+        hs.post(encrypted(&human(id, None, "waiting"), &gate.dir().join(id)));
     }
     daemon.sync_until_caught_up(&hs).await;
     assert_eq!(daemon.waiting(), 2);
@@ -968,20 +1046,19 @@ async fn a_redaction_behind_a_note_retracts_egress_at_once() {
     assert_eq!(event_ids(&mail), ["$note", "$redaction"]);
     assert_eq!(mail[0].2, HEARD);
     assert_eq!(mail[1].3.as_deref(), Some("$nested"));
-    finish(daemon, &gate, &dir);
+    gate.finish(daemon);
 }
 
 #[tokio::test]
 async fn a_redaction_behind_a_note_retracts_a_room_taken_off_the_list() {
     let hs = Homeserver::start().await;
-    let dir = test_support::tempdir("safehoused-voice-egress-unlisted");
-    let gate = Gate::new(&dir);
+    let gate = Gate::new("safehoused-voice-egress-unlisted");
     // #535: queued while the room was listed, then the restart that applies
     // a list without it. The rows are still there and would still publish.
-    drop(pending_completions(&dir, "egress.sqlite3").await);
-    let egress = delay_buffer(&dir, "egress.sqlite3", OTHER_ROOM);
+    drop(pending_completions(gate.dir(), "egress.sqlite3").await);
+    let egress = delay_buffer(gate.dir(), "egress.sqlite3", OTHER_ROOM);
     hs.post(human("$old", None, "before startup"));
-    let mut daemon = Daemon::start_voice(&hs, &dir, &gate, Some(egress)).await;
+    let mut daemon = Daemon::start_voice(&hs, &gate, Some(egress)).await;
 
     hs.post(note("$note"));
     hs.post(redaction("$redaction", "$nested"));
@@ -992,5 +1069,91 @@ async fn a_redaction_behind_a_note_retracts_a_room_taken_off_the_list() {
     let published = egress.publish_due(i64::MAX).await.unwrap();
     assert_eq!(published.len(), 1);
     assert_eq!(published[0].event_id, "$top");
-    finish(daemon, &gate, &dir);
+    gate.finish(daemon);
+}
+
+/// #688: a directory name the shell would split at the space and unbalance
+/// at the quote, so these hold whatever `TMPDIR` is.
+const SPLIT_AND_QUOTED: &str = "safehoused-voice gate's";
+
+/// `gate`'s transcriber as the daemon starts it, with no audio to read.
+fn transcriber(gate: &Gate) -> tokio::process::Child {
+    let command = gate.config().command;
+    tokio::process::Command::new(&command[0])
+        .args(&command[1..])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("start the transcriber")
+}
+
+/// Wait for a transcriber nobody has released to leave `marker` in the
+/// gate's directory, then see that it is still there some turns of its wait
+/// loop later.
+async fn holds(gate: &Gate, child: &mut tokio::process::Child, marker: &str) {
+    let marker = gate.dir().join(marker);
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !marker.exists() {
+            if let Some(status) = child.try_wait().expect("try_wait") {
+                panic!("the transcriber left unreleased, before {marker:?}: {status}");
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the transcriber never got going");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let left = child.try_wait().expect("try_wait");
+    assert!(left.is_none(), "the transcriber left unreleased: {left:?}");
+}
+
+/// The exit code and the transcript of a transcriber on its way out.
+async fn outcome(child: tokio::process::Child) -> (Option<i32>, String) {
+    let output = tokio::time::timeout(Duration::from_secs(30), child.wait_with_output())
+        .await
+        .expect("the transcriber never left")
+        .expect("wait");
+    let transcript = String::from_utf8(output.stdout).expect("a UTF-8 transcript");
+    (output.status.code(), transcript)
+}
+
+#[tokio::test]
+async fn the_gate_stays_shut_until_released_in_a_directory_the_shell_would_split() {
+    let gate = Gate::new(SPLIT_AND_QUOTED);
+    let mut child = transcriber(&gate);
+    holds(&gate, &mut child, "running").await;
+
+    gate.release();
+    assert_eq!(outcome(child).await, (Some(0), "words\n".to_owned()));
+    assert!(!gate.dir().join("running").exists(), "still marked running");
+    assert!(!gate.overlapped(), "one transcriber is not an overlap");
+}
+
+#[tokio::test]
+async fn the_gate_sees_an_overlap_in_a_directory_the_shell_would_split() {
+    let gate = Gate::new(SPLIT_AND_QUOTED);
+    // Another transcriber is already at work.
+    std::fs::create_dir(gate.dir().join("running")).expect("running");
+    let mut child = transcriber(&gate);
+    holds(&gate, &mut child, "overlap").await;
+    assert!(gate.overlapped());
+
+    gate.release();
+    assert_eq!(outcome(child).await, (Some(0), "words\n".to_owned()));
+}
+
+/// What [`Gate::idle`] waits for when a daemon stops mid-note.
+#[tokio::test]
+async fn a_stopped_transcriber_clears_its_marker_in_a_directory_the_shell_would_split() {
+    let gate = Gate::new(SPLIT_AND_QUOTED);
+    let mut child = transcriber(&gate);
+    holds(&gate, &mut child, "running").await;
+
+    let pid = libc::pid_t::try_from(child.id().expect("a running transcriber")).expect("a pid");
+    // SAFETY: `kill` takes plain integers; the target is this test's own
+    // child, not yet reaped, so the id is still its own.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+    assert_eq!(outcome(child).await, (Some(1), String::new()));
+    assert!(!gate.dir().join("running").exists(), "still marked running");
 }
