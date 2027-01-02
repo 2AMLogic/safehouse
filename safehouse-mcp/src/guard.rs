@@ -688,6 +688,11 @@ impl Rule {
     }
 }
 
+/// The comment line that says a deny file was written for the current reading
+/// of `#`. It counts only above the first rule. Releases before #681 skip it
+/// like any other comment.
+const FORMAT_MARKER: &str = "# firewall-format: 2";
+
 /// Parses the deny file: one `path <prefix>` or `remote <substring>` per line,
 /// `#` comments and blank lines ignored. See [`without_comment`] for where a
 /// comment starts.
@@ -695,11 +700,20 @@ impl Rule {
 /// An unrecognized line is a hard error rather than a skipped line: a firewall
 /// that silently ignores half its own configuration is worse than no firewall,
 /// because the operator believes they are covered.
+///
+/// So is a rule with a `#` in its value, unless [`FORMAT_MARKER`] comes first.
+/// Releases before #681 read `path ~/plain#note` as a rule for `~/plain`, and
+/// nothing in the line says which reading its author meant, so an upgrade must
+/// not pick one. The error lists every such line, because the marker settles
+/// all of them at once.
 pub fn parse_firewall(text: &str) -> Result<Vec<Rule>> {
     let mut rules = Vec::new();
+    let mut marked = false;
+    let mut ambiguous = Vec::new();
     for (n, raw) in text.lines().enumerate() {
         let line = without_comment(raw);
         if line.is_empty() {
+            marked |= rules.is_empty() && raw.trim() == FORMAT_MARKER;
             continue;
         }
         let (kind, value) = line
@@ -717,6 +731,18 @@ pub fn parse_firewall(text: &str) -> Result<Vec<Rule>> {
                 n + 1
             ),
         }
+        if !marked && value.contains('#') {
+            ambiguous.push((n + 1).to_string());
+        }
+    }
+    if !ambiguous.is_empty() {
+        bail!(
+            "ambiguous `#` with no whitespace before it on line(s) {}. Older releases started a \
+             comment there; now it is part of the name. Check each line, and put a space before \
+             every `#` that starts a comment. If a name really contains `#`, then also add the \
+             line `{FORMAT_MARKER}` above the first rule.",
+            ambiguous.join(", ")
+        );
     }
     Ok(rules)
 }
@@ -1764,9 +1790,10 @@ mod tests {
             ("path /home/robb/my #1 idea", path("/home/robb/my")),
         ] {
             let expected: Vec<Rule> = expected.into_iter().collect();
-            assert_eq!(parse_firewall(line).unwrap(), expected, "{line:?}");
+            let marked = format!("{FORMAT_MARKER}\n{line}");
+            assert_eq!(parse_firewall(&marked).unwrap(), expected, "{line:?}");
             // Nothing changes with a CRLF line ending or a line after it.
-            let crlf = format!("{line}\r\npath /next\r\n");
+            let crlf = format!("{FORMAT_MARKER}\r\n{line}\r\npath /next\r\n");
             let mut with_next = expected;
             with_next.push(Rule::Path("/next".into()));
             assert_eq!(parse_firewall(&crlf).unwrap(), with_next, "{crlf:?}");
@@ -1780,7 +1807,10 @@ mod tests {
     fn a_rule_for_a_name_with_a_hash_covers_that_directory_and_not_its_prefix() {
         // #681, the two halves of the report: the shim ran inside `c#-notes`
         // and refused to run in the unrelated `c` beside it.
-        let rules = parse_firewall("path ~/work/c#-notes   # C# scratch\n").unwrap();
+        let rules = parse_firewall(&format!(
+            "{FORMAT_MARKER}\npath ~/work/c#-notes   # C# scratch\n"
+        ))
+        .unwrap();
         let home = Some("/home/robb");
         let denied = |cwd: &str| match_firewall(&rules, Path::new(cwd), &[], home).is_some();
         assert!(denied("/home/robb/work/c#-notes"));
@@ -1788,6 +1818,37 @@ mod tests {
         assert!(!denied("/home/robb/work/c"));
         assert!(!denied("/home/robb/work/c/src"));
         assert!(!denied("/home/robb/work"));
+    }
+
+    #[test]
+    fn a_hash_in_a_rule_is_refused_until_the_file_has_the_format_marker() {
+        // Every ambiguous line is named, because the marker settles them all:
+        // naming only line 2 would leave line 6 to change meaning unseen.
+        let rules = "# notes\n\
+                     path /home/robb/c#-notes\n\
+                     path /home/robb/fine # a comment, c# and all\n\
+                     \n\
+                     remote acme/other\n\
+                     remote acme/proj#note\n";
+        let err = parse_firewall(rules).unwrap_err().to_string();
+        assert!(err.contains("line(s) 2, 6."), "{err}");
+        assert!(err.contains(FORMAT_MARKER), "{err}");
+
+        // The marker counts anywhere above the first rule, and only there.
+        for marked in [
+            format!("{FORMAT_MARKER}\n{rules}"),
+            format!("# 2AM\n\n  {FORMAT_MARKER}  \r\n{rules}"),
+        ] {
+            assert_eq!(parse_firewall(&marked).unwrap().len(), 4, "{marked:?}");
+        }
+        for unmarked in [
+            format!("{rules}{FORMAT_MARKER}\n"),
+            format!("path /first\n{FORMAT_MARKER}\n{rules}"),
+            format!("path /first {FORMAT_MARKER}\n{rules}"),
+            format!("{FORMAT_MARKER}0\n{rules}"),
+        ] {
+            assert!(parse_firewall(&unmarked).is_err(), "{unmarked:?}");
+        }
     }
 
     #[test]

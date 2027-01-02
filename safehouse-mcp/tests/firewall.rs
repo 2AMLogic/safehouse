@@ -4,7 +4,8 @@
 //! credential, so the refusal must not repeat it.
 //!
 //! #681: beside a directory whose name contains `#`. The rule for it must
-//! cover that directory, and not the one its name begins with.
+//! cover that directory, and not the one its name begins with. A deny file
+//! from before that reading must not change meaning on upgrade.
 
 mod common;
 
@@ -23,6 +24,9 @@ use tempfile::tempdir;
 /// Not a credential: it only has to be recognizable in the shim's output.
 const TOKEN: &str = "SYNTHETIC-TOKEN-0123456789";
 const HOST: &str = "git.example.test";
+
+/// Says the deny file was written for the current reading of `#`.
+const FORMAT_MARKER: &str = "# firewall-format: 2";
 
 /// A repository with one remote, written by hand so the test needs no `git`.
 /// `HEAD`, `objects` and `refs` are what git checks for, so it is a repository
@@ -90,6 +94,60 @@ fn remote_refusal_names_the_rule_and_never_the_remote_url() {
     assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
 }
 
+/// A deny file written for a release that cut every line at its first `#`. Both
+/// rules used to deny, and read the new way neither does, so the shim must not
+/// reach the daemon until the operator has said which reading is meant.
+#[test]
+fn an_upgrade_refuses_a_deny_file_whose_comments_could_be_names() {
+    let dir = tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let plain = root.join("plain");
+    fs::create_dir_all(plain.join("src")).unwrap();
+    let checkout = root.join("checkout");
+    repository(&checkout, &format!("https://{HOST}/Acme/proj.git"));
+    let firewall = root.join("firewall");
+    let socket = root.join("daemon.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+
+    let path_rule = format!("path {}", plain.display());
+    let remote_rule = "remote acme/proj".to_owned();
+    for (rule, cwd) in [(path_rule, plain.join("src")), (remote_rule, checkout)] {
+        for (text, reason, ambiguous) in [
+            // Unchanged since the older release.
+            (format!("# mine\n{rule}#note\n"), "line(s) 2.", true),
+            // The comment spaced, as the refusal asks: the rule denies again.
+            (format!("# mine\n{rule} #note\n"), rule.as_str(), false),
+        ] {
+            fs::write(&firewall, &text).unwrap();
+            // A one-shot command, then the MCP server.
+            for args in [&["status"][..], &[]] {
+                let mut child = shim(&socket, "3", args)
+                    .current_dir(&cwd)
+                    .env("SAFEHOUSE_FIREWALL", &firewall)
+                    .spawn()
+                    .unwrap();
+                // A server that was not refused ends at end of input.
+                drop(child.stdin.take());
+                let output = finish(child);
+                assert!(!output.status.success(), "{text:?} {args:?}: {output:?}");
+                let err = String::from_utf8_lossy(&output.stderr);
+                assert!(
+                    err.contains("invention firewall: ") && err.contains(reason),
+                    "{text:?} {args:?}: {err}"
+                );
+                // The way out is offered only where there is a question.
+                assert_eq!(
+                    err.contains(FORMAT_MARKER),
+                    ambiguous,
+                    "{text:?} {args:?}: {err}"
+                );
+                assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+            }
+        }
+    }
+}
+
 /// `path <root>/c#-notes`, with a comment after it, read by the shim itself:
 /// refused in that directory and below it, and allowed in `<root>/c`, which is
 /// all the rule named when the parser cut it at the `#`.
@@ -105,7 +163,7 @@ fn a_hash_in_a_directory_name_is_part_of_the_path_rule() {
     let firewall = root.join("firewall");
     fs::write(
         &firewall,
-        format!("path {}   # C# scratch\n", named.display()),
+        format!("{FORMAT_MARKER}\npath {}   # C# scratch\n", named.display()),
     )
     .unwrap();
     let socket = root.join("daemon.sock");
