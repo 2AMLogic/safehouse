@@ -113,8 +113,12 @@ cleanup() {
 }
 trap cleanup EXIT
 
-SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-REPO_ROOT=$(cd "$SCRIPT_DIR/.." && pwd)
+# The checkout is the one this script's own path leads to on the filesystem
+# (#764): a logical cd cancels `link/..` before following the link and so
+# picked the caller's directory, and a set CDPATH made cd print into the lookup.
+# CDPATH is unset rather than blanked: dash takes an empty CDPATH as "." and prints.
+SCRIPT_DIR=$(dirname -- "${BASH_SOURCE[0]}")
+REPO_ROOT=$(unset CDPATH; cd -P -- "$SCRIPT_DIR/.." && pwd)
 
 BIN_DIR="$HOME/.local/bin"
 BIN="$BIN_DIR/safehoused"
@@ -317,6 +321,8 @@ else
 		PASSWORD_FILE="$PROV_DIR/password"
 		export PROVISION_PASSWORD_FILE="$PASSWORD_FILE"
 		PROV_OUT="$PROV_DIR/output"
+		# SCRIPT_DIR is the script's path as invoked; the installer never
+		# changes directory, so the sibling still resolves from it.
 		if "$SCRIPT_DIR/provision-host.sh" --host "$HOST_LABEL" >"$PROV_OUT" 2>&1; then
 			USERNAME=$(grep -E '^USERNAME=' "$PROV_OUT" | tail -1 | cut -d= -f2- || true)
 			[ -n "$USERNAME" ] || die "provision-host.sh did not print USERNAME — see $PROV_OUT (handoff kept in $PROV_DIR)."
@@ -578,7 +584,14 @@ install_systemd() {
 	local unit="$unitdir/safehoused.service"
 	mkdir -p "$unitdir"
 
-	cat >"$unit" <<-UNIT
+	# The unit is the same text on every host: the quoted delimiter keeps the
+	# shell from expanding anything in it. ExecStart names $BIN and $CONFIG
+	# through %h instead — both sit under $HOME, and the user manager that
+	# finds this unit under $HOME resolves %h to that same directory. Pasting
+	# the two paths in as text made systemd parse them a second time, so a
+	# home directory with a space in it named a different executable than the
+	# one just verified (#763).
+	cat >"$unit" <<-'UNIT'
 		[Unit]
 		Description=safehoused — per-host Matrix daemon (safehouse)
 		After=network-online.target
@@ -586,7 +599,11 @@ install_systemd() {
 
 		[Service]
 		Type=simple
-		ExecStart=$BIN $CONFIG
+		# %h is this user's home directory. systemd fills it in after it has
+		# split the line into arguments, so a space or a "%" in that path
+		# stays part of the argument. The leading ":" (systemd 242 or newer)
+		# turns off $VARIABLE substitution, so a "$" in it is kept as well.
+		ExecStart=:%h/.local/bin/safehoused %h/.config/safehoused/config.toml
 		Restart=always
 		RestartSec=5
 		# Stop with SIGINT so the daemon runs its clean-shutdown path (socket

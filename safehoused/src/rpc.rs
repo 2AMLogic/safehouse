@@ -222,8 +222,8 @@ pub const RECIPIENTS_PER_ROOM: usize = 1000;
 /// the source of truth; this is a local index over it, not a second copy).
 #[derive(Default)]
 pub struct ThreadState {
-    /// `(room_id, task_id)` -> the event id of that task's thread root in
-    /// that room (§2). Recorded the first time a `task_id` is seen *in that
+    /// `room_id` -> (`task_id` -> the event id of that task's thread root in
+    /// that room, §2). Recorded the first time a `task_id` is seen *in that
     /// room*; never overwritten, so every message sharing a `task_id` in a
     /// room threads under the same root.
     ///
@@ -231,7 +231,12 @@ pub struct ThreadState {
     /// `task_id` used in two rooms is two threads, and a send must never carry
     /// an `m.thread` relation to an event that doesn't exist in its own room
     /// (clients render that as an orphaned or top-level message).
-    task_roots: HashMap<(String, String), String>,
+    ///
+    /// Nested (#726) rather than keyed on a `(room_id, task_id)` tuple, so the
+    /// room id is stored once per room however many tasks share it, and a
+    /// lookup hashes the borrowed `&str`s instead of building two strings to
+    /// search.
+    task_roots: HashMap<String, HashMap<String, String>>,
     /// thread root event id -> the most recent reply observed in that
     /// thread, for the `m.in_reply_to` rich-reply fallback (§2). A thread
     /// nobody has replied to has no entry: its root is its own fallback
@@ -273,9 +278,9 @@ impl ThreadState {
     /// The thread root already recorded for `task_id` in `room_id`, if any.
     /// A root seen for the same `task_id` in another room is never returned.
     pub fn root_for_task(&self, room_id: &str, task_id: &str) -> Option<String> {
-        self.task_roots
-            .get(&(room_id.to_owned(), task_id.to_owned()))
-            .cloned()
+        // Owned, so the caller can release the thread-state lock before
+        // using the root.
+        self.task_roots.get(room_id)?.get(task_id).cloned()
     }
 
     /// The most recent event id observed in the thread rooted at
@@ -438,7 +443,9 @@ impl ThreadState {
         }
         if let Some(task_id) = &env.task_id {
             self.task_roots
-                .entry((room_id.to_owned(), task_id.clone()))
+                .entry(room_id.to_owned())
+                .or_default()
+                .entry(task_id.clone())
                 .or_insert_with(|| thread_root.to_owned());
         }
         // Only a persona-shaped `to` (never "*", never a Matrix user id) is
@@ -1119,13 +1126,12 @@ async fn handle_op(
             // closes the race where two rapid sends for a brand-new
             // `task_id` would each miss the other's root (§2).
             if env.task_id.is_some() {
-                let root = known_root.clone().unwrap_or_else(|| event_id.clone());
-                registry.threads.lock().await.observe(
-                    room.room_id().as_str(),
-                    &root,
-                    &event_id,
-                    env,
-                );
+                let root = known_root.as_deref().unwrap_or(&event_id);
+                registry
+                    .threads
+                    .lock()
+                    .await
+                    .observe(room_id, root, &event_id, env);
             }
             // #299: the root is on record, so sends waiting on this one can
             // find it. Released before any speech below, which can take a
@@ -1134,7 +1140,7 @@ async fn handle_op(
 
             let mut reply = send_reply(
                 &event_id,
-                room.room_id().as_str(),
+                room_id,
                 &env.kind,
                 outbound.degraded_from.as_deref(),
             );
@@ -4395,6 +4401,10 @@ mod tests {
     /// A `task_id` is per room: the same id seen in two rooms gets two roots,
     /// each first-seen-wins within its own room, and a lookup in a third room
     /// finds neither.
+    ///
+    /// #726: the task index is also independent of the per-room recipient
+    /// cache (#581): enough later tasks to forget a root's recipient leave
+    /// its task root in place, in both rooms.
     #[test]
     fn thread_state_same_task_id_in_two_rooms_has_two_roots() {
         let mut threads = ThreadState::default();
@@ -4416,6 +4426,36 @@ mod tests {
             Some("$rootB")
         );
         assert!(threads.root_for_task("!third:x", "source_check").is_none());
+
+        // Enough further tasks in room A to forget `$rootA`'s recipient. Only
+        // room A's cache is affected, and the task index not at all.
+        for i in 0..RECIPIENTS_PER_ROOM {
+            let filler = thread_env("research_agent", Some(&format!("filler_{i}")));
+            let root = format!("$filler{i}");
+            threads.observe(TEST_ROOM, &root, &root, &filler);
+        }
+        assert!(threads.recipient_of(TEST_ROOM, "$rootA").is_none());
+        assert_eq!(
+            threads.recipient_of(OTHER_ROOM, "$rootB").as_deref(),
+            Some("research_agent")
+        );
+        assert_eq!(
+            threads.root_for_task(TEST_ROOM, "filler_0").as_deref(),
+            Some("$filler0")
+        );
+        assert!(threads.root_for_task(OTHER_ROOM, "filler_0").is_none());
+
+        // Seen again under a different root: first-seen still wins in both rooms.
+        threads.observe(TEST_ROOM, "$again", "$again", &env);
+        threads.observe(OTHER_ROOM, "$againB", "$againB", &env);
+        assert_eq!(
+            threads.root_for_task(TEST_ROOM, "source_check").as_deref(),
+            Some("$rootA")
+        );
+        assert_eq!(
+            threads.root_for_task(OTHER_ROOM, "source_check").as_deref(),
+            Some("$rootB")
+        );
     }
 
     /// The send path: a `task_id` known only in room A must not thread a send
@@ -10479,6 +10519,21 @@ mod tests {
             let first = first.accept("$first");
             assert_eq!(first.body.get("m.relates_to"), None);
             assert_eq!(writer.reply().await["event_id"], "$first");
+
+            // Before either root echoes back over sync, a follow-up for the
+            // same task must already resolve to the root accepted in its room.
+            for (room, root, event) in [
+                (FAKE_ROOM, "$first", "$reply"),
+                (FAKE_OTHER_ROOM, "$elsewhere", "$other-reply"),
+            ] {
+                writer.send(task_send(room, "follow-up")).await;
+                let sent = next_held(&mut sends).await.accept(event);
+                assert_eq!(
+                    sent.body["m.relates_to"],
+                    envelope::thread_relation(root, root)
+                );
+                assert_eq!(writer.reply().await["event_id"], event);
+            }
         })
         .await;
     }
