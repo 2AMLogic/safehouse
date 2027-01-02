@@ -10,6 +10,8 @@
 //! the point where its session is on disk.
 
 mod common;
+#[path = "../src/test_support/refused.rs"]
+mod refused;
 
 use std::{
     collections::BTreeMap,
@@ -171,13 +173,6 @@ fn serve(stream: TcpStream, accept_logins: &AtomicBool, logins: &AtomicUsize) {
     }
 }
 
-/// A homeserver URL nothing answers at: the port was bound, so it is a real
-/// one, and then released.
-fn unreachable_homeserver() -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    format!("http://{}", listener.local_addr().unwrap())
-}
-
 /// How one `safehoused <config>` start ended.
 struct Start {
     /// `None` if the test stopped it.
@@ -261,12 +256,21 @@ fn a_failed_first_login_does_not_block_the_next_start() {
     );
 
     // The homeserver is down. The start has to get as far as trying it.
-    write_config(dir, &state_dir, &unreachable_homeserver());
-    let start = safehoused(dir, &config, None);
+    let start = {
+        let (_port, url) = refused::endpoint();
+        write_config(dir, &state_dir, &url);
+        safehoused(dir, &config, None)
+    };
     assert_eq!(start.exit_code, Some(1), "stderr: {}", start.stderr);
     assert!(
         !start.stderr.contains("session.json is missing"),
         "the start after a refused login is not refused for a leftover store: {}",
+        start.stderr
+    );
+    let connection_refused = std::io::Error::from_raw_os_error(libc::ECONNREFUSED);
+    assert!(
+        start.stderr.contains(&connection_refused.to_string()),
+        "the start should report a refused connection to the homeserver: {}",
         start.stderr
     );
     assert_eq!(

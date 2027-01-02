@@ -800,6 +800,7 @@ fn unix_now() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::refused;
     use tokio::{
         io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
         net::TcpListener,
@@ -985,16 +986,6 @@ mod tests {
             }
         });
         (format!("http://{addr}"), seen)
-    }
-
-    /// A local address nothing is listening on — connecting to it fails fast
-    /// (connection refused) rather than hanging, so the "unreachable sink"
-    /// test doesn't have to wait out a full timeout.
-    fn unreachable_addr() -> String {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        drop(listener);
-        format!("http://{addr}")
     }
 
     // ---- is_allowlisted — the security-critical gate (heaviest coverage) ---
@@ -1197,11 +1188,8 @@ mod tests {
         // #215: reqwest's error Display appends the full request URL, and the
         // sink URL usually carries an ingest secret as `?key=`. Point the sink
         // at a port nothing listens on so the POST fails at the transport.
-        let port = {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            listener.local_addr().unwrap().port()
-        };
-        let url = format!("http://127.0.0.1:{port}/ingest?key=transport-secret&x=1");
+        let (_port, base) = refused::endpoint();
+        let url = format!("{base}/ingest?key=transport-secret&x=1");
         let egress = Egress::open_in_memory(http_config(&["!r:x"], &["nothing"], 0, url)).unwrap();
         let Err(err) = egress.publish_to_sink("!r:x", "$e", json!({})).await else {
             panic!("nothing listens there, the POST must fail");
@@ -1870,7 +1858,8 @@ mod tests {
     async fn a_redirect_error_says_what_to_fix_without_the_url_secret_or_the_target() {
         // The `Location` points at a port nothing listens on, so a client that
         // did follow it would fail at the transport rather than reach anyone.
-        let location = format!("{}/landing?token=location-secret", unreachable_addr());
+        let (_port, base) = refused::endpoint();
+        let location = format!("{base}/landing?token=location-secret");
         for status in REDIRECT_STATUSES {
             let (sink_url, _sink_seen) =
                 spawn_recording_server(status, Some(location.clone())).await;
@@ -1933,9 +1922,8 @@ mod tests {
 
     #[tokio::test]
     async fn http_sink_unreachable_does_not_hang_or_crash() {
-        let egress =
-            Egress::open_in_memory(http_config(&["!r:x"], &["nothing"], 0, unreachable_addr()))
-                .unwrap();
+        let (_port, url) = refused::endpoint();
+        let egress = Egress::open_in_memory(http_config(&["!r:x"], &["nothing"], 0, url)).unwrap();
         let payload = redact(
             &crate::test_support::completion_meta(),
             &["nothing".to_owned()],

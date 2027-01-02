@@ -18,12 +18,11 @@ mod common;
 use std::{
     collections::BTreeSet,
     fs::{self, File, OpenOptions},
-    io::ErrorKind,
+    io::{ErrorKind, Write},
     net::TcpListener,
     os::unix::fs::PermissionsExt,
-    path::{Path, PathBuf},
+    path::Path,
     process::{Command, Output, Stdio},
-    sync::atomic::{AtomicU64, Ordering},
     thread,
     time::{Duration, Instant},
 };
@@ -37,19 +36,16 @@ const SAFEHOUSED: &str = env!("CARGO_BIN_EXE_safehoused");
 /// failure case.
 const EXIT_DEADLINE: Duration = Duration::from_secs(60);
 
-/// A unique scratch directory under the OS temp dir (no `tempfile`
-/// dependency, as in `src/test_support.rs`).
-fn tempdir() -> PathBuf {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "safehoused-state-dir-lock-{}-{}",
-        std::process::id(),
-        COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    dir
-}
+/// The daemon's own scratch directory functions, compiled from the same file
+/// its unit fixtures take them from. `tempdir` gives a directory under the OS
+/// temp dir that this process made, under a name nothing else has — never one
+/// that was already there.
+#[path = "../src/test_support/scratch_dir.rs"]
+mod scratch_dir;
+use scratch_dir::tempdir;
+
+/// The prefix [`tempdir`] gives this suite's scratch directories.
+const SCRATCH: &str = "safehoused-state-dir-lock";
 
 /// Hold the state directory the way a running `safehoused` does.
 fn hold(state_dir: &Path) -> File {
@@ -99,7 +95,7 @@ fn entries(dir: &Path) -> BTreeSet<String> {
 
 #[test]
 fn a_start_against_a_held_state_dir_exits_before_touching_anything() {
-    let dir = tempdir();
+    let dir = tempdir(SCRATCH);
     let state_dir = dir.join("state");
     fs::create_dir_all(&state_dir).unwrap();
     fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o775)).unwrap();
@@ -181,7 +177,7 @@ fn a_start_against_a_held_state_dir_exits_before_touching_anything() {
 
 #[test]
 fn print_config_and_schema_version_take_no_lock() {
-    let dir = tempdir();
+    let dir = tempdir(SCRATCH);
     let state_dir = dir.join("state");
     fs::create_dir_all(&state_dir).unwrap();
     let config = write_config(&dir, &state_dir, "http://127.0.0.1:1");
@@ -225,7 +221,7 @@ fn print_config_and_schema_version_take_no_lock() {
 /// checked after `boot()` had logged in, synced and set up recovery, so a
 /// typo registered a device and left a session and a store behind.
 fn assert_refused_from_the_config_alone(extra: &str, names: &[&str]) {
-    let dir = tempdir();
+    let dir = tempdir(SCRATCH);
     let state_dir = dir.join("state");
     // Stands in for the homeserver: any connection at all is a failure.
     let homeserver = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -337,7 +333,7 @@ fn a_valid_config_using_every_optional_block_reaches_boot() {
     // let a config through when personas, [egress], [transcribe] and [tts]
     // are all valid. `boot` then stops at a store with no session.json, a
     // failure that involves no homeserver, so the test stays offline.
-    let dir = tempdir();
+    let dir = tempdir(SCRATCH);
     let state_dir = dir.join("state");
     fs::create_dir_all(state_dir.join("store")).unwrap();
     let homeserver = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -378,4 +374,77 @@ fn a_valid_config_using_every_optional_block_reaches_boot() {
     );
 
     fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The suite's scratch directories are ones it made (#745). The fixture that
+/// used to live in this file named them `safehoused-state-dir-lock-<pid>-<n>`,
+/// `n` counting up from 0, and emptied whatever was at that path before using
+/// it. A run that was handed the pid of an earlier process therefore deleted
+/// that process's directories, with every test still passing. A regular file
+/// under one of those names could not be emptied, and failed the run in
+/// setup instead.
+///
+/// So the rest of the suite is run again here, in a temp dir of its own, as a
+/// process whose pid has both kinds of leftover. The run has to pass, leave
+/// each of them as it was, and leave nothing else behind.
+#[test]
+fn the_suite_leaves_a_reused_pids_leftovers_alone() {
+    const THIS_TEST: &str = "the_suite_leaves_a_reused_pids_leftovers_alone";
+    let tmp = tempdir(SCRATCH);
+
+    // A pid is known only once its process exists. So the process starts out
+    // as a shell that waits for a line on stdin, then `exec`s this test
+    // binary, which keeps the pid, to run every test but this one.
+    let mut rerun = Command::new("/bin/sh")
+        .args(["-c", r#"read -r _go && exec "$@""#, "sh"])
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", "--skip", THIS_TEST])
+        .env("TMPDIR", &tmp)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawning /bin/sh");
+    let pid = rerun.id();
+
+    // The old fixture's first ten names for that pid, one for each test in
+    // the rerun. A regular file at the first; at the rest a directory with a
+    // file in it.
+    let leftover = |n: usize| tmp.join(format!("{SCRATCH}-{pid}-{n}"));
+    let contents = |n: usize| format!("left at {n} by an earlier pid {pid}\n");
+    fs::write(leftover(0), contents(0)).unwrap();
+    for n in 1..10 {
+        fs::create_dir(leftover(n)).unwrap();
+        fs::write(leftover(n).join("marker"), contents(n)).unwrap();
+    }
+
+    rerun.stdin.take().unwrap().write_all(b"go\n").unwrap();
+    // Each start in the rerun is bounded by `EXIT_DEADLINE`, as it is here.
+    let out = rerun.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && !stdout.contains("running 0 tests"),
+        "the rest of the suite passes as pid {pid}\n{stdout}\n{stderr}"
+    );
+
+    assert_eq!(
+        entries(&tmp),
+        (0..10).map(|n| format!("{SCRATCH}-{pid}-{n}")).collect(),
+        "every leftover is still there, and the rerun removed all it made"
+    );
+    assert_eq!(fs::read_to_string(leftover(0)).unwrap(), contents(0));
+    for n in 1..10 {
+        assert_eq!(
+            entries(&leftover(n)),
+            BTreeSet::from(["marker".to_owned()]),
+            "leftover directory {n} holds what it held"
+        );
+        assert_eq!(
+            fs::read_to_string(leftover(n).join("marker")).unwrap(),
+            contents(n)
+        );
+    }
+
+    fs::remove_dir_all(&tmp).unwrap();
 }

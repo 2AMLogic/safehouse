@@ -217,8 +217,8 @@ pub const RECIPIENTS_PER_ROOM: usize = 1000;
 /// the source of truth; this is a local index over it, not a second copy).
 #[derive(Default)]
 pub struct ThreadState {
-    /// `(room_id, task_id)` -> the event id of that task's thread root in
-    /// that room (§2). Recorded the first time a `task_id` is seen *in that
+    /// `room_id` -> (`task_id` -> the event id of that task's thread root in
+    /// that room, §2). Recorded the first time a `task_id` is seen *in that
     /// room*; never overwritten, so every message sharing a `task_id` in a
     /// room threads under the same root.
     ///
@@ -226,7 +226,12 @@ pub struct ThreadState {
     /// `task_id` used in two rooms is two threads, and a send must never carry
     /// an `m.thread` relation to an event that doesn't exist in its own room
     /// (clients render that as an orphaned or top-level message).
-    task_roots: HashMap<(String, String), String>,
+    ///
+    /// Nested (#726) rather than keyed on a `(room_id, task_id)` tuple, so the
+    /// room id is stored once per room however many tasks share it, and a
+    /// lookup hashes the borrowed `&str`s instead of building two strings to
+    /// search.
+    task_roots: HashMap<String, HashMap<String, String>>,
     /// thread root event id -> the most recent reply observed in that
     /// thread, for the `m.in_reply_to` rich-reply fallback (§2). A thread
     /// nobody has replied to has no entry: its root is its own fallback
@@ -268,9 +273,9 @@ impl ThreadState {
     /// The thread root already recorded for `task_id` in `room_id`, if any.
     /// A root seen for the same `task_id` in another room is never returned.
     pub fn root_for_task(&self, room_id: &str, task_id: &str) -> Option<String> {
-        self.task_roots
-            .get(&(room_id.to_owned(), task_id.to_owned()))
-            .cloned()
+        // Owned, so the caller can release the thread-state lock before
+        // using the root.
+        self.task_roots.get(room_id)?.get(task_id).cloned()
     }
 
     /// The most recent event id observed in the thread rooted at
@@ -433,7 +438,9 @@ impl ThreadState {
         }
         if let Some(task_id) = &env.task_id {
             self.task_roots
-                .entry((room_id.to_owned(), task_id.clone()))
+                .entry(room_id.to_owned())
+                .or_default()
+                .entry(task_id.clone())
                 .or_insert_with(|| thread_root.to_owned());
         }
         // Only a persona-shaped `to` (never "*", never a Matrix user id) is
@@ -812,18 +819,20 @@ impl Registry {
         }
     }
 
-    /// Best-effort recovery of saved routes for a page of room history.
+    /// Best-effort recovery of saved routes for a page of room history:
+    /// those of `replay_ids` and no others (#561).
     pub async fn recorded_thread_targets<'a>(
         &self,
         room_id: &str,
         replay_ids: impl Iterator<Item = &'a str>,
     ) -> HashMap<String, crate::mailbox::ThreadTarget> {
         let replay_ids: Vec<_> = replay_ids.collect();
+        // Not passed on: to the mailbox, no ids means the whole room.
         if replay_ids.is_empty() {
             return HashMap::new();
         }
         self.mailbox
-            .thread_targets(room_id, &replay_ids)
+            .thread_targets(room_id, replay_ids)
             .await
             .unwrap_or_else(|err| {
                 eprintln!("safehoused: reading the recorded routes of {room_id} failed: {err:#}");
@@ -1099,13 +1108,12 @@ async fn handle_op(
             // closes the race where two rapid sends for a brand-new
             // `task_id` would each miss the other's root (§2).
             if env.task_id.is_some() {
-                let root = known_root.clone().unwrap_or_else(|| event_id.clone());
-                registry.threads.lock().await.observe(
-                    room.room_id().as_str(),
-                    &root,
-                    &event_id,
-                    env,
-                );
+                let root = known_root.as_deref().unwrap_or(&event_id);
+                registry
+                    .threads
+                    .lock()
+                    .await
+                    .observe(room_id, root, &event_id, env);
             }
             // #299: the root is on record, so sends waiting on this one can
             // find it. Released before any speech below, which can take a
@@ -1114,7 +1122,7 @@ async fn handle_op(
 
             let mut reply = send_reply(
                 &event_id,
-                room.room_id().as_str(),
+                room_id,
                 &env.kind,
                 outbound.degraded_from.as_deref(),
             );
@@ -1553,20 +1561,22 @@ async fn handle_op(
             let room = requested_room(client, &req, "room")?;
             let mut options = MessagesOptions::backward();
             options.limit = (limit as u32).into();
-            let batch = room.messages(options).await?;
+            // #582: only the page's events are wanted, and they are owned
+            // here, so each one can be let go as it is read.
+            let chunk = room.messages(options).await?.chunk;
             let own = client.user_id().map(|u| u.to_string()).unwrap_or_default();
-            // `chunk` is newest first; rows are returned oldest first.
-            let events: Vec<Value> = batch
-                .chunk
-                .iter()
+            // `chunk` is newest first; rows are returned oldest first. #582:
+            // the SDK's event is dropped as soon as it is parsed, so the page
+            // is never held in both forms at once.
+            let page = chunk
+                .into_iter()
                 .rev()
-                .filter_map(|event| serde_json::from_str::<Value>(event.raw().json().get()).ok())
-                .collect();
+                .filter_map(|event| serde_json::from_str::<Value>(event.raw().json().get()).ok());
             // #252: events that stayed encrypted produce no row; say how
             // many, so a caller that counts rows can tell "nothing was
-            // said" from "something was said I can't see". Counted on the
-            // whole page, before `read_messages` keeps only the messages.
-            let undecryptable = read_undecryptable(&events);
+            // said" from "something was said I can't see". Counted as the
+            // page is read, since only its messages are kept.
+            let (events, undecryptable) = read_page(page);
             let messages = read_messages(room.room_id().as_str(), events, &own, registry).await?;
             let mut reply = json!({
                 "ok": true,
@@ -1638,8 +1648,9 @@ async fn handle_op(
     }
 }
 
-/// The `read` op's rows, from timeline events in chronological order. Split
-/// out of `handle_op` so it is testable without a joined room.
+/// The `read` op's rows, from a page's `m.room.message` events in
+/// chronological order, as `read_page` returns them. Split out of `handle_op`
+/// so it is testable without a joined room.
 ///
 /// #231: an `m.audio` row's envelope gets the body the live path delivered
 /// (the stored transcript, or the file name plus the failure note) instead of
@@ -1650,17 +1661,20 @@ async fn handle_op(
 /// went (#308), and where a reply without an `@persona` went when the daemon
 /// delivered it (#322), are on record per room.
 ///
-/// #465: the page is the caller's own parsed copy, handed over. Each row is
-/// built from its event's `content` in place rather than from a copy of it,
-/// so an event that is not an `m.room.message` is dropped here: anything the
-/// caller wants from the whole page (`read_undecryptable`) it reads first.
+/// #465: the events are the caller's own parsed copy, handed over. Each row
+/// is built from its event's `content` in place rather than from a copy of
+/// it. #582: every event given becomes a row. Nothing is filtered here, so a
+/// page goes through `read_page` first.
 pub(super) async fn read_messages(
     room_id: &str,
     mut events: Vec<Value>,
     own: &str,
     registry: &Registry,
 ) -> Result<Vec<Value>> {
-    events.retain(|event| event.get("type").and_then(Value::as_str) == Some("m.room.message"));
+    debug_assert!(
+        events.iter().all(|event| event["type"] == "m.room.message"),
+        "`read_messages` renders what `read_page` kept"
+    );
     // #414: the lookup borrows the page as it is, so a page with no audio on
     // it (most pages) is not copied body by body to find that out. It runs
     // before any content is taken below: a queued job copies what it needs.
@@ -1743,8 +1757,9 @@ pub(super) async fn read_messages(
         messages.push(message);
     }
 
-    // Batch cache misses so the mailbox loads the room's saved thread
-    // targets once before checking retained deliveries by event id.
+    // Batch cache misses so the mailbox scans the room's saved thread
+    // targets once, keeping those of these events, before checking retained
+    // deliveries by event id.
     let saved = registry
         .recorded_thread_targets(room_id, missing_recipients.iter().filter_map(|(_, id)| *id))
         .await;
@@ -1761,29 +1776,47 @@ pub(super) async fn read_messages(
     Ok(messages)
 }
 
-/// How many of `read`'s timeline events stayed encrypted (#252). The
-/// SDK tries to decrypt every `m.room.encrypted` event in the batch; one it
-/// could not is still `m.room.encrypted`, matches no `m.room.message` filter,
-/// and would otherwise vanish from the reply without a trace. Two kinds are
-/// not counted, because neither could ever have been a row: a redacted event
+/// What `read` wants from a page of timeline events (#582): the
+/// `m.room.message` events, untouched and in the order given, and how many
+/// events stayed encrypted (#252). Each event is looked at once and, unless
+/// it is a message, dropped before the next is read, so a lazy `events` never
+/// has the whole page alive.
+///
+/// The SDK tries to decrypt every `m.room.encrypted` event in the batch; one
+/// it could not is still `m.room.encrypted`, is no `m.room.message`, and
+/// would otherwise vanish from the reply without a trace. Two kinds are not
+/// counted, because neither could ever have been a row: a redacted event
 /// (`unsigned.redacted_because`; deleted, not hidden) and a reaction, whose
 /// `m.annotation` relation an encrypted room keeps in the clear.
-fn read_undecryptable(events: &[Value]) -> u64 {
-    let counted = events.iter().filter(|event| {
-        let encrypted = event.get("type").and_then(Value::as_str) == Some("m.room.encrypted");
-        let redacted = event
-            .get("unsigned")
-            .and_then(|u| u.get("redacted_because"))
-            .is_some();
-        let annotation = event
-            .get("content")
-            .and_then(|c| c.get("m.relates_to"))
-            .and_then(|r| r.get("rel_type"))
-            .and_then(Value::as_str)
-            == Some("m.annotation");
-        encrypted && !redacted && !annotation
-    });
-    counted.count() as u64
+///
+/// Redaction is the marker's presence, whatever its value, and nothing else.
+/// `is_redacted` in `main.rs` also takes empty content for one, which here
+/// would leave a hidden message uncounted.
+fn read_page(events: impl IntoIterator<Item = Value>) -> (Vec<Value>, u64) {
+    let mut messages = Vec::new();
+    let mut undecryptable = 0;
+    for event in events {
+        match event.get("type").and_then(Value::as_str) {
+            Some("m.room.message") => messages.push(event),
+            Some("m.room.encrypted") => {
+                let unredacted = event
+                    .get("unsigned")
+                    .and_then(|u| u.get("redacted_because"))
+                    .is_none();
+                let annotation = event
+                    .get("content")
+                    .and_then(|c| c.get("m.relates_to"))
+                    .and_then(|r| r.get("rel_type"))
+                    .and_then(Value::as_str)
+                    == Some("m.annotation");
+                if unredacted && !annotation {
+                    undecryptable += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    (messages, undecryptable)
 }
 
 /// Resolve the thread a `send` to `room_id` belongs to: `(root,
@@ -4348,6 +4381,10 @@ mod tests {
     /// A `task_id` is per room: the same id seen in two rooms gets two roots,
     /// each first-seen-wins within its own room, and a lookup in a third room
     /// finds neither.
+    ///
+    /// #726: the task index is also independent of the per-room recipient
+    /// cache (#581): enough later tasks to forget a root's recipient leave
+    /// its task root in place, in both rooms.
     #[test]
     fn thread_state_same_task_id_in_two_rooms_has_two_roots() {
         let mut threads = ThreadState::default();
@@ -4369,6 +4406,36 @@ mod tests {
             Some("$rootB")
         );
         assert!(threads.root_for_task("!third:x", "source_check").is_none());
+
+        // Enough further tasks in room A to forget `$rootA`'s recipient. Only
+        // room A's cache is affected, and the task index not at all.
+        for i in 0..RECIPIENTS_PER_ROOM {
+            let filler = thread_env("research_agent", Some(&format!("filler_{i}")));
+            let root = format!("$filler{i}");
+            threads.observe(TEST_ROOM, &root, &root, &filler);
+        }
+        assert!(threads.recipient_of(TEST_ROOM, "$rootA").is_none());
+        assert_eq!(
+            threads.recipient_of(OTHER_ROOM, "$rootB").as_deref(),
+            Some("research_agent")
+        );
+        assert_eq!(
+            threads.root_for_task(TEST_ROOM, "filler_0").as_deref(),
+            Some("$filler0")
+        );
+        assert!(threads.root_for_task(OTHER_ROOM, "filler_0").is_none());
+
+        // Seen again under a different root: first-seen still wins in both rooms.
+        threads.observe(TEST_ROOM, "$again", "$again", &env);
+        threads.observe(OTHER_ROOM, "$againB", "$againB", &env);
+        assert_eq!(
+            threads.root_for_task(TEST_ROOM, "source_check").as_deref(),
+            Some("$rootA")
+        );
+        assert_eq!(
+            threads.root_for_task(OTHER_ROOM, "source_check").as_deref(),
+            Some("$rootB")
+        );
     }
 
     /// The send path: a `task_id` known only in room A must not thread a send
@@ -4709,8 +4776,10 @@ mod tests {
     }
 
     /// The single `read` row for one raw event, or `None` if it is skipped.
+    /// Through `read_page`, as `read` itself goes, which does the skipping.
     async fn read_row(registry: &Registry, ev: &Value, own: &str) -> Option<Value> {
-        read_messages(TEST_ROOM, vec![ev.clone()], own, registry)
+        let (events, _) = read_page([ev.clone()]);
+        read_messages(TEST_ROOM, events, own, registry)
             .await
             .unwrap()
             .into_iter()
@@ -5101,6 +5170,39 @@ mod tests {
         let r = read_row(&registry, &early, "@bot:x").await.unwrap();
         assert_eq!(r["envelope"]["to"], "*");
         assert_eq!(r["routing"], "unresolved");
+    }
+
+    /// #561: the saved routes handed back are those of the events named.
+    /// With no events there is nothing to recover: the mailbox is not asked,
+    /// because to it an empty list means every saved route of the room.
+    #[tokio::test]
+    async fn recorded_thread_targets_are_those_asked_for_and_none_for_no_events() {
+        let registry = Registry::new(vec![], Mailbox::open_in_memory().unwrap());
+        for (root, event_id) in [("$root", "$saved"), ("$quiet", "$unasked")] {
+            registry
+                .mailbox
+                .record_thread_target(TEST_ROOM, root, "writer_agent", event_id)
+                .await
+                .unwrap();
+        }
+        assert!(registry
+            .recorded_thread_targets(TEST_ROOM, std::iter::empty())
+            .await
+            .is_empty());
+        let recorded = registry
+            .recorded_thread_targets(TEST_ROOM, ["$missing", "$saved"].into_iter())
+            .await;
+        assert_eq!(recorded.keys().collect::<Vec<_>>(), ["$saved"]);
+        assert_eq!(
+            registry
+                .mailbox
+                .thread_targets(TEST_ROOM, vec![])
+                .await
+                .unwrap()
+                .len(),
+            2,
+            "both routes are on file for the room"
+        );
     }
 
     #[tokio::test]
@@ -5925,32 +6027,68 @@ mod tests {
         assert_eq!(reply["evicted_unread"], 2, "{reply}");
     }
 
+    /// #582: one pass gives `read` both answers. The rows are the page's
+    /// messages, whole and in the order they came; the count is of the
+    /// sealed events that could have been one.
     #[test]
-    fn read_undecryptable_counts_only_hidden_messages() {
+    fn read_page_keeps_every_message_and_counts_only_hidden_ones() {
         let sealed = |id: &str| {
             json!({"type": "m.room.encrypted", "event_id": id, "sender": "@a:example.org",
                    "content": {"algorithm": "m.megolm.v1.aes-sha2", "ciphertext": "x"}})
         };
+        let annotation = json!({"rel_type": "m.annotation", "event_id": "$root"});
         let mut sealed_reply = sealed("$reply");
         sealed_reply["content"]["m.relates_to"] =
             json!({"rel_type": "m.thread", "event_id": "$root"});
         let mut sealed_reaction = sealed("$reaction");
-        sealed_reaction["content"]["m.relates_to"] =
-            json!({"rel_type": "m.annotation", "event_id": "$root"});
+        sealed_reaction["content"]["m.relates_to"] = annotation.clone();
         let mut redacted = sealed("$gone");
         redacted["content"] = json!({});
         redacted["unsigned"] = json!({"redacted_because": {"type": "m.room.redaction"}});
-        let events = [
-            message_event("$plain", json!({"msgtype": "m.text", "body": "hi"})),
+        // The marker's presence is the redaction, a null one included: the
+        // content is all still there and the event is not counted.
+        let mut null_marker = sealed("$null-marker");
+        null_marker["unsigned"] = json!({"age": 5, "redacted_because": null});
+        // Empty content alone is not one. Still sealed, so still counted.
+        let mut emptied = sealed("$emptied");
+        emptied["content"] = json!({});
+        emptied["unsigned"] = json!({"age": 5});
+
+        // A message is a row whatever else is true of it.
+        let plain = message_event("$plain", json!({"msgtype": "m.text", "body": "hi"}));
+        let mut marked = message_event("$marked", json!({"msgtype": "m.text", "body": "kept"}));
+        marked["unsigned"] = json!({"redacted_because": null});
+        let bare = message_event("$bare", json!({}));
+        let related = message_event(
+            "$related",
+            json!({"msgtype": "m.text", "body": "+1", "m.relates_to": annotation}),
+        );
+
+        let events = vec![
+            plain.clone(),
             sealed("$hidden"),
             sealed_reply,
+            marked.clone(),
             sealed_reaction,
             redacted,
+            null_marker,
+            bare.clone(),
+            emptied,
             json!({"type": "m.room.member", "event_id": "$join", "state_key": "@a:example.org",
                    "content": {"membership": "join"}}),
+            json!({"type": "m.reaction", "event_id": "$plus", "content": {}}),
+            json!({"type": 7, "event_id": "$odd", "content": {}}),
+            json!({"event_id": "$untyped", "content": {}}),
+            related.clone(),
         ];
-        assert_eq!(read_undecryptable(&events), 2);
-        assert_eq!(read_undecryptable(&events[..1]), 0);
+        let (messages, undecryptable) = read_page(events.clone());
+        assert_eq!(messages, [plain.clone(), marked, bare, related]);
+        // `$hidden`, `$reply` and `$emptied`.
+        assert_eq!(undecryptable, 3);
+
+        let (messages, undecryptable) = read_page(events[..1].to_vec());
+        assert_eq!((messages, undecryptable), (vec![plain], 0));
+        assert_eq!(read_page(Vec::new()), (Vec::new(), 0));
     }
 
     // ---- check argument validation (#313) ----
@@ -10361,6 +10499,21 @@ mod tests {
             let first = first.accept("$first");
             assert_eq!(first.body.get("m.relates_to"), None);
             assert_eq!(writer.reply().await["event_id"], "$first");
+
+            // Before either root echoes back over sync, a follow-up for the
+            // same task must already resolve to the root accepted in its room.
+            for (room, root, event) in [
+                (FAKE_ROOM, "$first", "$reply"),
+                (FAKE_OTHER_ROOM, "$elsewhere", "$other-reply"),
+            ] {
+                writer.send(task_send(room, "follow-up")).await;
+                let sent = next_held(&mut sends).await.accept(event);
+                assert_eq!(
+                    sent.body["m.relates_to"],
+                    envelope::thread_relation(root, root)
+                );
+                assert_eq!(writer.reply().await["event_id"], event);
+            }
         })
         .await;
     }
