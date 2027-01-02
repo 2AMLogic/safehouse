@@ -59,6 +59,9 @@ mod counting_alloc;
 mod media_fixture;
 #[cfg(test)]
 mod media_reply;
+#[cfg(test)]
+#[path = "../tests/common/socket_worker.rs"]
+mod socket_worker;
 
 use std::{
     env,
@@ -1122,7 +1125,7 @@ mod tests {
     use super::*;
     use crate::counting_alloc::{held, held_while};
     use std::{
-        os::unix::net::{UnixListener, UnixStream},
+        os::unix::net::UnixStream,
         path::{Path, PathBuf},
         sync::{Arc, Mutex, MutexGuard},
         thread::JoinHandle,
@@ -2057,50 +2060,14 @@ mod tests {
             self.listen(true, move |_| replies.next())
         }
 
-        /// Binds the socket and starts the worker that both fixtures share.
-        /// A request is logged and then answered with what `reply` returns for
-        /// it, and `None` closes the connection instead. With `once` the first
-        /// connection is the only one, and a reply that cannot be written is
-        /// a panic, which the guard reports: the test was counting on it.
+        /// Starts the worker that both fixtures share, for this guard to stop.
         fn listen(
             &mut self,
             once: bool,
-            mut reply: impl FnMut(&Value) -> Option<Value> + Send + 'static,
+            reply: impl FnMut(&Value) -> Option<Value> + Send + 'static,
         ) -> Arc<Mutex<Vec<Value>>> {
-            let listener = UnixListener::bind(&self.socket).expect("bind fixture socket");
-            let requests = Arc::new(Mutex::new(Vec::new()));
-            let seen = requests.clone();
-            self.worker = Some(std::thread::spawn(move || {
-                let mut listener = Some(listener);
-                while let Some(open) = &listener {
-                    let (stream, _) = open.accept().expect("accept fixture connection");
-                    if once {
-                        // Closed before the first reply, so that whoever has
-                        // a reply finds the next connection refused.
-                        listener = None;
-                    }
-                    let mut reader = BufReader::new(&stream);
-                    let mut frames = 0;
-                    loop {
-                        let mut line = String::new();
-                        match reader.read_line(&mut line) {
-                            Ok(0) if frames == 0 => return,
-                            Ok(0) | Err(_) => break,
-                            Ok(_) => frames += 1,
-                        }
-                        let request: Value =
-                            serde_json::from_str(&line).expect("fixture request is json");
-                        let answer = reply(&request);
-                        seen.lock().unwrap().push(request);
-                        let Some(answer) = answer else { break };
-                        match writeln!(&stream, "{answer}") {
-                            Ok(()) => {}
-                            Err(err) if once => panic!("write fixture reply: {err}"),
-                            Err(_) => break,
-                        }
-                    }
-                }
-            }));
+            let (worker, requests) = socket_worker::listen(&self.socket, once, reply);
+            self.worker = Some(worker);
             requests
         }
     }
@@ -2108,18 +2075,9 @@ mod tests {
     impl Drop for SocketEnv {
         fn drop(&mut self) {
             // The path is the only way to reach the worker, so it is stopped
-            // before the path is unlinked: by a connection with no frame on
-            // it, closed before the join so that the worker reads its end.
-            // A refused connection means nothing is listening: the worker has
-            // ended by itself, or is a one-shot that has taken its connection
-            // and ends with it, and can be joined. After any other failure it
-            // is still in `accept`, and a join would never return.
-            let stopped = self.worker.take().map(|worker| {
-                match UnixStream::connect(&self.socket).map(drop) {
-                    Err(err) if err.kind() != std::io::ErrorKind::ConnectionRefused => Err(err),
-                    _ => Ok(worker.join()),
-                }
-            });
+            // before the path is unlinked.
+            let worker = self.worker.take();
+            let stopped = worker.map(|worker| socket_worker::stop(&self.socket, worker));
             daemon_env::SOCKET.set(None);
             daemon_env::PERSONA.set(None);
             let _ = std::fs::remove_file(&self.socket);
