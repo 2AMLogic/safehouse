@@ -1,12 +1,18 @@
 #!/usr/bin/env bash
-# Tests for how scripts/room-cutover.sh reads the create_room reply (issue
-# #722): the rollout commands are printed only for a reply that confirms the
-# room, and every other outcome ends with "No confirmed room ID" — never with
-# a claim that the create failed, because a lost reply does not mean that.
+# Tests for scripts/room-cutover.sh, all of it in this one script (issue #769):
+#
+#   - how it reads the create_room reply (issue #722): the rollout commands are
+#     printed only for a reply that confirms the room, and every other outcome
+#     ends with "No confirmed room ID" — never with a claim that the create
+#     failed, because a lost reply does not mean that;
+#   - the request: one line, the same in a preview and in the live run;
+#   - what is refused before anything is sent: an omitted option, an unknown
+#     argument, a flag where a value belongs, a live run nobody confirmed.
 #
 # Hermetic: a stub `cargo` stands in for `cargo run -p safehouse-mcp`. It
-# records the frame it is handed and answers with the case's canned reply and
-# exit status, so nothing is compiled, no socket is opened and no room is made.
+# records the frame it is handed and the directory it ran in, and answers with
+# the case's canned reply and exit status, so nothing is compiled, no socket is
+# opened and no room is made.
 #
 #   scripts/test-room-cutover.sh
 #
@@ -14,7 +20,9 @@
 # messages that quote a command in literal backticks; none is meant to expand.
 # shellcheck disable=SC2016
 set -euo pipefail
-HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+unset CDPATH
+HERE=$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+ROOT=${HERE%/*}
 CUTOVER="$HERE/room-cutover.sh"
 T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
@@ -33,14 +41,28 @@ cat >"$T/bin/cargo" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
 printf '%s\n' "$*" >>"$STUB_DIR/calls"
+pwd -P >>"$STUB_DIR/cwd"
 cat >>"$STUB_DIR/frames"
 cat "$STUB_DIR/reply"
 exit "$STUB_STATUS"
 STUB
 chmod +x "$T/bin/cargo"
 
+# Every run inherits an INVITE_LIST, as from a shell that exported one. It is
+# not an --invite: no request below may carry it, and a run without --invite
+# is still a run without an invite list.
+export INVITE_LIST='@inherited:example.org'
+# A run finds SOCKET in SAFEHOUSED_SOCKET and a persona beside it. While SOCKET
+# is empty it finds neither: the caller's own are dropped here, so such a run
+# is one made before anything is configured.
+unset SAFEHOUSED_SOCKET SAFEHOUSE_PERSONA
+SOCKET="$T/safehoused.sock"
+
+# The room name is quoted and the identities are not the script's samples, so
+# neither an unescaped name nor the sample fallback can pass for this request.
 ROOM='loom-fleet "v4"'
 INVITE='@cutover-a:example.org @cutover-b:example.org'
+INVITE_JSON='["@cutover-a:example.org", "@cutover-b:example.org"]'
 ROOM_ID='!Qx7cutoverTest:example.org'
 SENTENCE='fail: No confirmed room ID. If the request may have gone out, check `safehouse-mcp list-rooms` before retrying.'
 
@@ -57,7 +79,7 @@ daemon() { jq -n --arg id "$ROOM_ID" "$1"; }
 # run_cutover REPLY [CARGO_STATUS] [ARG...] — one run against the stub. Without
 # ARGs it is the live run under test: --yes, a room name and two invitees.
 # Leaves the exit status in RC, the streams in OUT and ERR, and what the stub
-# saw in $CASE.
+# saw in $CASE. The stub is on PATH for every run, with or without a SOCKET.
 CASES=0
 run_cutover() {
 	local reply="$1" status="${2:-0}"
@@ -72,44 +94,71 @@ run_cutover() {
 	: >"$CASE/frames"
 	RC=0
 	STUB_DIR="$CASE" STUB_STATUS="$status" PATH="$T/bin:$PATH" \
-		SAFEHOUSED_SOCKET="$T/safehoused.sock" SAFEHOUSE_PERSONA=operator \
+		env ${SOCKET:+"SAFEHOUSED_SOCKET=$SOCKET" SAFEHOUSE_PERSONA=operator} \
 		"$CUTOVER" "$@" >"$CASE/stdout" 2>"$CASE/stderr" </dev/null || RC=$?
 	OUT=$(cat "$CASE/stdout")
 	ERR=$(cat "$CASE/stderr")
 }
 
-# The request went to the shim exactly once and was the one create_room frame:
-# a reply the script cannot use must never make it ask again.
+# one_request ROOM_NAME INVITE_JSON — stdin is one line and that line is the
+# create_room request for that room name and invite array. The shim parses
+# each line on its own (serve_stdio in safehouse-mcp/src/main.rs), so a request
+# spread over several lines reaches no daemon. A preview and a live run are
+# held to this one check: what is previewed is what is sent.
+one_request() {
+	jq -Rne --arg name "$1" --argjson invite "$2" '
+		[inputs] | length == 1 and (.[0] | fromjson) == {
+			jsonrpc: "2.0", id: 1, method: "tools/call",
+			params: {name: "safehouse_create_room", arguments: {name: $name, invite: $invite}}
+		}' >/dev/null
+}
+
+# sent_once NAME [ROOM_NAME INVITE_JSON] — the request went to the shim exactly
+# once and was the one create_room frame: a reply the script cannot use must
+# never make it ask again. Without a room name it is the live run under test.
 sent_once() {
 	[ "$(cat "$CASE/calls")" = "run --quiet -p safehouse-mcp" ] ||
 		fail "$1: expected one 'cargo run --quiet -p safehouse-mcp', got: $(cat "$CASE/calls")"
-	jq -es --arg name "$ROOM" '. == [{
-		jsonrpc: "2.0", id: 1, method: "tools/call",
-		params: {
-			name: "safehouse_create_room",
-			arguments: {name: $name, invite: ["@cutover-a:example.org", "@cutover-b:example.org"]}
-		}
-	}]' "$CASE/frames" >/dev/null ||
+	[ "$(cat "$CASE/cwd")" = "$ROOT" ] ||
+		fail "$1: the shim ran in $(cat "$CASE/cwd"), expected $ROOT"
+	one_request "${2-$ROOM}" "${3-$INVITE_JSON}" <"$CASE/frames" ||
 		fail "$1: expected exactly one create_room frame, the stub read: $(cat "$CASE/frames")"
+}
+
+# nothing_sent NAME — the stub, which would have answered, was never run.
+nothing_sent() {
+	[ ! -s "$CASE/calls" ] ||
+		fail "$1: nothing may be sent, but the stub cargo was run and read: $(cat "$CASE/frames")"
+}
+
+# rollout NAME ID — stdout carries the per-host rollout commands for room ID.
+# The re-enable order, the traps and the dead-room registry live in the runbook
+# only, so the output has to name it.
+rollout() {
+	local marker
+	for marker in \
+		"New room: $2" \
+		"export LOOM_SAFEHOUSE_ROOM='$2'" \
+		'launchd hosts (macOS)' \
+		'systemd hosts (Linux)' \
+		"Environment=LOOM_SAFEHOUSE_ROOM=$2\\n" \
+		'Egress allowlist' \
+		"[egress] rooms = [\"$2\", ...]" \
+		'docs/runbooks/room-cutover.md'; do
+		grep -qF -- "$marker" <<<"$OUT" || fail "$1: missing from the rollout output: $marker"
+	done
 }
 
 # confirmed NAME REPLY ID — the reply confirms room ID, so the rollout commands
 # are printed with it.
 confirmed() {
-	local name="$1" id="$3" marker
+	local name="$1" id="$3"
 	run_cutover "$2"
 	[ "$RC" -eq 0 ] || fail "$name: expected exit 0, got $RC: $ERR"
 	[ -z "$ERR" ] || fail "$name: expected nothing on stderr, got: $ERR"
 	sent_once "$name"
-	for marker in \
-		"created $id" \
-		"New room: $id" \
-		"export LOOM_SAFEHOUSE_ROOM='$id'" \
-		"Environment=LOOM_SAFEHOUSE_ROOM=$id\\n" \
-		"[egress] rooms = [\"$id\", ...]" \
-		'docs/runbooks/room-cutover.md'; do
-		grep -qF -- "$marker" <<<"$OUT" || fail "$name: missing from the rollout output: $marker"
-	done
+	grep -qF -- "created $id" <<<"$OUT" || fail "$name: missing from the output: created $id"
+	rollout "$name" "$id"
 	pass "confirmed: $name"
 }
 
@@ -136,6 +185,43 @@ unconfirmed() {
 		! grep -qiF -- "$word" <<<"$ERR" || fail "$name: stderr claims '$word': $ERR"
 	done
 	pass "unconfirmed: $name"
+}
+
+# preview NAME ROOM_NAME INVITE_JSON WARNINGS ARG... — a dry run with those
+# ARGs sends nothing and prints the one request a live run would send, exactly
+# the WARNINGS about options that were not given (one per line, or '' for
+# none) and the rollout commands for the placeholder room ID. A preview needs
+# no daemon, so it runs with SAFEHOUSED_SOCKET and SAFEHOUSE_PERSONA unset.
+PLACEHOLDER_ID='!DRY-RUN-PLACEHOLDER-ROOM-ID:example.com'
+preview() {
+	local name="$1" room="$2" invite="$3" warnings="$4" SOCKET=''
+	shift 4
+	run_cutover "$OK_REPLY" 0 "$@"
+	nothing_sent "$name"
+	[ "$RC" -eq 0 ] || fail "$name: expected exit 0, got $RC: $ERR"
+	[ -z "$ERR" ] || fail "$name: expected nothing on stderr, got: $ERR"
+	grep -- '^{' "$CASE/stdout" | one_request "$room" "$invite" ||
+		fail "$name: expected one request line, for room '$room' inviting $invite, got: $OUT"
+	[ "$(grep -F -- 'not given' <<<"$OUT" || true)" = "$warnings" ] ||
+		fail "$name: expected the 'not given' warnings to be '$warnings', got: $OUT"
+	rollout "$name" "$PLACEHOLDER_ID"
+	pass "preview: $name"
+}
+
+# refused NAME ERROR ARG... — a run with those ARGs stops on ERROR, and only
+# on ERROR, before anything is sent. The run has a daemon socket and a stub
+# that would confirm a room, and the ARGs carry --yes, so a check that goes
+# missing shows up as a request. Exit status cannot show it: without a socket
+# the run fails anyway, later, and a test that accepts any failure stays green.
+refused() {
+	local name="$1" error="$2"
+	shift 2
+	run_cutover "$OK_REPLY" 0 "$@"
+	nothing_sent "$name"
+	[ "$ERR" = "fail: $error" ] || fail "$name: expected only 'fail: $error' on stderr, got: $ERR"
+	[ "$RC" -eq 1 ] || fail "$name: expected exit 1, got $RC"
+	[ -z "$OUT" ] || fail "$name: expected nothing on stdout, got: $OUT"
+	pass "refused: $name"
 }
 
 # --- a confirmed room ---------------------------------------------------------
@@ -244,20 +330,105 @@ unconfirmed "cargo fails after an error reply" "$(tool_reply true 'daemon closed
 unconfirmed "cargo fails after a success reply" "$OK_REPLY" \
 	'the safehouse-mcp run exited with status 137: {' 137
 
-# --- the preview and the confirmation gate still stop before the shim -----------
+# --- the request: one line, the same in a preview and in the live run -----------
+# Every confirmed case above sent this same request for these same arguments.
+preview "a quoted room name and two invitees" "$ROOM" "$INVITE_JSON" '' \
+	--dry-run --room-name "$ROOM" --invite "$INVITE"
+PLAIN_PREVIEW="$CASE/stdout"
+
+# --invite "" is the runbook's scratch room (docs/runbooks/room-cutover.md):
+# zero invitees in the preview and zero in the request, never the samples an
+# omitted --invite falls back to.
+SCRATCH='loom-cutover-scratch-test'
+preview "an explicitly empty --invite" "$SCRATCH" '[]' '' --dry-run --room-name "$SCRATCH" --invite ''
+run_cutover "$OK_REPLY" 0 --yes --room-name "$SCRATCH" --invite ''
+[ "$RC" -eq 0 ] || fail "a live run with an explicitly empty --invite: expected exit 0, got $RC: $ERR"
+sent_once "a live run with an explicitly empty --invite" "$SCRATCH" '[]'
+rollout "a live run with an explicitly empty --invite" "$ROOM_ID"
+pass "a live run with an explicitly empty --invite sends zero invitees"
+
+# --- an omitted option: a marked sample in a preview, a refusal in a live run ---
+SAMPLE_ROOM='loom-fleet-v4'
+SAMPLE_INVITE_JSON='["@safehouse-bot:example.com", "@safehoused-worker1:example.com"]'
+NO_ROOM_NAME="warn --room-name not given — using sample value '$SAMPLE_ROOM' for this dry run"
+NO_INVITE='warn --invite not given — using sample identities for this dry run'
+NEEDS_ROOM_NAME='--room-name is required (or pass --dry-run)'
+NEEDS_INVITE='--invite is required (or pass --dry-run)'
+
+# Only an omitted option is replaced by a sample, and each replacement is
+# announced. The inherited INVITE_LIST is not a replacement either.
+SAMPLE_WARNINGS="$NO_ROOM_NAME"$'\n'"$NO_INVITE"
+preview "no arguments" "$SAMPLE_ROOM" "$SAMPLE_INVITE_JSON" "$SAMPLE_WARNINGS" --dry-run
+preview "no --invite" x "$SAMPLE_INVITE_JSON" "$NO_INVITE" --dry-run --room-name x
+preview "no --room-name" "$SAMPLE_ROOM" '[]' "$NO_ROOM_NAME" --dry-run --invite ''
+
+# A live run never falls back to a sample: Matrix has no way to delete the room
+# it would create for one.
+refused "a live run with no --room-name" "$NEEDS_ROOM_NAME" --yes --invite ''
+refused "a live run with an empty --room-name" "$NEEDS_ROOM_NAME" --yes --room-name '' --invite "$INVITE"
+refused "a live run with no --invite" "$NEEDS_INVITE" --yes --room-name "$ROOM"
+refused "a live run with neither option" "$NEEDS_ROOM_NAME" --yes
+
+# --- arguments the script does not take ----------------------------------------
+# An argument that is ignored is how a mistyped --dry-run goes live under --yes.
+refused "a mistyped --dry-run next to --yes" 'unknown argument: --dryrun (try --help)' \
+	--yes --dryrun --room-name "$ROOM" --invite "$INVITE"
+
+# `--yes --room-name --dry-run --invite ""` used to confirm a live create_room
+# for a room named "--dry-run": a preview or help flag is never an option's value.
+for word in --dry-run --help -h; do
+	refused "--room-name followed by $word" \
+		"--room-name requires a value, but the next argument is the flag $word — nothing was sent" \
+		--yes --room-name "$word" --invite ''
+	refused "--invite followed by $word" \
+		"--invite requires a value, but the next argument is the flag $word — nothing was sent" \
+		--yes --invite "$word" --room-name ops
+done
+refused "--room-name as the last word" '--room-name requires a value' --yes --invite '' --room-name
+refused "--invite as the last word" '--invite requires a value' --yes --room-name "$ROOM" --invite
+
+# --- the help, the confirmation gate and --dry-run stop before the shim ---------
+for word in --help -h; do
+	run_cutover "$OK_REPLY" 0 --yes --room-name "$ROOM" --invite "$INVITE" "$word"
+	nothing_sent "$word"
+	[ "$RC" -eq 0 ] || fail "$word: expected exit 0, got $RC: $ERR"
+	grep -qF -- 'scripts/room-cutover.sh --room-name NAME --invite' <<<"$OUT" ||
+		fail "$word: expected the usage, got: $OUT"
+	pass "$word prints the usage and sends nothing"
+done
+
 run_cutover "$OK_REPLY" 0 --room-name "$ROOM" --invite "$INVITE"
+nothing_sent "no --yes and no terminal"
 [ "$RC" -eq 1 ] || fail "no --yes and no terminal: expected exit 1, got $RC"
 grep -qF -- 'refusing to create a live room without confirmation' <<<"$ERR" ||
 	fail "no --yes and no terminal: expected the confirmation refusal, got: $ERR"
-[ ! -s "$CASE/calls" ] || fail "no --yes and no terminal: the shim was run anyway: $(cat "$CASE/calls")"
 ! grep -qF -- 'LOOM_SAFEHOUSE_ROOM' <<<"$OUT" || fail "no --yes and no terminal: rollout commands were printed"
 pass "without --yes and without a terminal nothing is sent"
 
+# Unlike the previews above, this one has a daemon socket and --yes to go live with.
 run_cutover "$OK_REPLY" 0 --dry-run --yes --room-name "$ROOM" --invite "$INVITE"
+nothing_sent "--dry-run"
 [ "$RC" -eq 0 ] || fail "--dry-run: expected exit 0, got $RC: $ERR"
-[ ! -s "$CASE/calls" ] || fail "--dry-run: the shim was run: $(cat "$CASE/calls")"
-grep -qF -- "export LOOM_SAFEHOUSE_ROOM='!DRY-RUN-PLACEHOLDER-ROOM-ID:example.com'" <<<"$OUT" ||
-	fail "--dry-run: expected the rollout preview with the placeholder room ID, got: $OUT"
+rollout "--dry-run" "$PLACEHOLDER_ID"
 pass "--dry-run previews the rollout and sends nothing"
 
-echo "all room-cutover reply tests passed ($CASES runs)"
+# A logical cd would cancel link/.. and run the shim in the caller's checkout
+# (#764). sent_once checks the physical directory recorded by the stub.
+mkdir -p "$T/caller/scripts"
+ln -s "$ROOT/docs" "$T/caller/link"
+cd "$T/caller"
+CUTOVER=link/../scripts/room-cutover.sh
+confirmed "run as $CUTOVER" "$OK_REPLY" "$ROOM_ID"
+
+# With a relative path, CDPATH=. used to add a line to the directory lookup.
+# Both previews must still print the same requests without calling the shim.
+cd "$ROOT"
+CUTOVER=scripts/room-cutover.sh
+export CDPATH=.
+confirmed "with CDPATH set" "$OK_REPLY" "$ROOM_ID"
+preview "no arguments with CDPATH set" "$SAMPLE_ROOM" "$SAMPLE_INVITE_JSON" "$SAMPLE_WARNINGS" --dry-run
+preview "explicit options with CDPATH set" "$ROOM" "$INVITE_JSON" '' \
+	--dry-run --room-name "$ROOM" --invite "$INVITE"
+cmp -s "$PLAIN_PREVIEW" "$CASE/stdout" || fail "CDPATH changed the preview"
+
+echo "all room-cutover tests passed ($CASES runs)"

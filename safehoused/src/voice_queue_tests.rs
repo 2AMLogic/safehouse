@@ -4,12 +4,23 @@
 /// A transcriber that runs until the test releases it.
 struct Gate {
     dir: PathBuf,
+    /// Whether each transcript is also posted to the room as a notice.
+    post_transcript: bool,
 }
 
 impl Gate {
     fn new(dir: &Path) -> Self {
         Gate {
             dir: dir.to_owned(),
+            post_transcript: true,
+        }
+    }
+
+    /// The default configuration: transcripts reach the agents only.
+    fn without_notices(dir: &Path) -> Self {
+        Gate {
+            post_transcript: false,
+            ..Gate::new(dir)
         }
     }
 
@@ -52,7 +63,7 @@ impl Gate {
             max_seconds: 600,
             timeout_seconds: 60,
             max_bytes: transcribe::DEFAULT_MAX_BYTES,
-            post_transcript: true,
+            post_transcript: self.post_transcript,
             backfill_per_read: 2,
         }
     }
@@ -71,6 +82,28 @@ fn redaction(event_id: &str, target: &str) -> Value {
         "type": "m.room.redaction", "event_id": event_id, "sender": HUMAN,
         "origin_server_ts": 4, "redacts": target, "content": {"redacts": target},
     })
+}
+
+/// A peer agent's completion that the public feed would take.
+fn public_completion(event_id: &str) -> Value {
+    let mut event = handoff(event_id, "*", "done");
+    let mut meta = test_support::completion_meta();
+    meta["visibility"] = json!("public");
+    let env = &mut event["content"][envelope::ENVELOPE_KEY];
+    env["type"] = json!("completion");
+    env["meta"] = meta;
+    event
+}
+
+/// Every event that has entered the public feed's queue, in that order:
+/// published or not, retracted or not.
+fn feed_queue(dir: &Path) -> Vec<String> {
+    let db = rusqlite::Connection::open(dir.join("egress.sqlite3")).expect("egress db");
+    let mut rows = db
+        .prepare("SELECT event_id FROM pending_publish ORDER BY id")
+        .expect("pending_publish");
+    let rows = rows.query_map([], |row| row.get(0)).expect("rows");
+    rows.map(|row| row.expect("row")).collect()
 }
 
 const HEARD: &str = "🎙 (audio) words";
@@ -122,6 +155,25 @@ impl Daemon {
         }
     }
 
+    /// Run the sync loop until nothing waits in [`ROOM`]. An event leaves the
+    /// queue once its routing has returned, so by then the last one has been
+    /// through every output, not just the mailbox.
+    async fn sync_until_drained(&mut self) {
+        let registry = self.contexts.registry.clone();
+        let drained = tokio::time::timeout(Duration::from_secs(60), async move {
+            let mailbox = &registry.mailbox;
+            while mailbox.deferred_head(ROOM).await.expect("head").is_some() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        tokio::select! {
+            result = resilient_sync(&self.client, &self.contexts, &mut self.rooms) => {
+                panic!("the sync loop exited: {result:?}")
+            }
+            drained = drained => drained.expect("the queue never drained"),
+        }
+    }
+
     async fn bodies(&self) -> Vec<(String, String)> {
         self.check("writer_agent")
             .await
@@ -146,6 +198,26 @@ impl Daemon {
             entry.matrix.as_ref().and_then(|m| m.attachment.as_ref()),
             Some(&row["attachment"])
         );
+    }
+
+    /// [`Self::bodies`] of all the unread mail, however many `check` replies
+    /// it takes to carry it.
+    async fn all_bodies(&self) -> Vec<(String, String)> {
+        let mut all = Vec::new();
+        loop {
+            let page = self.bodies().await;
+            if page.is_empty() {
+                return all;
+            }
+            all.extend(page);
+        }
+    }
+
+    /// How often this run has asked the database whether a redaction or an
+    /// edit waits behind an event it is routing from the queue (#738).
+    fn superseded_reads(&self) -> usize {
+        let mailbox = &self.contexts.registry.mailbox;
+        mailbox.deferred_targets_reads()
     }
 
     /// How often this run has asked the database how many events wait in a
@@ -410,6 +482,9 @@ async fn a_restart_without_transcription_delivers_the_queue_before_new_mail() {
     );
     assert_eq!(daemon.queued().await, (None, ids(&[])));
     assert_eq!(daemon.position().await.as_deref(), Some("$down2"));
+    // #738: with no feed and no transcript to post, nothing it routed from
+    // the queue had to ask whether it had been redacted or edited.
+    assert_eq!(daemon.superseded_reads(), 0);
     // Nothing is left waiting, so the room is back to routing on arrival.
     hs.post(human("$up", None, "up again"));
     hs.post(human("$up2", None, "and again"));
@@ -713,6 +788,102 @@ async fn an_edit_and_a_redaction_of_a_waiting_note_follow_it() {
     assert_eq!(mail[2].3.as_deref(), Some("$note"));
     // The transcript of something taken back is not posted to the room.
     assert_eq!(hs.log.lock().unwrap().sends, 0);
+    finish(daemon, &gate, &dir);
+}
+
+/// #738: a note and the 99 texts that arrive behind it, with no public feed.
+/// Whether a redaction or an edit waits behind an event matters only to the
+/// transcript notice, so the queue is asked once, for the note, when notices
+/// are on, and not at all when they are off. The pump used to ask for each
+/// of the 100. All of them still arrive, in order.
+async fn a_note_and_99_texts_drain(post_transcript: bool) {
+    let hs = Homeserver::start().await;
+    let dir = test_support::tempdir("safehoused-voice-lookups");
+    let gate = if post_transcript {
+        Gate::new(&dir)
+    } else {
+        Gate::without_notices(&dir)
+    };
+    hs.post(human("$old", None, "before startup"));
+    let mut daemon = Daemon::start_voice(&hs, &dir, &gate, None).await;
+
+    let mut expected = pairs(&[("$note", HEARD)]);
+    expected.extend((1..=99).map(|n| (format!("$text{n}"), format!("text {n}"))));
+    hs.post(note("$note"));
+    for (id, body) in &expected[1..] {
+        hs.post(human(id, None, body));
+    }
+    daemon.sync_until_caught_up(&hs).await;
+    assert!(daemon.bodies().await.is_empty());
+    assert_eq!(daemon.queued().await.1.len(), 100);
+
+    gate.release();
+    daemon.sync_until_drained().await;
+    assert_eq!(daemon.all_bodies().await, expected);
+    let notices = usize::from(post_transcript);
+    assert_eq!(daemon.superseded_reads(), notices);
+    assert_eq!(hs.log.lock().unwrap().sends, notices);
+    finish(daemon, &gate, &dir);
+}
+
+#[tokio::test]
+async fn a_queue_drained_without_a_feed_or_notices_never_asks_what_was_taken_back() {
+    a_note_and_99_texts_drain(false).await;
+}
+
+#[tokio::test]
+async fn a_queue_drained_without_a_feed_asks_once_for_the_note_whose_transcript_it_posts() {
+    a_note_and_99_texts_drain(true).await;
+}
+
+/// #738: with a public feed and transcript notices both on, what was redacted
+/// or edited while it waited stays out of both, on the one answer read for
+/// it. What nobody touched goes to the feed, and all of it reaches the
+/// mailbox, in order.
+#[tokio::test]
+async fn what_was_taken_back_while_waiting_reaches_neither_the_feed_nor_the_room() {
+    let hs = Homeserver::start().await;
+    let dir = test_support::tempdir("safehoused-voice-superseded");
+    let gate = Gate::new(&dir);
+    let egress = delay_buffer(&dir, "egress.sqlite3", ROOM);
+    hs.post(human("$old", None, "before startup"));
+    let mut daemon = Daemon::start_voice(&hs, &dir, &gate, Some(egress)).await;
+    // Routed as it arrives: nothing can be waiting behind it to ask about.
+    hs.post(public_completion("$direct"));
+    daemon.sync_until_caught_up(&hs).await;
+    assert_eq!(event_ids(&daemon.check("writer_agent").await), ["$direct"]);
+    assert_eq!(feed_queue(&dir), ["$direct"]);
+    assert_eq!(daemon.superseded_reads(), 0);
+
+    hs.post(note("$note"));
+    for id in ["$kept", "$edited", "$redacted"] {
+        hs.post(public_completion(id));
+    }
+    let mut edit = human("$edit", None, "* not done");
+    edit["content"]["m.new_content"] = json!({"msgtype": "m.text", "body": "not done"});
+    edit["content"]["m.relates_to"] = json!({"rel_type": "m.replace", "event_id": "$edited"});
+    hs.post(edit);
+    hs.post(redaction("$redaction", "$redacted"));
+    hs.post(redaction("$unsaid", "$note"));
+    daemon.sync_until_caught_up(&hs).await;
+    assert!(daemon.bodies().await.is_empty());
+    assert_eq!(daemon.superseded_reads(), 0);
+
+    gate.release();
+    daemon.sync_until_drained().await;
+    let mail = daemon.check("writer_agent").await;
+    assert_eq!(
+        event_ids(&mail),
+        ["$note", "$kept", "$edited", "$redacted", "$edit", "$redaction", "$unsaid"]
+    );
+    assert_eq!(mail[0].2, HEARD);
+    // The transcript of the note that was taken back is not posted.
+    assert_eq!(hs.log.lock().unwrap().sends, 0);
+    // Neither completion that was taken back ever entered the feed's queue.
+    assert_eq!(feed_queue(&dir), ["$direct", "$kept"]);
+    // One read for each message routed from the queue: the note, the three
+    // completions and the edit. A redaction is not one.
+    assert_eq!(daemon.superseded_reads(), 5);
     finish(daemon, &gate, &dir);
 }
 

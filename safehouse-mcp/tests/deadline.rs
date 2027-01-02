@@ -5,6 +5,7 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     os::unix::net::{UnixListener, UnixStream},
     path::PathBuf,
+    process::Output,
     thread,
     time::{Duration, Instant},
 };
@@ -271,6 +272,102 @@ fn mcp_reports_timed_out_calls_and_keeps_serving() {
         assert!(text.contains(expected), "{text}");
     }
     assert_eq!(replies[3], json!({"jsonrpc": "2.0", "id": 4, "result": {}}));
+}
+
+/// #690: the daemon has the `ack` but its reply never arrives, so whether the
+/// mail was marked read is unknown. The check is already delivered, so the
+/// shim says what it knows on stderr, once, and carries on — the MCP tool and
+/// the CLI alike, and with nobody left to read the warning too.
+#[test]
+fn an_unconfirmed_acknowledgement_warns_and_keeps_serving() {
+    let (mcp, cli) = (&[][..], &["check", "--consume"][..]);
+    for (tag, args, stderr_read) in [
+        ("ack-unconfirmed-mcp", mcp, true),
+        ("ack-unconfirmed-cli", cli, true),
+        // A closed stderr loses the warning; it must not lose the server.
+        ("ack-unconfirmed-closed-stderr", mcp, false),
+    ] {
+        let (output, ops) = withheld_ack(tag, args, stderr_read);
+        assert!(output.status.success(), "{tag}: {output:?}");
+        assert_eq!(ops, ["check", "ack"], "{tag}: one acknowledgment attempt");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(stdout.contains("$a"), "{tag}: {stdout}");
+        if args.is_empty() {
+            let replies: Vec<Value> = stdout
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(replies.len(), 2, "{tag}: {replies:?}");
+            assert_eq!(
+                replies[0]["result"]["isError"], false,
+                "{tag}: {}",
+                replies[0]
+            );
+            assert_eq!(replies[1], json!({"jsonrpc": "2.0", "id": 2, "result": {}}));
+        }
+        if stderr_read {
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert!(
+                stderr.contains("could not confirm that delivered mail was marked as read"),
+                "{tag}: {stderr}"
+            );
+            assert!(
+                stderr.contains("The result is unknown: the delivered mail may come again"),
+                "{tag}: {stderr}"
+            );
+            assert!(!stderr.contains("returns it again"), "{tag}: {stderr}");
+        }
+    }
+}
+
+/// Runs the shim (`args` empty: the MCP server, fed a consuming check and a
+/// ping) against a daemon that advertises `ack`, answers the check with a
+/// token, then reads the `ack` and never answers it. Returns the shim's output
+/// and every op the daemon saw.
+fn withheld_ack(tag: &str, args: &[&str], stderr_read: bool) -> (Output, Vec<Value>) {
+    let socket = Socket::new(tag);
+    let listener = UnixListener::bind(&socket.0).unwrap();
+    let daemon = thread::spawn(move || {
+        let mut ops = Vec::new();
+        for stream in listener.incoming() {
+            let stream = stream.unwrap();
+            let (mut reader, mut writer) = (BufReader::new(&stream), &stream);
+            if reader.fill_buf().unwrap().is_empty() {
+                break; // The wake-up below: the shim has exited.
+            }
+            assert_eq!(request(&mut reader)["op"], "hello");
+            let hello = json!({"id": 0, "ok": true, "ops": ["check", "ack"]});
+            writeln!(writer, "{hello}").unwrap();
+            let op = request(&mut reader)["op"].take();
+            if op == "check" {
+                let mail = json!({"id": 1, "ok": true, "messages": ["$a"], "ack_token": "t"});
+                writeln!(writer, "{mail}").unwrap();
+            }
+            ops.push(op);
+            stall(reader);
+        }
+        ops
+    });
+    let mut child = shim(&socket.0, "0.5", args).spawn().unwrap();
+    if !stderr_read {
+        drop(child.stderr.take());
+    }
+    let mut stdin = child.stdin.take().unwrap();
+    if args.is_empty() {
+        for frame in [
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                   "params": {"name": "safehouse_check", "arguments": {}}}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "ping"}),
+        ] {
+            writeln!(stdin, "{frame}").unwrap();
+        }
+    }
+    drop(stdin);
+    let output = finish(child);
+    // Queued behind every call the shim made, so a second `ack` is seen and a
+    // missing one cannot hang the join.
+    let _ = UnixStream::connect(&socket.0);
+    (output, daemon.join().unwrap())
 }
 
 /// #457: the daemon stops reading after `hello`, so the write of the request
