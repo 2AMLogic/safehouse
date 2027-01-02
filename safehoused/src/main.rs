@@ -825,8 +825,10 @@ async fn start_routing(
 struct Turn {
     /// The finished transcription of this note.
     ready: Option<Transcription>,
-    /// A redaction or edit of this event is waiting behind it.
-    superseded: bool,
+    /// The event's ID in its room's queue, for one routed from there: a
+    /// redaction or edit of it may be waiting behind it. `None` for an event
+    /// routed as it arrives, which nothing can be waiting behind.
+    queued_id: Option<String>,
 }
 
 /// Dispatch the same original (non-state, unredacted) event shapes for sync
@@ -1715,9 +1717,7 @@ async fn on_message(
         &mut content,
         turn.ready,
     )
-    .await
-    // Not the transcript of something already taken back or replaced.
-    .filter(|_| !turn.superseded);
+    .await;
 
     if !own_event {
         println!(
@@ -1874,7 +1874,23 @@ async fn on_message(
     // routed to `retract` rather than treated as a fresh completion to queue.
     // A superseded event is not queued for publication; what supersedes it
     // was retracted on arrival.
-    if let Some(egress) = contexts.egress.as_ref().filter(|_| !turn.superseded) {
+    //
+    // #738: whether a redaction or edit of this event is waiting behind it
+    // in the queue. Only the feed and the transcript notice below act on the
+    // answer, so the queue is asked once, here, and only when one of them
+    // would otherwise go ahead: not for every event routed from the queue.
+    // Still current this late: the sync task alone changes the queue, and it
+    // is here, with this event at the head until routing returns
+    // (`deferred.rs`). A failed read is taken as "no", as it always was.
+    let superseded = match turn.queued_id.as_deref() {
+        Some(queued_id) if contexts.egress.is_some() || transcript_to_post.is_some() => registry
+            .mailbox
+            .deferred_targets(room.room_id().as_str(), queued_id)
+            .await
+            .unwrap_or(false),
+        _ => false,
+    };
+    if let Some(egress) = contexts.egress.as_ref().filter(|_| !superseded) {
         let room_id = room.room_id().as_str().to_owned();
         if let Some(target) = egress::edit_target(&content) {
             if let Err(err) = egress.retract(&room_id, &target).await {
@@ -1911,8 +1927,9 @@ async fn on_message(
     // room under the voice note so the humans can see exactly what the agents
     // were handed (and spot a mis-transcription). `None` whenever
     // transcription is off, the event was not audio, it failed, or the option
-    // is off — see `transcribe_audio_body`.
-    if let Some(transcript) = transcript_to_post {
+    // is off — see `transcribe_audio_body`. Nor is it the transcript of
+    // something already taken back or replaced.
+    if let Some(transcript) = transcript_to_post.filter(|_| !superseded) {
         post_transcript_notice(
             room,
             event.sender.as_str(),
@@ -6549,7 +6566,7 @@ mod catch_up_tests {
             .contexts
             .registry
             .mailbox
-            .thread_targets(ROOM, &["$original"])
+            .thread_targets(ROOM, vec!["$original"])
             .await
             .unwrap();
         assert_eq!(recorded["$original"].persona, "writer_agent");
@@ -6754,7 +6771,7 @@ mod catch_up_tests {
             .contexts
             .registry
             .mailbox
-            .thread_targets(ROOM, &["$original"])
+            .thread_targets(ROOM, vec!["$original"])
             .await
             .unwrap();
         assert_eq!(
@@ -6855,7 +6872,7 @@ mod catch_up_tests {
             .contexts
             .registry
             .mailbox
-            .thread_targets(ROOM, &["$root", "$original"])
+            .thread_targets(ROOM, vec!["$root", "$original"])
             .await
             .unwrap();
         assert_eq!(saved["$root"].persona, "writer_agent");
@@ -6948,7 +6965,7 @@ mod catch_up_tests {
             .contexts
             .registry
             .mailbox
-            .thread_targets(ROOM, &["$handoff", "$before", "$original", "$retained"])
+            .thread_targets(ROOM, vec!["$handoff", "$before", "$original", "$retained"])
             .await
             .unwrap();
         assert_eq!(saved["$handoff"].persona, "*");
