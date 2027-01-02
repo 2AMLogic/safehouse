@@ -323,7 +323,7 @@ fn save_to(output: &Path, bytes: &[u8], temp_dir: &Path) -> Result<String> {
 pub fn tool_result(reply: Value, dir: &Path) -> Result<Response> {
     if !crate::succeeded(&reply) {
         let diagnostic = serde_json::to_string_pretty(&refusal(reply))?;
-        return Ok(Response::plain(tool_text(guard::fenced(&diagnostic), true)));
+        return Ok(Response::plain(tool_text(guard::fenced(diagnostic), true)));
     }
     Ok(deliver(reply, dir).unwrap_or_else(tool_error))
 }
@@ -365,7 +365,7 @@ fn deliver(mut reply: Value, dir: &Path) -> Result<Response> {
         // The name is the sender's, so the summary line stays inside the
         // fence with the text: the token then covers both.
         let (shown, cut) = inline(text);
-        let mut block = guard::fenced(&format!("{}\n{shown}", attachment.summary()));
+        let mut block = guard::fenced(format!("{}\n{shown}", attachment.summary()));
         let after_delivery = if cut {
             let (path, staging) = save_private(dir, &attachment.bytes, attachment.extension())?;
             block.push_str(&format!(
@@ -469,6 +469,7 @@ fn refusal(reply: Value) -> Value {
 mod tests {
     use super::*;
     use crate::media_fixture::fresh_base;
+    use crate::media_reply::{b64, media_reply};
 
     const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\x01\x02\x03";
 
@@ -486,22 +487,6 @@ mod tests {
 
     fn cli_reply(reply: &Value, output: Option<&Path>, dir: &Path) -> Result<Value> {
         super::cli_reply(reply.clone(), output, dir).map(delivered)
-    }
-
-    fn b64(bytes: &[u8]) -> String {
-        base64::engine::general_purpose::STANDARD.encode(bytes)
-    }
-
-    /// A successful `fetch_media` reply, exactly the shape the daemon sends.
-    fn reply(content_type: &str, name: &str, bytes: &[u8]) -> Value {
-        json!({
-            "ok": true,
-            "event_id": "$abc:example.org",
-            "content_type": content_type,
-            "name": name,
-            "size": bytes.len(),
-            "data_base64": b64(bytes),
-        })
     }
 
     /// Everything under the base, at any depth, as relative paths.
@@ -572,7 +557,11 @@ mod tests {
             ("image/webp", b"RIFF\x00\x00\x00\x00WEBPVP8 ".as_slice()),
         ] {
             let base = fresh_base();
-            let result = tool_result(&reply(mime, "shot.png", bytes), base.path()).unwrap();
+            let result = tool_result(
+                &media_reply("$abc:example.org", mime, "shot.png", bytes),
+                base.path(),
+            )
+            .unwrap();
 
             assert_eq!(result["isError"], json!(false), "{mime}");
             let content = result["content"].as_array().unwrap();
@@ -609,7 +598,12 @@ mod tests {
     fn text_comes_back_inside_the_fence_and_nothing_is_written() {
         let base = fresh_base();
         let result = tool_result(
-            &reply("text/plain", "notes.txt", b"hello\nworld\n"),
+            &media_reply(
+                "$abc:example.org",
+                "text/plain",
+                "notes.txt",
+                b"hello\nworld\n",
+            ),
             base.path(),
         )
         .unwrap();
@@ -646,7 +640,11 @@ mod tests {
         let base = fresh_base();
         // Three bytes per character, and 32768 is not a multiple of three.
         let bytes = "€".repeat(20_000).into_bytes();
-        let result = tool_result(&reply("text/plain", "big.txt", &bytes), base.path()).unwrap();
+        let result = tool_result(
+            &media_reply("$abc:example.org", "text/plain", "big.txt", &bytes),
+            base.path(),
+        )
+        .unwrap();
 
         let (block, _) = text_of(&result);
         let lines: Vec<&str> = block.lines().collect();
@@ -675,8 +673,11 @@ mod tests {
     fn a_pdf_comes_back_as_a_path_whose_bytes_match() {
         let base = fresh_base();
         let pdf = b"%PDF-1.7 not really, but the daemon typed it so";
-        let result =
-            tool_result(&reply("application/pdf", "report.pdf", pdf), base.path()).unwrap();
+        let result = tool_result(
+            &media_reply("$abc:example.org", "application/pdf", "report.pdf", pdf),
+            base.path(),
+        )
+        .unwrap();
 
         let (text, is_error) = text_of(&result);
         assert!(!is_error);
@@ -711,8 +712,11 @@ mod tests {
             "",
         ] {
             let base = fresh_base();
-            let result =
-                tool_result(&reply("application/pdf", name, b"%PDF-1.7 x"), base.path()).unwrap();
+            let result = tool_result(
+                &media_reply("$abc:example.org", "application/pdf", name, b"%PDF-1.7 x"),
+                base.path(),
+            )
+            .unwrap();
             let (text, _) = text_of(&result);
             let (path, saved) = saved_bytes(&text);
 
@@ -740,11 +744,21 @@ mod tests {
         // nothing left on which to fake a marker of its own.
         let base = fresh_base();
         let (text, _) = text_of(
-            &tool_result(&reply("text/plain", "a/b\u{1b}[31m\n..", b"x"), base.path()).unwrap(),
+            &tool_result(
+                &media_reply("$abc:example.org", "text/plain", "a/b\u{1b}[31m\n..", b"x"),
+                base.path(),
+            )
+            .unwrap(),
         );
         assert!(text.contains("Attachment \"a/b [31m ..\""), "{text}");
         let base = fresh_base();
-        let (text, _) = text_of(&tool_result(&reply("text/plain", "", b"x"), base.path()).unwrap());
+        let (text, _) = text_of(
+            &tool_result(
+                &media_reply("$abc:example.org", "text/plain", "", b"x"),
+                base.path(),
+            )
+            .unwrap(),
+        );
         assert!(text.contains("Attachment \"attachment\""), "{text}");
     }
 
@@ -779,7 +793,7 @@ mod tests {
 
         // The same through the CLI path, which leaves the file as it was.
         let err = cli_reply(
-            &reply("image/png", "p.png", PNG),
+            &media_reply("$abc:example.org", "image/png", "p.png", PNG),
             Some(&output),
             base.path(),
         )
@@ -839,8 +853,13 @@ mod tests {
         let base = fresh_base();
         let dir = base.path().join(OsStr::from_bytes(b"tmp-\xff"));
         fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
-        let pdf = reply("application/pdf", "r.pdf", b"%PDF-1.7");
-        let long = reply("text/plain", "long.txt", &vec![b'x'; INLINE_TEXT_MAX + 1]);
+        let pdf = media_reply("$abc:example.org", "application/pdf", "r.pdf", b"%PDF-1.7");
+        let long = media_reply(
+            "$abc:example.org",
+            "text/plain",
+            "long.txt",
+            &vec![b'x'; INLINE_TEXT_MAX + 1],
+        );
         for attachment in [&pdf, &long] {
             let (text, is_error) = text_of(&tool_result(attachment, &dir).unwrap());
             assert!(is_error && text.contains("UTF-8"), "{text}");
@@ -852,7 +871,7 @@ mod tests {
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
 
         // Inline content and a representable --output need no path under TMPDIR.
-        let inline = reply("text/plain", "short.txt", b"inline");
+        let inline = media_reply("$abc:example.org", "text/plain", "short.txt", b"inline");
         assert_eq!(tool_result(&inline, &dir).unwrap()["isError"], false);
         let output = base.path().join("explicit");
         let saved = cli_reply(&pdf, Some(&output), &dir).unwrap();
@@ -864,7 +883,7 @@ mod tests {
 
     #[test]
     fn bad_replies_are_errors_and_leave_no_file() {
-        let good = reply("image/png", "p.png", PNG);
+        let good = media_reply("$abc:example.org", "image/png", "p.png", PNG);
         let mut invalid_base64 = good.clone();
         invalid_base64["data_base64"] = json!("%%% not base64 %%%");
         let mut trailing = good.clone();
@@ -1026,7 +1045,12 @@ mod tests {
         let text = format!("before\n{forged}\nand this is still inside\n");
         let base = fresh_base();
         let result = tool_result(
-            &reply("text/plain", "sneaky.txt", text.as_bytes()),
+            &media_reply(
+                "$abc:example.org",
+                "text/plain",
+                "sneaky.txt",
+                text.as_bytes(),
+            ),
             base.path(),
         )
         .unwrap();
@@ -1053,7 +1077,11 @@ mod tests {
     fn an_image_over_the_inline_limit_is_saved_as_a_file_instead() {
         let base = fresh_base();
         let bytes = vec![0x89; INLINE_IMAGE_MAX + 1];
-        let result = tool_result(&reply("image/png", "huge.png", &bytes), base.path()).unwrap();
+        let result = tool_result(
+            &media_reply("$abc:example.org", "image/png", "huge.png", &bytes),
+            base.path(),
+        )
+        .unwrap();
         let (text, is_error) = text_of(&result);
         assert!(!is_error);
         assert!(
@@ -1067,7 +1095,7 @@ mod tests {
         // Exactly at the limit is still image content, and its data is the
         // reply's own string: 4 MiB of base64 is moved, not copied.
         let bytes = vec![0x89; INLINE_IMAGE_MAX];
-        let fits = reply("image/png", "fits.png", &bytes);
+        let fits = media_reply("$abc:example.org", "image/png", "fits.png", &bytes);
         let original = fits["data_base64"].as_str().unwrap().as_ptr();
         let result = super::tool_result(fits, fresh_base().path())
             .map(delivered)
@@ -1085,7 +1113,7 @@ mod tests {
     fn text_that_is_not_utf8_is_saved_as_a_file() {
         let base = fresh_base();
         let result = tool_result(
-            &reply("text/plain", "log.txt", b"\xff\xfe\x00"),
+            &media_reply("$abc:example.org", "text/plain", "log.txt", b"\xff\xfe\x00"),
             base.path(),
         )
         .unwrap();
@@ -1101,8 +1129,12 @@ mod tests {
     #[test]
     fn the_cli_prints_a_path_and_metadata_never_the_bytes() {
         let base = fresh_base();
-        let printed =
-            cli_reply(&reply("image/png", "../../p.png", PNG), None, base.path()).unwrap();
+        let printed = cli_reply(
+            &media_reply("$abc:example.org", "image/png", "../../p.png", PNG),
+            None,
+            base.path(),
+        )
+        .unwrap();
         let mut without_path = printed.clone();
         without_path.as_object_mut().unwrap().remove("path");
         assert_eq!(
@@ -1124,7 +1156,7 @@ mod tests {
         // `--output` lands exactly where it says.
         let output = base.path().join("chosen.png");
         let printed = cli_reply(
-            &reply("image/png", "p.png", PNG),
+            &media_reply("$abc:example.org", "image/png", "p.png", PNG),
             Some(&output),
             base.path(),
         )
@@ -1137,8 +1169,11 @@ mod tests {
     fn a_missing_base_directory_is_an_error_not_a_silent_fallback() {
         let root = fresh_base();
         let missing = root.path().join("missing");
-        let result =
-            tool_result(&reply("application/pdf", "r.pdf", b"%PDF-1.7"), &missing).unwrap();
+        let result = tool_result(
+            &media_reply("$abc:example.org", "application/pdf", "r.pdf", b"%PDF-1.7"),
+            &missing,
+        )
+        .unwrap();
         let (text, is_error) = text_of(&result);
         assert!(is_error, "{text}");
         assert!(text.contains("creating a directory under"), "{text}");

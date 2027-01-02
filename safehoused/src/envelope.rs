@@ -477,38 +477,40 @@ pub fn render_parts(
 /// that — [`sanitize_link_event`] applies the same allowlist here, at the
 /// only place that renders.
 ///
-/// The parsed events are collected once, because a colour opener can only be
-/// accepted after its closer has been seen ([`pair_color_tags`]). Everything
-/// after that is one lazy pass straight into the HTML writer.
+/// Only collect events when the body could contain a colour opener. Accepting
+/// one requires looking ahead for its closer ([`pair_color_tags`]).
 fn push_body(body: &str, plain: &mut String, html: &mut String) {
     use pulldown_cmark::{html::push_html, CowStr, Event, Options, Parser};
-    let parsed: Vec<(Event<'_>, std::ops::Range<usize>)> =
-        Parser::new_ext(body, Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES)
-            .into_offset_iter()
-            .collect();
-    let colors = pair_color_tags(&parsed);
+    use std::ops::Range;
 
-    plain.reserve(body.len());
+    let parsed = Parser::new_ext(body, Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES)
+        .into_offset_iter();
     let mut copied_to = 0;
     let mut open_links = Vec::new();
-    let events = parsed
-        .into_iter()
-        .zip(colors)
-        .filter_map(|((event, range), color)| match (event, color) {
-            (Event::InlineHtml(_), Some(markup)) => {
-                // Validated colour wrapper: drop its source from the plain
-                // fallback, and emit the freshly built markup for the HTML.
-                plain.push_str(&body[copied_to..range.start]);
-                copied_to = range.end;
-                Some(Event::InlineHtml(CowStr::from(markup)))
+    let render = |((event, Range { start, end }), color)| match (event, color) {
+        (Event::InlineHtml(_), Some(markup)) => {
+            // Validated colour wrapper: drop its source from the plain
+            // fallback, and emit the freshly built markup for the HTML.
+            if copied_to == 0 {
+                plain.reserve(body.len());
             }
-            (Event::Html(raw) | Event::InlineHtml(raw), _) => Some(Event::Text(raw)),
-            (other, _) => sanitize_link_event(&mut open_links, other),
-        });
+            plain.push_str(&body[copied_to..start]);
+            copied_to = end;
+            Some(Event::InlineHtml(CowStr::from(markup)))
+        }
+        (Event::Html(raw) | Event::InlineHtml(raw), _) => Some(Event::Text(raw)),
+        (other, _) => sanitize_link_event(&mut open_links, other),
+    };
     let body_start = html.len();
-    push_html(html, events);
-    // The closure above fills `plain` as the writer pulls events, so the text
-    // after the last colour wrapper can only be added once the writer is done.
+    if body.contains(COLOR_ATTRIBUTE_PREFIX) {
+        let parsed: Vec<_> = parsed.collect();
+        let colors = pair_color_tags(&parsed);
+        push_html(html, parsed.into_iter().zip(colors).filter_map(render));
+    } else {
+        push_html(html, parsed.map(|item| (item, None)).filter_map(render));
+    }
+    // Append the tail after the writer has pulled every event. With no accepted
+    // tags, this copies the entire body once the parser has been dropped.
     plain.push_str(&body[copied_to..]);
     // The writer ends its last block with a newline. Trim the body alone: the
     // header before it is not this function's to shorten.
@@ -579,11 +581,13 @@ fn parse_color_tag(raw: &str) -> Option<ColorTag<'_>> {
     Some(ColorTag::Open(name, color))
 }
 
+const COLOR_ATTRIBUTE_PREFIX: &str = "data-mx-color=";
+
 /// Exactly one quoted hex colour, with only spaces or tabs around the attribute.
 fn parse_color_attribute(rest: &str) -> Option<&str> {
     let rest = rest
         .trim_start_matches([' ', '\t'])
-        .strip_prefix("data-mx-color=")?;
+        .strip_prefix(COLOR_ATTRIBUTE_PREFIX)?;
     let quote = match rest.as_bytes().first()? {
         b'"' => '"',
         b'\'' => '\'',
@@ -874,6 +878,18 @@ fn relation_target(content: &Value, rel_type: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// The event a native Matrix edit (`m.relates_to.rel_type == "m.replace"`)
+/// names as the one it replaces, whatever else the edit carries. Used to
+/// suppress a pending completion whose source message a human/agent edited
+/// inside the delay window — the same "undo" Element already gives them,
+/// reused rather than inventing a bespoke retract envelope.
+///
+/// The id is the edit sender's claim. Matrix honours an edit only from the
+/// sender of the original; nothing here checks that.
+pub fn edit_target(content: &Value) -> Option<String> {
+    relation_target(content, "m.replace")
+}
+
 /// The event a human's native Matrix edit replaces (§5.4): the target of an
 /// `m.replace` relation on an event that carries no envelope. `None` for
 /// every other event, an edit that does carry an envelope included: no
@@ -885,7 +901,7 @@ pub fn correction_target(content: &Value) -> Option<String> {
     if content.get(ENVELOPE_KEY).is_some() {
         return None;
     }
-    relation_target(content, "m.replace")
+    edit_target(content)
 }
 
 /// Read a human's edit as the message it turns its target into (§5.4), in
@@ -907,9 +923,8 @@ pub fn correction_target(content: &Value) -> Option<String> {
 /// content whole. It is still an edit, and its target is still returned.
 ///
 /// `m.new_content` itself stays in `content` as it was sent, and only those
-/// four values are copied out of it. The voice queue downloads an edited note
-/// from the corrected content, and the SDK does not read an `m.replace` as a
-/// message without its replacement.
+/// four values are copied out of it. An edited voice note keeps its outer
+/// message type and media source.
 pub fn apply_correction(content: &mut Value) -> Option<String> {
     let target = correction_target(content)?;
     if replacement(content, "body").is_some_and(Value::is_string) {
@@ -2005,9 +2020,23 @@ mod tests {
     fn render_nested_link_and_image_close_only_their_own_tag() {
         // #471: the link filter sees one event at a time. The end of a dropped
         // image must not close the kept link around it, and an image that
-        // became a link still closes inside a dropped link. The colour wrapper
-        // and the text after it reach both outputs.
+        // became a link still closes inside a dropped link.
+        let literal =
+            "[<span>![logo](img/logo.png)</span> docs](https://example.org/docs) then more";
+        let with_code = format!("{literal} `data-mx-color=`");
         for (body, plain_body, html_body) in [
+            (
+                // Without a colour attribute the streamed span stays escaped.
+                literal,
+                literal,
+                "<p><a href=\"https://example.org/docs\">&lt;span&gt;logo&lt;/span&gt; docs</a> then more</p>",
+            ),
+            (
+                // The code span triggers pairing but authorizes no markup.
+                with_code.as_str(),
+                with_code.as_str(),
+                "<p><a href=\"https://example.org/docs\">&lt;span&gt;logo&lt;/span&gt; docs</a> then more <code>data-mx-color=</code></p>",
+            ),
             (
                 // Relative image inside an HTTPS link.
                 "[<span data-mx-color=\"#21918c\">![logo](img/logo.png)</span> docs](https://example.org/docs) then more",
@@ -2738,6 +2767,48 @@ mod tests {
     fn thread_root_from_content_none_when_absent() {
         let content = json!({ "body": "no relation here" });
         assert!(thread_root_from_content(&content).is_none());
+    }
+
+    #[test]
+    fn edit_target_extracts_replace_relation() {
+        let content = json!({
+            "body": "* edited",
+            "m.relates_to": { "rel_type": "m.replace", "event_id": "$orig" },
+        });
+        assert_eq!(edit_target(&content).as_deref(), Some("$orig"));
+    }
+
+    #[test]
+    fn edit_target_ignores_non_replace_relations() {
+        let thread = json!({
+            "m.relates_to": { "rel_type": "m.thread", "event_id": "$root" },
+        });
+        assert!(edit_target(&thread).is_none());
+        assert!(edit_target(&json!({ "body": "no relation" })).is_none());
+    }
+
+    /// An edit that carries an envelope is still an edit to the feed: only
+    /// the mailbox correction, which the envelope overrides, is not made.
+    #[test]
+    fn edit_target_sees_an_edit_however_it_is_addressed() {
+        let mut enveloped = element_edit("$orig", "ignored");
+        enveloped[ENVELOPE_KEY] =
+            serde_json::to_value(env("writer_agent", "*", "chat", "hi")).unwrap();
+        assert_eq!(edit_target(&enveloped).as_deref(), Some("$orig"));
+        assert!(correction_target(&enveloped).is_none());
+        assert_eq!(
+            correction_target(&element_edit("$orig", "fixed")).as_deref(),
+            Some("$orig")
+        );
+        // Not edits at all: a replacement that names no event, and one whose
+        // target is not a string.
+        for content in [
+            json!({ "m.relates_to": { "rel_type": "m.replace" } }),
+            json!({ "m.relates_to": { "rel_type": "m.replace", "event_id": 42 } }),
+        ] {
+            assert!(edit_target(&content).is_none(), "{content}");
+            assert!(correction_target(&content).is_none(), "{content}");
+        }
     }
 
     #[test]
