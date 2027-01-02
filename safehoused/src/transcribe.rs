@@ -34,11 +34,12 @@
 //!   ([`Transcriber::transcribe_backfill`]). The caveat:
 //!   - *`max_bytes` is not a pre-download memory ceiling.* The pre-download
 //!     check uses the sender-controlled `info.size` and only fires when that
-//!     is present; a sender can omit or understate it. matrix-sdk 0.18's
+//!     is present; a sender can omit or understate it. matrix-sdk 0.19's
 //!     `Media::get_file` has no streaming or size-capped variant, so the whole
 //!     attachment is buffered before the post-download `max_bytes` check can
 //!     reject it. The real memory bound in that case is the homeserver's own
-//!     media-upload size limit.
+//!     media-upload size limit. A streaming download remains an open
+//!     follow-on.
 //! - **Never a silent drop.** Every failure path — download/decrypt error,
 //!   missing binary, non-zero exit, timeout, empty output, over-cap audio —
 //!   falls back to today's behaviour (the file name) **plus a visible note
@@ -185,7 +186,7 @@ pub struct TranscribeConfig {
     /// downloading (only when the sender included it) and against the real
     /// byte count after. `info.size` is sender-controlled and can be omitted
     /// or understated, in which case the whole attachment is buffered in
-    /// memory first (matrix-sdk 0.18 has no streaming/size-capped download);
+    /// memory first (matrix-sdk 0.19 has no streaming/size-capped download);
     /// the real memory bound is then the homeserver's upload limit, so this is
     /// not a hard pre-download memory ceiling.
     #[serde(default = "default_max_bytes")]

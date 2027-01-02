@@ -5,11 +5,19 @@
 //! needs transcribing, and everything that follows it in its room, waits in
 //! the mailbox database ([`Mailbox::defer`](crate::mailbox::Mailbox::defer))
 //! and is routed from there, in order, once the note is ready. Other rooms
-//! are routed as they arrive.
+//! are routed as they arrive, and later sync responses and the RPC socket
+//! (at a warm boot too) are not held up.
 //!
 //! - **Durable.** An event is committed to the queue before the room's
 //!   routing position moves past it, and leaves only after it has been
-//!   routed. A restart routes what is left, however far back it is.
+//!   routed. A restart routes what is left, however far back it is. Queued
+//!   events are stored decrypted, like mailbox envelopes, and include the
+//!   attachment's media key.
+//! - **Late room keys (#377).** When an event decrypts late and needs to wait
+//!   in the queue, the daemon appends it before clearing its pending-key
+//!   record. It goes behind what is already queued, not back to its place in
+//!   the timeline. An event that does not need to wait is routed directly,
+//!   after that record is cleared, so a stop in between can lose it.
 //! - **One at a time.** Only one live note is being transcribed at any
 //!   moment, the oldest waiting one, so notes never time out on each other.
 //! - **Bounded.** Once a sync response has been routed, at most
