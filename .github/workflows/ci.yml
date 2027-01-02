@@ -52,8 +52,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: cargo clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: cargo build
-        run: cargo build --workspace --verbose
       - name: cargo test
         run: cargo test --workspace --verbose
       - name: Installer socket report with a long TMPDIR
@@ -74,7 +72,9 @@ jobs:
         env:
           CDPATH: .
         run: scripts/test-deprovision-host.sh
-      # The real provisioner and shim, reused from the workspace build above.
+      # The suite performs this job's normal-feature workspace build (no tokio
+      # test-util, unlike clippy and the tests above), then runs the real
+      # provisioner and shim from it. A failed build fails this step.
       # Also runs both wrappers against a recording cargo: a help flag in an
       # option's value position must stop them before anything is sent (#711).
       - name: provision-host.sh invites the account the homeserver created
