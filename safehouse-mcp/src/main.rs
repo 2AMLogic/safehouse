@@ -57,6 +57,8 @@ mod counting_alloc;
 #[cfg(test)]
 #[path = "../tests/common/media_fixture.rs"]
 mod media_fixture;
+#[cfg(test)]
+mod media_reply;
 
 use std::{
     env,
@@ -2546,7 +2548,7 @@ mod tests {
             "ok": false, "error": "linking the room to its space failed",
             "room_id": "!new:x", "parent_space": "!space:x",
         });
-        let image = media_reply("image/png", "shot.png", &png);
+        let image = media_reply("$shot:example.org", "image/png", "shot.png", &png);
         let replies = json!({
             "hello": {"ok": true, "ops": []},
             "read": history,
@@ -3113,24 +3115,8 @@ mod tests {
     // ---- opening an attachment (#366) ---------------------------------------
 
     use crate::media_fixture::fresh_base;
-    use base64::Engine as _;
+    use crate::media_reply::{b64, media_reply};
     use std::os::unix::fs::PermissionsExt;
-
-    fn b64(bytes: &[u8]) -> String {
-        base64::engine::general_purpose::STANDARD.encode(bytes)
-    }
-
-    /// A `fetch_media` reply in the shape the daemon sends.
-    fn media_reply(content_type: &str, name: &str, bytes: &[u8]) -> Value {
-        json!({
-            "ok": true,
-            "event_id": "$shot:example.org",
-            "content_type": content_type,
-            "name": name,
-            "size": bytes.len(),
-            "data_base64": b64(bytes),
-        })
-    }
 
     fn fetch_media_call(arguments: Value) -> Value {
         handle_tool_call(
@@ -3330,7 +3316,7 @@ mod tests {
         let png = b"\x89PNG\r\n\x1a\n\x00\x01".as_slice();
         let requests = env.serve_once(vec![
             json!({"ok": true, "ops": ["fetch_media"]}),
-            media_reply("image/png", "../../shot.png", png),
+            media_reply("$shot:example.org", "image/png", "../../shot.png", png),
         ]);
 
         let result = fetch_media_call(json!({"event_id": "$shot:example.org", "room": "ops"}));
@@ -3366,7 +3352,7 @@ mod tests {
         let mut env = SocketEnv::new("fetch-room", Some("reader_agent"));
         let requests = env.serve_once(vec![
             json!({"ok": true, "ops": ["fetch_media"]}),
-            media_reply("text/plain", "notes.txt", b"notes"),
+            media_reply("$shot:example.org", "text/plain", "notes.txt", b"notes"),
         ]);
         let invalid = [json!(42), Value::Null, json!(false), json!([]), json!({})];
         let mut frames = Vec::new();
@@ -3404,8 +3390,14 @@ mod tests {
     fn undelivered_fetch_media_removes_automatic_files() {
         let scratch = fresh_base();
         let frame = fetch_media_frame(1, json!({"event_id": "$shot:example.org"}));
-        let pdf = media_reply("application/pdf", "report.pdf", b"%PDF-1.7");
+        let pdf = media_reply(
+            "$shot:example.org",
+            "application/pdf",
+            "report.pdf",
+            b"%PDF-1.7",
+        );
         let long = media_reply(
+            "$shot:example.org",
             "text/plain",
             "log.txt",
             &vec![b'x'; media::INLINE_TEXT_MAX + 1],
@@ -3442,7 +3434,12 @@ mod tests {
         let mut env = SocketEnv::new("fetch-text", Some("reader_agent"));
         let requests = env.serve_once(vec![
             json!({"ok": true, "ops": ["fetch_media"]}),
-            media_reply("text/plain", "notes.txt", b"line one\nline two\n"),
+            media_reply(
+                "$shot:example.org",
+                "text/plain",
+                "notes.txt",
+                b"line one\nline two\n",
+            ),
         ]);
 
         let result = fetch_media_call(json!({"event_id": "$n:example.org"}));
@@ -3472,7 +3469,12 @@ mod tests {
         let pdf = b"%PDF-1.7 stub".as_slice();
         let requests = env.serve_once(vec![
             json!({"ok": true, "ops": ["fetch_media"]}),
-            media_reply("application/pdf", "../../report.pdf", pdf),
+            media_reply(
+                "$shot:example.org",
+                "application/pdf",
+                "../../report.pdf",
+                pdf,
+            ),
         ]);
         let scratch = fresh_base();
         let output = scratch.path().join("report.pdf");
@@ -3520,7 +3522,12 @@ mod tests {
     /// leaves no file behind.
     #[test]
     fn fetch_media_failures_are_reported_and_write_no_file() {
-        let good = media_reply("image/png", "p.png", b"\x89PNG\r\n\x1a\n");
+        let good = media_reply(
+            "$shot:example.org",
+            "image/png",
+            "p.png",
+            b"\x89PNG\r\n\x1a\n",
+        );
         let mut bad_base64 = good.clone();
         bad_base64["data_base64"] = json!("not base64!");
         let mut wrong_size = good.clone();
@@ -3662,7 +3669,7 @@ mod tests {
             .collect();
         let requests = env.serve_once(vec![
             json!({"ok": true, "ops": ["fetch_media"]}),
-            media_reply("image/png", "shot.png", &png),
+            media_reply("$shot:example.org", "image/png", "shot.png", &png),
         ]);
 
         let frame = fetch_media_frame(7, json!({"event_id": "$shot:example.org"}));
@@ -3707,7 +3714,7 @@ mod tests {
         // A daemon that accepts every op.
         let requests = env.serve(|request| match request["op"].as_str().unwrap() {
             "hello" => json!({"ok": true, "ops": []}),
-            "fetch_media" => media_reply("text/plain", "notes.txt", b"notes"),
+            "fetch_media" => media_reply("$shot:example.org", "text/plain", "notes.txt", b"notes"),
             _ => json!({"ok": true}),
         });
         let scratch = tempfile::tempdir().unwrap();
