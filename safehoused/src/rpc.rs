@@ -9967,35 +9967,52 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_explicit_speak_without_tts_configured_still_sends_the_text() {
+    async fn unconfigured_tts_preserves_text_sends() {
         let hs = FakeHomeserver::start().await;
         let (mut write, mut read) = spawn_live_conn(&hs).await;
-        let reply = call(
-            &mut write,
-            &mut read,
-            json!({"op": "send", "room": FAKE_ROOM, "to": "@alice:example.org", "body": "ok", "speak": true}),
-        )
-        .await;
-        assert_eq!(reply["ok"], json!(true), "{reply}");
-        assert_eq!(reply["event_id"], json!(FAKE_TEXT_ID));
-        assert_eq!(reply["audio_error"], json!("tts is not configured"));
-        assert_eq!(send_order(&hs), ["text"]);
-    }
+        let base = json!({"op": "send", "room": FAKE_ROOM, "to": "@alice:example.org"});
 
-    #[tokio::test]
-    async fn without_a_speak_request_an_unconfigured_daemon_adds_nothing() {
-        let hs = FakeHomeserver::start().await;
-        let (mut write, mut read) = spawn_live_conn(&hs).await;
-        let reply = call(
-            &mut write,
-            &mut read,
-            json!({"op": "send", "room": FAKE_ROOM, "to": "@alice:example.org", "body": "ok"}),
-        )
-        .await;
-        assert_eq!(reply["ok"], json!(true), "{reply}");
-        // The reply is byte-for-byte what a daemon without #277 returned.
-        assert!(reply.get("audio_event_id").is_none(), "{reply}");
-        assert!(reply.get("audio_error").is_none(), "{reply}");
+        // Without `speak`, the reply says nothing about audio.
+        let mut req = base.clone();
+        req["body"] = json!("speak omitted");
+        let reply = call(&mut write, &mut read, req).await;
+        assert_eq!(reply["ok"], json!(true), "speak omitted: {reply}");
+        assert_eq!(
+            reply["event_id"],
+            json!(FAKE_TEXT_ID),
+            "speak omitted: {reply}"
+        );
+        assert!(
+            reply.get("audio_event_id").is_none() && reply.get("audio_error").is_none(),
+            "speak omitted: {reply}"
+        );
+        assert_eq!(send_order(&hs), ["text"], "speak omitted");
+
+        // An explicit request still sends the text, and says why it is silent.
+        let mut req = base;
+        req["body"] = json!("speak true");
+        req["speak"] = json!(true);
+        let reply = call(&mut write, &mut read, req).await;
+        assert_eq!(reply["ok"], json!(true), "speak true: {reply}");
+        assert_eq!(
+            reply["event_id"],
+            json!(FAKE_TEXT_ID),
+            "speak true: {reply}"
+        );
+        assert_eq!(
+            reply["audio_error"],
+            json!("tts is not configured"),
+            "speak true: {reply}"
+        );
+        assert!(reply.get("audio_event_id").is_none(), "speak true: {reply}");
+        assert_eq!(send_order(&hs), ["text", "text"], "speak true");
+
+        let sent = hs.requests_matching("PUT", "/send/m.room.message/");
+        let bodies: Vec<_> = sent
+            .iter()
+            .map(|r| &r.body["org.safehouse.envelope"]["body"])
+            .collect();
+        assert_eq!(bodies, ["speak omitted", "speak true"]);
     }
 
     #[tokio::test]
