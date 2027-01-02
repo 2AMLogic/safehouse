@@ -205,7 +205,11 @@ When configured (`safehoused/src/transcribe.rs`, applied in `on_message` *before
 - **Never silently partial.** The daemon does not attempt to trim an encoded Opus/Ogg stream. Audio
   over `max_seconds` is either trimmed *by the command* (when `command` carries a
   `{max_seconds}`/`{max_millis}` placeholder, substituted into argv) with the body saying
-  `first 10:00 transcribed`, or not transcribed at all with the body saying why.
+  `first 10:00 transcribed`, or not transcribed at all with the body saying why. The cap is exact
+  (#707): `info.duration` is compared in milliseconds, so a note 250 ms over it is over it, and only
+  the duration a body shows is rounded to the second. A skip reason that would otherwise read
+  "10:00 is longer than the 10:00 cap" gives the milliseconds (`10:00.250`). Both placeholders
+  stand for the configured cap whatever the note, so they are substituted once, at boot.
 - **Never a silent drop.** Every failure path — download/decrypt error, missing binary, non-zero
   exit, timeout, empty output, over-cap audio — falls back to today's behavior (the file name) plus
   a visible note naming the reason. The message is always delivered.

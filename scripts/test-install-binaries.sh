@@ -45,15 +45,6 @@ cmp -s "$ROOT/target/release/safehoused" "$BIN_DIR/safehoused" || fail "installe
 cmp -s "$ROOT/target/release/safehouse-mcp" "$BIN_DIR/safehouse-mcp" || fail "installed safehouse-mcp differs from target/release/safehouse-mcp"
 pass "installed shim runs --version and installed daemon answers --schema-version, from outside the checkout"
 
-printf '#!/bin/sh\necho stale\n' >"$BIN_DIR/safehouse-mcp"
-cp "$BIN_DIR/safehouse-mcp" "$BIN_DIR/safehoused"
-outside "$INSTALL" --binaries-only || fail "installer --binaries-only failed on rerun"
-[ "$(outside safehouse-mcp --version)" = "safehouse-mcp $want" ] || fail "rerun left the stale safehouse-mcp in place"
-[[ "$(outside safehoused --schema-version)" =~ ^[1-9][0-9]*$ ]] || fail "rerun left the stale safehoused in place"
-cmp -s "$ROOT/target/release/safehouse-mcp" "$BIN_DIR/safehouse-mcp" || fail "rerun did not replace the stale safehouse-mcp"
-cmp -s "$ROOT/target/release/safehoused" "$BIN_DIR/safehoused" || fail "rerun did not replace the stale safehoused"
-pass "rerun replaces a stale safehouse-mcp and safehoused"
-
 # The installer must install what its own build produced, wherever Cargo put
 # it, and never whatever is sitting in the checkout's target/release.
 # CARGO_TARGET_DIR (like build.target-dir and build.target) moves the output,
@@ -142,10 +133,14 @@ installed_from five "$FIX/target/release" "run as link/../scripts/install.sh"
 pass "run as link/../scripts/install.sh, both installed files are the wanted checkout's build, not the caller's"
 
 # A set CDPATH used to make the installer's first cd print its directory into
-# the second lookup, so it exited before building anything.
+# the second lookup, so it exited before building anything. Generation five is
+# already built, so Cargo reports both artifacts fresh here: the installer must
+# still copy them over whatever is installed.
+printf '#!/bin/sh\necho stale\n' >"$FIX_BIN/safehouse-mcp"
+cp "$FIX_BIN/safehouse-mcp" "$FIX_BIN/safehoused"
 (cd "$FIX" && CDPATH=. scripts/install.sh --binaries-only) ||
 	fail "installer failed with CDPATH set"
-installed_from five "$FIX/target/release" "CDPATH set"
-pass "with CDPATH set, the installer still installs the pair"
+installed_from five "$FIX/target/release" "stale installed pair, fresh build, CDPATH set"
+pass "with CDPATH set and nothing to rebuild, a rerun replaces a stale safehoused and safehouse-mcp"
 
 echo "all passed"
