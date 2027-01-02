@@ -884,7 +884,7 @@ fn tool_result(op_name: &str, reply: Value) -> Result<Value> {
     let text = serde_json::to_string_pretty(&guard::annotate_reply(op_name, reply))?;
     // MCP carries the read/check fence in the tool text (#181).
     let text = if guard::returns_room_content(op_name) {
-        guard::fenced(&text)
+        guard::fenced(text)
     } else {
         text
     };

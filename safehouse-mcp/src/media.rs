@@ -323,7 +323,7 @@ fn save_to(output: &Path, bytes: &[u8], temp_dir: &Path) -> Result<String> {
 pub fn tool_result(reply: Value, dir: &Path) -> Result<Response> {
     if !succeeded(&reply) {
         let diagnostic = serde_json::to_string_pretty(&refusal(reply))?;
-        return Ok(Response::plain(tool_text(guard::fenced(&diagnostic), true)));
+        return Ok(Response::plain(tool_text(guard::fenced(diagnostic), true)));
     }
     Ok(deliver(reply, dir).unwrap_or_else(tool_error))
 }
@@ -365,7 +365,7 @@ fn deliver(mut reply: Value, dir: &Path) -> Result<Response> {
         // The name is the sender's, so the summary line stays inside the
         // fence with the text: the token then covers both.
         let (shown, cut) = inline(text);
-        let mut block = guard::fenced(&format!("{}\n{shown}", attachment.summary()));
+        let mut block = guard::fenced(format!("{}\n{shown}", attachment.summary()));
         let after_delivery = if cut {
             let (path, staging) = save_private(dir, &attachment.bytes, attachment.extension())?;
             block.push_str(&format!(
