@@ -37,7 +37,7 @@ matrix-sdk-store-encryption = "0.19"
 matrix-sdk-base = { version = "0.19", features = ["e2e-encryption"] }
 # Already vendored transitively via matrix-sdk-sqlite; used directly here for
 # the mailbox read-cursor store (D17), not for any Matrix state.
-rusqlite = "0.40"
+rusqlite = { version = "0.40", default-features = false, features = ["cache"] }
 # Already vendored transitively via matrix-sdk; used directly here only to
 # consume `Room::parent_spaces()`'s `Stream` (Space hierarchy in `list_rooms`).
 futures-util = { version = "0.3", default-features = false }
