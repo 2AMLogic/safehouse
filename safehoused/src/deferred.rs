@@ -94,14 +94,15 @@ async fn untranscribed_note(contexts: &HandlerContexts, raw: &Event) -> Option<(
 struct Job {
     room_id: OwnedRoomId,
     event_id: String,
-    note: AudioNote,
     handle: JoinHandle<Transcription>,
 }
 
+/// `Err` is the `transcription failed: …` reason; the fallback body is built
+/// from the note the pump reads at the queue head, only when it can use it.
 struct Done {
     room_id: OwnedRoomId,
     event_id: String,
-    outcome: Transcription,
+    outcome: Result<Transcription, String>,
 }
 
 /// Cancels the transcription in progress from outside the sync loop.
@@ -275,9 +276,7 @@ impl Deferred {
         let Some(job) = self.job.take() else {
             return;
         };
-        let outcome = result.unwrap_or_else(|err| {
-            Transcription::abandoned(&job.note, format!("transcription failed: {err}"))
-        });
+        let outcome = result.map_err(|err| format!("transcription failed: {err}"));
         self.done = Some(Done {
             room_id: job.room_id,
             event_id: job.event_id,
@@ -335,7 +334,10 @@ impl Deferred {
                                 .as_ref()
                                 .is_some_and(|d| is_this(&d.room_id, &d.event_id))
                             {
-                                ready = self.done.take().map(|d| d.outcome);
+                                ready = self.done.take().map(|d| match d.outcome {
+                                    Ok(transcription) => transcription,
+                                    Err(reason) => Transcription::abandoned(&note, reason),
+                                });
                             } else if mailbox
                                 .deferred_exceeds(id, self.limit)
                                 .await
@@ -409,17 +411,15 @@ impl Deferred {
             if let Some((_, room_id, event_id, note, content)) = next {
                 let transcriber = voice.transcriber().clone();
                 let client = client.clone();
-                let job_note = note.clone();
                 let handle = tokio::spawn(async move {
                     transcriber
-                        .transcribe(&job_note, || fetch_audio(client, content))
+                        .transcribe(&note, || fetch_audio(client, content))
                         .await
                 });
                 self.stop.watch(handle.abort_handle());
                 self.job = Some(Job {
                     room_id,
                     event_id,
-                    note,
                     handle,
                 });
             }

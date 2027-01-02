@@ -767,6 +767,57 @@ async fn a_full_queue_delivers_the_note_untranscribed() {
     gate.finish(daemon);
 }
 
+/// A worker cancelled while the daemon keeps running: its task fails to join,
+/// and the fallback is built from the note the pump reads at the queue head,
+/// with the edit's file name and its duration. Not stored, so a later `read`
+/// backfills it, and not posted to the room.
+#[tokio::test]
+async fn a_cancelled_worker_delivers_the_edited_note_with_its_corrected_filename() {
+    let (hs, gate, mut daemon) = voice_daemon("safehoused-voice-cancelled").await;
+    let mut edit = note("$edit");
+    edit["content"]["m.relates_to"] = json!({"rel_type": "m.replace", "event_id": "$old"});
+    edit["content"]["m.new_content"] = json!({
+        "msgtype": "m.audio", "body": "corrected.ogg", "url": "mxc://example.org/a"
+    });
+    edit["content"]["info"] = json!({"duration": 41_500});
+    hs.post(edit);
+    hs.post(human("$after", None, "after"));
+    daemon.sync_until_caught_up(&hs).await;
+    assert!(daemon.bodies().await.is_empty());
+    assert_eq!(
+        daemon.queued().await,
+        (
+            Some("$edit".to_owned()),
+            ids(&["$edit", "$after"])
+        )
+    );
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !gate.dir().join("running").exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the transcriber never got going");
+
+    // Stopped as a shutdown stops it, but the sync loop goes on to deliver.
+    daemon.rooms.deferred.stopper().stop();
+    daemon.sync_until_mail(2).await;
+    let bodies = daemon.bodies().await;
+    assert_eq!(bodies[1..], pairs(&[("$after", "after")]));
+    assert_eq!(bodies[0].0, "$edit");
+    let fallback = &bodies[0].1;
+    assert!(
+        fallback.starts_with("🎙 (audio, 0:42 — transcription failed: task "),
+        "{fallback}"
+    );
+    assert!(fallback.ends_with(" was cancelled) corrected.ogg"), "{fallback}");
+    assert_eq!(daemon.queued().await, (None, ids(&[])));
+    let voice = daemon.contexts.transcriber.as_ref().unwrap();
+    assert!(voice.stored("$edit").await.is_none(), "a cancelled note was stored");
+    assert_eq!(hs.log.lock().unwrap().sends, 0, "the fallback was posted as a notice");
+    gate.finish(daemon);
+}
+
 #[tokio::test]
 async fn notes_waiting_in_two_rooms_are_both_transcribed() {
     let (hs, gate, mut daemon) = voice_daemon("safehoused-voice-two-rooms").await;
