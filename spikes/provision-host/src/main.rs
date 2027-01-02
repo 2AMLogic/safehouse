@@ -239,18 +239,13 @@ fn redact_reply(body: &str, secret: &str) -> String {
 /// account that created it: the account is minted on the homeserver that
 /// admin belongs to, so the two share one. It is what the fleet-room invite
 /// must address; the homeserver URL is only where HTTP requests go (#510).
-fn create_summary(
-    homeserver: &str,
-    localpart: &str,
-    server_name: &ServerName,
-    password_file: &Path,
-) -> String {
-    let mut out = String::new();
-    let _ = writeln!(out, "HOMESERVER={homeserver}");
-    let _ = writeln!(out, "USERNAME={localpart}");
-    let _ = writeln!(out, "USER_ID=@{localpart}:{server_name}");
-    let _ = writeln!(out, "PASSWORD_FILE={}", password_file.display());
-    out
+fn create_summary(localpart: &str, server_name: &ServerName, password_file: &Path) -> String {
+    format!(
+        "USERNAME={localpart}\n\
+         USER_ID=@{localpart}:{server_name}\n\
+         PASSWORD_FILE={}\n",
+        password_file.display()
+    )
 }
 
 /// Writes `password` to `path` — or, when `path` is `None`, to a fresh file
@@ -629,31 +624,17 @@ async fn main() -> Result<()> {
         }
     }
 
-    println!();
-    println!("==================================================================");
     if is_create {
         let file = password_file_path
             .as_deref()
             .expect("create mode always writes a password file");
         print!(
             "{}",
-            create_summary(
-                &homeserver,
-                &bot_localpart,
-                admin_user_id.server_name(),
-                file
-            )
-        );
-        println!("==================================================================");
-        println!(
-            "Deliver USERNAME and the password file at {} to the new host out of band — \
-             the password value itself never appears on a stream. The new host consumes \
-             them as its normal `username`/`password` config fields (see \
-             safehoused/example-config.toml); scripts/install.sh wires them in \
-             automatically when SAFEHOUSE_ADMIN_* env is present (see README).",
-            file.display()
+            create_summary(&bot_localpart, admin_user_id.server_name(), file)
         );
     } else {
+        println!();
+        println!("==================================================================");
         println!("HOMESERVER={homeserver}");
         println!("USERNAME={bot_localpart}");
         println!("STATUS=deactivated");
@@ -957,12 +938,10 @@ mod tests {
     fn create_summary_prints_the_file_path_and_never_the_value() {
         let admin = UserId::parse("@admin:example.com").unwrap();
         let summary = create_summary(
-            "https://matrix.example.com",
             "safehoused-studio",
             admin.server_name(),
             Path::new("/tmp/pw-file"),
         );
-        assert!(summary.contains("HOMESERVER=https://matrix.example.com"));
         assert!(summary.contains("USERNAME=safehoused-studio"));
         assert!(summary.contains("PASSWORD_FILE=/tmp/pw-file"));
         assert!(
@@ -971,9 +950,7 @@ mod tests {
         );
     }
 
-    /// #510: the invitee is the localpart on the admin account's server name.
-    /// The homeserver URL — here a delegated host with a port and a trailing
-    /// slash — contributes nothing to it, and a server name's own port stays.
+    /// #510: the invitee uses the admin account's server name, including its port.
     #[test]
     fn create_summary_user_id_uses_the_admin_server_name_not_the_url() {
         for (admin, user_id) in [
@@ -981,12 +958,8 @@ mod tests {
             ("@admin:example.com:8448", "@fleet-bot:example.com:8448"),
         ] {
             let admin = UserId::parse(admin).unwrap();
-            let summary = create_summary(
-                "https://matrix.example.com:443/",
-                "fleet-bot",
-                admin.server_name(),
-                Path::new("/tmp/pw-file"),
-            );
+            let summary =
+                create_summary("fleet-bot", admin.server_name(), Path::new("/tmp/pw-file"));
             let ids: Vec<&str> = summary
                 .lines()
                 .filter_map(|line| line.strip_prefix("USER_ID="))
