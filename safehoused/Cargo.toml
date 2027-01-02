@@ -35,6 +35,10 @@ reqwest = { workspace = true }
 # rpc/socket.rs reads the effective user id. Both are safe functions, so the
 # daemon needs no `unsafe` outside Darwin (#668).
 rustix = { version = "1", features = ["fs", "process"] }
+# Already vendored transitively via rusqlite (MIT/Apache-2.0). Its
+# insertion-ordered map holds each room's recent event destinations once,
+# where a map and a queue held every event id twice (#581).
+hashlink = "0.12"
 
 # Already vendored transitively (tokio, matrix-sdk; MIT/Apache-2.0). Only the
 # Darwin RPC socket code uses it directly, for C declarations rustix does not

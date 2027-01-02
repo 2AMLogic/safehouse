@@ -208,7 +208,12 @@ fn serve_stdio(input: impl BufRead, output: &mut impl Write, temp_dir: &Path) ->
                 "serverInfo": {"name": "safehouse-mcp", "version": env!("CARGO_PKG_VERSION")},
             }))),
             "ping" => Ok(Response::plain(json!({}))),
-            "tools/list" => Ok(Response::plain(json!({"tools": tool_definitions()}))),
+            "tools/list" => {
+                // Moved in like the reply below: json! would copy every definition.
+                let mut result = json!({});
+                result["tools"] = tool_definitions();
+                Ok(Response::plain(result))
+            }
             "tools/call" => handle_tool_call(msg, temp_dir),
             other => Err(anyhow::anyhow!("method not found: {other}")),
         };
@@ -1111,6 +1116,22 @@ mod tests {
         v.iter().map(|s| s.to_string()).collect()
     }
 
+    /// A tool as an MCP client is told of it: the entry called `name` under
+    /// `result.tools` in the reply to one `tools/list` request. Reading the
+    /// reply, not `tool_definitions()`, is what notices a list that is built
+    /// but does not reach the client where it looks.
+    fn listed_tool(name: &str) -> Value {
+        let frame = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).to_string();
+        let mut out = Vec::new();
+        serve_stdio(frame.as_bytes(), &mut out, &env::temp_dir()).unwrap();
+        let reply: Value = serde_json::from_slice(&out).unwrap();
+        let tools = reply.pointer("/result/tools").and_then(Value::as_array);
+        let tools = tools.expect("the tools/list reply should carry a result.tools array");
+        let tool = tools.iter().find(|tool| tool["name"] == name);
+        tool.unwrap_or_else(|| panic!("result.tools does not list {name}"))
+            .clone()
+    }
+
     /// Reads `sub` and `flags` as one command line and builds its command,
     /// as `main` does either side of the firewall.
     fn cli_command(sub: &str, flags: &[&str]) -> Result<Option<CliCommand>> {
@@ -1493,13 +1514,7 @@ mod tests {
     #[test]
     fn safehouse_send_tool_forwards_speak_and_documents_it() {
         // The tool-call path forwards the argument the schema advertises.
-        let tools = tool_definitions();
-        let send = tools
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|t| t["name"] == "safehouse_send")
-            .unwrap();
+        let send = listed_tool("safehouse_send");
         let props = &send["inputSchema"]["properties"];
         assert_eq!(props["speak"]["type"], json!("boolean"));
         let desc = props["speak"]["description"].as_str().unwrap();
@@ -1586,10 +1601,9 @@ mod tests {
     /// partial create is repaired with `safehouse_add_to_space`, not retried.
     #[test]
     fn space_tool_descriptions_document_the_partial_create_repair() {
-        let tools = tool_definitions();
         let description = |name: &str| {
-            let tool = tools.as_array().unwrap().iter().find(|t| t["name"] == name);
-            tool.unwrap()["description"].as_str().unwrap().to_owned()
+            let tool = listed_tool(name);
+            tool["description"].as_str().unwrap().to_owned()
         };
         let create = description("safehouse_create_room");
         for needed in [
@@ -1619,13 +1633,7 @@ mod tests {
     /// notifications as control data and never infer deletion from absence.
     #[test]
     fn check_tool_description_documents_redaction_notifications() {
-        let tools = tool_definitions();
-        let check = tools
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|t| t["name"] == "safehouse_check")
-            .unwrap();
+        let check = listed_tool("safehouse_check");
         let desc = check["description"].as_str().unwrap();
         for needed in [
             "redaction",
@@ -1646,13 +1654,7 @@ mod tests {
     /// was said.
     #[test]
     fn check_tool_description_documents_evicted_unread() {
-        let tools = tool_definitions();
-        let check = tools
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|t| t["name"] == "safehouse_check")
-            .unwrap();
+        let check = listed_tool("safehouse_check");
         let desc = check["description"].as_str().unwrap();
         for needed in [
             "evicted_unread",
@@ -2964,13 +2966,7 @@ mod tests {
         assert!(String::from_utf8(help)
             .unwrap()
             .contains("send-image --file PATH"));
-        let tools = tool_definitions();
-        let tool = tools
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|tool| tool["name"] == "safehouse_send_image")
-            .unwrap();
+        let tool = listed_tool("safehouse_send_image");
         let schema = &tool["inputSchema"];
         assert_eq!(schema["required"], json!(["file"]));
         for field in ["file", "room", "caption", "to", "reply_to"] {
@@ -2980,13 +2976,7 @@ mod tests {
 
     #[test]
     fn fetch_media_tool_is_listed_with_its_arguments() {
-        let tools = tool_definitions();
-        let tool = tools
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|t| t["name"] == "safehouse_fetch_media")
-            .unwrap();
+        let tool = listed_tool("safehouse_fetch_media");
         assert_eq!(tool["inputSchema"]["required"], json!(["event_id"]));
         assert_eq!(
             tool["inputSchema"]["properties"]["event_id"]["type"],

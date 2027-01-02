@@ -13,7 +13,8 @@ mod socket;
 pub(crate) use socket::BoundListener;
 
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet},
+    hash::RandomState,
     io::{self, Write as _},
     path::{Path, PathBuf},
     sync::Arc,
@@ -22,6 +23,7 @@ use std::{
 
 use anyhow::{Context, Result};
 use futures_util::StreamExt;
+use hashlink::LinkedHashMap;
 use matrix_sdk::{
     attachment::{AttachmentConfig, AttachmentInfo, BaseAudioInfo, BaseImageInfo},
     deserialized_responses::SyncOrStrippedState,
@@ -251,36 +253,16 @@ pub struct ThreadState {
     recipients: HashMap<String, RoomRecipients>,
 }
 
-/// One room's share of [`ThreadState::recipients`]: at most
-/// [`RECIPIENTS_PER_ROOM`] events, oldest forgotten first. Per room, so a
-/// busy room cannot push a quiet one's entries out.
-#[derive(Default)]
-struct RoomRecipients {
-    /// event id -> the envelope `to` it resolved to when first observed.
-    to: HashMap<String, String>,
-    /// The same event ids, oldest first.
-    order: VecDeque<String>,
-}
-
-impl RoomRecipients {
-    /// Record `event_id`'s destination unless one is on record already. An
-    /// event is observed more than once (a send and its sync round trip, a
-    /// replayed event seen again live); what it resolved to the first time
-    /// is where it was delivered, and later thread activity must not move
-    /// it.
-    fn record(&mut self, event_id: &str, to: &str) {
-        if self.to.contains_key(event_id) {
-            return;
-        }
-        if self.order.len() >= RECIPIENTS_PER_ROOM {
-            if let Some(oldest) = self.order.pop_front() {
-                self.to.remove(&oldest);
-            }
-        }
-        self.to.insert(event_id.to_owned(), to.to_owned());
-        self.order.push_back(event_id.to_owned());
-    }
-}
+/// One room's share of [`ThreadState::recipients`]: event id -> the envelope
+/// `to` it resolved to when first observed. At most [`RECIPIENTS_PER_ROOM`]
+/// events, oldest forgotten first. Per room, so a busy room cannot push a
+/// quiet one's entries out.
+///
+/// Insertion-ordered, so each event id is stored once and the map's own
+/// front is the entry to forget (#581). Hashed with std's `RandomState`, as
+/// the `HashMap` this replaces was, rather than hashlink's default: event
+/// ids arrive from other servers.
+type RoomRecipients = LinkedHashMap<String, String, RandomState>;
 
 impl ThreadState {
     /// The thread root already recorded for `task_id` in `room_id`, if any.
@@ -317,16 +299,30 @@ impl ThreadState {
     /// said. `None` once the entry has aged out, or if this daemon never
     /// observed the event.
     pub fn recipient_of(&self, room_id: &str, event_id: &str) -> Option<String> {
-        self.recipients.get(room_id)?.to.get(event_id).cloned()
+        // A plain `get`: looking an event up must not refresh its place in
+        // the order it will be forgotten in.
+        self.recipients.get(room_id)?.get(event_id).cloned()
     }
 
     /// Preserve a known delivery for later edits without observing the
     /// event's thread, task or media state (e.g. for undecryptable history).
+    ///
+    /// Records `event_id`'s destination unless one is on record already. An
+    /// event is observed more than once (a send and its sync round trip, a
+    /// replayed event seen again live); what it resolved to the first time
+    /// is where it was delivered, and later thread activity must not move
+    /// it.
     pub fn record_recipient(&mut self, room_id: &str, event_id: &str, recipient: &str) {
-        self.recipients
-            .entry(room_id.to_owned())
-            .or_default()
-            .record(event_id, recipient);
+        let room = self.recipients.entry(room_id.to_owned()).or_default();
+        // Not `insert`: on a repeat that would replace the first destination
+        // and move the event to the back, past everything observed since.
+        if room.contains_key(event_id) {
+            return;
+        }
+        if room.len() >= RECIPIENTS_PER_ROOM {
+            room.pop_front();
+        }
+        room.insert(event_id.to_owned(), recipient.to_owned());
     }
 
     /// Where a human message that names no `@persona` goes, for
@@ -4637,6 +4633,47 @@ mod tests {
         assert!(threads.recipient_of(OTHER_ROOM, "$quiet").is_some());
     }
 
+    #[test]
+    fn thread_state_forgets_recipients_in_the_order_they_were_first_seen() {
+        let mut threads = ThreadState::default();
+        let research = thread_env("research_agent", None);
+        // The oldest event in the busy room is a broadcast, and a quiet room
+        // holds an event of the same id.
+        threads.observe(TEST_ROOM, "$0", "$0", &thread_env("*", None));
+        threads.observe(OTHER_ROOM, "$0", "$0", &research);
+        for n in 1..RECIPIENTS_PER_ROOM {
+            let id = format!("${n}");
+            threads.observe(TEST_ROOM, &id, &id, &research);
+        }
+
+        // At the bound, with nothing forgotten yet: the oldest is replayed
+        // resolving to someone else, and the next-oldest is looked up. The
+        // replay changes nothing, and neither one is any newer for it.
+        threads.observe(TEST_ROOM, "$0", "$0", &thread_env("writer_agent", None));
+        assert_eq!(threads.recipient_of(TEST_ROOM, "$0").as_deref(), Some("*"));
+        assert_eq!(
+            threads.recipient_of(TEST_ROOM, "$1").as_deref(),
+            Some("research_agent")
+        );
+
+        // So the next two events forget those two, oldest first.
+        threads.observe(TEST_ROOM, "$new-a", "$new-a", &research);
+        assert!(threads.recipient_of(TEST_ROOM, "$0").is_none());
+        assert!(threads.recipient_of(TEST_ROOM, "$1").is_some());
+        threads.observe(TEST_ROOM, "$new-b", "$new-b", &research);
+        assert!(threads.recipient_of(TEST_ROOM, "$1").is_none());
+        assert!(threads.recipient_of(TEST_ROOM, "$2").is_some());
+        assert!(threads.recipient_of(TEST_ROOM, "$new-a").is_some());
+        assert!(threads.recipient_of(TEST_ROOM, "$new-b").is_some());
+
+        // The quiet room's event of the same id was never the busy room's to
+        // forget.
+        assert_eq!(
+            threads.recipient_of(OTHER_ROOM, "$0").as_deref(),
+            Some("research_agent")
+        );
+    }
+
     #[tokio::test]
     async fn mailbox_deliver_broadcast_skips_only_the_authoring_persona_on_own_events() {
         let registry = Registry::new(
@@ -5864,6 +5901,68 @@ mod tests {
             .unwrap();
         assert_eq!(reply.evicted_unread, 2);
         assert_eq!(pending().await, 0);
+    }
+
+    /// #601: a consuming `check` that fails replies `ok: false` and has
+    /// marked nothing read. A client shows no mail for that reply, so a
+    /// cursor that had already moved would cost it the page, and the count
+    /// of what the retention cap dropped along with it.
+    #[tokio::test]
+    async fn a_failed_consuming_check_leaves_its_mail_for_the_next_check() {
+        let dir = crate::test_support::Scratch::new("sh-rpc-store-id");
+        let db_path = dir.join("mailbox.sqlite3");
+        let registry = Registry::new(
+            vec!["writer_agent".to_owned()],
+            Mailbox::open(&db_path).unwrap(),
+        );
+        let (server, client_side) = UnixStream::pair().expect("socketpair");
+        let client = offline_client().await;
+        let conn_registry = registry.clone();
+        tokio::spawn(async move {
+            let _ = handle_conn(server, client, conn_registry).await;
+        });
+        let (read_half, mut write) = client_side.into_split();
+        let mut read = BufReader::new(read_half);
+        let hello = json!({"op": "hello", "persona": "writer_agent"});
+        call(&mut write, &mut read, hello).await;
+        for i in 0..5 {
+            deliver(&registry, "writer_agent", &format!("$e{i}")).await;
+        }
+        let gc = registry.mailbox.gc_with_cap("writer_agent", 3);
+        gc.await.unwrap();
+
+        // A reply with mail carries a token built from the store id. Make
+        // the id unreadable, as it is in a damaged store, from outside the
+        // daemon's own connection.
+        let store = rusqlite::Connection::open(&db_path).unwrap();
+        let id: String = store
+            .query_row("SELECT value FROM store_identity", [], |row| row.get(0))
+            .unwrap();
+        store
+            .execute("UPDATE store_identity SET value = x'00'", [])
+            .unwrap();
+        // Three unread rows, one to a page: a cursor that moved with each
+        // failure would leave the fourth check an empty mailbox to report.
+        for attempt in 1..=4 {
+            let check = json!({"op": "check", "limit": 1});
+            let reply = call(&mut write, &mut read, check).await;
+            assert_eq!(reply["ok"], false, "attempt {attempt}: {reply}");
+            assert!(
+                reply["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("reading mailbox store identity"),
+                "attempt {attempt}: {reply}"
+            );
+        }
+        store
+            .execute("UPDATE store_identity SET value = ?1", [id])
+            .unwrap();
+
+        let reply = call(&mut write, &mut read, json!({"op": "check"})).await;
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(event_ids(&reply), ["$e2", "$e3", "$e4"]);
+        assert_eq!(reply["evicted_unread"], 2, "{reply}");
     }
 
     #[test]
