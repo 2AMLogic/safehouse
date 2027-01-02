@@ -477,38 +477,40 @@ pub fn render_parts(
 /// that — [`sanitize_link_event`] applies the same allowlist here, at the
 /// only place that renders.
 ///
-/// The parsed events are collected once, because a colour opener can only be
-/// accepted after its closer has been seen ([`pair_color_tags`]). Everything
-/// after that is one lazy pass straight into the HTML writer.
+/// Only collect events when the body could contain a colour opener. Accepting
+/// one requires looking ahead for its closer ([`pair_color_tags`]).
 fn push_body(body: &str, plain: &mut String, html: &mut String) {
     use pulldown_cmark::{html::push_html, CowStr, Event, Options, Parser};
-    let parsed: Vec<(Event<'_>, std::ops::Range<usize>)> =
-        Parser::new_ext(body, Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES)
-            .into_offset_iter()
-            .collect();
-    let colors = pair_color_tags(&parsed);
+    use std::ops::Range;
 
-    plain.reserve(body.len());
+    let parsed = Parser::new_ext(body, Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES)
+        .into_offset_iter();
     let mut copied_to = 0;
     let mut open_links = Vec::new();
-    let events = parsed
-        .into_iter()
-        .zip(colors)
-        .filter_map(|((event, range), color)| match (event, color) {
-            (Event::InlineHtml(_), Some(markup)) => {
-                // Validated colour wrapper: drop its source from the plain
-                // fallback, and emit the freshly built markup for the HTML.
-                plain.push_str(&body[copied_to..range.start]);
-                copied_to = range.end;
-                Some(Event::InlineHtml(CowStr::from(markup)))
+    let render = |((event, Range { start, end }), color)| match (event, color) {
+        (Event::InlineHtml(_), Some(markup)) => {
+            // Validated colour wrapper: drop its source from the plain
+            // fallback, and emit the freshly built markup for the HTML.
+            if copied_to == 0 {
+                plain.reserve(body.len());
             }
-            (Event::Html(raw) | Event::InlineHtml(raw), _) => Some(Event::Text(raw)),
-            (other, _) => sanitize_link_event(&mut open_links, other),
-        });
+            plain.push_str(&body[copied_to..start]);
+            copied_to = end;
+            Some(Event::InlineHtml(CowStr::from(markup)))
+        }
+        (Event::Html(raw) | Event::InlineHtml(raw), _) => Some(Event::Text(raw)),
+        (other, _) => sanitize_link_event(&mut open_links, other),
+    };
     let body_start = html.len();
-    push_html(html, events);
-    // The closure above fills `plain` as the writer pulls events, so the text
-    // after the last colour wrapper can only be added once the writer is done.
+    if body.contains(COLOR_ATTRIBUTE_PREFIX) {
+        let parsed: Vec<_> = parsed.collect();
+        let colors = pair_color_tags(&parsed);
+        push_html(html, parsed.into_iter().zip(colors).filter_map(render));
+    } else {
+        push_html(html, parsed.map(|item| (item, None)).filter_map(render));
+    }
+    // Append the tail after the writer has pulled every event. With no accepted
+    // tags, this copies the entire body once the parser has been dropped.
     plain.push_str(&body[copied_to..]);
     // The writer ends its last block with a newline. Trim the body alone: the
     // header before it is not this function's to shorten.
@@ -579,11 +581,13 @@ fn parse_color_tag(raw: &str) -> Option<ColorTag<'_>> {
     Some(ColorTag::Open(name, color))
 }
 
+const COLOR_ATTRIBUTE_PREFIX: &str = "data-mx-color=";
+
 /// Exactly one quoted hex colour, with only spaces or tabs around the attribute.
 fn parse_color_attribute(rest: &str) -> Option<&str> {
     let rest = rest
         .trim_start_matches([' ', '\t'])
-        .strip_prefix("data-mx-color=")?;
+        .strip_prefix(COLOR_ATTRIBUTE_PREFIX)?;
     let quote = match rest.as_bytes().first()? {
         b'"' => '"',
         b'\'' => '\'',
@@ -2005,9 +2009,23 @@ mod tests {
     fn render_nested_link_and_image_close_only_their_own_tag() {
         // #471: the link filter sees one event at a time. The end of a dropped
         // image must not close the kept link around it, and an image that
-        // became a link still closes inside a dropped link. The colour wrapper
-        // and the text after it reach both outputs.
+        // became a link still closes inside a dropped link.
+        let literal =
+            "[<span>![logo](img/logo.png)</span> docs](https://example.org/docs) then more";
+        let with_code = format!("{literal} `data-mx-color=`");
         for (body, plain_body, html_body) in [
+            (
+                // Without a colour attribute the streamed span stays escaped.
+                literal,
+                literal,
+                "<p><a href=\"https://example.org/docs\">&lt;span&gt;logo&lt;/span&gt; docs</a> then more</p>",
+            ),
+            (
+                // The code span triggers pairing but authorizes no markup.
+                with_code.as_str(),
+                with_code.as_str(),
+                "<p><a href=\"https://example.org/docs\">&lt;span&gt;logo&lt;/span&gt; docs</a> then more <code>data-mx-color=</code></p>",
+            ),
             (
                 // Relative image inside an HTTPS link.
                 "[<span data-mx-color=\"#21918c\">![logo](img/logo.png)</span> docs](https://example.org/docs) then more",
