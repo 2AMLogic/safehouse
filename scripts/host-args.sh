@@ -37,7 +37,8 @@ parse_host_args() {
 		case "$1" in
 		-h | --help) usage ;;
 		--host | --user)
-			if [ "$1" = --user ] && [ "$allow_user" != yes ]; then
+			# [[ ]] matches --user as the case above does, nocasematch included.
+			if [[ "$1" == --user ]] && [ "$allow_user" != yes ]; then
 				die "unknown argument: $1 (try --help)"
 			fi
 			[ -n "${2:-}" ] || die "$1 requires a value"
