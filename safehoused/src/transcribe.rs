@@ -547,14 +547,53 @@ pub fn render_command(cfg: &TranscribeConfig, truncate_to_seconds: Option<u64>) 
         .collect()
 }
 
-/// Trim and bound a transcriber's stdout.
-fn clamp_transcript(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.chars().count() <= MAX_TRANSCRIPT_CHARS {
-        return trimmed.to_owned();
+/// The transcript left over when the cut falls inside the text.
+const TRUNCATED: &str = "… (transcript truncated)";
+
+/// Trim and bound a transcriber's stdout (#778). The result is what trimming
+/// the whole [`String::from_utf8_lossy`] decode would give, but a long buffer
+/// is never decoded into a second one first: one bad byte at the end of the
+/// kept MiB used to cost a 3 MiB copy before the cut. At most
+/// [`MAX_TRANSCRIPT_CHARS`] bytes are at most that many characters, so they
+/// are simply decoded; longer buffers are walked as they are decoded.
+fn clamp_transcript(raw: &[u8]) -> String {
+    if raw.len() <= MAX_TRANSCRIPT_CHARS {
+        return String::from_utf8_lossy(raw).trim().to_owned();
     }
-    let kept: String = trimmed.chars().take(MAX_TRANSCRIPT_CHARS).collect();
-    format!("{kept}… (transcript truncated)")
+    let mut chars = decoded(raw).peekable();
+    while matches!(chars.peek(), Some(c) if c.is_whitespace()) {
+        chars.next();
+    }
+    // Nothing left but whitespace: no text, and nothing kept.
+    let Some(first) = chars.next() else {
+        return String::new();
+    };
+    let mut kept = String::with_capacity(MAX_TRANSCRIPT_CHARS + TRUNCATED.len());
+    kept.push(first);
+    // Where the text ends: trailing whitespace is dropped unless the cut
+    // follows it, as `str::trim` followed by a character cut would.
+    let mut text_len = kept.len();
+    for c in chars.by_ref().take(MAX_TRANSCRIPT_CHARS - 1) {
+        kept.push(c);
+        if !c.is_whitespace() {
+            text_len = kept.len();
+        }
+    }
+    if chars.any(|c| !c.is_whitespace()) {
+        kept.push_str(TRUNCATED);
+    } else {
+        kept.truncate(text_len);
+    }
+    kept
+}
+
+/// The characters of a lossy UTF-8 decode of `raw`, without the string: each
+/// valid span's, then one U+FFFD per nonempty invalid span.
+fn decoded(raw: &[u8]) -> impl Iterator<Item = char> + '_ {
+    raw.utf8_chunks().flat_map(|chunk| {
+        let damaged = (!chunk.invalid().is_empty()).then_some(char::REPLACEMENT_CHARACTER);
+        chunk.valid().chars().chain(damaged)
+    })
 }
 
 /// The transcription runtime: config plus the single-flight slot. Constructed
@@ -823,7 +862,7 @@ impl Transcriber {
             };
             return Err((kind, exit_message(program, &output)));
         }
-        Ok(clamp_transcript(&String::from_utf8_lossy(&output.stdout)))
+        Ok(clamp_transcript(&output.stdout))
     }
 }
 
@@ -1874,9 +1913,143 @@ mod tests {
 
     #[test]
     fn an_absurd_transcript_is_length_clamped() {
-        let huge = "x".repeat(MAX_TRANSCRIPT_CHARS + 500);
+        let huge = vec![b'x'; MAX_TRANSCRIPT_CHARS + 500];
         let clamped = clamp_transcript(&huge);
-        assert!(clamped.ends_with("… (transcript truncated)"));
-        assert!(clamped.chars().count() < huge.chars().count());
+        assert_eq!(
+            clamped,
+            format!("{}{TRUNCATED}", "x".repeat(MAX_TRANSCRIPT_CHARS))
+        );
+    }
+
+    // --- the clamp decodes only what it keeps (#778) -----------------------
+
+    /// The clamp before #778, on the whole decoded buffer: the oracle for
+    /// the streaming one.
+    fn legacy_clamp(raw: &[u8]) -> String {
+        let decoded = String::from_utf8_lossy(raw);
+        let trimmed = decoded.trim();
+        if trimmed.chars().count() <= MAX_TRANSCRIPT_CHARS {
+            return trimmed.to_owned();
+        }
+        let kept: String = trimmed.chars().take(MAX_TRANSCRIPT_CHARS).collect();
+        format!("{kept}{TRUNCATED}")
+    }
+
+    #[test]
+    fn the_clamp_matches_decoding_the_whole_buffer_first() {
+        const CUT: usize = MAX_TRANSCRIPT_CHARS;
+        let fillers = ["x", "語", "é", "\u{3000}", " ", "\n\t"];
+        let edges = ["", " ", "\n", "\u{a0}\u{2028}", " \u{3000} "];
+        let tails = ["", " ", " \n", "\t y", "\u{3000}\u{fffd}"];
+        let mut compared = 0;
+        for filler in fillers {
+            for lead in edges {
+                for tail in tails {
+                    for n in [CUT - 2, CUT - 1, CUT, CUT + 1, CUT + 2] {
+                        let short = format!("{lead}{}{tail}", filler.repeat(n));
+                        // Padding past the simple-decode path: trailing, it is
+                        // trimmed away; with text after it, it is kept and the
+                        // marker follows.
+                        let padded = format!("{short}{}", " \n".repeat(CUT / 2 + 1));
+                        let resumed = format!("{padded}y");
+                        for raw in [short, padded, resumed] {
+                            assert_eq!(
+                                clamp_transcript(raw.as_bytes()),
+                                legacy_clamp(raw.as_bytes()),
+                                "{raw:?}"
+                            );
+                            compared += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(compared, 6 * 5 * 5 * 5 * 3);
+    }
+
+    #[test]
+    fn malformed_bytes_read_as_the_lossy_decode_wherever_they_fall() {
+        // A bad byte as the 16,000th character is kept, not skipped over.
+        let mut raw = vec![b'x'; MAX_TRANSCRIPT_CHARS - 1];
+        raw.extend_from_slice(b"\xff trailing text");
+        assert_eq!(
+            clamp_transcript(&raw),
+            format!(
+                "{}\u{fffd}{TRUNCATED}",
+                "x".repeat(MAX_TRANSCRIPT_CHARS - 1)
+            )
+        );
+        // A scalar split by the kept-MiB boundary is one U+FFFD after the
+        // padding that is skipped, with nothing left to mark.
+        let mut raw = vec![b' '; MAX_STDOUT_BYTES as usize - 3];
+        raw.extend_from_slice(b"x\xe8\xaa");
+        assert_eq!(clamp_transcript(&raw), "x\u{fffd}");
+        // Every malformed sequence, at each end and across the cut.
+        let bad: [&[u8]; 6] = [
+            b"\xff",
+            b"\xc3\x28",
+            b"\xe8\xaa",
+            b"\xed\xa0\x80",
+            b"\xf4\x90\x80\x80",
+            b"\xff\xfe\xfd",
+        ];
+        let n = MAX_TRANSCRIPT_CHARS;
+        for bad in bad {
+            let mut lead = vec![b' '; n + 1];
+            lead.extend_from_slice(bad);
+            let mut cut = vec![b'x'; n - 1];
+            cut.extend_from_slice(bad);
+            cut.extend_from_slice(b" tail");
+            let mut across = vec![b'x'; n - 3];
+            across.extend_from_slice(bad);
+            across.extend_from_slice(bad);
+            across.extend_from_slice(&vec![b'y'; n]);
+            for raw in [bad.to_vec(), lead, cut, across] {
+                assert_eq!(
+                    clamp_transcript(&raw),
+                    legacy_clamp(&raw),
+                    "{bad:?}: {raw:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_malformed_megabyte_through_cat_is_clamped_live_and_on_backfill() {
+        // `cat` echoes the audio, so the kept MiB is malformed: ending in a
+        // bad byte past the cut, or ending in a scalar the boundary splits,
+        // after padding. Either way the transcript is cut from the bytes.
+        let mut bad_tail = vec![b'x'; MAX_STDOUT_BYTES as usize - 1];
+        bad_tail.push(0xff);
+        let mut split = vec![b' '; MAX_STDOUT_BYTES as usize - 2];
+        split.extend_from_slice(b"x\xe8\xaa\x9e");
+        let t = Transcriber::open(cfg(&["/bin/cat"])).unwrap();
+        let note = voice_note(Some(41_500), None);
+        for (audio, transcript) in [
+            (
+                bad_tail,
+                format!("{}{TRUNCATED}", "x".repeat(MAX_TRANSCRIPT_CHARS)),
+            ),
+            (split, "x\u{fffd}".to_owned()),
+        ] {
+            let live = t
+                .transcribe(&note, || {
+                    let audio = audio.clone();
+                    async move { Ok::<_, String>(audio) }
+                })
+                .await;
+            let backfill = t
+                .transcribe_backfill(&note, || {
+                    let audio = audio.clone();
+                    async move { Ok::<_, String>(audio) }
+                })
+                .await;
+            let expected = Transcription::Transcribed {
+                body: format!("🎙 (voice note, 0:42) {transcript}"),
+                transcript,
+            };
+            assert_eq!(live, expected);
+            assert_eq!(backfill, expected);
+        }
     }
 }

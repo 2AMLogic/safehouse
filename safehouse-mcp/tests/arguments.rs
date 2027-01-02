@@ -3,17 +3,13 @@
 //! with the command skipped, which a script reads as the command having run.
 
 mod common;
+#[path = "common/daemon.rs"]
+mod daemon;
 
-use std::{
-    fs,
-    io::{BufRead, BufReader, ErrorKind, Write},
-    os::unix::net::UnixListener,
-    path::Path,
-    process::Output,
-    thread,
-};
+use std::{fs, os::unix::net::UnixListener, panic::catch_unwind, path::Path, process::Output};
 
 use common::{finish, shim};
+use daemon::{assert_no_connection, serve_one};
 use serde_json::{json, Value};
 use tempfile::tempdir;
 
@@ -26,11 +22,6 @@ fn run(socket: &Path, args: &[&str]) -> Output {
 
 fn text(stream: &[u8]) -> &str {
     std::str::from_utf8(stream).unwrap()
-}
-
-fn assert_no_connection(listener: &UnixListener) {
-    listener.set_nonblocking(true).unwrap();
-    assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
 }
 
 /// The usage text, on stdout, from a run that succeeded.
@@ -105,26 +96,13 @@ fn a_help_or_version_word_given_as_a_value_fails_and_reaches_no_daemon() {
     assert!(!err.contains("SAFEHOUSED_SOCKET"), "{err}");
 }
 
-/// A daemon for one command: answers `hello`, accepts the op that follows and
-/// returns it.
-fn accept_one(socket: &Path) -> thread::JoinHandle<Value> {
-    let listener = UnixListener::bind(socket).unwrap();
-    thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
-        let hello: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
-        assert_eq!(hello, json!({"id": 0, "op": "hello", "persona": "tester"}));
-        writeln!(stream, "{}", json!({"id": 0, "ok": true})).unwrap();
-        let op = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
-        writeln!(stream, "{}", json!({"id": 1, "ok": true})).unwrap();
-        op
-    })
-}
-
 /// Only the four words are held back: any other value is sent as it was given,
-/// leading dashes and all.
+/// leading dashes and all. A daemon for one command answers `hello`, accepts
+/// the op that follows and returns it.
 #[test]
 fn any_other_leading_dash_value_reaches_the_daemon_as_given() {
+    let hello_reply = json!({"id": 0, "ok": true});
+    let accepted = json!({"id": 1, "ok": true});
     for value in ["--other", "--helpful", "-v", "--"] {
         for (args, expected) in [
             (
@@ -138,12 +116,40 @@ fn any_other_leading_dash_value_reaches_the_daemon_as_given() {
         ] {
             let dir = tempdir().unwrap();
             let socket = dir.path().join("daemon.sock");
-            let daemon = accept_one(&socket);
-            let output = run(&socket, &args);
-            assert_eq!(daemon.join().unwrap(), expected, "{args:?}");
+            let (op, output) = serve_one(&socket, &hello_reply, &format!("{accepted}\n"), || {
+                run(&socket, &args)
+            });
+            assert_eq!(op, expected, "{args:?}");
             assert!(output.status.success(), "{args:?}: {output:?}");
             let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
-            assert_eq!(reply, json!({"id": 1, "ok": true}), "{args:?}");
+            assert_eq!(reply, accepted, "{args:?}");
+        }
+    }
+}
+
+/// #757: a stub daemon waits for a call only as long as its command runs. A
+/// command that exits without calling, whether it was answered or refused,
+/// fails the test with what it printed. The wait used to have no end.
+#[test]
+fn a_command_that_exits_without_calling_fails_its_daemon_with_its_output() {
+    for (args, printed) in [
+        (&["--version"][..], VERSION),
+        (
+            &["send", "--to", "*", "--body", "--version"],
+            "--body cannot take",
+        ),
+    ] {
+        let dir = tempdir().unwrap();
+        let socket = dir.path().join("daemon.sock");
+        let failure = catch_unwind(|| {
+            serve_one(&socket, &json!({"id": 0, "ok": true}), "", || {
+                run(&socket, args)
+            })
+        })
+        .unwrap_err();
+        let failure = failure.downcast_ref::<String>().unwrap();
+        for expected in ["the client finished without connecting", printed] {
+            assert!(failure.contains(expected), "{args:?}: {failure}");
         }
     }
 }
