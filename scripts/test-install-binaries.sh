@@ -46,12 +46,14 @@ pass "installed shim runs --version and installed daemon answers --schema-versio
 
 printf '#!/bin/sh\necho stale\n' >"$BIN_DIR/safehouse-mcp"
 cp "$BIN_DIR/safehouse-mcp" "$BIN_DIR/safehoused"
-outside "$INSTALL" --binaries-only || fail "installer --binaries-only failed on rerun"
+# On Linux, exporting Cargo's full JSON stream can exceed the per-variable
+# limit and prevent the installer from launching the next command.
+outside bash -a "$INSTALL" --binaries-only || fail "installer --binaries-only failed on rerun with automatic export"
 [ "$(outside safehouse-mcp --version)" = "safehouse-mcp $want" ] || fail "rerun left the stale safehouse-mcp in place"
 [[ "$(outside safehoused --schema-version)" =~ ^[1-9][0-9]*$ ]] || fail "rerun left the stale safehoused in place"
 cmp -s "$ROOT/target/release/safehouse-mcp" "$BIN_DIR/safehouse-mcp" || fail "rerun did not replace the stale safehouse-mcp"
 cmp -s "$ROOT/target/release/safehoused" "$BIN_DIR/safehoused" || fail "rerun did not replace the stale safehoused"
-pass "rerun replaces a stale safehouse-mcp and safehoused"
+pass "rerun with automatic export replaces a stale safehouse-mcp and safehoused"
 
 # The installer must install what its own build produced, wherever Cargo put
 # it, and never whatever is sitting in the checkout's target/release.
@@ -118,5 +120,36 @@ CARGO_TARGET_DIR="$T/target-three" CARGO_BUILD_TARGET="$host" outside "$FIX_INST
 	fail "installer failed with a build target set"
 installed_from four "$T/target-three/$host/release" "build target set"
 pass "with a build target set, the pair comes from the per-target directory, not the earlier build beside it"
+
+# Report both paths for a new build before introducing a fault. Neither
+# installed binary should change, even if only the second path is unusable.
+generation five
+mkdir "$T/stubs"
+cat >"$T/stubs/cargo" <<'EOF'
+#!/usr/bin/env bash
+set -eu
+"$REAL_CARGO" "$@"
+case "$FAULT" in
+build) echo "simulated build failure" >&2; exit 101 ;;
+malformed) echo '{' ;;
+duplicate) "$REAL_CARGO" "$@" ;;
+missing) mv target/release/safehouse-mcp target/release/missing ;;
+esac
+EOF
+chmod +x "$T/stubs/cargo"
+
+reject_build() {
+	local rc=0
+	in_fixture REAL_CARGO="$(command -v cargo)" PATH="$T/stubs:$PATH" FAULT="$1" \
+		"$FIX_INSTALL" --binaries-only >/dev/null 2>"$T/err" || rc=$?
+	[ "$rc" -eq "$2" ] || fail "$1: installer exited $rc, expected $2: $(cat "$T/err")"
+	grep -qF "$3" "$T/err" || fail "$1: wrong diagnostic: $(cat "$T/err")"
+	installed_from four "$T/target-three/$host/release" "$1"
+	pass "$1: installer exited $rc and kept both installed binaries"
+}
+reject_build build 101 "simulated build failure"
+reject_build malformed 1 "could not decode Cargo build messages"
+reject_build duplicate 1 "usable path for the safehoused executable"
+reject_build missing 1 "usable path for the safehouse-mcp executable"
 
 echo "all passed"
