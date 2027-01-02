@@ -28,13 +28,13 @@
 
 use std::{
     fs::{self, File, OpenOptions},
-    io::{ErrorKind, Write},
+    io::{self, ErrorKind, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 
 use anyhow::{Context, Result};
-use base64::Engine as _;
+use base64::{engine::general_purpose::STANDARD, read::DecoderReader, Engine as _};
 use serde_json::{json, Value};
 
 use crate::{guard, tool_error, tool_text, AfterDelivery, Response};
@@ -58,45 +58,75 @@ pub const INLINE_TEXT_MAX: usize = 32 * 1024;
 /// error, so a larger image is saved to a file and its path returned instead.
 pub const INLINE_IMAGE_MAX: usize = 3 * 1024 * 1024;
 
+/// Padded Base64 uses four characters per group of up to three bytes.
+const INLINE_IMAGE_BASE64_MAX: usize = INLINE_IMAGE_MAX.div_ceil(3) * 4;
+
 /// The image types the daemon reports and MCP image content carries, each
 /// with the extension a saved copy gets.
-const IMAGES: [(&str, &str); 4] = [
-    ("image/png", "png"),
-    ("image/jpeg", "jpg"),
-    ("image/gif", "gif"),
-    ("image/webp", "webp"),
-];
+fn image_extension(content_type: &str) -> Option<&'static str> {
+    match content_type {
+        "image/png" => Some("png"),
+        "image/jpeg" => Some("jpg"),
+        "image/gif" => Some("gif"),
+        "image/webp" => Some("webp"),
+        _ => None,
+    }
+}
 
-/// One attachment, decoded and checked, as the daemon described it.
-#[derive(Debug, PartialEq, Eq)]
-pub struct Attachment {
+fn data_base64(reply: &Value) -> Result<&str> {
+    reply
+        .get("data_base64")
+        .and_then(Value::as_str)
+        .context("fetch_media reply carries no data_base64")
+}
+
+/// Attachment metadata checked against the decoded byte count.
+struct Attachment {
     /// The daemon's echo of the request.
-    pub event_id: Option<String>,
+    event_id: Option<String>,
     /// Decided by the daemon from the bytes, not taken from the sender.
-    pub content_type: String,
+    content_type: String,
     /// The sender's name, flattened for display.
-    pub name_display: String,
-    pub bytes: Vec<u8>,
+    name_display: String,
+    size: u64,
 }
 
 impl Attachment {
-    /// Decode a successful reply before doing any file I/O.
-    fn from_reply(reply: &Value) -> Result<Self> {
-        let encoded = reply
-            .get("data_base64")
-            .and_then(Value::as_str)
-            .context("fetch_media reply carries no data_base64")?;
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(encoded)
+    /// Use the encoded length and MIME type only to choose how to decode.
+    /// Report errors in the same order on both paths, checking the Base64
+    /// before the declared size and then the content type.
+    fn inline_image(reply: &Value) -> Result<Option<Self>> {
+        let encoded = data_base64(reply)?;
+        let image = reply["content_type"].as_str().and_then(image_extension);
+        if image.is_none() || encoded.len() > INLINE_IMAGE_BASE64_MAX {
+            return Ok(None);
+        }
+
+        // The image block reuses the Base64. Count the bytes without keeping
+        // them and read to EOF to catch any data after padding.
+        let mut decoder = DecoderReader::new(encoded.as_bytes(), &STANDARD);
+        let decoded = io::copy(&mut decoder, &mut io::sink())
             .context("fetch_media reply has invalid base64")?;
+        let attachment = Self::from_reply(reply, decoded)?;
+        Ok((decoded <= INLINE_IMAGE_MAX as u64).then_some(attachment))
+    }
+
+    /// CLI saves and all other MCP results need the decoded bytes.
+    fn decode(reply: &Value) -> Result<(Self, Vec<u8>)> {
+        let bytes = STANDARD
+            .decode(data_base64(reply)?)
+            .context("fetch_media reply has invalid base64")?;
+        Ok((Self::from_reply(reply, bytes.len() as u64)?, bytes))
+    }
+
+    fn from_reply(reply: &Value, decoded: u64) -> Result<Self> {
         let size = reply
             .get("size")
             .and_then(Value::as_u64)
             .context("fetch_media reply carries no size")?;
         anyhow::ensure!(
-            size == bytes.len() as u64,
-            "fetch_media reply says {size} bytes but decoded to {}",
-            bytes.len()
+            size == decoded,
+            "fetch_media reply says {size} bytes but decoded to {decoded}"
         );
         let content_type = reply
             .get("content_type")
@@ -120,28 +150,17 @@ impl Attachment {
             } else {
                 name_display
             },
-            bytes,
+            size,
         })
-    }
-
-    /// The daemon's `(MIME type, extension)` when the attachment is an image
-    /// the shim hands over inline.
-    fn image(&self) -> Option<(&'static str, &'static str)> {
-        IMAGES
-            .iter()
-            .copied()
-            .find(|(mime, _)| *mime == self.content_type)
     }
 
     /// The extension of a saved copy, from the daemon's content type alone.
     fn extension(&self) -> Option<&'static str> {
-        self.image()
-            .map(|(_, extension)| extension)
-            .or(match self.content_type.as_str() {
-                "application/pdf" => Some("pdf"),
-                "text/plain" => Some("txt"),
-                _ => None,
-            })
+        image_extension(&self.content_type).or(match self.content_type.as_str() {
+            "application/pdf" => Some("pdf"),
+            "text/plain" => Some("txt"),
+            _ => None,
+        })
     }
 
     fn is_text(&self) -> bool {
@@ -158,10 +177,12 @@ impl Attachment {
             .unwrap_or_default();
         format!(
             "Attachment \"{}\" ({}, {} bytes).{event}",
-            self.name_display,
-            self.content_type,
-            self.bytes.len()
+            self.name_display, self.content_type, self.size
         )
+    }
+
+    fn introduction(&self) -> String {
+        format!("{UNTRUSTED_ATTACHMENT_NOTICE}\n{}", self.summary())
     }
 }
 
@@ -330,34 +351,28 @@ pub fn tool_result(reply: Value, dir: &Path) -> Result<Response> {
 
 /// Prepare a successful result, keeping any private copy under guard.
 fn deliver(mut reply: Value, dir: &Path) -> Result<Response> {
-    // Checked before anything is taken from the reply.
-    let attachment = Attachment::from_reply(&reply)?;
-    let introduction = || format!("{UNTRUSTED_ATTACHMENT_NOTICE}\n{}", attachment.summary());
-    let image = attachment.image();
-    let size = attachment.bytes.len();
-
-    if let Some((mime, _)) = image.filter(|_| size <= INLINE_IMAGE_MAX) {
+    if let Some(attachment) = Attachment::inline_image(&reply)? {
         let mut result = json!({
             "content": [
-                {"type": "text", "text": introduction()},
-                {"type": "image", "mimeType": mime},
+                {"type": "text", "text": attachment.introduction()},
+                {"type": "image", "mimeType": attachment.content_type},
             ],
             "isError": false,
         });
-        // `from_reply` decoded this string strictly, which only the
-        // canonical encoding of the bytes passes, so it is the image data
-        // as it stands: no second encoding. Interpolating it in json!
-        // would copy up to 4 MiB, so it is moved in afterwards.
+        // Strict decoding verified this exact string. Interpolating it in
+        // json! would copy up to 4 MiB, so move it in afterwards.
         result["content"][1]["data"] = reply["data_base64"].take();
         return Ok(Response::plain(result));
     }
+    let (attachment, bytes) = Attachment::decode(&reply)?;
     // Only an inline image needs the base64. Release it before any file I/O.
     drop(reply);
+    let size = attachment.size;
 
     // The daemon types text from the bytes, so this is UTF-8 unless the reply
     // is not what it claims; a file is the honest form for that too.
     let text = if attachment.is_text() {
-        std::str::from_utf8(&attachment.bytes).ok()
+        std::str::from_utf8(&bytes).ok()
     } else {
         None
     };
@@ -367,7 +382,7 @@ fn deliver(mut reply: Value, dir: &Path) -> Result<Response> {
         let (shown, cut) = inline(text);
         let mut block = guard::fenced(format!("{}\n{shown}", attachment.summary()));
         let after_delivery = if cut {
-            let (path, staging) = save_private(dir, &attachment.bytes, attachment.extension())?;
+            let (path, staging) = save_private(dir, &bytes, attachment.extension())?;
             block.push_str(&format!(
                 "TRUNCATED: only the first {} of {} bytes are shown above. The full attachment is at {}.\n",
                 shown.len(),
@@ -381,9 +396,9 @@ fn deliver(mut reply: Value, dir: &Path) -> Result<Response> {
         return Ok(text_result(block, after_delivery));
     }
 
-    let (path, staging) = save_private(dir, &attachment.bytes, attachment.extension())?;
-    let mut text = introduction();
-    if image.is_some() {
+    let (path, staging) = save_private(dir, &bytes, attachment.extension())?;
+    let mut text = attachment.introduction();
+    if image_extension(&attachment.content_type).is_some() {
         text.push_str(&format!(
             "\nToo large to show inline ({size} bytes; the limit is {INLINE_IMAGE_MAX} bytes), so it is saved as a file."
         ));
@@ -409,15 +424,12 @@ pub fn cli_reply(reply: Value, output: Option<&Path>, dir: &Path) -> Result<Resp
     if !succeeded(&reply) {
         return Ok(Response::plain(refusal(reply)));
     }
-    let attachment = Attachment::from_reply(&reply)?;
+    let (attachment, bytes) = Attachment::decode(&reply)?;
     drop(reply);
     let (path, after_delivery) = match output {
-        Some(output) => (
-            save_to(output, &attachment.bytes, dir)?,
-            AfterDelivery::None,
-        ),
+        Some(output) => (save_to(output, &bytes, dir)?, AfterDelivery::None),
         None => {
-            let (path, staging) = save_private(dir, &attachment.bytes, attachment.extension())?;
+            let (path, staging) = save_private(dir, &bytes, attachment.extension())?;
             (path, AfterDelivery::Keep(staging))
         }
     };
@@ -425,7 +437,7 @@ pub fn cli_reply(reply: Value, output: Option<&Path>, dir: &Path) -> Result<Resp
         "ok": true,
         "content_type": attachment.content_type,
         "name_display": attachment.name_display,
-        "size": attachment.bytes.len(),
+        "size": attachment.size,
         "path": path,
         "untrusted_content": UNTRUSTED_ATTACHMENT_NOTICE,
     });
@@ -472,6 +484,7 @@ fn succeeded(reply: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::counting_alloc::LARGEST_ALLOCATION;
     use crate::media_fixture::fresh_base;
     use crate::media_reply::{b64, media_reply};
 
@@ -892,6 +905,12 @@ mod tests {
         invalid_base64["data_base64"] = json!("%%% not base64 %%%");
         let mut trailing = good.clone();
         trailing["data_base64"] = json!(format!("{}AAAA", b64(PNG)));
+        // The padding ends DecoderReader's first 1024-byte read. Even though
+        // that prefix matches the declared size, the next read must fail.
+        let mut after_padding = media_reply("$abc:example.org", "image/png", "p.png", &[0; 767]);
+        let padded = after_padding["data_base64"].as_str().unwrap();
+        assert_eq!(padded.len(), 1024);
+        after_padding["data_base64"] = json!(format!("{padded}AAAA"));
         // An inline image reuses the reply's string, so a spelling that
         // encoding the bytes would not produce must never decode: each of
         // these would otherwise be the one byte `A` (`QQ==`), as declared.
@@ -907,6 +926,11 @@ mod tests {
         no_size.as_object_mut().unwrap().remove("size");
         let mut no_type = good.clone();
         no_type.as_object_mut().unwrap().remove("content_type");
+        // Choosing how to decode must not change which error comes first.
+        let mut invalid_without_size = no_size.clone();
+        invalid_without_size["data_base64"] = json!("QR==");
+        let mut no_size_or_type = no_type.clone();
+        no_size_or_type.as_object_mut().unwrap().remove("size");
         let mut no_data = good.clone();
         no_data.as_object_mut().unwrap().remove("data_base64");
         let refused = json!({"ok": false, "error": "that event carries no image or file"});
@@ -918,7 +942,9 @@ mod tests {
                 "that event carries no image or file",
             ),
             (invalid_base64, "invalid base64", "invalid base64"),
+            (invalid_without_size, "invalid base64", "invalid base64"),
             (trailing, "invalid base64", "invalid base64"),
+            (after_padding, "invalid base64", "invalid base64"),
             (unpadded, "invalid base64", "invalid base64"),
             (unused_bits, "invalid base64", "invalid base64"),
             (
@@ -927,6 +953,7 @@ mod tests {
                 "says 5 bytes but decoded to 11",
             ),
             (no_size, "carries no size", "carries no size"),
+            (no_size_or_type, "carries no size", "carries no size"),
             (
                 no_type,
                 "carries no content_type",
@@ -1101,9 +1128,17 @@ mod tests {
         let bytes = vec![0x89; INLINE_IMAGE_MAX];
         let fits = media_reply("$abc:example.org", "image/png", "fits.png", &bytes);
         let original = fits["data_base64"].as_str().unwrap().as_ptr();
-        let result = super::tool_result(fits, fresh_base().path())
-            .map(delivered)
-            .unwrap();
+        // Count only the handler, after the reply has been parsed. Allow
+        // room for the JSON and notice but never a decoded image buffer.
+        let inline_dir = fresh_base();
+        LARGEST_ALLOCATION.set(0);
+        let result = super::tool_result(fits, inline_dir.path()).unwrap();
+        let largest = LARGEST_ALLOCATION.get();
+        assert!(
+            largest < 64 * 1024,
+            "largest allocation was {largest} bytes"
+        );
+        let result = delivered(result);
         assert_eq!(result["content"][1]["type"], json!("image"));
         let data = result["content"][1]["data"].as_str().unwrap();
         assert_eq!(data.as_ptr(), original);
