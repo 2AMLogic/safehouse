@@ -77,6 +77,8 @@ jobs:
           # -p safehoused would drop the rustix process feature enabled by safehouse-mcp.
           cargo test --locked --workspace --bin safehoused rpc::tests::installer_report_names_bound_socket_byte_for_byte -- --exact
       # The real provisioner and shim, reused from the workspace build above.
+      # Also runs both wrappers against a recording cargo: a help flag in an
+      # option's value position must stop them before anything is sent (#711).
       - name: provision-host.sh invites the account the homeserver created
         run: scripts/test-provision-host.sh
 
