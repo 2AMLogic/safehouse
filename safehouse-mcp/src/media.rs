@@ -222,7 +222,7 @@ fn save_private(
     dir: &Path,
     bytes: &[u8],
     extension: Option<&str>,
-) -> Result<(String, tempfile::TempDir)> {
+) -> Result<(String, AfterDelivery)> {
     let root = protected_dir(dir)
         .with_context(|| format!("creating a directory under {}", dir.display()))?;
     printable_path(&root)?;
@@ -244,7 +244,7 @@ fn save_private(
         .mode(0o600)
         .open(&path)?;
     write_private(&mut file, bytes).context("writing the attachment")?;
-    Ok((reported, staging))
+    Ok((reported, AfterDelivery::Keep(staging)))
 }
 
 /// Both staging methods keep incomplete bytes away from the destination.
@@ -382,21 +382,21 @@ fn deliver(mut reply: Value, dir: &Path) -> Result<Response> {
         let (shown, cut) = inline(text);
         let mut block = guard::fenced(format!("{}\n{shown}", attachment.summary()));
         let after_delivery = if cut {
-            let (path, staging) = save_private(dir, &bytes, attachment.extension())?;
+            let (path, action) = save_private(dir, &bytes, attachment.extension())?;
             block.push_str(&format!(
                 "TRUNCATED: only the first {} of {} bytes are shown above. The full attachment is at {}.\n",
                 shown.len(),
                 size,
                 path
             ));
-            AfterDelivery::Keep(staging)
+            action
         } else {
             AfterDelivery::None
         };
         return Ok(text_result(block, after_delivery));
     }
 
-    let (path, staging) = save_private(dir, &bytes, attachment.extension())?;
+    let (path, after_delivery) = save_private(dir, &bytes, attachment.extension())?;
     let mut text = attachment.introduction();
     if image_extension(&attachment.content_type).is_some() {
         text.push_str(&format!(
@@ -406,7 +406,7 @@ fn deliver(mut reply: Value, dir: &Path) -> Result<Response> {
         text.push_str("\nNot valid UTF-8 despite its type, so it is saved as a file.");
     }
     text.push_str(&format!("\nSaved to: {path}"));
-    Ok(text_result(text, AfterDelivery::Keep(staging)))
+    Ok(text_result(text, after_delivery))
 }
 
 fn text_result(text: String, after_delivery: AfterDelivery) -> Response {
@@ -428,10 +428,7 @@ pub fn cli_reply(reply: Value, output: Option<&Path>, dir: &Path) -> Result<Resp
     drop(reply);
     let (path, after_delivery) = match output {
         Some(output) => (save_to(output, &bytes, dir)?, AfterDelivery::None),
-        None => {
-            let (path, staging) = save_private(dir, &bytes, attachment.extension())?;
-            (path, AfterDelivery::Keep(staging))
-        }
+        None => save_private(dir, &bytes, attachment.extension())?,
     };
     let mut printed = json!({
         "ok": true,
@@ -778,7 +775,7 @@ mod tests {
     #[test]
     fn saved_files_are_0600_in_a_0700_directory() {
         let base = fresh_base();
-        let (path, _staging) = save_private(base.path(), b"secret", Some("txt")).unwrap();
+        let (path, _after_delivery) = save_private(base.path(), b"secret", Some("txt")).unwrap();
         let path = PathBuf::from(path);
         let dir = path.parent().unwrap().strip_prefix(base.path()).unwrap();
         assert_eq!(mode(base.path(), &dir.display().to_string()), 0o700);

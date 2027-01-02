@@ -395,9 +395,9 @@ const PLACEHOLDER_HINTS: &[&str] = &[
 /// keyword next to it are all deliberately *not* matched.
 ///
 /// The prefix and JWT rules look inside each word too (#656): a token is
-/// refused whether it stands alone or is glued to an assignment, a JSON
-/// field, a URL path or markdown emphasis, because the room receives it
-/// either way.
+/// refused whether it stands alone or is glued to an assignment or several
+/// (`--build-arg=PAT=…`, #715), a JSON field, a URL path or markdown
+/// emphasis, because the room receives it either way.
 pub fn scan_secret(body: &str) -> Option<SecretFinding> {
     if let Some(kind) = pem_private_key(body) {
         return Some(SecretFinding {
@@ -477,19 +477,57 @@ fn pem_private_key(body: &str) -> Option<&'static str> {
     None
 }
 
+/// Markdown emphasis that is also in the token alphabet, so it does not end a
+/// run the way `*` does. No rule's prefix starts with either character.
+const EMPHASIS: [char; 2] = ['_', '~'];
+
 /// Every stretch of `word` the whole-token rules are asked about, in the
 /// order they are tried (#656). A stretch is a run of token characters:
 /// punctuation ends it, and so does a `/`, since a token that ran across a
 /// slash would only reach its minimum length by counting the path after it.
-/// Each run comes whole first and then, if it has an `=`, as the value after
-/// that first `=` — so `PAT=ghp_…` and `"token": "ghp_…"` are read as the
-/// token they carry, while a JWT with `=` padding is still seen intact
-/// rather than cut at every `=`. A run that ends a sentence loses its dots.
-/// Yields only slices of `word` and allocates nothing.
+///
+/// Each run is tried from its start and from after every `=` in it, always
+/// through to the run's end (#715). So `--build-arg=PAT=ghp_…` is read as the
+/// token it carries, while a JWT with `=` padding is still seen intact rather
+/// than cut at every `=`. Emphasis is dropped from each start. See
+/// [`token_endings`] for how closing emphasis and sentence dots are handled.
+///
+/// Yields only slices of `word` and allocates nothing. The end is trimmed
+/// once per run and each start is carried into the next, so a long run of
+/// `=`, `_` or `.` is not walked again for every candidate.
 fn tokens(word: &str) -> impl Iterator<Item = &str> {
     word.split(|c| !is_token_char(c) || c == '/')
-        .flat_map(|run| iter::once(run).chain(run.split_once('=').map(|(_, value)| value)))
-        .map(|token| token.trim_end_matches('.'))
+        .flat_map(token_endings)
+        .flat_map(|run| {
+            iter::successors(Some(run.trim_start_matches(EMPHASIS)), |rest| {
+                let (_, value) = rest.split_once('=')?;
+                Some(value.trim_start_matches(EMPHASIS))
+            })
+        })
+}
+
+/// Each place a token that closes `run` might end. `.`, `_` and `~` can belong
+/// to the token or to the text around it, and each rule needs its own answer:
+///
+/// 1. Everything trimmed, for AWS ids, which have an exact length.
+/// 2. Trailing underscores restored one segment at a time, for JWTs, whose
+///    alphabet has no `~`. In `payload_.________.~~`, the first dot separates
+///    segments and the second ends the sentence. A JWT has three segments, so
+///    there are at most three of these, and a long string of `._` pairs cannot
+///    make us rescan the run for every pair.
+/// 3. Only the sentence dots trimmed, for vendor tokens. Those have a minimum
+///    length and may end in any mix of `_` and `~`.
+fn token_endings(run: &str) -> impl Iterator<Item = &str> {
+    let bare = run.trim_end_matches(['.', '_', '~']);
+    let dotless = run.trim_end_matches('.');
+    iter::successors(Some(bare), move |candidate| {
+        let tail = &run[candidate.len()..];
+        let segment = tail.strip_prefix('.').unwrap_or(tail);
+        let rest = segment.strip_prefix('_')?.trim_start_matches('_');
+        Some(&run[..run.len() - rest.len()])
+    })
+    .take(4) // The bare run plus one ending per JWT segment.
+    .chain((dotless.len() > bare.len()).then_some(dotless))
 }
 
 /// The first rule that takes the whole of `token` for a credential: an AWS
@@ -1550,6 +1588,146 @@ mod tests {
             ] {
                 assert_eq!(scan_secret(&body).map(|f| f.rule), rule, "{body}");
             }
+        }
+    }
+
+    /// One token of each kind the whole-word rules know, with what a refusal
+    /// of it reports.
+    const LIVE_TOKENS: [(&str, &str, &str); 3] = [
+        (
+            "ghp_AbCdEfGhIjKlMnOpQrStUvWxYz0123456",
+            "GitHub personal access token",
+            "ghp_… (37 chars)",
+        ),
+        (
+            "AKIAIOSFODNN7ABCDEFG",
+            "AWS access key id",
+            "AKIA… (20 chars)",
+        ),
+        (
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dBjftJeZ4CVPmB92K27uhbUJU1p1r_wW1gFWFOEjXk",
+            "JSON Web Token",
+            "eyJh… (91 chars)",
+        ),
+    ];
+
+    #[test]
+    fn refuses_a_token_after_any_assignment_or_inside_emphasis() {
+        // #715: only the value after the first `=` was read, and `_` and `~`
+        // are token characters, so each of these passed.
+        for (token, rule, excerpt) in LIVE_TOKENS {
+            for body in [
+                format!("docker build --build-arg=NAME={token} ."),
+                format!("docker run --env=NAME={token} img"),
+                format!("kubectl create secret generic x --from-literal=NAME={token}"),
+                format!("helm upgrade r c --set=a.b=c={token}"),
+                format!("NAME=={token}"),
+                format!("_{token}_"),
+                format!("__{token}__"),
+                format!("~~{token}~~"),
+                // Both at once, and emphasis around a whole sentence.
+                format!("__--env=NAME={token}__"),
+                format!("--env=NAME=_{token}_"),
+                format!("~~use {token}.~~"),
+                format!("(_{token}_)."),
+            ] {
+                assert_eq!(
+                    scan_secret(&body),
+                    Some(SecretFinding {
+                        rule,
+                        excerpt: excerpt.into()
+                    }),
+                    "{body}"
+                );
+            }
+        }
+        for body in [
+            "--build-arg=GH_PAT=ghp_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+            "--env=K=AKIAIOSFODNN7EXAMPLE",
+            "--env=GH_PAT=$GH_PAT",
+            "--build-arg=GH_PAT=<in 1Password>",
+            "_AKIAIOSFODNN7EXAMPLE_",
+            "~~ghp_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx~~",
+        ] {
+            assert_eq!(scan_secret(body), None, "false positive on: {body}");
+        }
+    }
+
+    #[test]
+    fn a_token_keeps_the_padding_or_emphasis_characters_it_ends_in() {
+        // Each is exactly the rule's minimum length, so losing its last
+        // character to the `=` or emphasis handling would let it through.
+        let padded = "eyJhbGciOi.eyJzdWIiOi.dBjftA==";
+        let github = "ghp_AbCdEfGhIjKlMnOpQrStUvWxYz012_";
+        let jwt = "eyJhbGciOi.eyJzdWIiOi.dBjftJe_";
+        let underscore_signature = "eyJhbGciOi.eyJzdWIiOi.________";
+        let underscore_segments = "eyJhbGciO_.__________.________";
+        let google = "ya29.AbCdEfGhIjKlMnOpQr~_";
+        for (token, rule) in [
+            (padded, "JSON Web Token"),
+            (github, "GitHub personal access token"),
+            (jwt, "JSON Web Token"),
+            (underscore_signature, "JSON Web Token"),
+            (underscore_segments, "JSON Web Token"),
+            (google, "Google OAuth access token"),
+        ] {
+            for body in [
+                token.to_owned(),
+                format!("NAME={token}"),
+                format!("--env=NAME={token}"),
+                format!("--set=a=b=c={token}"),
+                format!("_{token}_"),
+                format!("__{token}__"),
+                format!("~~{token}~~"),
+                // Nested either way round, with an assignment, and closing a
+                // sentence.
+                format!("~~_{token}_~~"),
+                format!("_~~{token}~~_"),
+                format!("~~--env=NAME={token}~~"),
+                format!("~~use {token}.~~"),
+                format!("_use {token}._"),
+                format!("~~{token}~~."),
+            ] {
+                assert_eq!(scan_secret(&body).map(|f| f.rule), Some(rule), "{body}");
+            }
+            // One character fewer is below the minimum.
+            assert_eq!(scan_secret(&token[..token.len() - 1]), None, "{token}");
+        }
+    }
+
+    #[test]
+    fn candidate_tokens_are_not_rewalked_from_every_equals_sign() {
+        // Trimming each candidate on its own walks the rest of the run once
+        // per `=`, which made 64 KiB of these take seconds (#715). Eight
+        // times the input may cost about eight times as long; a quadratic
+        // scan costs 64. The fastest of several runs keeps a busy host from
+        // deciding the result.
+        let fastest = |body: &str| {
+            (0..7)
+                .map(|_| {
+                    let start = std::time::Instant::now();
+                    assert_eq!(scan_secret(body), None);
+                    start.elapsed()
+                })
+                .min()
+                .unwrap()
+        };
+        let equals = |len: usize| "=".repeat(len);
+        let dotted = |len: usize| "=".repeat(len / 2) + &".".repeat(len / 2);
+        let segments = |len: usize| "=".repeat(len / 2) + &"._".repeat(len / 4);
+        let tildes = |len: usize| "=".repeat(len / 2) + &"~".repeat(len / 2);
+        for (name, body) in [
+            ("equals", &equals as &dyn Fn(usize) -> String),
+            ("equals then dots", &dotted),
+            ("equals then dot-underscore pairs", &segments),
+            ("equals then tildes", &tildes),
+        ] {
+            let small = fastest(&body(8 * 1024));
+            let large = fastest(&body(64 * 1024));
+            assert!(
+                large < small * 24,
+                "{name}: 8 KiB took {small:?}, 64 KiB took {large:?}"
+            );
         }
     }
 

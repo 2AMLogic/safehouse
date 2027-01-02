@@ -45,7 +45,7 @@ use matrix_sdk::{
         },
         room::RoomType,
         serde::Raw,
-        OwnedEventId, OwnedServerName, OwnedUserId, RoomId, UInt, UserId,
+        OwnedEventId, OwnedUserId, RoomId, UInt, UserId,
     },
     Client, Room, RoomMemberships, RoomState,
 };
@@ -184,32 +184,17 @@ pub struct Registry {
     /// Delivery to a live connection above is a low-latency convenience; the
     /// mailbox is what makes receipt independent of being connected at all.
     pub(super) mailbox: Mailbox,
-    /// #85 — liveness/staleness observability, exposed via the `status` RPC
-    /// op. `Instant`, not wall-clock time: the daemon only ever reports "how
-    /// long ago", never an absolute timestamp, which sidesteps clock-skew
-    /// concerns and is what an operator diagnosing "is this cut off" actually
-    /// wants. Plain `std::sync::Mutex`, not the `tokio::sync::Mutex` used
-    /// elsewhere in this struct — every critical section here is a single
-    /// field read/write with no `.await` inside it, so a blocking mutex adds
-    /// no async-runtime risk and keeps the call sites (an event handler hot
-    /// path, a per-sync-response callback) synchronous.
+    /// Track room events independently of sync completion so `status` can
+    /// distinguish a quiet room from a stalled sync (#85). Both clocks use
+    /// monotonic time and the locks cover only synchronous reads and writes.
     last_event_received_at: std::sync::Mutex<Option<Instant>>,
-    /// The instant the most recently *completed* sync cycle finished (#85) —
-    /// tracked separately from `last_event_received_at` so "the room is
-    /// quiet" (events stopped, sync still completing) and "sync is not
-    /// returning" (nothing completing at all) are distinguishable from each
-    /// other, not just from healthy.
-    last_sync_completed_at: std::sync::Mutex<Option<Instant>>,
+    /// A successful sync updates both fields together. Read them under the
+    /// same lock so `status` cannot pair a cleared retry with an old timestamp.
+    sync_status: std::sync::Mutex<SyncStatus>,
     /// Limited joined-room timelines that could not be recovered since startup.
     unfilled_sync_gaps: std::sync::atomic::AtomicU64,
     /// Events waiting for a room key as of the last sync (#377).
     undecryptable_waiting: std::sync::atomic::AtomicU64,
-    /// The in-progress sync retry/backoff attempt, if any (#85) — mirrors the
-    /// existing `"sync error (attempt N), retrying in Ms"` log line
-    /// (`main.rs`'s `resilient_sync`). Cleared back to `None` the moment
-    /// a sync cycle completes successfully, so `status`'s `connected` field
-    /// reflects live reality, not a stale in-backoff snapshot.
-    retry_state: std::sync::Mutex<Option<RetryState>>,
     /// Stored voice-note transcripts and the backfill queue (#231), set once
     /// at boot when `[transcribe]` is configured. Unset, `read` returns an
     /// `m.audio` row's file name exactly as before.
@@ -224,8 +209,13 @@ pub struct Registry {
     invite_markers: std::sync::OnceLock<Arc<InviteMarkers>>,
 }
 
-/// A snapshot of an in-progress sync retry/backoff cycle (#85). See
-/// `Registry::retry_state`.
+#[derive(Clone, Copy, Default)]
+struct SyncStatus {
+    last_completed_at: Option<Instant>,
+    retry: Option<RetryState>,
+}
+
+/// A snapshot of an in-progress sync retry/backoff cycle (#85).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RetryState {
     pub attempt: u32,
@@ -599,10 +589,9 @@ impl Registry {
             root_claims: RootClaims::default(),
             mailbox,
             last_event_received_at: std::sync::Mutex::new(None),
-            last_sync_completed_at: std::sync::Mutex::new(None),
+            sync_status: std::sync::Mutex::default(),
             unfilled_sync_gaps: Default::default(),
             undecryptable_waiting: Default::default(),
-            retry_state: std::sync::Mutex::new(None),
             voice: std::sync::OnceLock::new(),
             tts: std::sync::OnceLock::new(),
             invite_markers: std::sync::OnceLock::new(),
@@ -644,8 +633,9 @@ impl Registry {
     /// any in-progress retry/backoff state — a completed cycle is definitive
     /// proof the connection is no longer in backoff.
     pub fn record_sync_completed(&self) {
-        *self.last_sync_completed_at.lock().unwrap() = Some(Instant::now());
-        *self.retry_state.lock().unwrap() = None;
+        let mut sync = self.sync_status.lock().unwrap();
+        sync.last_completed_at = Some(Instant::now());
+        sync.retry = None;
     }
 
     pub fn record_unfilled_sync_gap(&self, room: &RoomId, reason: &anyhow::Error) {
@@ -664,7 +654,7 @@ impl Registry {
     /// existing `"sync error (attempt N), retrying in Ms"` log line in
     /// `main.rs::resilient_sync`, so the two never drift apart.
     pub fn record_retry_attempt(&self, attempt: u32, backoff_secs: u64) {
-        *self.retry_state.lock().unwrap() = Some(RetryState {
+        self.sync_status.lock().unwrap().retry = Some(RetryState {
             attempt,
             backoff_secs,
         });
@@ -678,11 +668,10 @@ impl Registry {
     /// which sidesteps clock-skew entirely. A field that has never fired
     /// (e.g. no sync has completed yet) is `null`, not a bogus zero.
     pub fn status(&self) -> Value {
+        let last_event = *self.last_event_received_at.lock().unwrap();
+        let sync = *self.sync_status.lock().unwrap();
         let now = Instant::now();
         let secs_ago = |at: Option<Instant>| at.map(|t| now.saturating_duration_since(t).as_secs());
-        let last_event = secs_ago(*self.last_event_received_at.lock().unwrap());
-        let last_sync = secs_ago(*self.last_sync_completed_at.lock().unwrap());
-        let retry = *self.retry_state.lock().unwrap();
         // The capability fields are the ones an accepted `hello` carries.
         // `status` is the one op that needs no persona, so "connected, but
         // which types does it know?" and "is this host on a stale build?"
@@ -690,13 +679,13 @@ impl Registry {
         // already handshaked.
         with_capabilities(json!({
             "ok": true,
-            "connected": retry.is_none(),
-            "last_event_received_secs_ago": last_event,
-            "last_sync_completed_secs_ago": last_sync,
+            "connected": sync.retry.is_none(),
+            "last_event_received_secs_ago": secs_ago(last_event),
+            "last_sync_completed_secs_ago": secs_ago(sync.last_completed_at),
             "unfilled_sync_gaps": self.unfilled_sync_gaps.load(std::sync::atomic::Ordering::Relaxed),
             "undecryptable_waiting": self.undecryptable_waiting.load(std::sync::atomic::Ordering::Relaxed),
-            "retry_attempt": retry.map(|r| r.attempt),
-            "retry_backoff_secs": retry.map(|r| r.backoff_secs),
+            "retry_attempt": sync.retry.map(|r| r.attempt),
+            "retry_backoff_secs": sync.retry.map(|r| r.backoff_secs),
         }))
     }
 
@@ -776,30 +765,6 @@ impl Registry {
                 let _ = handle.tx.send(line.clone());
             }
         }
-    }
-
-    /// The durable mailbox write `on_message` makes for one inbound
-    /// envelope — [`Self::mailbox_recipients`] handed to
-    /// [`Mailbox::deliver_with_matrix`] — with no Matrix metadata.
-    #[cfg(test)]
-    pub async fn mailbox_deliver(
-        &self,
-        own_event: bool,
-        room_id: &str,
-        event_id: &str,
-        sender: &str,
-        env: &Envelope,
-    ) -> anyhow::Result<()> {
-        self.mailbox
-            .deliver_with_matrix(
-                &self.mailbox_recipients(own_event, env),
-                room_id,
-                event_id,
-                sender,
-                env,
-                std::future::ready(crate::envelope::MatrixMeta::default()),
-            )
-            .await
     }
 
     /// The locally-registered personas that should receive `env` in their
@@ -2641,16 +2606,6 @@ async fn ensure_encrypted(op: &str, room: &Room) -> Result<()> {
     Ok(())
 }
 
-/// The server name to advertise in `m.space.child`/`m.space.parent` `via`
-/// lists — this daemon's own homeserver, the one guaranteed to be in the room.
-fn own_server_name(client: &Client) -> Result<OwnedServerName> {
-    Ok(client
-        .user_id()
-        .context("client has no user id (not logged in?)")?
-        .server_name()
-        .to_owned())
-}
-
 /// Link `child` under `space` by writing both halves of the reciprocal
 /// `m.space` relationship (spec §m.space.child / §m.space.parent): the
 /// `m.space.child` in the space keyed by the child's id, and the
@@ -2658,7 +2613,14 @@ fn own_server_name(client: &Client) -> Result<OwnedServerName> {
 /// keyed by (type, state_key), so re-writing is inherently idempotent — no
 /// duplicate rows, just an overwrite with identical content.
 async fn link_room_to_space(client: &Client, space: &Room, child: &Room) -> Result<()> {
-    let via = vec![own_server_name(client)?];
+    // The server name to advertise in `m.space.child`/`m.space.parent` `via`
+    // lists — this daemon's own homeserver, the one guaranteed to be in the room.
+    let server = client
+        .user_id()
+        .context("client has no user id (not logged in?)")?
+        .server_name()
+        .to_owned();
+    let via = vec![server];
     space
         .send_state_event_for_key(child.room_id(), SpaceChildEventContent::new(via.clone()))
         .await
@@ -3261,6 +3223,8 @@ mod tests {
     #[tokio::test]
     async fn status_surfaces_an_in_progress_retry_attempt() {
         let (mut write, mut read, registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
+        // A later retry must keep the time of the last successful sync.
+        registry.record_sync_completed();
         registry.record_retry_attempt(3, 8);
 
         send(&mut write, json!({"op": "status"})).await;
@@ -3271,6 +3235,7 @@ mod tests {
         );
         assert_eq!(reply["retry_attempt"], 3);
         assert_eq!(reply["retry_backoff_secs"], 8);
+        assert!(reply["last_sync_completed_secs_ago"].is_number());
     }
 
     #[tokio::test]
@@ -3280,22 +3245,39 @@ mod tests {
         // after the connection actually recovered.
         let (mut write, mut read, registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
         registry.record_retry_attempt(2, 4);
-        registry.record_sync_completed();
+        let waiting = call(&mut write, &mut read, json!({"op": "status"})).await;
+        assert_eq!(waiting["connected"], false);
+        assert!(waiting["last_sync_completed_secs_ago"].is_null());
+        assert_eq!(waiting["retry_attempt"], 2);
+        assert_eq!(waiting["retry_backoff_secs"], 4);
 
-        send(&mut write, json!({"op": "status"})).await;
-        let reply = recv(&mut read).await;
-        assert_eq!(reply["connected"], true);
-        assert!(reply["retry_attempt"].is_null());
-        assert!(reply["retry_backoff_secs"].is_null());
+        registry.record_sync_completed();
+        let recovered = call(&mut write, &mut read, json!({"op": "status"})).await;
+        assert_eq!(recovered["connected"], true);
+        assert!(recovered["last_sync_completed_secs_ago"].is_number());
+        assert!(recovered["retry_attempt"].is_null());
+        assert!(recovered["retry_backoff_secs"].is_null());
     }
 
     #[tokio::test]
     async fn ops_before_hello_are_rejected() {
+        // The hello-first gate is one persona check in `handle_conn`, not a
+        // per-op allowlist, so one connection covers every op: the refusal
+        // fires before `handle_op`, which is why no request fields are sent.
         let (mut write, mut read, _registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
-        send(&mut write, json!({"op": "list_rooms"})).await;
-        let reply = recv(&mut read).await;
-        assert_eq!(reply["ok"], false);
-        assert_eq!(reply["error"], "hello first");
+        for op in [
+            "list_rooms",
+            "members",
+            "leave",
+            "react",
+            "redact",
+            "reactions",
+        ] {
+            send(&mut write, json!({"op": op})).await;
+            let reply = recv(&mut read).await;
+            assert_eq!(reply["ok"], false, "{op}");
+            assert_eq!(reply["error"], "hello first", "{op}");
+        }
     }
 
     #[tokio::test]
@@ -3507,26 +3489,6 @@ mod tests {
                 .contains("no joined room matching"),
             "{reply}"
         );
-    }
-
-    #[tokio::test]
-    async fn members_requires_hello_first() {
-        let (mut write, mut read, _registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
-        send(&mut write, json!({"op": "members", "room": "!x:y"})).await;
-        let reply = recv(&mut read).await;
-        assert_eq!(reply["ok"], false);
-        assert_eq!(reply["error"], "hello first");
-    }
-
-    #[tokio::test]
-    async fn leave_requires_hello_first() {
-        // The gate the issue means by "gated like `invite`": the single
-        // persona check in `handle_conn`, not a per-op allowlist.
-        let (mut write, mut read, _registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
-        send(&mut write, json!({"op": "leave", "room": "!x:y"})).await;
-        let reply = recv(&mut read).await;
-        assert_eq!(reply["ok"], false);
-        assert_eq!(reply["error"], "hello first");
     }
 
     #[tokio::test]
@@ -4342,67 +4304,51 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn mailbox_deliver_routes_direct_address_to_only_that_persona() {
+    /// Envelope-v1 §7: who an event is filed for. `on_message` hands this
+    /// list to the mailbox.
+    #[test]
+    fn mailbox_recipients_are_the_local_personas_an_event_is_for() {
         let registry = Registry::new(
             vec!["writer_agent".to_owned(), "research_agent".to_owned()],
             Mailbox::open_in_memory().unwrap(),
         );
-        registry
-            .mailbox_deliver(
+        let cases: [(&str, bool, &str, &str, &[&str]); 4] = [
+            (
+                "a direct address reaches only that persona",
                 false,
-                "!room:x",
-                "$1",
                 "@robb:x",
-                &env_to("@robb:x", "research_agent"),
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            registry
-                .mailbox
-                .check("research_agent", true, None)
-                .await
-                .unwrap()
-                .len(),
-            1
-        );
-        assert!(registry
-            .mailbox
-            .check("writer_agent", true, None)
-            .await
-            .unwrap()
-            .is_empty());
-    }
-
-    #[tokio::test]
-    async fn mailbox_deliver_broadcast_reaches_every_local_persona() {
-        let registry = Registry::new(
-            vec!["writer_agent".to_owned(), "research_agent".to_owned()],
-            Mailbox::open_in_memory().unwrap(),
-        );
-        registry
-            .mailbox_deliver(false, "!room:x", "$1", "@robb:x", &env_to("@robb:x", "*"))
-            .await
-            .unwrap();
-        assert_eq!(
-            registry
-                .mailbox
-                .check("writer_agent", true, None)
-                .await
-                .unwrap()
-                .len(),
-            1
-        );
-        assert_eq!(
-            registry
-                .mailbox
-                .check("research_agent", true, None)
-                .await
-                .unwrap()
-                .len(),
-            1
-        );
+                "research_agent",
+                &["research_agent"],
+            ),
+            (
+                "a broadcast reaches every local persona",
+                false,
+                "@robb:x",
+                "*",
+                &["writer_agent", "research_agent"],
+            ),
+            (
+                "an own-event broadcast skips only its author",
+                true,
+                "writer_agent",
+                "*",
+                &["research_agent"],
+            ),
+            (
+                "a persona not hosted here has no mailbox here",
+                false,
+                "remote_agent",
+                "not_a_local_persona",
+                &[],
+            ),
+        ];
+        for (case, own_event, from, to, expected) in cases {
+            assert_eq!(
+                registry.mailbox_recipients(own_event, &env_to(from, to)),
+                expected,
+                "{case}"
+            );
+        }
     }
 
     /// A `task_id` is per room: the same id seen in two rooms gets two roots,
@@ -4507,26 +4453,6 @@ mod tests {
             threads.root_for_task(TEST_ROOM, "source_check").as_deref(),
             Some("$root")
         );
-    }
-
-    #[test]
-    fn thread_state_tracks_latest_event_in_thread() {
-        let mut threads = ThreadState::default();
-        threads.observe(
-            TEST_ROOM,
-            "$root",
-            "$root",
-            &thread_env("research_agent", Some("t")),
-        );
-        assert_eq!(threads.latest_in_thread("$root"), "$root");
-
-        threads.observe(
-            TEST_ROOM,
-            "$root",
-            "$reply1",
-            &thread_env("writer_agent", Some("t")),
-        );
-        assert_eq!(threads.latest_in_thread("$root"), "$reply1");
     }
 
     /// #436: a standalone event is its own thread root and its own fallback,
@@ -4725,63 +4651,6 @@ mod tests {
             threads.recipient_of(OTHER_ROOM, "$0").as_deref(),
             Some("research_agent")
         );
-    }
-
-    #[tokio::test]
-    async fn mailbox_deliver_broadcast_skips_only_the_authoring_persona_on_own_events() {
-        let registry = Registry::new(
-            vec!["writer_agent".to_owned(), "research_agent".to_owned()],
-            Mailbox::open_in_memory().unwrap(),
-        );
-        registry
-            .mailbox_deliver(
-                true,
-                "!room:x",
-                "$1",
-                "@safehoused:x",
-                &env_to("writer_agent", "*"),
-            )
-            .await
-            .unwrap();
-        assert!(registry
-            .mailbox
-            .check("writer_agent", true, None)
-            .await
-            .unwrap()
-            .is_empty());
-        assert_eq!(
-            registry
-                .mailbox
-                .check("research_agent", true, None)
-                .await
-                .unwrap()
-                .len(),
-            1
-        );
-    }
-
-    #[tokio::test]
-    async fn mailbox_deliver_ignores_a_persona_not_hosted_locally() {
-        let registry = Registry::new(
-            vec!["writer_agent".to_owned()],
-            Mailbox::open_in_memory().unwrap(),
-        );
-        registry
-            .mailbox_deliver(
-                false,
-                "!room:x",
-                "$1",
-                "@safehoused-hostb:x",
-                &env_to("remote_agent", "not_a_local_persona"),
-            )
-            .await
-            .unwrap();
-        assert!(registry
-            .mailbox
-            .check("writer_agent", true, None)
-            .await
-            .unwrap()
-            .is_empty());
     }
 
     #[test]
@@ -5149,8 +5018,9 @@ mod tests {
             &thread_env("writer_agent", None),
         );
         registry
-            .mailbox_deliver(
-                false,
+            .mailbox
+            .deliver(
+                "research_agent",
                 TEST_ROOM,
                 "$early",
                 "@h:x",
@@ -5197,8 +5067,9 @@ mod tests {
             .await
             .unwrap();
         registry
-            .mailbox_deliver(
-                false,
+            .mailbox
+            .deliver(
+                "research_agent",
                 TEST_ROOM,
                 "$next",
                 "@h:x",
@@ -5316,7 +5187,14 @@ mod tests {
             .await
             .unwrap();
         registry
-            .mailbox_deliver(false, "!room:x", "$2", "@robb:x", &env_to("@robb:x", "*"))
+            .mailbox
+            .deliver(
+                "writer_agent",
+                "!room:x",
+                "$2",
+                "@robb:x",
+                &env_to("@robb:x", "*"),
+            )
             .await
             .unwrap();
         send(
@@ -5354,8 +5232,9 @@ mod tests {
         ];
         for (event_id, matrix) in rows {
             registry
-                .mailbox_deliver(
-                    false,
+                .mailbox
+                .deliver(
+                    "writer_agent",
                     "!room:x",
                     event_id,
                     "@robb:x",
@@ -5619,8 +5498,9 @@ mod tests {
     async fn check_entries_expose_the_documented_redaction_shape() {
         let (mut write, mut read, registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
         registry
-            .mailbox_deliver(
-                false,
+            .mailbox
+            .deliver(
+                "writer_agent",
                 "!room:x",
                 "$msg1",
                 "@robb:x",
@@ -5673,13 +5553,14 @@ mod tests {
     #[tokio::test]
     async fn check_delivers_exactly_what_was_missed_while_disconnected() {
         // The persona was never connected while N messages arrived — they
-        // land straight in the mailbox via `mailbox_deliver`, exactly as
-        // `on_message` does on every inbound event.
+        // are filed straight into the mailbox, as `on_message` files an
+        // inbound event whether or not any agent is connected.
         let (mut write, mut read, registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
         for i in 0..3 {
             registry
-                .mailbox_deliver(
-                    false,
+                .mailbox
+                .deliver(
+                    "writer_agent",
                     "!room:x",
                     &format!("$event{i}"),
                     "@robb:x",
@@ -5711,8 +5592,9 @@ mod tests {
     async fn check_peek_mode_does_not_advance_the_cursor() {
         let (mut write, mut read, registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
         registry
-            .mailbox_deliver(
-                false,
+            .mailbox
+            .deliver(
+                "writer_agent",
                 "!room:x",
                 "$1",
                 "@robb:x",
@@ -5751,8 +5633,9 @@ mod tests {
         let (mut write, mut read, registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
         for i in 0..3 {
             registry
-                .mailbox_deliver(
-                    false,
+                .mailbox
+                .deliver(
+                    "writer_agent",
                     "!room:x",
                     &format!("$event{i}"),
                     "@robb:x",
@@ -5801,8 +5684,9 @@ mod tests {
         let total = crate::mailbox::DEFAULT_CHECK_LIMIT as usize + 10;
         for i in 0..total {
             registry
-                .mailbox_deliver(
-                    false,
+                .mailbox
+                .deliver(
+                    "writer_agent",
                     "!room:x",
                     &format!("$event{i}"),
                     "@robb:x",
@@ -5857,8 +5741,9 @@ mod tests {
         let (mut write, mut read, registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
         for id in ["$first", "$second"] {
             registry
-                .mailbox_deliver(
-                    false,
+                .mailbox
+                .deliver(
+                    "writer_agent",
                     "!room:x",
                     id,
                     "@robb:x",
@@ -5925,8 +5810,9 @@ mod tests {
         let (mut write, mut read, registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
         for i in 0..10 {
             registry
-                .mailbox_deliver(
-                    false,
+                .mailbox
+                .deliver(
+                    "writer_agent",
                     "!room:x",
                     &format!("$event{i}"),
                     "@robb:x",
@@ -5977,8 +5863,9 @@ mod tests {
 
     async fn deliver(registry: &Registry, persona: &str, event_id: &str) {
         registry
-            .mailbox_deliver(
-                false,
+            .mailbox
+            .deliver(
+                persona,
                 "!room:x",
                 event_id,
                 "@robb:x",
@@ -6783,21 +6670,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn react_and_redact_require_hello_first() {
-        let (mut write, mut read, _registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
-        for op in ["react", "redact"] {
-            send(
-                &mut write,
-                json!({"op": op, "room": "!r:x", "event_id": "$e", "key": "🤖"}),
-            )
-            .await;
-            let reply = recv(&mut read).await;
-            assert_eq!(reply["ok"], false);
-            assert_eq!(reply["error"], "hello first");
-        }
-    }
-
-    #[tokio::test]
     async fn react_and_redact_validate_before_resolving_the_room() {
         let (mut write, mut read, _registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
         send(
@@ -6858,19 +6730,6 @@ mod tests {
                 "{req}: {reply}"
             );
         }
-    }
-
-    #[tokio::test]
-    async fn reactions_requires_hello_first() {
-        let (mut write, mut read, _registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
-        send(
-            &mut write,
-            json!({"op": "reactions", "room": "!r:x", "event_id": "$e"}),
-        )
-        .await;
-        let reply = recv(&mut read).await;
-        assert_eq!(reply["ok"], false);
-        assert_eq!(reply["error"], "hello first");
     }
 
     #[tokio::test]

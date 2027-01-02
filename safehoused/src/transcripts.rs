@@ -80,10 +80,10 @@ pub const MAX_BACKFILL_ATTEMPTS: u32 = 3;
 /// One stored transcript. A struct rather than a bare string so a field can be
 /// added later without a new keyspace.
 #[derive(Debug, Serialize, Deserialize)]
-struct Entry {
+struct Entry<Body> {
     /// The body the live path delivered: the transcript body, or the file
     /// name plus the failure note.
-    body: String,
+    body: Body,
 }
 
 /// Encrypted per-event transcript store, backed by the client's state store.
@@ -140,7 +140,7 @@ impl TranscriptStore {
         else {
             return Ok(None);
         };
-        let entry: Entry = self
+        let entry: Entry<String> = self
             .cipher
             .decrypt_value(&sealed)
             .context("decrypting a stored transcript")?;
@@ -155,9 +155,7 @@ impl TranscriptStore {
         tokio::task::yield_now().await;
         let sealed = self
             .cipher
-            .encrypt_value(&Entry {
-                body: body.to_owned(),
-            })
+            .encrypt_value(&Entry { body })
             .context("encrypting a transcript")?;
         self.client
             .state_store()
@@ -520,14 +518,9 @@ mod tests {
         let client = offline_client().await;
         let store = TranscriptStore::with_cipher(client.clone(), StoreCipher::new().unwrap());
         assert_eq!(store.get("$a").await.unwrap(), None);
-        store
-            .put("$a", "🎙 (voice note, 0:42) ship it")
-            .await
-            .unwrap();
-        assert_eq!(
-            store.get("$a").await.unwrap().as_deref(),
-            Some("🎙 (voice note, 0:42) ship it")
-        );
+        let body = "🎙 (voice note, 0:42) ship it";
+        store.put("$a", body).await.unwrap();
+        assert_eq!(store.get("$a").await.unwrap().as_deref(), Some(body));
         // What the state store holds is neither the text nor keyed by the id.
         let raw = client
             .state_store()
@@ -542,6 +535,9 @@ mod tests {
             .await
             .unwrap()
             .is_none());
+        // Older readers expect a "body" field in the decrypted object.
+        let entry: Value = store.cipher.decrypt_value(&raw).unwrap();
+        assert_eq!(entry["body"], body);
     }
 
     /// Each open gets a client of its own on one SQLite directory, as a daemon

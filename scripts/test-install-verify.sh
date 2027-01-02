@@ -189,30 +189,6 @@ assert_not_installed() {
 	fi
 }
 
-# --- the stub cargo builds and reports only what it is asked for --------------
-# The cases below, and test-install.sh, rely on both halves: the installer
-# decides which binaries exist by asking for them, and it can read back the
-# path of each one.
-setup_case one-package
-(
-	# Compare against the same logical path the stub sees after cd.
-	cd "$T/one-package/$CHECKOUT"
-	built=$(STUB_DAEMON=../standin-daemon ../stubs/cargo build --release -p safehoused \
-		--message-format=json-render-diagnostics) ||
-		fail "the stub cargo failed to build one package"
-	names=$(jq -r '.target.name' <<<"$built") || fail "the stub cargo's output is not JSON: $built"
-	[ "$names" = safehoused ] ||
-		fail "asked to build safehoused alone, the stub cargo reported: $names"
-	files=$(ls -A target/release)
-	[ "$files" = safehoused ] ||
-		fail "asked to build safehoused alone, the stub cargo built: $files"
-	[ "$(jq -r '.executable' <<<"$built")" = "$PWD/target/release/safehoused" ] ||
-		fail "the stub cargo did not report the path it built into: $built"
-	cmp -s ../standin-daemon target/release/safehoused ||
-		fail "the stub cargo did not build the stand-in daemon as safehoused"
-)
-pass "the stub cargo builds one binary per requested package and reports its path, double quotes included"
-
 # --- the daemon boots, then fails its shutdown --------------------------------
 setup_case failed-shutdown
 run_case failed-shutdown 23
@@ -271,7 +247,7 @@ pass "no service is registered and no handoff is printed after an exit that was 
 # This case goes on to register the host's own kind of service, so its home is
 # awkward for systemd (issue #763): a space, which a command line is split on,
 # and "%u", which systemd replaces with the user's name wherever it expands
-# specifiers. The launchd cases below do the same for XML markup.
+# specifiers. The launchd case below does the same for XML markup.
 CLEAN='clean shutdown%u'
 setup_case "$CLEAN"
 run_case "$CLEAN" 0
@@ -337,57 +313,54 @@ pass "a daemon that shuts down cleanly is verified, registered as a service, and
 # --- macOS: launchd is given the executable and config that were verified -----
 # The launchd agent is an XML plist, and every path in it starts with $HOME. A
 # home whose name holds XML markup is where pasting a path into that file stops
-# working (issue #781): `R&D <lab>` leaves it malformed, and a directory
-# literally named `R&amp;D` leaves it well-formed but naming `R&D` — a different
+# working (issue #781), in two ways, and this case's home is named for both. Its
+# raw `&` and `<lab>` leave the file malformed unless they are escaped. Its
+# literal `&amp;`, left as it is, is well-formed but decodes to `&` — a different
 # directory, so launchd would be pointed at a daemon and a config other than the
 # pair that was just verified. So the plist is decoded, by a plist parser, and
 # the decoded values are what is compared.
 #
-# launchd_case NAME — a clean-shutdown run whose HOME is under a directory
-# called NAME (the case's own), on the installer's macOS branch: a stub `uname`
-# answers Darwin on any host, and the stub launchctl only records its calls.
-launchd_case() {
-	local name=$1 label=com.safehouse.safehoused plist decoded expected domain
-	setup_case "$name"
-	printf '#!/usr/bin/env bash\necho Darwin\n' >"$T/$name/stubs/uname"
-	chmod +x "$T/$name/stubs/uname"
-	run_case "$name" 0
-	[ "$RC" -eq 0 ] || fail "installer failed (exit $RC) on its macOS branch, home under '$name'$(transcript)"
+# The run takes the installer's macOS branch on any host: a stub `uname` answers
+# Darwin, and the stub launchctl only records its calls.
+LAUNCHD='R&D &amp; <lab>'
+label=com.safehouse.safehoused
+setup_case "$LAUNCHD"
+printf '#!/usr/bin/env bash\necho Darwin\n' >"$T/$LAUNCHD/stubs/uname"
+chmod +x "$T/$LAUNCHD/stubs/uname"
+run_case "$LAUNCHD" 0
+[ "$RC" -eq 0 ] || fail "installer failed (exit $RC) on its macOS branch, home under '$LAUNCHD'$(transcript)"
 
-	plist="$CASE_HOME/Library/LaunchAgents/$label.plist"
-	[ -f "$plist" ] || fail "launchd agent was not written, home under '$name'$(transcript)"
-	decoded=$(python3 -c 'import json, plistlib, sys
+plist="$CASE_HOME/Library/LaunchAgents/$label.plist"
+[ -f "$plist" ] || fail "launchd agent was not written, home under '$LAUNCHD'$(transcript)"
+decoded=$(python3 -c 'import json, plistlib, sys
 with open(sys.argv[1], "rb") as agent:
     json.dump(plistlib.load(agent), sys.stdout)' "$plist" | jq -cS .) ||
-		fail "the launchd agent is not a well-formed plist, home under '$name': $(cat "$plist")"
-	# All eight keys, with their types: the two arguments are the installed
-	# daemon and the config it was verified with, in that order.
-	expected=$(jq -cnS --arg service "$label" --arg home "$CASE_HOME" '{
-		Label: $service,
-		ProgramArguments: [$home + "/.local/bin/safehoused", $home + "/.config/safehoused/config.toml"],
-		RunAtLoad: true,
-		KeepAlive: true,
-		ThrottleInterval: 5,
-		ProcessType: "Background",
-		StandardOutPath: ($home + "/Library/Logs/safehoused.out.log"),
-		StandardErrorPath: ($home + "/Library/Logs/safehoused.err.log")
-	}')
-	[ "$decoded" = "$expected" ] ||
-		fail "the launchd agent does not decode to the verified paths, home under '$name':
+	fail "the launchd agent is not a well-formed plist, home under '$LAUNCHD': $(cat "$plist")"
+# All eight keys, with their types: the two arguments are the installed
+# daemon and the config it was verified with, in that order.
+expected=$(jq -cnS --arg service "$label" --arg home "$CASE_HOME" '{
+	Label: $service,
+	ProgramArguments: [$home + "/.local/bin/safehoused", $home + "/.config/safehoused/config.toml"],
+	RunAtLoad: true,
+	KeepAlive: true,
+	ThrottleInterval: 5,
+	ProcessType: "Background",
+	StandardOutPath: ($home + "/Library/Logs/safehoused.out.log"),
+	StandardErrorPath: ($home + "/Library/Logs/safehoused.err.log")
+}')
+[ "$decoded" = "$expected" ] ||
+	fail "the launchd agent does not decode to the verified paths, home under '$LAUNCHD':
   decoded:  $decoded
   expected: $expected"
-	[ "$(find "$plist" -perm 0644)" = "$plist" ] || fail "the launchd agent is not 0644, home under '$name'"
+[ "$(find "$plist" -perm 0644)" = "$plist" ] || fail "the launchd agent is not 0644, home under '$LAUNCHD'"
 
-	# The stop that precedes verification, then the agent's (re)registration.
-	domain="gui/$(id -u)"
-	printf 'launchctl %s\n' "bootout $domain/$label" "bootout $domain/$label" \
-		"bootstrap $domain $plist" "kickstart -k $domain/$label" >"$T/$name/expected-calls"
-	cmp -s "$T/$name/expected-calls" "$CALLS" ||
-		fail "unexpected service-manager calls, home under '$name': $(cat "$CALLS")"
-	[ ! -e "$CASE_HOME/.config/systemd" ] || fail "a systemd unit was written on the macOS branch"
-	pass "macOS, home under '$name': the launchd agent decodes to the verified daemon and config"
-}
-launchd_case 'R&amp;D'
-launchd_case 'R&D <lab>'
+# The stop that precedes verification, then the agent's (re)registration.
+domain="gui/$(id -u)"
+printf 'launchctl %s\n' "bootout $domain/$label" "bootout $domain/$label" \
+	"bootstrap $domain $plist" "kickstart -k $domain/$label" >"$T/$LAUNCHD/expected-calls"
+cmp -s "$T/$LAUNCHD/expected-calls" "$CALLS" ||
+	fail "unexpected service-manager calls, home under '$LAUNCHD': $(cat "$CALLS")"
+[ ! -e "$CASE_HOME/.config/systemd" ] || fail "a systemd unit was written on the macOS branch"
+pass "macOS, home under '$LAUNCHD': the launchd agent decodes to the verified daemon and config"
 
 echo "all passed"

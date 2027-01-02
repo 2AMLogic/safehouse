@@ -1616,6 +1616,10 @@ mod tests {
         let unread = mailbox.check("writer_agent", true, None).await.unwrap();
         let bodies: Vec<_> = unread.iter().map(|e| e.envelope.body.clone()).collect();
         assert_eq!(bodies, vec!["msg 0", "msg 1", "msg 2"]);
+        // #188: `more_available` only fires when a cap actually truncated the
+        // result; a backlog that fits under the default cap is fully drained.
+        assert!(!unread.more_available);
+        assert_eq!(unread.remaining, 0);
     }
 
     #[tokio::test]
@@ -1738,30 +1742,6 @@ mod tests {
         assert_eq!(rest.remaining, 0);
     }
 
-    /// #188: a mailbox whose entire unread backlog fits under the default cap
-    /// must report `more_available: false` — the signal only fires when a cap
-    /// actually truncated the result, never unconditionally.
-    #[tokio::test]
-    async fn check_more_available_is_false_when_the_whole_backlog_fits() {
-        let mailbox = Mailbox::open_in_memory().unwrap();
-        for i in 0..3 {
-            mailbox
-                .deliver(
-                    "writer_agent",
-                    "!room:x",
-                    &format!("$event{i}"),
-                    "@robb:x",
-                    &env("@robb:x", "writer_agent", &format!("msg {i}")),
-                )
-                .await
-                .unwrap();
-        }
-        let unread = mailbox.check("writer_agent", true, None).await.unwrap();
-        assert_eq!(unread.len(), 3);
-        assert!(!unread.more_available);
-        assert_eq!(unread.remaining, 0);
-    }
-
     async fn deliver_bodies(mailbox: &Mailbox, persona: &str, bodies: &[String]) {
         // Matrix event ids are unique, across calls too.
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -1833,7 +1813,7 @@ mod tests {
             mailbox.check(persona, true, None).await.unwrap().entries
         }
 
-        let dir = crate::test_support::tempdir("safehoused-mailbox-test");
+        let dir = Scratch::new("safehoused-mailbox-test");
         let path = dir.join("mailbox.sqlite3");
         let mb = Mailbox::open(&path).unwrap();
         mb.set_routing_position("!other", Some("$saved"))
@@ -1872,8 +1852,6 @@ mod tests {
                 assert_eq!(got[0].event_id, "$elsewhere");
             }
         }
-        drop(mb);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// The fleet's documented allowlist: five personas on one host.
@@ -1921,7 +1899,7 @@ mod tests {
     /// The first recipient's copy, consumed in between, does not come back.
     #[tokio::test]
     async fn a_replay_finishes_a_broadcast_that_failed_part_way() {
-        let dir = crate::test_support::tempdir("safehoused-mailbox-test");
+        let dir = Scratch::new("safehoused-mailbox-test");
         let path = dir.join("mailbox.sqlite3");
         async fn route(mailbox: &Mailbox) -> Result<()> {
             mailbox
@@ -1961,13 +1939,11 @@ mod tests {
             assert_eq!(got.len(), 1, "{persona}");
             assert_eq!(got[0].event_id, "$all");
         }
-        drop(mailbox);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
     async fn redaction_reaches_later_personas_and_replay_fills_only_the_gap() {
-        let dir = crate::test_support::tempdir("safehoused-mailbox-test");
+        let dir = Scratch::new("safehoused-mailbox-test");
         let path = dir.join("mailbox.sqlite3");
         async fn route(mailbox: &Mailbox) -> Result<()> {
             mailbox
@@ -2001,8 +1977,6 @@ mod tests {
             .unwrap();
         route(&mailbox).await.unwrap();
         assert_eq!(rows_per_persona(&mailbox, "$gone").await, [1, 1, 1, 1, 1]);
-        drop(mailbox);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// #438: the Matrix metadata is built once per event, and only for an
@@ -2749,7 +2723,7 @@ mod tests {
     #[tokio::test]
     async fn the_production_cap_drops_each_personas_oldest_rows_across_a_reopen() {
         const PERSONAS: [&str; 2] = ["writer_agent", "research_agent"];
-        let dir = crate::test_support::tempdir("safehoused-mailbox-test");
+        let dir = Scratch::new("safehoused-mailbox-test");
         let db_path = dir.join("mailbox.sqlite3");
         {
             let mailbox = Mailbox::open(&db_path).unwrap();
@@ -2825,8 +2799,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(other.evicted_unread, 1);
-
-        std::fs::remove_dir_all(dir).ok();
     }
 
     // ---- #782: the persona index names `persona` alone ----------------------
@@ -3347,7 +3319,7 @@ mod tests {
     /// files its new row, not by a second one after it.
     #[tokio::test]
     async fn a_delivery_and_its_cleanup_are_one_commit() {
-        let dir = crate::test_support::tempdir("safehoused-mailbox-test");
+        let dir = Scratch::new("safehoused-mailbox-test");
         let db_path = dir.join("mailbox.sqlite3");
         let mailbox = with_read_mail(Mailbox::open(&db_path).unwrap()).await;
 
@@ -3355,8 +3327,6 @@ mod tests {
         deliver_event(&mailbox, "$mail").await.unwrap();
         assert_eq!(change_counter(&db_path) - before, 1);
         assert_eq!(events_in(&mailbox, "messages").await, ["$mail"]);
-        drop(mailbox);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// #538: a cleanup that fails costs only the cleanup. `ROLLBACK` undoes
@@ -3487,7 +3457,7 @@ mod tests {
     /// reply no longer contains.
     #[tokio::test]
     async fn check_reports_unread_rows_evicted_by_retention_after_a_reopen() {
-        let dir = crate::test_support::tempdir("safehoused-mailbox-test");
+        let dir = Scratch::new("safehoused-mailbox-test");
         let db_path = dir.join("mailbox.sqlite3");
         {
             let mailbox = Mailbox::open(&db_path).unwrap();
@@ -3537,8 +3507,6 @@ mod tests {
         assert_eq!(bodies, vec!["msg 8", "msg 9"]);
         assert_eq!(rest.evicted_unread, 0);
         assert_eq!(rest.remaining, 0);
-
-        std::fs::remove_dir_all(dir).ok();
     }
 
     /// #321: the count is per persona — a second persona's own lossless
@@ -3615,7 +3583,7 @@ mod tests {
     /// not reconstructed.
     #[tokio::test]
     async fn upgrade_initializes_the_eviction_count_to_zero_and_counts_only_future_evictions() {
-        let dir = crate::test_support::tempdir("safehoused-mailbox-test");
+        let dir = Scratch::new("safehoused-mailbox-test");
         let db_path = dir.join("mailbox.sqlite3");
         {
             // The schema exactly as #229 left it — no `evicted` table — with
@@ -3683,8 +3651,6 @@ mod tests {
         let peek = reopened.check("writer_agent", false, None).await.unwrap();
         assert_eq!(peek.len(), 2);
         assert_eq!(peek.evicted_unread, 5);
-
-        std::fs::remove_dir_all(dir).ok();
     }
 
     #[tokio::test]
@@ -3694,7 +3660,7 @@ mod tests {
         // handle is dropped and a fresh one opens the same on-disk file), and
         // a persona that only checks in after the restart still gets exactly
         // what it missed.
-        let dir = crate::test_support::tempdir("safehoused-mailbox-test");
+        let dir = Scratch::new("safehoused-mailbox-test");
         let db_path = dir.join("mailbox.sqlite3");
         {
             let mailbox = Mailbox::open(&db_path).unwrap();
@@ -3721,8 +3687,6 @@ mod tests {
 
         let second = reopened.check("writer_agent", true, None).await.unwrap();
         assert!(second.is_empty());
-
-        std::fs::remove_dir_all(dir).ok();
     }
 
     /// #302: the record names, per thread, the latest event that addressed
@@ -3730,7 +3694,7 @@ mod tests {
     /// the whole point of keeping it.
     #[tokio::test]
     async fn thread_targets_keep_the_latest_per_thread_across_a_reopen() {
-        let dir = crate::test_support::tempdir("safehoused-mailbox-test");
+        let dir = Scratch::new("safehoused-mailbox-test");
         let db_path = dir.join("mailbox.sqlite3");
         {
             let mailbox = Mailbox::open(&db_path).unwrap();
@@ -3770,7 +3734,6 @@ mod tests {
             )]),
             "a room's targets are its own"
         );
-        std::fs::remove_dir_all(dir).ok();
     }
 
     #[tokio::test]
@@ -4237,7 +4200,7 @@ mod tests {
     /// the event's native reply target still riding beside them in `matrix`.
     #[tokio::test]
     async fn check_after_reopen_preserves_envelope_extensions() {
-        let dir = crate::test_support::tempdir("safehoused-mailbox-test");
+        let dir = Scratch::new("safehoused-mailbox-test");
         let db_path = dir.join("mailbox.sqlite3");
         // Exactly what `on_message` hands the mailbox: the envelope as
         // decoded by `from_event_json`, plus the event's own Matrix metadata.
@@ -4315,8 +4278,6 @@ mod tests {
                 .and_then(|m| m.in_reply_to.as_deref()),
             Some("$native")
         );
-
-        std::fs::remove_dir_all(dir).ok();
     }
 
     /// #323: a row written by a daemon older than this change has no
@@ -4577,7 +4538,7 @@ mod tests {
 
     #[tokio::test]
     async fn redaction_notification_survives_a_reopen() {
-        let dir = crate::test_support::tempdir("safehoused-mailbox-test");
+        let dir = Scratch::new("safehoused-mailbox-test");
         let db_path = dir.join("mailbox.sqlite3");
         {
             let mailbox = Mailbox::open(&db_path).unwrap();
@@ -4590,7 +4551,6 @@ mod tests {
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].event_id, "$redaction1");
         assert_eq!(got[0].redaction.as_ref().unwrap().redacts, "$target1");
-        std::fs::remove_dir_all(dir).ok();
     }
 
     #[tokio::test]
@@ -4784,7 +4744,7 @@ mod tests {
             }
         }
 
-        let dir = crate::test_support::tempdir("safehoused-mailbox-test");
+        let dir = Scratch::new("safehoused-mailbox-test");
         let db_path = dir.join("mailbox.sqlite3");
         let (busy, quiet, empty) = ("!busy:x", "!quiet:x", "!empty:x");
         let mut mailbox = Mailbox::open(&db_path).unwrap();
@@ -4814,7 +4774,6 @@ mod tests {
         mailbox.remove_deferred(busy, head.seq).await.unwrap();
         assert_depth(&mailbox, busy, LIMIT).await;
         assert_depth(&mailbox, quiet, 1).await;
-        std::fs::remove_dir_all(dir).ok();
     }
 
     /// What SQLite does to answer `sql`: the `detail` of each step of its
@@ -4913,7 +4872,7 @@ mod tests {
                 .collect()
         }
 
-        let dir = crate::test_support::tempdir("safehoused-mailbox-test");
+        let dir = Scratch::new("safehoused-mailbox-test");
         let db_path = dir.join("mailbox.sqlite3");
         {
             // The table as every store before #571 has it.
@@ -5003,7 +4962,6 @@ mod tests {
         );
         assert!(mailbox.deferred_head(A).await.unwrap().is_none());
         assert!(mailbox.deferred_rooms().await.unwrap().is_empty());
-        std::fs::remove_dir_all(dir).ok();
     }
 
     // ---- #848: the queue's room index names `room_id` alone ------------------

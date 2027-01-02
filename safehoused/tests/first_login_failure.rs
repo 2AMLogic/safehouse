@@ -8,6 +8,10 @@
 //! These tests run the real binary. The homeserver is a loopback stub that
 //! answers the login and nothing else, which is all a start needs to reach
 //! the point where its session is on disk.
+//!
+//! The stub has no thread of its own (issue #773). It answers on the test's
+//! thread while the test waits for the daemon, so a panic in the stub fails
+//! the test, and its listener closes when the test drops it.
 
 mod common;
 #[path = "../src/test_support/refused.rs"]
@@ -17,17 +21,18 @@ mod scratch_dir;
 
 use std::{
     collections::BTreeMap,
+    convert::Infallible,
     fs::{self, File},
-    io::{BufRead, BufReader, Read, Write},
-    net::{TcpListener, TcpStream},
+    io::ErrorKind,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
-    sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc,
-    },
-    thread,
+    process::Stdio,
     time::{Duration, Instant},
+};
+
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::{TcpListener, TcpStream},
+    process::Command,
 };
 
 use common::write_config;
@@ -62,57 +67,63 @@ impl Drop for Scratch {
 
 /// A loopback homeserver that knows two endpoints: the version list the SDK
 /// asks for first, and the password login. Anything else is a 404.
+///
+/// It answers only while [`safehoused`] is waiting for a daemon, and stops
+/// listening when it is dropped.
 struct Homeserver {
     url: String,
-    accept_logins: Arc<AtomicBool>,
-    logins: Arc<AtomicUsize>,
+    listener: TcpListener,
+    accept_logins: bool,
+    logins: usize,
 }
 
 impl Homeserver {
     /// Starts out refusing every login.
-    fn start() -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let homeserver = Self {
+    async fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        Self {
             url: format!("http://{}", listener.local_addr().unwrap()),
-            accept_logins: Arc::default(),
-            logins: Arc::default(),
-        };
-        let (accept_logins, logins) = (
-            Arc::clone(&homeserver.accept_logins),
-            Arc::clone(&homeserver.logins),
-        );
-        thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
-                let (accept_logins, logins) = (Arc::clone(&accept_logins), Arc::clone(&logins));
-                thread::spawn(move || serve(stream, &accept_logins, &logins));
-            }
-        });
-        homeserver
+            listener,
+            accept_logins: false,
+            logins: 0,
+        }
     }
 
-    fn accept_logins(&self) {
-        self.accept_logins.store(true, Ordering::SeqCst);
+    fn accept_logins(&mut self) {
+        self.accept_logins = true;
     }
 
     /// How many login requests have arrived so far.
     fn logins(&self) -> usize {
-        self.logins.load(Ordering::SeqCst)
+        self.logins
     }
-}
 
-/// Answer the requests on one connection until the client closes it.
-fn serve(stream: TcpStream, accept_logins: &AtomicBool, logins: &AtomicUsize) {
-    let mut reader = BufReader::new(stream.try_clone().unwrap());
-    let mut stream = stream;
-    loop {
+    /// Answer one connection after another for as long as this is polled.
+    async fn serve(&mut self) -> Infallible {
+        loop {
+            match self.listener.accept().await {
+                Ok((stream, _)) => self.answer(stream).await,
+                // A connection that a daemon the test stopped left waiting,
+                // and that was reset before it was accepted.
+                Err(error) if error.kind() == ErrorKind::ConnectionAborted => {}
+                Err(error) => panic!("accepting a connection: {error}"),
+            }
+        }
+    }
+
+    /// Answer the one request a connection carries, then close it: the
+    /// daemon opens another for its next request, and the stub is free to
+    /// accept it.
+    async fn answer(&mut self, stream: TcpStream) {
+        let mut stream = BufReader::new(stream);
         let mut request = String::new();
-        if reader.read_line(&mut request).unwrap_or(0) == 0 {
+        if stream.read_line(&mut request).await.unwrap_or(0) == 0 {
             return;
         }
         let mut length = 0;
         loop {
             let mut header = String::new();
-            if reader.read_line(&mut header).unwrap_or(0) == 0 {
+            if stream.read_line(&mut header).await.unwrap_or(0) == 0 {
                 return;
             }
             let header = header.to_ascii_lowercase();
@@ -124,7 +135,7 @@ fn serve(stream: TcpStream, accept_logins: &AtomicBool, logins: &AtomicUsize) {
             }
         }
         let mut body = vec![0; length];
-        if reader.read_exact(&mut body).is_err() {
+        if stream.read_exact(&mut body).await.is_err() {
             return;
         }
         let mut request = request.split(' ');
@@ -132,8 +143,8 @@ fn serve(stream: TcpStream, accept_logins: &AtomicBool, logins: &AtomicUsize) {
         let (status, response) = if path.ends_with("/versions") {
             ("200 OK", r#"{"versions":["v1.11"]}"#.to_owned())
         } else if method == Some("POST") && path.ends_with("/login") {
-            logins.fetch_add(1, Ordering::SeqCst);
-            if accept_logins.load(Ordering::SeqCst) {
+            self.logins += 1;
+            if self.accept_logins {
                 (
                     "200 OK",
                     r#"{"user_id":"@safehoused:stub.test","access_token":"t","device_id":"STUB"}"#
@@ -151,14 +162,12 @@ fn serve(stream: TcpStream, accept_logins: &AtomicBool, logins: &AtomicUsize) {
                 r#"{"errcode":"M_NOT_FOUND","error":"not in this stub"}"#.to_owned(),
             )
         };
-        let written = write!(
-            stream,
-            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{response}",
+        let response = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
             response.len()
         );
-        if written.is_err() {
-            return;
-        }
+        // A daemon that has exited or been stopped does not read its answer.
+        let _ = stream.write_all(response.as_bytes()).await;
     }
 }
 
@@ -170,10 +179,16 @@ struct Start {
     stderr: String,
 }
 
-/// Run `safehoused <config>` until it exits. With `until`, stop it as soon as
-/// it has printed that line instead: a start that gets past the login goes on
-/// to sync against a stub that has nothing to sync.
-fn safehoused(dir: &Path, config: &Path, until: Option<&str>) -> Start {
+/// Run `safehoused <config>` until it exits, with `homeserver` answering
+/// meanwhile. With `until`, stop it as soon as it has printed that line
+/// instead: a start that gets past the login goes on to sync against a stub
+/// that has nothing to sync.
+async fn safehoused(
+    homeserver: &mut Homeserver,
+    dir: &Path,
+    config: &Path,
+    until: Option<&str>,
+) -> Start {
     let (stdout, stderr) = (dir.join("stdout"), dir.join("stderr"));
     let printed = |path: &Path| fs::read_to_string(path).unwrap();
     let mut child = Command::new(SAFEHOUSED)
@@ -183,19 +198,28 @@ fn safehoused(dir: &Path, config: &Path, until: Option<&str>) -> Start {
         .stdin(Stdio::null())
         .stdout(File::create(&stdout).unwrap())
         .stderr(File::create(&stderr).unwrap())
+        // A panic in the test or in the stub does not leave the daemon running.
+        .kill_on_drop(true)
         .spawn()
         .expect("spawning safehoused");
     let started = Instant::now();
-    while child.try_wait().unwrap().is_none() {
-        let reached = until.is_some_and(|line| printed(&stdout).contains(line));
-        if reached || started.elapsed() > EXIT_DEADLINE {
-            child.kill().unwrap();
-            break;
+    let exited = async {
+        while child.try_wait().unwrap().is_none() {
+            let reached = until.is_some_and(|line| printed(&stdout).contains(line));
+            if reached || started.elapsed() > EXIT_DEADLINE {
+                child.start_kill().unwrap();
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        thread::sleep(Duration::from_millis(20));
-    }
+        child.wait().await.unwrap().code()
+    };
+    let exit_code = tokio::select! {
+        exit_code = exited => exit_code,
+        never = homeserver.serve() => match never {},
+    };
     Start {
-        exit_code: child.wait().unwrap().code(),
+        exit_code,
         stdout: printed(&stdout),
         stderr: printed(&stderr),
     }
@@ -215,8 +239,8 @@ fn files(dir: &Path) -> BTreeMap<String, Vec<u8>> {
         .collect()
 }
 
-#[test]
-fn a_failed_first_login_does_not_block_the_next_start() {
+#[tokio::test]
+async fn a_failed_first_login_does_not_block_the_next_start() {
     let scratch = Scratch::new();
     let dir = &scratch.0;
     let state_dir = dir.join("state");
@@ -227,11 +251,11 @@ fn a_failed_first_login_does_not_block_the_next_start() {
     // start means removing the store it created, not wiping the directory.
     let mailbox = state_dir.join("mailbox.sqlite3");
     fs::write(&mailbox, b"mail from before").unwrap();
-    let homeserver = Homeserver::start();
+    let mut homeserver = Homeserver::start().await;
     let config = write_config(dir, &state_dir, &homeserver.url);
 
     // A wrong password: the homeserver refuses the login.
-    let start = safehoused(dir, &config, None);
+    let start = safehoused(&mut homeserver, dir, &config, None).await;
     assert_eq!(start.exit_code, Some(1), "stderr: {}", start.stderr);
     assert!(
         start.stderr.contains(REFUSAL),
@@ -248,7 +272,7 @@ fn a_failed_first_login_does_not_block_the_next_start() {
     let start = {
         let (_port, url) = refused::endpoint();
         write_config(dir, &state_dir, &url);
-        safehoused(dir, &config, None)
+        safehoused(&mut homeserver, dir, &config, None).await
     };
     assert_eq!(start.exit_code, Some(1), "stderr: {}", start.stderr);
     assert!(
@@ -276,7 +300,7 @@ fn a_failed_first_login_does_not_block_the_next_start() {
     // The password is right and the homeserver is back.
     homeserver.accept_logins();
     write_config(dir, &state_dir, &homeserver.url);
-    let start = safehoused(dir, &config, Some(COLD_START));
+    let start = safehoused(&mut homeserver, dir, &config, Some(COLD_START)).await;
     assert!(
         start.stdout.contains(COLD_START),
         "after two failed first starts the third logs in; stdout: {} stderr: {}",
@@ -297,7 +321,7 @@ fn a_failed_first_login_does_not_block_the_next_start() {
     let kept = files(&store);
     assert!(!kept.is_empty());
     fs::remove_file(&session).unwrap();
-    let start = safehoused(dir, &config, None);
+    let start = safehoused(&mut homeserver, dir, &config, None).await;
     assert_eq!(start.exit_code, Some(1), "stderr: {}", start.stderr);
     assert!(
         start.stderr.contains("session.json is missing"),
@@ -313,8 +337,8 @@ fn a_failed_first_login_does_not_block_the_next_start() {
     assert_eq!(fs::read(&mailbox).unwrap(), b"mail from before");
 }
 
-#[test]
-fn a_login_whose_session_cannot_be_saved_leaves_no_store_either() {
+#[tokio::test]
+async fn a_login_whose_session_cannot_be_saved_leaves_no_store_either() {
     let scratch = Scratch::new();
     let dir = &scratch.0;
     let state_dir = dir.join("state");
@@ -326,11 +350,11 @@ fn a_login_whose_session_cannot_be_saved_leaves_no_store_either() {
     // what a disk that fills up between the two looks like.
     let in_the_way = state_dir.join("session.json.tmp");
     fs::create_dir(&in_the_way).unwrap();
-    let homeserver = Homeserver::start();
+    let mut homeserver = Homeserver::start().await;
     homeserver.accept_logins();
     let config = write_config(dir, &state_dir, &homeserver.url);
 
-    let start = safehoused(dir, &config, None);
+    let start = safehoused(&mut homeserver, dir, &config, None).await;
     assert_eq!(start.exit_code, Some(1), "stderr: {}", start.stderr);
     assert!(
         start
@@ -349,7 +373,7 @@ fn a_login_whose_session_cannot_be_saved_leaves_no_store_either() {
 
     // With the obstacle gone, the same command is a first start again.
     fs::remove_dir(&in_the_way).unwrap();
-    let start = safehoused(dir, &config, Some(COLD_START));
+    let start = safehoused(&mut homeserver, dir, &config, Some(COLD_START)).await;
     assert!(
         start.stdout.contains(COLD_START),
         "stdout: {} stderr: {}",
@@ -361,8 +385,8 @@ fn a_login_whose_session_cannot_be_saved_leaves_no_store_either() {
     assert!(store.is_dir());
 }
 
-#[test]
-fn a_store_path_the_start_did_not_create_is_not_removed() {
+#[tokio::test]
+async fn a_store_path_the_start_did_not_create_is_not_removed() {
     let scratch = Scratch::new();
     let dir = &scratch.0;
     // Both the quote and the literal backslash must survive the TOML round trip.
@@ -375,10 +399,10 @@ fn a_store_path_the_start_did_not_create_is_not_removed() {
     let store = state_dir.join("store");
     let elsewhere = dir.join("unmounted").join("store");
     std::os::unix::fs::symlink(&elsewhere, &store).unwrap();
-    let homeserver = Homeserver::start();
+    let mut homeserver = Homeserver::start().await;
     let config = write_config(dir, &state_dir, &homeserver.url);
 
-    let start = safehoused(dir, &config, None);
+    let start = safehoused(&mut homeserver, dir, &config, None).await;
 
     assert_eq!(start.exit_code, Some(1), "stderr: {}", start.stderr);
     assert!(
