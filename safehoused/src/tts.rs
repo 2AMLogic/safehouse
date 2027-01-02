@@ -59,7 +59,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::Mutex;
 
-use crate::transcribe::{exit_message, run_subprocess, RunError};
+use crate::transcribe::{exit_message, run_subprocess, RunError, StdoutLimit};
 
 /// The content key every daemon-synthesized voice message carries, so every
 /// safehoused that sees it knows it is output, not input. See the module
@@ -478,25 +478,18 @@ impl Synthesizer {
             .ok_or_else(|| "tts.command is empty".to_owned())?;
         let seconds = self.config.timeout_seconds;
         // Read one byte past max_bytes to distinguish an exact fit from overflow.
-        let limit = self.config.max_bytes.saturating_add(1);
-        let output = run_subprocess(
-            program,
-            args,
-            text.as_bytes(),
-            seconds,
-            &self.slot,
-            Some(limit),
-        )
-        .await
-        .map_err(|err| match err {
-            RunError::SlotTimeout => {
-                format!("another synthesis still held the single-flight slot after {seconds}s")
-            }
-            RunError::TimedOut => {
-                format!("{program} exceeded the {seconds}s tts.timeout_seconds cap (killed)")
-            }
-            RunError::Failed(message) => message,
-        })?;
+        let limit = StdoutLimit::Close(self.config.max_bytes.saturating_add(1));
+        let output = run_subprocess(program, args, text.as_bytes(), seconds, &self.slot, limit)
+            .await
+            .map_err(|err| match err {
+                RunError::SlotTimeout => {
+                    format!("another synthesis still held the single-flight slot after {seconds}s")
+                }
+                RunError::TimedOut => {
+                    format!("{program} exceeded the {seconds}s tts.timeout_seconds cap (killed)")
+                }
+                RunError::Failed(message) => message,
+            })?;
 
         // The size is checked before the exit status: a writer cut off at the
         // cap dies of SIGPIPE, and the size is the real reason.

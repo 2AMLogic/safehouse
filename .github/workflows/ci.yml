@@ -276,5 +276,15 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      # The host triple is exported on purpose (#721): the script has to drop a
+      # caller's CARGO_BUILD_TARGET, or Cargo moves the workspace pair to
+      # target/<triple>/release and the target/release checks fail on a correct
+      # install. The script drops it before building, so the build is unchanged.
       - name: installer installs safehoused and safehouse-mcp, and replaces a stale pair on rerun
-        run: scripts/test-install-binaries.sh
+        run: |
+          host="$(rustc -vV | sed -n 's/^host: //p')"
+          [ -n "$host" ] || {
+            echo "could not read the host triple from rustc -vV" >&2
+            exit 1
+          }
+          CARGO_BUILD_TARGET="$host" scripts/test-install-binaries.sh

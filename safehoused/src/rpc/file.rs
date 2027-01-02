@@ -82,7 +82,7 @@ fn parse_send_file(req: &Value) -> Result<SendFile> {
     Ok(SendFile {
         data,
         filename: super::parse_filename(req)?.unwrap_or_else(|| "file.bin".to_owned()),
-        caption: super::parse_caption(req),
+        caption: super::parse_caption(req)?,
         to: super::parse_caption_to(req)?,
     })
 }
