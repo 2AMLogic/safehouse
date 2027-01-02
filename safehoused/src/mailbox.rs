@@ -131,6 +131,12 @@ const MAX_UNCONSUMED_PER_PERSONA: i64 = 5_000;
 /// the truncation only by counting.
 pub(crate) const DEFAULT_CHECK_LIMIT: u32 = 200;
 
+/// [`Mailbox::check_bounded`]'s page: the rows of persona `?1` past `seq`
+/// `?2`, oldest first, at most `?3` of them.
+const CHECK_PAGE_SQL: &str =
+    "SELECT seq, room_id, event_id, sender, envelope, matrix, redacts FROM messages \
+     WHERE persona = ?1 AND seq > ?2 ORDER BY seq ASC LIMIT ?3";
+
 /// Size budget, in bytes, on the envelopes a single [`Mailbox::check`] call
 /// returns (#190) — applied *in addition to* the row cap
 /// ([`DEFAULT_CHECK_LIMIT`] or an explicit `limit`), whichever bites first.
@@ -193,6 +199,21 @@ fn read_cursor(conn: &Connection, persona: &str) -> rusqlite::Result<i64> {
         .unwrap_or(0))
 }
 
+/// [`gc_persona`] step 1: drop the rows of persona `?1` at or below its read
+/// cursor `?2`.
+const DROP_CONSUMED_SQL: &str = "DELETE FROM messages WHERE persona = ?1 AND seq <= ?2";
+
+/// [`gc_persona`] step 2: drop every row of persona `?1` but its newest `?2`.
+///
+/// #434: one cutoff, not a list of rows to keep. The newest row outside the
+/// cap and everything older go; with no such row the cutoff is NULL and
+/// nothing does. A negative cap is no cap, as it was for `LIMIT`.
+const CAP_UNCONSUMED_SQL: &str =
+    "DELETE FROM messages WHERE persona = ?1 AND ?2 >= 0 AND seq <= ( \
+         SELECT seq FROM messages WHERE persona = ?1 \
+         ORDER BY seq DESC LIMIT 1 OFFSET ?2 \
+     )";
+
 /// Bound `persona`'s mailbox (#60) and commit `tx`, the transaction that has
 /// just filed a row for it — one commit for a delivery and its cleanup, not
 /// a second one to drop mail the persona has read (#538):
@@ -226,23 +247,11 @@ fn gc_persona(tx: Transaction<'_>, persona: &str, cap: i64) -> Result<()> {
     let cursor = read_cursor(&tx, persona).context("reading mailbox cursor for gc")?;
 
     let consumed_dropped = tx
-        .execute(
-            "DELETE FROM messages WHERE persona = ?1 AND seq <= ?2",
-            params![persona, cursor],
-        )
+        .execute(DROP_CONSUMED_SQL, params![persona, cursor])
         .context("dropping consumed mailbox rows")?;
 
-    // #434: one cutoff, not a list of rows to keep. The newest row outside
-    // the cap and everything older go; with no such row the cutoff is NULL
-    // and nothing does. A negative cap is no cap, as it was for `LIMIT`.
     let capped_dropped = tx
-        .execute(
-            "DELETE FROM messages WHERE persona = ?1 AND ?2 >= 0 AND seq <= ( \
-                 SELECT seq FROM messages WHERE persona = ?1 \
-                 ORDER BY seq DESC LIMIT 1 OFFSET ?2 \
-             )",
-            params![persona, cap],
-        )
+        .execute(CAP_UNCONSUMED_SQL, params![persona, cap])
         .context("capping unconsumed mailbox backlog")?;
 
     if capped_dropped > 0 {
@@ -604,7 +613,7 @@ impl Mailbox {
                 matrix    TEXT,
                 redacts   TEXT
             );
-            CREATE INDEX IF NOT EXISTS idx_messages_persona_seq ON messages(persona, seq);
+            CREATE INDEX IF NOT EXISTS idx_messages_persona_seq ON messages(persona);
             CREATE INDEX IF NOT EXISTS idx_messages_room_event ON messages(room_id, event_id);
             CREATE TABLE IF NOT EXISTS cursors (
                 persona TEXT PRIMARY KEY,
@@ -661,6 +670,16 @@ impl Mailbox {
             ",
         )
         .context("creating mailbox schema")?;
+        // #782: `idx_messages_persona_seq` names `persona` alone. `seq` is
+        // the rowid, and SQLite ends every index entry with the rowid, so an
+        // index on `persona` already holds a persona's rows in `seq` order
+        // and answers a bound on `seq` — everything `CHECK_PAGE_SQL`, the
+        // count of what a page leaves and both statements of `gc_persona`
+        // ask of it. Naming `seq` as well stored each row's number twice.
+        // The name is kept, `_seq` and all, because it is what `IF NOT
+        // EXISTS` goes by: a store from before this change keeps the wider
+        // index it has and is not rebuilt, and the same statements read it
+        // the same way. Only a store created since has the narrower one.
         // #571: `deferred`'s unique key orders a room by event ID, so it can
         // find neither the room's oldest event nor the events that target
         // another. The first is asked for every event routed from the queue,
@@ -1261,10 +1280,7 @@ impl Mailbox {
             .map(i64::from)
             .unwrap_or(i64::from(DEFAULT_CHECK_LIMIT));
         let mut stmt = conn
-            .prepare(
-                "SELECT seq, room_id, event_id, sender, envelope, matrix, redacts FROM messages \
-                 WHERE persona = ?1 AND seq > ?2 ORDER BY seq ASC LIMIT ?3",
-            )
+            .prepare(CHECK_PAGE_SQL)
             .context("preparing mailbox query")?;
         let mut used_bytes: usize = 0;
         let mut first = true;
@@ -2797,6 +2813,406 @@ mod tests {
         assert_eq!(other.evicted_unread, 1);
 
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    // ---- #782: the persona index names `persona` alone ----------------------
+
+    /// The two definitions `idx_messages_persona_seq` has had. Every store
+    /// made before #782 has the first and keeps it; a store made since has
+    /// the second.
+    const PERSONA_INDEXES: [&str; 2] = [
+        "CREATE INDEX idx_messages_persona_seq ON messages(persona, seq)",
+        "CREATE INDEX idx_messages_persona_seq ON messages(persona)",
+    ];
+
+    /// The start of a store from before #782, when the persona index named
+    /// `seq` as well: its `messages` table with that index on it. Opening
+    /// the store adds the rest of the schema and finds the index's name
+    /// taken.
+    fn create_messages_as_before_782(conn: &Connection) {
+        conn.execute_batch(&format!(
+            "CREATE TABLE messages (
+                seq       INTEGER PRIMARY KEY AUTOINCREMENT,
+                persona   TEXT NOT NULL,
+                room_id   TEXT NOT NULL,
+                event_id  TEXT NOT NULL,
+                sender    TEXT NOT NULL,
+                envelope  TEXT NOT NULL,
+                matrix    TEXT,
+                redacts   TEXT
+            );
+            {};",
+            PERSONA_INDEXES[0]
+        ))
+        .unwrap();
+    }
+
+    /// How this store defines `idx_messages_persona_seq`, and the columns
+    /// SQLite keeps in each of its entries, in order: `None` is the rowid
+    /// that ends every entry.
+    fn persona_index(conn: &Connection) -> (String, Vec<Option<String>>) {
+        let sql = conn
+            .query_row(
+                "SELECT sql FROM sqlite_schema WHERE name = 'idx_messages_persona_seq'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let columns = conn
+            .prepare(
+                "SELECT name FROM pragma_index_xinfo('idx_messages_persona_seq') ORDER BY seqno",
+            )
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        (sql, columns)
+    }
+
+    /// The count [`Mailbox::check_bounded`] makes of the rows its page left
+    /// unread. That statement is written where it is run, so this is a copy
+    /// of it, kept in step by hand.
+    const COUNT_UNREAD_SQL: &str = "SELECT COUNT(*) FROM messages WHERE persona = ?1 AND seq > ?2";
+
+    /// #782: SQLite's plan for `sql` reads `messages` once for each of
+    /// `searches`, in that order, and each read is a search of the persona
+    /// index under that constraint. Nothing is scanned and nothing sorted.
+    fn assert_plan_searches_the_persona_index(
+        conn: &Connection,
+        sql: &str,
+        params: impl rusqlite::Params,
+        searches: &[&str],
+    ) {
+        let plan: Vec<String> = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap()
+            .query_map(params, |row| row.get("detail"))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            plan.iter()
+                .all(|step| !step.starts_with("SCAN") && !step.contains("TEMP B-TREE")),
+            "{sql} scans or sorts: {plan:#?}"
+        );
+        let reads: Vec<_> = plan
+            .iter()
+            .filter(|step| step.contains("messages"))
+            .collect();
+        assert_eq!(reads.len(), searches.len(), "{sql}: {plan:#?}");
+        for (read, search) in reads.iter().zip(searches) {
+            assert!(
+                read.ends_with(&format!("INDEX idx_messages_persona_seq {search}")),
+                "{sql} does not search the persona index by {search}: {plan:#?}"
+            );
+        }
+    }
+
+    /// #782: `stmt` has just run, and running it sorted nothing and stepped
+    /// through nothing from end to end.
+    fn assert_ran_without_sorting_or_scanning(stmt: &rusqlite::Statement<'_>) {
+        use rusqlite::StatementStatus::{FullscanStep, Sort};
+        let sql = stmt.expanded_sql().unwrap_or_default();
+        assert_eq!(stmt.get_status(Sort), 0, "sorted: {sql}");
+        assert_eq!(stmt.get_status(FullscanStep), 0, "scanned: {sql}");
+    }
+
+    /// #782: the four statements that take a persona's rows in `seq` order —
+    /// a check's page, the count of what the page left, and the two deletes
+    /// of [`gc_persona`] — find them by a bounded search of the persona
+    /// index and sort nothing, whether that index names `seq` (a store from
+    /// before #782) or leaves it to the rowid that ends every entry. They
+    /// return and drop the same rows either way.
+    ///
+    /// Three personas' rows alternate, so every range, and the cap's count
+    /// back from a persona's newest row, passes over rows that are someone
+    /// else's. The sequence starts at one, above ten million, and above five
+    /// billion, where a bound no longer fits in 32 bits.
+    #[test]
+    fn statements_in_seq_order_search_the_persona_index_whether_or_not_it_names_seq() {
+        const PERSONAS: [&str; 3] = ["writer_agent", "research_agent", "ops_agent"];
+        const ROUNDS: i64 = 40;
+        const READ: i64 = 10;
+        const PAGE: i64 = 7;
+        const CAP: i64 = 12;
+
+        // How SQLite names the bound on `seq` that each index answers.
+        let searches = [
+            ["(persona=? AND seq>?)", "(persona=? AND seq<?)"],
+            ["(persona=? AND rowid>?)", "(persona=? AND rowid<?)"],
+        ];
+        for (index, [above, at_or_below]) in PERSONA_INDEXES.iter().zip(searches) {
+            for first in [1_i64, 10_000_001, 5_000_000_001] {
+                let case = format!("{index}, from seq {first}");
+                let conn = Connection::open_in_memory().unwrap();
+                if *index == PERSONA_INDEXES[0] {
+                    create_messages_as_before_782(&conn);
+                }
+                let conn = Mailbox::from_connection(conn).unwrap().conn.into_inner();
+                assert_eq!(persona_index(&conn).0, *index);
+
+                // The `seq` of the row a persona gets in one round, and in
+                // each of several.
+                let seq_of = |slot: usize, round: i64| first + round * 3 + slot as i64;
+                let seqs = |slot: usize, rounds: std::ops::Range<i64>| -> Vec<i64> {
+                    rounds.map(|round| seq_of(slot, round)).collect()
+                };
+                for round in 0..ROUNDS {
+                    for (slot, persona) in PERSONAS.iter().enumerate() {
+                        conn.execute(
+                            "INSERT INTO messages \
+                             (seq, persona, room_id, event_id, sender, envelope) \
+                             VALUES (?1, ?2, '!room:x', ?3, '@robb:x', '{}')",
+                            params![seq_of(slot, round), persona, format!("$seed{round}")],
+                        )
+                        .unwrap();
+                    }
+                }
+                // What a persona still holds, read without any index.
+                let held = |slot: usize| -> Vec<i64> {
+                    conn.prepare(
+                        "SELECT seq FROM messages NOT INDEXED WHERE persona = ?1 ORDER BY seq",
+                    )
+                    .unwrap()
+                    .query_map([PERSONAS[slot]], |row| row.get(0))
+                    .unwrap()
+                    .collect::<rusqlite::Result<_>>()
+                    .unwrap()
+                };
+
+                // The persona in the middle of every round has read its
+                // first `READ` rows.
+                let (slot, persona) = (1, PERSONAS[1]);
+                let cursor = seq_of(slot, READ - 1);
+
+                let mut page = conn.prepare(CHECK_PAGE_SQL).unwrap();
+                let got: Vec<i64> = page
+                    .query_map(params![persona, cursor, PAGE], |row| row.get("seq"))
+                    .unwrap()
+                    .collect::<rusqlite::Result<_>>()
+                    .unwrap();
+                assert_eq!(got, seqs(slot, READ..READ + PAGE), "{case}");
+                assert_ran_without_sorting_or_scanning(&page);
+                assert_plan_searches_the_persona_index(
+                    &conn,
+                    CHECK_PAGE_SQL,
+                    params![persona, cursor, PAGE],
+                    &[above],
+                );
+
+                let mut count = conn.prepare(COUNT_UNREAD_SQL).unwrap();
+                let unread: i64 = count
+                    .query_row(params![persona, cursor], |row| row.get(0))
+                    .unwrap();
+                assert_eq!(unread, ROUNDS - READ, "{case}");
+                assert_ran_without_sorting_or_scanning(&count);
+                assert_plan_searches_the_persona_index(
+                    &conn,
+                    COUNT_UNREAD_SQL,
+                    params![persona, cursor],
+                    &[above],
+                );
+
+                let mut drop_consumed = conn.prepare(DROP_CONSUMED_SQL).unwrap();
+                let dropped = drop_consumed.execute(params![persona, cursor]).unwrap();
+                assert_eq!(dropped as i64, READ, "{case}");
+                assert_eq!(held(slot), seqs(slot, READ..ROUNDS), "{case}");
+                assert_ran_without_sorting_or_scanning(&drop_consumed);
+                assert_plan_searches_the_persona_index(
+                    &conn,
+                    DROP_CONSUMED_SQL,
+                    params![persona, cursor],
+                    &[at_or_below],
+                );
+
+                // One read drops the rows at or below the cutoff. The other
+                // steps back from the persona's newest row to find it.
+                let mut cap = conn.prepare(CAP_UNCONSUMED_SQL).unwrap();
+                let dropped = cap.execute(params![persona, CAP]).unwrap();
+                assert_eq!(dropped as i64, ROUNDS - READ - CAP, "{case}");
+                assert_eq!(held(slot), seqs(slot, ROUNDS - CAP..ROUNDS), "{case}");
+                assert_ran_without_sorting_or_scanning(&cap);
+                assert_plan_searches_the_persona_index(
+                    &conn,
+                    CAP_UNCONSUMED_SQL,
+                    params![persona, CAP],
+                    &[at_or_below, "(persona=?)"],
+                );
+
+                // None of it reached the rows on either side.
+                for other in [0, 2] {
+                    assert_eq!(held(other), seqs(other, 0..ROUNDS), "{case}");
+                }
+            }
+        }
+    }
+
+    /// One check's whole reply as a line of text. The part of the ack token
+    /// that names the store is left out, so two stores can be compared; the
+    /// rest of it is the `seq` the reply reached.
+    fn reply_line(persona: &str, page: &MailboxCheckResult) -> String {
+        let reached = page.ack_token.as_deref().map(|token| {
+            let parts: Vec<&str> = token.splitn(5, '.').collect();
+            [parts[0], parts[2], parts[3], parts[4]].join(".")
+        });
+        format!(
+            "{persona}: remaining {} more {} evicted {} reached {reached:?} {}",
+            page.remaining,
+            page.more_available,
+            page.evicted_unread,
+            serde_json::to_string(&page.entries).unwrap()
+        )
+    }
+
+    /// Every row a check, an ack or a cleanup reads or writes, as lines of
+    /// text: the mail with its `seq`, and what it redacts if it is a
+    /// redaction, then the cursors and the eviction counts.
+    async fn mailbox_lines(mailbox: &Mailbox) -> Vec<String> {
+        let conn = mailbox.conn.lock().await;
+        let mut lines = Vec::new();
+        for sql in [
+            "SELECT format('mail %d %s %s', seq, persona, event_id) \
+             || ifnull(' redacts ' || redacts, '') FROM messages ORDER BY seq",
+            "SELECT format('cursor %s %d', persona, seq) FROM cursors ORDER BY persona",
+            "SELECT format('evicted %s %d unread %d acked', persona, unread, acked) \
+             FROM evicted ORDER BY persona",
+        ] {
+            let mut stmt = conn.prepare(sql).unwrap();
+            let rows = stmt.query_map([], |row| row.get(0)).unwrap();
+            lines.extend(rows.map(Result::unwrap));
+        }
+        lines
+    }
+
+    /// #782: a store that has the persona index on `(persona, seq)` and a
+    /// new one that has it on `persona` give the same replies and end up
+    /// holding the same rows, and each still has the index it began with
+    /// after it is opened again: this build narrows no old index and a
+    /// reopen widens no new one.
+    ///
+    /// Three personas' mailboxes are filled to the production cap with their
+    /// rows alternating. One persona peeks and acknowledges, one consumes,
+    /// one never checks in, and a broadcast and a redaction then take each
+    /// mailbox through its cleanup, before and after the reopen.
+    #[tokio::test]
+    async fn a_store_with_either_persona_index_answers_alike_and_keeps_its_index_when_reopened() {
+        const PERSONAS: [&str; 3] = ["writer_agent", "research_agent", "ops_agent"];
+        const CAP: i64 = MAX_UNCONSUMED_PER_PERSONA;
+
+        async fn broadcast(mailbox: &Mailbox, event_id: &str, body: &str) {
+            mailbox
+                .deliver_with_matrix(
+                    &PERSONAS,
+                    "!room:x",
+                    event_id,
+                    "@robb:x",
+                    &env("@robb:x", "*", body),
+                    std::future::ready(MatrixMeta::default()),
+                )
+                .await
+                .unwrap();
+        }
+
+        let dir = Scratch::new("safehoused-mailbox-test");
+        let column = |name: &str| Some(name.to_owned());
+        let mut outcomes = Vec::new();
+        for (index, columns) in PERSONA_INDEXES.iter().zip([
+            vec![column("persona"), column("seq"), None],
+            vec![column("persona"), None],
+        ]) {
+            let defined = ((*index).to_owned(), columns);
+            let db_path = dir.join(format!("{}-columns.sqlite3", defined.1.len()));
+            if *index == PERSONA_INDEXES[0] {
+                create_messages_as_before_782(&Connection::open(&db_path).unwrap());
+            }
+            let mut seen = Vec::new();
+            {
+                let mailbox = Mailbox::open(&db_path).unwrap();
+                assert_eq!(persona_index(&*mailbox.conn.lock().await), defined);
+                fill_to_the_cap(&mailbox, &PERSONAS).await;
+
+                let peek = mailbox.check("writer_agent", false, Some(3)).await.unwrap();
+                seen.push(reply_line("writer_agent", &peek));
+                let token = peek.ack_token.as_deref().unwrap();
+                assert!(mailbox.ack("writer_agent", token).await.unwrap());
+                for _ in 0..2 {
+                    let page = mailbox
+                        .check("research_agent", true, Some(2))
+                        .await
+                        .unwrap();
+                    seen.push(reply_line("research_agent", &page));
+                }
+
+                // Each delivery drops what its persona has read and caps the
+                // rest. Two deliveries cost the persona that has read
+                // nothing its two oldest rows, and the other two none.
+                broadcast(&mailbox, "$mail", "one more").await;
+                for persona in PERSONAS {
+                    deliver_one_redaction(&mailbox, persona, "$redaction", "$mail")
+                        .await
+                        .unwrap();
+                }
+                for (persona, oldest, unread, evicted) in [
+                    ("writer_agent", "msg 3", CAP - 1, 0),
+                    ("research_agent", "msg 4", CAP - 2, 0),
+                    ("ops_agent", "msg 2", CAP, 2),
+                ] {
+                    let peek = mailbox.check(persona, false, Some(2)).await.unwrap();
+                    assert_eq!(
+                        (
+                            peek[0].envelope.body.as_str(),
+                            peek.len() as i64 + peek.remaining,
+                            peek.evicted_unread
+                        ),
+                        (oldest, unread, evicted),
+                        "{persona}, {index}"
+                    );
+                    seen.push(reply_line(persona, &peek));
+                }
+                seen.extend(mailbox_lines(&mailbox).await);
+            }
+
+            let reopened = Mailbox::open(&db_path).unwrap();
+            assert_eq!(persona_index(&*reopened.conn.lock().await), defined);
+            broadcast(&reopened, "$later", "after the reopen").await;
+            for persona in PERSONAS {
+                // The default page, then the rest of the backlog.
+                let mut page = reopened.check(persona, true, None).await.unwrap();
+                seen.push(reply_line(persona, &page));
+                while page.more_available {
+                    page = reopened.check(persona, true, Some(1000)).await.unwrap();
+                    seen.push(reply_line(persona, &page));
+                }
+            }
+            // A delivery to a mailbox read to its end leaves the new row.
+            broadcast(&reopened, "$last", "to empty mailboxes").await;
+            let left = mailbox_lines(&reopened).await;
+            assert_eq!(
+                left,
+                [
+                    "mail 15010 writer_agent $last",
+                    "mail 15011 research_agent $last",
+                    "mail 15012 ops_agent $last",
+                    "cursor ops_agent 15009",
+                    "cursor research_agent 15008",
+                    "cursor writer_agent 15007",
+                    "evicted ops_agent 0 unread 3 acked",
+                ],
+                "{index}"
+            );
+            assert_eq!(persona_index(&*reopened.conn.lock().await), defined);
+            outcomes.push(seen);
+        }
+
+        // Line by line, so a difference shows the one reply or row it is in.
+        let [wide, narrow] = &outcomes[..] else {
+            unreachable!("one outcome for each index")
+        };
+        assert_eq!(wide.len(), narrow.len());
+        for (line, (wide, narrow)) in wide.iter().zip(narrow).enumerate() {
+            assert_eq!(wide, narrow, "line {line}");
+        }
     }
 
     // ---- #538: the cleanup shares the delivery's transaction ---------------
