@@ -282,4 +282,27 @@ fi
 cmp "$SAVED" "$CONFIG" || fail "config saved during setup: installer modified the saved config"
 pass "config saved during setup: refused before boot verification, left as saved"
 
+# --- a failed chmod 600 on the fresh config stops before any secret is written
+# The chmod shares the subshell with the write (bash 3.2 would carry on past
+# its failure on its own), so a failure there must end the run with the
+# config still empty.
+cat >"$T/bin/chmod" <<'STUB'
+#!/usr/bin/env bash
+[ "${1:-}" = 600 ] && exit 1
+exec "$(command -p -v chmod)" "$@"
+STUB
+chmod 0755 "$T/bin/chmod"
+rm -f "$CONFIG"
+if run_installer >/dev/null 2>&1; then
+	fail "chmod 600 failed: installer succeeded"
+fi
+if grep -q 'Verifying boot' "$T/out"; then
+	fail "chmod 600 failed: installer went on to boot verification"
+fi
+if grep -q '^password = ' "$CONFIG" 2>/dev/null; then
+	fail "chmod 600 failed: the password was written into $CONFIG"
+fi
+rm "$T/bin/chmod"
+pass "chmod 600 failed: stopped before boot verification, no secret written"
+
 echo "all install.sh handoff tests passed"
