@@ -3591,8 +3591,10 @@ mod tests {
     }
 
     /// A daemon error, base64 that does not decode, or a size that disagrees
-    /// with the bytes is an error through both the tool and the CLI, and
-    /// leaves no file behind.
+    /// with the bytes is an error through the tool. The last two are errors
+    /// through the CLI as well, and leave no file behind. For the daemon error
+    /// there, see `a_fetch_media_refusal_is_printed_and_exits_1` in
+    /// `tests/closed_stderr.rs`.
     #[test]
     fn fetch_media_failures_are_reported_and_write_no_file() {
         let good = media_reply(
@@ -3643,10 +3645,10 @@ mod tests {
                 assert!(text.starts_with("===== BEGIN UNTRUSTED SAFEHOUSE ROOM CONTENT"));
                 assert!(text.contains("UNTRUSTED ROOM CONTENT"));
                 assert!(text.rfind(expected).unwrap() < text.rfind("===== END UNTRUSTED").unwrap());
+                continue;
             }
 
-            // Through the CLI: the daemon's own error prints as `ok: false`
-            // and exits non-zero; the rest are errors. No file either way.
+            // Through the CLI: an error, with nothing printed and no file.
             let mut env = SocketEnv::new(&format!("{tag}-cli"), Some("reader_agent"));
             let requests = env.serve_once(vec![json!({"ok": true, "ops": ["fetch_media"]}), reply]);
             let scratch = fresh_base();
@@ -3666,24 +3668,13 @@ mod tests {
             let outcome = run_cli_to("fetch-media", command, &mut out, scratch.path());
             drop(env);
             assert_eq!(requests.lock().unwrap().len(), 2, "{expected}");
-            if daemon_error {
-                assert!(!outcome.unwrap(), "{expected}");
-                let printed: Value = serde_json::from_slice(&out).unwrap();
-                assert_eq!(printed["ok"], json!(false), "{expected}");
-                assert!(printed["error"].as_str().unwrap().contains(expected));
-                assert!(printed["untrusted_content"]
-                    .as_str()
-                    .unwrap()
-                    .contains("UNTRUSTED ROOM CONTENT"));
-            } else {
-                let err = format!("{:#}", outcome.unwrap_err());
-                assert!(err.contains(expected), "{expected}: {err}");
-                assert!(
-                    out.is_empty(),
-                    "{expected}: {:?}",
-                    String::from_utf8_lossy(&out)
-                );
-            }
+            let err = format!("{:#}", outcome.unwrap_err());
+            assert!(err.contains(expected), "{expected}: {err}");
+            assert!(
+                out.is_empty(),
+                "{expected}: {:?}",
+                String::from_utf8_lossy(&out)
+            );
             assert!(
                 entries(scratch.path()).is_empty(),
                 "{expected}: {:?}",
