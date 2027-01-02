@@ -2174,8 +2174,14 @@ async fn retry_undecryptable(
             _ => None,
         };
         // Queued before it is forgotten, so a stop cannot lose it (#389).
+        // Kept events can be from any room, so each reads its own queue.
         let queued = match (&room, &decrypted) {
-            (Some(room), Some(event)) => rooms.deferred.defer(room, contexts, event, true).await,
+            (Some(room), Some(event)) => {
+                rooms
+                    .deferred
+                    .defer(room, contexts, event, true, &mut None)
+                    .await
+            }
             _ => false,
         };
         // Forgotten first: if this fails, delivering would repeat every sync.
@@ -5844,14 +5850,11 @@ mod catch_up_tests {
         }
         hs.log.lock().unwrap().stall_next_send = true;
         daemon.sync_until_stalled(&hs).await;
-        let mailbox = &daemon.contexts.registry.mailbox;
-        assert_eq!(
-            mailbox.routing_position(ROOM).await.unwrap().as_deref(),
-            Some("$event90")
-        );
+        assert_eq!(daemon.position().await.as_deref(), Some("$event90"));
         drop(daemon);
 
         let daemon = Daemon::start(&hs, dir.path()).await;
+        assert_eq!(daemon.position().await.as_deref(), Some("$event100"));
         for persona in personas() {
             assert_eq!(
                 event_ids(&daemon.check(&persona).await),
