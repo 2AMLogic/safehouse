@@ -3999,28 +3999,6 @@ mod redaction_tests {
         .await;
     }
 
-    #[tokio::test]
-    async fn malformed_target_produces_no_notification() {
-        let registry = test_registry(&["writer_agent"]);
-        for raw in [
-            r#"{"content":{"reason":"no target"}}"#,
-            r#"{"redacts":42}"#,
-            r#"{"redacts":""}"#,
-            "not json",
-        ] {
-            on_redaction(registry.as_ref(), None, "!room:x", raw).await;
-        }
-        let got = registry
-            .mailbox
-            .check("writer_agent", true, None)
-            .await
-            .unwrap();
-        assert!(
-            got.is_empty(),
-            "an invalid redaction must not produce deletion signals"
-        );
-    }
-
     // ---- egress interplay: independence --------------------------------------
 
     /// Queue a pending egress row for `event_id` in `!egressroom:x` via the

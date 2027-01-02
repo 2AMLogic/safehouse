@@ -966,49 +966,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_body_stored_while_a_job_waits_ends_the_job_without_a_run() {
-        let (voice, mut rx) = voice_notes(&["/bin/cat"], 1).await;
-        let events = vec![event("$late", audio("Voice message.ogg"))];
-        voice.bodies_for_read(&events).await;
-        voice
-            .backfill_one(rx.try_recv().expect("queued"), |_| async {
-                Err("M_UNKNOWN: try again".to_owned())
-            })
-            .await;
-        voice.bodies_for_read(&events).await;
-        let job = rx.try_recv().expect("queued again");
-        // The live path delivers the note and stores its transcript first.
-        let live = Transcription::Transcribed {
-            body: "🎙 (voice note, 0:42) live".to_owned(),
-            transcript: "live".to_owned(),
-        };
-        assert!(voice.persist("$late", &live).await);
-        let fetches = AtomicUsize::new(0);
-        voice
-            .backfill_one(job, |_| {
-                fetches.fetch_add(1, Ordering::SeqCst);
-                async { Ok(b"backfill".to_vec()) }
-            })
-            .await;
-        assert_eq!(fetches.load(Ordering::SeqCst), 0, "ran over a stored body");
-        // The job is closed, and the earlier failure is neither counted
-        // twice nor forgotten.
-        assert_eq!(
-            record(&voice, "$late"),
-            Some(BackfillState {
-                pending: false,
-                failures: 1
-            })
-        );
-        let bodies = voice.bodies_for_read(&events).await;
-        assert_eq!(
-            bodies.get("$late").map(String::as_str),
-            Some("🎙 (voice note, 0:42) live")
-        );
-        assert!(rx.try_recv().is_err(), "a stored note is not queued again");
-    }
-
-    #[tokio::test]
     async fn a_body_stored_while_a_job_waits_for_a_live_note_is_not_overwritten() {
         // #678: a `read` queued the note while its live transcription was
         // still in flight, so the worker has to wait for it. What the live

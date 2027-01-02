@@ -2938,6 +2938,16 @@ mod tests {
                     tool_result("check", expected).unwrap(),
                     "{frame}"
                 );
+                // An older daemon gets the consuming check unchanged, with no
+                // `ack` to follow. Read the log before `unread()` adds to it.
+                if !lists_ack && frame == omitted {
+                    assert_eq!(daemon.ops(), ["check"], "{frame}");
+                    assert_eq!(
+                        daemon.requests.lock().unwrap()[1].get("peek"),
+                        None,
+                        "{frame}"
+                    );
+                }
                 assert_eq!(daemon.unread(), unread, "{frame}");
             }
         }
@@ -3039,20 +3049,6 @@ mod tests {
         let seen = requests.lock().unwrap();
         assert_eq!(seen.len(), 2, "the ack must not get through: {seen:?}");
         assert_eq!(seen[1]["peek"], true);
-    }
-
-    #[test]
-    fn a_daemon_without_ack_gets_the_consuming_check() {
-        let mut env = SocketEnv::new("ack-old-daemon", Some("writer_agent"));
-        let daemon = FakeMailbox::start(&mut env, false, &["$a"]);
-        let mut out = Vec::new();
-
-        mcp_check(json!({}), &mut out).unwrap();
-
-        assert!(String::from_utf8(out).unwrap().contains("$a"));
-        assert_eq!(daemon.ops(), ["check"]);
-        assert_eq!(daemon.requests.lock().unwrap()[1].get("peek"), None);
-        assert_eq!(daemon.unread(), json!([]));
     }
 
     // ---- nothing of the reply is held through the acknowledgement (#784) ---
@@ -3591,8 +3587,10 @@ mod tests {
     }
 
     /// A daemon error, base64 that does not decode, or a size that disagrees
-    /// with the bytes is an error through both the tool and the CLI, and
-    /// leaves no file behind.
+    /// with the bytes is an error through the tool. The last two are errors
+    /// through the CLI as well, and leave no file behind. For the daemon error
+    /// there, see `a_fetch_media_refusal_is_printed_and_exits_1` in
+    /// `tests/closed_stderr.rs`.
     #[test]
     fn fetch_media_failures_are_reported_and_write_no_file() {
         let good = media_reply(
@@ -3643,10 +3641,10 @@ mod tests {
                 assert!(text.starts_with("===== BEGIN UNTRUSTED SAFEHOUSE ROOM CONTENT"));
                 assert!(text.contains("UNTRUSTED ROOM CONTENT"));
                 assert!(text.rfind(expected).unwrap() < text.rfind("===== END UNTRUSTED").unwrap());
+                continue;
             }
 
-            // Through the CLI: the daemon's own error prints as `ok: false`
-            // and exits non-zero; the rest are errors. No file either way.
+            // Through the CLI: an error, with nothing printed and no file.
             let mut env = SocketEnv::new(&format!("{tag}-cli"), Some("reader_agent"));
             let requests = env.serve_once(vec![json!({"ok": true, "ops": ["fetch_media"]}), reply]);
             let scratch = fresh_base();
@@ -3666,24 +3664,13 @@ mod tests {
             let outcome = run_cli_to("fetch-media", command, &mut out, scratch.path());
             drop(env);
             assert_eq!(requests.lock().unwrap().len(), 2, "{expected}");
-            if daemon_error {
-                assert!(!outcome.unwrap(), "{expected}");
-                let printed: Value = serde_json::from_slice(&out).unwrap();
-                assert_eq!(printed["ok"], json!(false), "{expected}");
-                assert!(printed["error"].as_str().unwrap().contains(expected));
-                assert!(printed["untrusted_content"]
-                    .as_str()
-                    .unwrap()
-                    .contains("UNTRUSTED ROOM CONTENT"));
-            } else {
-                let err = format!("{:#}", outcome.unwrap_err());
-                assert!(err.contains(expected), "{expected}: {err}");
-                assert!(
-                    out.is_empty(),
-                    "{expected}: {:?}",
-                    String::from_utf8_lossy(&out)
-                );
-            }
+            let err = format!("{:#}", outcome.unwrap_err());
+            assert!(err.contains(expected), "{expected}: {err}");
+            assert!(
+                out.is_empty(),
+                "{expected}: {:?}",
+                String::from_utf8_lossy(&out)
+            );
             assert!(
                 entries(scratch.path()).is_empty(),
                 "{expected}: {:?}",

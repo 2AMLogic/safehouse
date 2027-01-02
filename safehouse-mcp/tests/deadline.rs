@@ -1,6 +1,10 @@
 //! #367: the built shim against stub daemons that stop answering. Each child
 //! gets its own environment, so nothing here can reach a live daemon.
 
+mod common;
+#[path = "common/daemon.rs"]
+mod daemon;
+
 use std::{
     io::{BufRead, BufReader, Read, Write},
     os::unix::net::{UnixListener, UnixStream},
@@ -10,8 +14,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-mod common;
 use common::{finish, shim};
+use daemon::{assert_no_connection, serve_one};
 use serde_json::{json, Value};
 
 /// A temp socket path and, for scripted daemons, the worker to join on drop.
@@ -421,34 +425,16 @@ fn a_stalled_image_upload_is_reported_and_not_retried() {
         "{} bytes arrived",
         sent.len()
     );
-    listener.set_nonblocking(true).unwrap();
-    assert_eq!(
-        listener.accept().unwrap_err().kind(),
-        std::io::ErrorKind::WouldBlock
-    );
+    assert_no_connection(&listener);
 }
 
-fn assert_send_not_retried(op: &'static str, args: &[&str], warning: &str) {
+fn assert_send_not_retried(op: &str, args: &[&str], warning: &str) {
     let socket = Socket::new(op);
-    let listener = UnixListener::bind(&socket.0).unwrap();
-    let daemon = thread::spawn(move || {
-        let (mut writer, _) = listener.accept().unwrap();
-        let mut reader = BufReader::new(writer.try_clone().unwrap());
-        accept_hello(&mut reader, &mut writer);
-        assert_eq!(request(&mut reader)["op"], op);
-        let mut rest = Vec::new();
-        reader.read_to_end(&mut rest).unwrap();
-        (rest, listener)
-    });
-    let stderr = times_out(&socket, args);
+    let hello_reply = json!({"id": 0, "ok": true});
+    // An empty reply keeps the stream open without answering the send.
+    let (request, stderr) = serve_one(&socket.0, &hello_reply, "", || times_out(&socket, args));
+    assert_eq!(request["op"], op);
     assert!(stderr.contains(warning), "{stderr}");
-    let (rest, listener) = daemon.join().unwrap();
-    assert!(rest.is_empty());
-    listener.set_nonblocking(true).unwrap();
-    assert_eq!(
-        listener.accept().unwrap_err().kind(),
-        std::io::ErrorKind::WouldBlock
-    );
 }
 
 #[test]

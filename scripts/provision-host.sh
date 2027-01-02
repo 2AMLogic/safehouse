@@ -100,7 +100,7 @@ REPO_ROOT=$(unset CDPATH; cd -P -- "$SCRIPT_DIR/.." && pwd)
 # (issue #711), which sets HOST. This wrapper has no --user.
 # shellcheck source-path=SCRIPTDIR source=host-args.sh
 . "$SCRIPT_DIR/host-args.sh"
-parse_host_args "--host" "$@"
+parse_host_args no "$@"
 [ -n "$HOST" ] || die "--host <name> is required (e.g. --host studio)"
 
 command -v cargo >/dev/null 2>&1 ||

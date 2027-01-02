@@ -4159,56 +4159,41 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn resolve_room_by_canonical_alias() {
+    async fn resolve_room_by_id_name_or_alias_counts_each_room_once() {
         let client = client_joined_to(&[
-            ("!a:x", Some("General"), Some("#fleet-vibesql:x"), &[]),
-            ("!b:x", Some("Other"), Some("#other:x"), &[]),
+            (
+                "!b:x",
+                Some("research"),
+                Some("#fleet-vibesql:x"),
+                &["#alt-fleet:x"],
+            ),
+            ("!a:x", Some("#fleet:x"), Some("#fleet:x"), &["#fleet:x"]),
         ])
         .await;
-        assert_eq!(
-            resolved(&client, Some("#fleet-vibesql:x")),
-            Ok("!a:x".to_owned())
-        );
-    }
-
-    #[tokio::test]
-    async fn resolve_room_by_alt_alias() {
-        let client = client_joined_to(&[
-            ("!a:x", Some("General"), Some("#canon:x"), &["#alt-fleet:x"]),
-            ("!b:x", Some("Other"), None, &[]),
-        ])
-        .await;
-        assert_eq!(
-            resolved(&client, Some("#alt-fleet:x")),
-            Ok("!a:x".to_owned())
-        );
-    }
-
-    #[tokio::test]
-    async fn resolve_room_by_id_and_name_unchanged() {
-        // Regression: the existing id/name paths still resolve as before.
-        let client = client_joined_to(&[
-            ("!a:x", Some("writer"), None, &[]),
-            ("!b:x", Some("research"), None, &[]),
-        ])
-        .await;
-        assert_eq!(resolved(&client, Some("!b:x")), Ok("!b:x".to_owned()));
-        assert_eq!(resolved(&client, Some("research")), Ok("!b:x".to_owned()));
-    }
-
-    #[tokio::test]
-    async fn resolve_room_unknown_spec_errors() {
-        let client = client_joined_to(&[("!a:x", Some("writer"), None, &[])]).await;
-        assert_eq!(
-            resolved(&client, Some("nope")),
-            Err("no joined room matching \"nope\"".to_owned())
-        );
+        for (spec, expected) in [
+            ("!b:x", "!b:x"),
+            ("research", "!b:x"),
+            ("#fleet-vibesql:x", "!b:x"),
+            ("#alt-fleet:x", "!b:x"),
+            // The name and both aliases match, but only one room does.
+            ("#fleet:x", "!a:x"),
+        ] {
+            assert_eq!(
+                resolved(&client, Some(spec)),
+                Ok(expected.to_owned()),
+                "selector {spec:?}"
+            );
+        }
     }
 
     #[tokio::test]
     async fn resolve_room_none_spec_defaults_only_when_single_room() {
         let one = client_joined_to(&[("!a:x", Some("writer"), None, &[])]).await;
         assert_eq!(resolved(&one, None), Ok("!a:x".to_owned()));
+        assert_eq!(
+            resolved(&one, Some("nope")),
+            Err("no joined room matching \"nope\"".to_owned())
+        );
 
         let two = client_joined_to(&[
             ("!a:x", Some("writer"), None, &[]),
@@ -4225,18 +4210,6 @@ mod tests {
             resolved(&none, None),
             Err("`room` required: 0 rooms joined".to_owned())
         );
-    }
-
-    #[tokio::test]
-    async fn resolve_room_counts_a_room_matching_by_name_and_alias_once() {
-        // One room reachable through three of its own fields is still one
-        // room: unambiguous, even with a second room joined.
-        let client = client_joined_to(&[
-            ("!a:x", Some("#fleet:x"), Some("#fleet:x"), &["#fleet:x"]),
-            ("!b:x", Some("Other"), None, &[]),
-        ])
-        .await;
-        assert_eq!(resolved(&client, Some("#fleet:x")), Ok("!a:x".to_owned()));
     }
 
     #[tokio::test]
@@ -7856,55 +7829,51 @@ mod tests {
         assert_eq!(redactions[0].body, json!({"reason": "done"}));
     }
 
-    /// Drive one `redact` that must be refused with `not_own_reaction`, and
-    /// check that no redaction went out.
-    async fn assert_redact_refused(event_id: &str) {
+    /// Every `redact` but one of the daemon's own reactions is refused with
+    /// `not_own_reaction`: the daemon's own state event and message, and
+    /// another sender's reaction and message. Each target is still fetched,
+    /// so the refusal is the own-reaction rule and not an earlier failure,
+    /// and no redaction goes out.
+    #[tokio::test]
+    async fn redact_of_anything_but_the_daemons_own_reaction_is_refused_and_sends_nothing() {
         let hs = FakeHomeserver::start().await;
         let (mut write, mut read) = spawn_live_conn(&hs).await;
-        send(
-            &mut write,
-            json!({"op": "redact", "room": FAKE_ROOM, "event_id": event_id}),
-        )
-        .await;
-        let reply = recv(&mut read).await;
-        assert_eq!(
-            reply,
-            json!({"ok": false, "id": null, "error": "not_own_reaction"}),
-            "{event_id}"
-        );
-        // The target was fetched, so the refusal is the own-reaction rule
-        // and not an earlier failure.
-        assert_eq!(
-            hs.requests_matching("GET", "/event/").len(),
-            1,
-            "{event_id}"
-        );
-        assert!(
-            hs.requests_matching("PUT", "/redact/").is_empty(),
-            "{event_id}"
-        );
-    }
-
-    #[tokio::test]
-    async fn redact_of_the_daemons_own_state_event_is_refused_and_sends_nothing() {
-        assert_redact_refused(FAKE_OWN_STATE).await;
-    }
-
-    #[tokio::test]
-    async fn redact_of_the_daemons_own_message_is_refused_and_sends_nothing() {
-        // Every persona shares the daemon's account (D4): an own message may
-        // be another persona's, so only reactions are redactable.
-        assert_redact_refused(FAKE_OWN_MESSAGE).await;
-    }
-
-    #[tokio::test]
-    async fn redact_of_another_senders_reaction_is_refused_and_sends_nothing() {
-        assert_redact_refused(FAKE_OTHER_REACTION).await;
-    }
-
-    #[tokio::test]
-    async fn redact_of_another_senders_message_is_refused_and_sends_nothing() {
-        assert_redact_refused(FAKE_OTHER_EVENT).await;
+        for event_id in [
+            FAKE_OWN_STATE,
+            // Every persona shares the daemon's account (D4): an own message
+            // may be another persona's, so only reactions are redactable.
+            FAKE_OWN_MESSAGE,
+            FAKE_OTHER_REACTION,
+            FAKE_OTHER_EVENT,
+        ] {
+            let fetches_before = hs.requests_matching("GET", "/event/").len();
+            let reply = call(
+                &mut write,
+                &mut read,
+                json!({"op": "redact", "room": FAKE_ROOM, "event_id": event_id}),
+            )
+            .await;
+            assert_eq!(
+                reply,
+                json!({"ok": false, "id": null, "error": "not_own_reaction"}),
+                "{event_id}"
+            );
+            let fetches = hs.requests_matching("GET", "/event/");
+            assert_eq!(fetches.len(), fetches_before + 1, "{event_id}: {fetches:?}");
+            assert!(
+                fetches
+                    .last()
+                    .unwrap()
+                    .path
+                    .ends_with(&format!("/event/{event_id}")),
+                "{event_id}: {:?}",
+                fetches.last()
+            );
+            assert!(
+                hs.requests_matching("PUT", "/redact/").is_empty(),
+                "{event_id}"
+            );
+        }
     }
 
     #[tokio::test]
