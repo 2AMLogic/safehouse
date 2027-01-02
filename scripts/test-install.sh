@@ -94,7 +94,18 @@ for cmd in systemctl launchctl; do
 	printf '#!/usr/bin/env bash\nexit 0\n' >"$T/bin/$cmd"
 done
 printf '#!/usr/bin/env bash\necho Linger=yes\n' >"$T/bin/loginctl"
-printf '#!/usr/bin/env bash\nexit 22\n' >"$T/bin/curl"
+# The reachability probe is unreachable (exit 22). Given TEST_SAVE_CONFIG, it
+# first stands in for an operator who saved a config while the installer's
+# prompts were open: it runs after them and before the config write.
+cat >"$T/bin/curl" <<'STUB'
+#!/usr/bin/env bash
+if [ -n "${TEST_SAVE_CONFIG:-}" ]; then
+	mkdir -p "$HOME/.config/safehoused"
+	cp "$TEST_SAVE_CONFIG" "$HOME/.config/safehoused/config.toml"
+	chmod 600 "$HOME/.config/safehoused/config.toml"
+fi
+exit 22
+STUB
 chmod 0755 "$T/bin/"*
 ln -s "$(command -v python3)" "$T/bin/python3"
 
@@ -111,15 +122,16 @@ except subprocess.TimeoutExpired:
     sys.exit(124)
 sys.exit(0 if rc == 0 else 1)'
 
-# run_installer [stub report mode] — prints the installer's
-# stdout, or dumps its stdout and stderr and returns 1. The watchdog caps the
-# run so a regression can never hang the suite. It kills a stalled installer
-# outright, which skips the installer's EXIT trap, so TMPDIR keeps the boot
-# verification directory inside the fixture this suite removes itself.
+# run_installer [stub report mode] [config for the reachability probe to save]
+# — prints the installer's stdout, or dumps its stdout and stderr and returns 1.
+# The watchdog caps the run so a regression can never hang the suite. It kills
+# a stalled installer outright, which skips the installer's EXIT trap, so TMPDIR
+# keeps the boot verification directory inside the fixture this suite removes
+# itself.
 run_installer() {
 	local rc=0
 	(cd "$T/service" && exec env -i HOME="$T/home" PATH="$T/bin:/usr/bin:/bin" TMPDIR="$T" \
-		STUB_DAEMON="$T/stub-daemon" TEST_REPORT="${1:-}" \
+		STUB_DAEMON="$T/stub-daemon" TEST_REPORT="${1:-}" TEST_SAVE_CONFIG="${2:-}" \
 		python3 -c "$WATCHDOG" bash "$T/repo/scripts/install.sh") <<<"$STDIN" >"$T/out" 2>"$T/err" || rc=$?
 	if [ "$rc" -eq 124 ]; then
 		fail "installer did not exit within 120s; last output: $(tail -n 5 "$T/out" "$T/err")"
@@ -251,5 +263,23 @@ expect_rejected "relative state_dir" "absolute path"
 cp "$T/state-config" "$CONFIG"
 expect_rejected "empty report" "empty rpc socket" empty
 expect_rejected "unterminated report" "never reported its rpc socket" partial
+
+# --- a config saved while the prompts were open is left untouched ------------
+# The rerun check sees only what is there when the installer starts; the
+# reachability probe runs after the prompts and before the write, so its stub
+# stands in for a config saved in that window (#737). The installer must stop
+# there with the path named, before boot verification, and change no byte.
+SAVED="$T/saved-config"
+printf 'homeserver = "https://matrix.example.com"\nusername = "preserve-me"\n' >"$SAVED"
+rm -f "$CONFIG"
+if run_installer "" "$SAVED" >/dev/null 2>&1; then
+	fail "config saved during setup: installer succeeded"
+fi
+grep -qF "$CONFIG" "$T/err" || fail "config saved during setup: no diagnostic names $CONFIG: $(cat "$T/err")"
+if grep -q 'Verifying boot' "$T/out"; then
+	fail "config saved during setup: installer went on to boot verification"
+fi
+cmp "$SAVED" "$CONFIG" || fail "config saved during setup: installer modified the saved config"
+pass "config saved during setup: refused before boot verification, left as saved"
 
 echo "all install.sh handoff tests passed"
