@@ -64,8 +64,11 @@ jobs:
           # Keep --workspace to reuse the test binary built above.
           # -p safehoused would drop the rustix process feature enabled by safehouse-mcp.
           cargo test --locked --workspace --bin safehoused rpc::tests::installer_report_names_bound_socket_byte_for_byte -- --exact
-      - name: shellcheck (provisioning wrapper)
-        run: shellcheck scripts/provision-host.sh scripts/test-provision-host.sh
+      - name: shellcheck (provisioning wrappers)
+        run: shellcheck scripts/provision-host.sh scripts/test-provision-host.sh scripts/deprovision-host.sh scripts/test-deprovision-host.sh
+      # Hermetic: a stub cargo answers the deactivation, so no Rust toolchain.
+      - name: deprovision-host.sh runs its Cargo call in the checkout
+        run: scripts/test-deprovision-host.sh
       # The real provisioner and shim, reused from the workspace build above.
       - name: provision-host.sh invites the account the homeserver created
         run: scripts/test-provision-host.sh
@@ -98,6 +101,26 @@ jobs:
           out="$(scripts/room-cutover.sh --dry-run)"
           # Only an omitted option is replaced by a sample, and each
           # replacement is announced.
+          printf '%s\n' "$out" | jq -Rne '
+            [inputs | select(startswith("{")) | fromjson | .params.arguments] == [{
+              name: "loom-fleet-v4",
+              invite: ["@safehouse-bot:example.com", "@safehoused-worker1:example.com"]
+            }]'
+          for marker in '--room-name not given' '--invite not given'; do
+            echo "$out" | grep -qF -- "$marker" || { echo "missing expected warning: $marker" >&2; exit 1; }
+          done
+      - name: dry run with CDPATH set previews the same request, and never calls cargo
+        env:
+          CDPATH: .
+        run: |
+          # A set CDPATH used to make the script's first cd print its directory
+          # into the second lookup, and the preview exit 1 (#764). The request
+          # is the sample preview's, and a preview needs no cargo: this stand-in
+          # fails the step if the script runs it.
+          mkdir -p "$RUNNER_TEMP/no-cargo"
+          printf '#!/bin/sh\necho "the preview called cargo" >&2\nexit 99\n' >"$RUNNER_TEMP/no-cargo/cargo"
+          chmod +x "$RUNNER_TEMP/no-cargo/cargo"
+          out="$(PATH="$RUNNER_TEMP/no-cargo:$PATH" scripts/room-cutover.sh --dry-run)"
           printf '%s\n' "$out" | jq -Rne '
             [inputs | select(startswith("{")) | fromjson | .params.arguments] == [{
               name: "loom-fleet-v4",
@@ -275,7 +298,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: shellcheck
-        run: shellcheck scripts/test-install-binaries.sh
+        run: shellcheck scripts/install.sh scripts/test-install-binaries.sh
       # The host triple is exported on purpose (#721): the script has to drop a
       # caller's CARGO_BUILD_TARGET, or Cargo moves the workspace pair to
       # target/<triple>/release and the target/release checks fail on a correct

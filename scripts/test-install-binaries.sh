@@ -119,4 +119,32 @@ CARGO_TARGET_DIR="$T/target-three" CARGO_BUILD_TARGET="$host" outside "$FIX_INST
 installed_from four "$T/target-three/$host/release" "build target set"
 pass "with a build target set, the pair comes from the per-target directory, not the earlier build beside it"
 
+# The checkout is the one the installer's own path leads to, not the caller's
+# (#764). Run as `link/../scripts/install.sh`, with `link` pointing into this
+# checkout from another, the installer used to resolve its workspace the way a
+# logical cd does — cancelling `link/..` — and built the CALLER's directory
+# instead (bash's logical cd goes there when it exists). Exit status alone
+# misses that: the caller is a valid workspace too, so its build still installs
+# cleanly. Both installed files must be this checkout's build, byte for byte.
+CALLER="$T/caller"
+mkdir -p "$CALLER/scripts" "$CALLER/safehoused/src" "$CALLER/safehouse-mcp/src" "$FIX/sub"
+cp "$FIX/Cargo.toml" "$CALLER/Cargo.toml"
+for crate in safehoused safehouse-mcp; do
+	cp "$FIX/$crate/Cargo.toml" "$CALLER/$crate/Cargo.toml"
+	printf 'fn main() { println!("caller"); }\n' >"$CALLER/$crate/src/main.rs"
+done
+ln -s "../checkout \"A\"/sub" "$CALLER/link"
+generation five
+(cd "$CALLER" && link/../scripts/install.sh --binaries-only) ||
+	fail "installer failed when run as link/../scripts/install.sh"
+installed_from five "$FIX/target/release" "run as link/../scripts/install.sh"
+pass "run as link/../scripts/install.sh, both installed files are the wanted checkout's build, not the caller's"
+
+# A set CDPATH used to make the installer's first cd print its directory into
+# the second lookup, so it exited before building anything.
+(cd "$FIX" && CDPATH=. scripts/install.sh --binaries-only) ||
+	fail "installer failed with CDPATH set"
+installed_from five "$FIX/target/release" "CDPATH set"
+pass "with CDPATH set, the installer still installs the pair"
+
 echo "all passed"

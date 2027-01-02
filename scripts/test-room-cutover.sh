@@ -5,8 +5,9 @@
 # a claim that the create failed, because a lost reply does not mean that.
 #
 # Hermetic: a stub `cargo` stands in for `cargo run -p safehouse-mcp`. It
-# records the frame it is handed and answers with the case's canned reply and
-# exit status, so nothing is compiled, no socket is opened and no room is made.
+# records the frame it is handed and the directory it ran in, and answers with
+# the case's canned reply and exit status, so nothing is compiled, no socket is
+# opened and no room is made.
 #
 #   scripts/test-room-cutover.sh
 #
@@ -33,6 +34,7 @@ cat >"$T/bin/cargo" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
 printf '%s\n' "$*" >>"$STUB_DIR/calls"
+pwd -P >>"$STUB_DIR/cwd"
 cat >>"$STUB_DIR/frames"
 cat "$STUB_DIR/reply"
 exit "$STUB_STATUS"
@@ -54,10 +56,13 @@ tool_reply() {
 # pretty-printed JSON. $id is the room ID under test.
 daemon() { jq -n --arg id "$ROOM_ID" "$1"; }
 
-# run_cutover REPLY [CARGO_STATUS] [ARG...] — one run against the stub. Without
+# run_cutover REPLY [CARGO_STATUS] [ARG...] — one run against the stub, started
+# in FROM and naming the script SCRIPT (by default the direct path). Without
 # ARGs it is the live run under test: --yes, a room name and two invitees.
 # Leaves the exit status in RC, the streams in OUT and ERR, and what the stub
 # saw in $CASE.
+SCRIPT="$CUTOVER"
+FROM=.
 CASES=0
 run_cutover() {
 	local reply="$1" status="${2:-0}"
@@ -70,10 +75,11 @@ run_cutover() {
 	printf '%s' "$reply" >"$CASE/reply"
 	: >"$CASE/calls"
 	: >"$CASE/frames"
+	: >"$CASE/cwd"
 	RC=0
-	STUB_DIR="$CASE" STUB_STATUS="$status" PATH="$T/bin:$PATH" \
+	(cd "$FROM" && STUB_DIR="$CASE" STUB_STATUS="$status" PATH="$T/bin:$PATH" \
 		SAFEHOUSED_SOCKET="$T/safehoused.sock" SAFEHOUSE_PERSONA=operator \
-		"$CUTOVER" "$@" >"$CASE/stdout" 2>"$CASE/stderr" </dev/null || RC=$?
+		"$SCRIPT" "$@") >"$CASE/stdout" 2>"$CASE/stderr" </dev/null || RC=$?
 	OUT=$(cat "$CASE/stdout")
 	ERR=$(cat "$CASE/stderr")
 }
@@ -91,6 +97,13 @@ sent_once() {
 		}
 	}]' "$CASE/frames" >/dev/null ||
 		fail "$1: expected exactly one create_room frame, the stub read: $(cat "$CASE/frames")"
+}
+
+# ran_in NAME DIR — every call the stub received ran in DIR.
+ran_in() {
+	if [ ! -s "$CASE/cwd" ] || [ "$(sort -u "$CASE/cwd")" != "$2" ]; then
+		fail "$1: the shim ran in $(tr '\n' ' ' <"$CASE/cwd"), expected $2"
+	fi
 }
 
 # confirmed NAME REPLY ID — the reply confirms room ID, so the rollout commands
@@ -259,5 +272,37 @@ run_cutover "$OK_REPLY" 0 --dry-run --yes --room-name "$ROOM" --invite "$INVITE"
 grep -qF -- "export LOOM_SAFEHOUSE_ROOM='!DRY-RUN-PLACEHOLDER-ROOM-ID:example.com'" <<<"$OUT" ||
 	fail "--dry-run: expected the rollout preview with the placeholder room ID, got: $OUT"
 pass "--dry-run previews the rollout and sends nothing"
+
+# --- the shim is run from the checkout the script's path leads to (#764) ------
+# The script used to find its workspace with two logical cds: run as
+# `link/../scripts/room-cutover.sh`, it cancelled that pair and chose the
+# caller's directory (bash's logical cd goes there when it exists), and with
+# CDPATH set the first cd printed into the second lookup, so the run failed
+# before the request. The stub records where it ran.
+ROOT=$(unset CDPATH; cd -P -- "$HERE/.." && pwd)
+mkdir -p "$T/caller/scripts"
+ln -s "$ROOT/docs" "$T/caller/link"
+
+SCRIPT='link/../scripts/room-cutover.sh' FROM="$T/caller"
+confirmed "run as link/../scripts/room-cutover.sh" "$OK_REPLY" "$ROOM_ID"
+ran_in "run as link/../scripts/room-cutover.sh" "$ROOT"
+pass "run as link/../scripts/room-cutover.sh, the shim runs in the checkout the path leads to"
+
+SCRIPT=scripts/room-cutover.sh FROM="$ROOT"
+export CDPATH=.
+confirmed "with CDPATH set" "$OK_REPLY" "$ROOM_ID"
+ran_in "with CDPATH set" "$ROOT"
+pass "with CDPATH set, the live run still reaches the shim in the checkout"
+
+# The preview under CDPATH is the plain preview, and calls no shim.
+run_cutover "$OK_REPLY" 0 --dry-run --room-name "$ROOM" --invite "$INVITE"
+[ "$RC" -eq 0 ] || fail "CDPATH set, --dry-run: expected exit 0, got $RC: $ERR"
+[ ! -s "$CASE/calls" ] || fail "CDPATH set, --dry-run: the shim was run: $(cat "$CASE/calls")"
+cp "$CASE/stdout" "$T/cdpath-preview"
+unset CDPATH
+run_cutover "$OK_REPLY" 0 --dry-run --room-name "$ROOM" --invite "$INVITE"
+cmp -s "$T/cdpath-preview" "$CASE/stdout" ||
+	fail "with CDPATH set the preview differs: $(diff "$T/cdpath-preview" "$CASE/stdout")"
+pass "with CDPATH set, --dry-run prints the same request and sends nothing"
 
 echo "all room-cutover reply tests passed ($CASES runs)"
