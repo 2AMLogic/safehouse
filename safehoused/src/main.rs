@@ -1304,7 +1304,7 @@ fn replay_thread_events(
         let replaces = envelope::apply_correction(&mut content);
         let sender = parsed.get("sender").and_then(Value::as_str).unwrap_or("");
         let relation_root = envelope::thread_root_from_content(&content);
-        let thread_root = relation_root.as_deref().unwrap_or(event_id);
+        let thread_root = relation_root.unwrap_or(event_id);
         // Without a local record, the encrypted event could have been
         // any event type. Its missing route is the only evidence it adds.
         if encrypted && delivery.is_none() {
@@ -1761,7 +1761,7 @@ async fn on_message(
     // carry an envelope. §5.4: an edit is routed by what it replaces
     // instead, to wherever that event went (`ThreadState::route_for`).
     let relation_root = envelope::thread_root_from_content(&content);
-    let thread_root = relation_root.as_deref().unwrap_or(event_id);
+    let thread_root = relation_root.unwrap_or(event_id);
     let thread_agent = registry.threads.lock().await.route_for(
         room.room_id().as_str(),
         thread_root,
