@@ -10,6 +10,7 @@ description = "Per-host Matrix E2E daemon for safehouse — owns one device, key
 # Cargo unifies its features, so bundling SQLite here lets both stores build
 # without libsqlite3-dev on Linux (see README "Running it" > Prerequisites).
 matrix-sdk = { workspace = true, default-features = true, features = ["bundled-sqlite"] }
+matrix-sdk-base = { workspace = true }
 matrix-sdk-store-encryption = { workspace = true }
 tokio = { workspace = true }
 anyhow = { workspace = true }

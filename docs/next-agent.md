@@ -80,6 +80,18 @@ See `decisions.md` for all nineteen (D1–D19) with rationale. The load-bearing 
     and leaves a session and a store behind.
     `--print-config` and `--schema-version` take no lock. The file is never unlinked (the lock is
     on the inode), so one left behind by a crash is not a stale lock.
+11. **Don't call `Room::leave()` (#760).** In matrix-sdk 0.19 it also leaves every predecessor of
+    the room, so leaving an upgraded room took the daemon out of the older one as well.
+    `leave::leave_and_forget` sends one `/leave` with retries disabled. The SDK's defaults retry
+    a 429, a 5xx or any `M_LIMIT_EXCEEDED`. Boot cleanup (`reconcile_left_rooms`) calls only
+    `leave::mark_left` and sends nothing.
+    Moving a room to `Left` must clear the SDK's record of whose invite the daemon accepted.
+    That record lets the inviter supply the room's older keys for a day. `leave::InviteMarkers`
+    clears it through the crypto store shared with the client.
+    Joins and leaves hold `leave::lock_room` from the request through the store update. Sync can
+    still save a new invitation during either `/leave` or `/forget`. Both `mark_left` and the
+    state store in `matrix_store.rs` check for it under the SDK's lock. The queued join needs
+    those member events to identify the new inviter, and boot needs them to retry a failed join.
 
 ## Recommended first moves (in order)
 
