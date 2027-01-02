@@ -9712,6 +9712,7 @@ mod tests {
         assert_eq!(audio["msgtype"], "m.audio");
         assert_eq!(audio["org.matrix.msc3245.voice"], json!({}));
         assert_eq!(audio["body"], "voice-reply.ogg");
+        assert_eq!(audio["info"]["mimetype"], "audio/ogg");
         assert_eq!(audio["file"]["url"], FAKE_MXC);
         assert!(audio.get("url").is_none(), "{audio}");
         assert_eq!(
