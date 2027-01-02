@@ -28,9 +28,9 @@ use std::{
     fs,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
+    range::Range,
 };
 
-use serde::de::DeserializeOwned;
 use toml::Value;
 
 /// What a redacted value is replaced with.
@@ -185,82 +185,28 @@ pub fn config_dir(config_path: &Path) -> PathBuf {
 /// (case, percent-encoding, trailing slashes), and the operator should see the
 /// URL they wrote, minus the secrets.
 pub fn redact_url(url: &str) -> String {
-    let Some(scheme_end) = url.find("://") else {
-        return url.to_owned();
-    };
-    let authority_start = scheme_end + 3;
-    let rest = &url[authority_start..];
-    let authority_len = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let (authority, tail) = rest.split_at(authority_len);
-
-    let mut out = String::with_capacity(url.len());
-    out.push_str(&url[..authority_start]);
-    match authority.rfind('@') {
-        Some(at) => {
-            out.push_str(REDACTED);
-            out.push_str(&authority[at..]);
-        }
-        None => out.push_str(authority),
-    }
-
-    let (before_fragment, fragment) = match tail.find('#') {
-        Some(i) => tail.split_at(i),
-        None => (tail, ""),
-    };
-    match before_fragment.find('?') {
-        Some(q) => {
-            out.push_str(&before_fragment[..=q]);
-            out.push_str(&redact_params(&before_fragment[q + 1..]));
-        }
-        None => out.push_str(before_fragment),
-    }
-    if let Some(fragment) = fragment.strip_prefix('#') {
-        // OAuth-style `#access_token=...` fragments get the same treatment.
-        out.push('#');
-        out.push_str(&redact_params(fragment));
-    }
-    out
+    redact_string(url, &[])
 }
 
-fn redact_params(params: &str) -> String {
-    params
-        .split('&')
-        .map(|pair| match pair.split_once('=') {
-            Some((name, _)) if is_sensitive_param(name) => format!("{name}={REDACTED}"),
-            _ => pair.to_owned(),
-        })
-        .collect::<Vec<_>>()
-        .join("&")
-}
-
-/// The secret parts of a URL — its userinfo (whole, and the password half) and
-/// every sensitive parameter value — for value-based redaction elsewhere.
-fn url_secret_parts(url: &str) -> Vec<String> {
-    let mut parts = Vec::new();
-    let Some(scheme_end) = url.find("://") else {
-        return parts;
-    };
-    let rest = &url[scheme_end + 3..];
+/// Borrow the userinfo and sensitive parameter values in source order. Both
+/// secret collection and masking use these exact slices of the original URL.
+fn url_secret_parts(url: &str) -> (Option<&str>, impl Iterator<Item = &str>) {
+    let rest = url.split_once("://").map_or("", |(_, rest)| rest);
     let authority_len = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let (authority, tail) = rest.split_at(authority_len);
-    if let Some(at) = authority.rfind('@') {
-        let userinfo = &authority[..at];
-        parts.push(userinfo.to_owned());
-        if let Some((_, password)) = userinfo.split_once(':') {
-            parts.push(password.to_owned());
-        }
-    }
+    let userinfo = authority.rsplit_once('@').map(|(info, _)| info);
+
     let (before_fragment, fragment) = tail.split_once('#').unwrap_or((tail, ""));
     let query = before_fragment.split_once('?').map_or("", |(_, q)| q);
-    for pair in query.split('&').chain(fragment.split('&')) {
-        if let Some((name, value)) = pair.split_once('=') {
-            if is_sensitive_param(name) {
-                parts.push(value.to_owned());
-            }
-        }
-    }
-    parts.retain(|p| !p.is_empty());
-    parts
+    // OAuth-style `#access_token=...` fragments get the same treatment.
+    let params = query
+        .split('&')
+        .chain(fragment.split('&'))
+        .filter_map(|pair| {
+            let (name, value) = pair.split_once('=')?;
+            is_sensitive_param(name).then_some(value)
+        });
+    (userinfo, params)
 }
 
 // ---- document redaction ------------------------------------------------------
@@ -281,7 +227,16 @@ pub fn collect_secret_values(doc: &Value, fields: &[SecretField]) -> Vec<String>
         };
         match field.kind {
             SecretKind::Whole => secrets.push(value.clone()),
-            SecretKind::Url => secrets.extend(url_secret_parts(value)),
+            SecretKind::Url => {
+                let (userinfo, params) = url_secret_parts(value);
+                if let Some(info) = userinfo {
+                    secrets.push(info.to_owned());
+                    if let Some((_, password)) = info.split_once(':') {
+                        secrets.push(password.to_owned());
+                    }
+                }
+                secrets.extend(params.map(str::to_owned));
+            }
         }
     }
     secrets.retain(|s| !s.is_empty());
@@ -322,21 +277,54 @@ fn redact_node(node: &mut Value, under_sensitive_key: bool, secrets: &[String]) 
     }
 }
 
+/// Match against the original string (#689). Masking a URL first can split
+/// a passphrase at a delimiter such as `#`, leaving its suffix visible. Keep
+/// the URL readable only if every match fits entirely inside a masked field.
 fn redact_string(s: &str, secrets: &[String]) -> String {
-    if secrets.iter().any(|secret| secret == s) {
+    let (userinfo, params) = url_secret_parts(s);
+    let masks: Vec<_> = userinfo
+        .into_iter()
+        .chain(params)
+        .map(|part| {
+            s.substr_range(part)
+                .expect("URL part is a slice of the input")
+        })
+        .collect();
+    if secrets.iter().any(|secret| {
+        secret == s
+            || (secret.len() >= MIN_SUBSTRING_SECRET_LEN && has_unmasked_match(s, secret, &masks))
+    }) {
         return REDACTED.to_owned();
     }
-    let mut out = if s.contains("://") {
-        redact_url(s)
-    } else {
-        s.to_owned()
-    };
-    for secret in secrets {
-        if secret.len() >= MIN_SUBSTRING_SECRET_LEN && out.contains(secret.as_str()) {
-            out = out.replace(secret.as_str(), REDACTED);
-        }
+
+    let mut out = String::with_capacity(s.len());
+    let mut cursor = 0;
+    for mask in masks {
+        out.push_str(&s[cursor..mask.start]);
+        out.push_str(REDACTED);
+        cursor = mask.end;
     }
+    out.push_str(&s[cursor..]);
     out
+}
+
+/// Check all occurrences, including ones that overlap another occurrence
+/// of the same secret. The masks are disjoint and in source order.
+fn has_unmasked_match(s: &str, secret: &str, masks: &[Range<usize>]) -> bool {
+    let mut masks = masks.iter();
+    let mut from = 0;
+    while let Some(i) = s[from..].find(secret) {
+        let start = from + i;
+        let Some(mask) = masks.find(|m| m.contains(&start)) else {
+            return true;
+        };
+        if start + secret.len() > mask.end {
+            return true;
+        }
+        // Skip all starts that would fit, but check for a match crossing the end.
+        from = s.ceil_char_boundary(mask.end - secret.len() + 1);
+    }
+    false
 }
 
 /// Render a parsed document as TOML, redacted unless `redact` is false.
@@ -366,33 +354,22 @@ pub fn render_document(
 
 // ---- parse errors that do not echo values -------------------------------------
 
-/// Field names a `#[serde(deny_unknown_fields)]` struct accepts, recovered from
-/// serde's own "unknown field `x`, expected one of `a`, `b`" message. Used to
-/// keep field names readable in a sanitized parse error and by the drift test
-/// over `crate::SECRET_FIELDS`. Fails safe: if the message format ever
-/// changes this returns nothing, which only makes errors terser.
-pub fn struct_field_names<T: DeserializeOwned>() -> Vec<String> {
-    const PROBE: &str = "__safehoused_field_probe__";
-    let Err(err) = toml::from_str::<T>(&format!("{PROBE} = 0\n")) else {
-        return Vec::new();
-    };
-    let message = err.message();
-    let Some((_, expected)) = message.split_once("expected") else {
-        return Vec::new();
-    };
-    backtick_segments(expected)
-        .into_iter()
-        .filter(|name| name != PROBE)
-        .collect()
-}
+/// serde's error kinds whose message carries the offending value: `invalid
+/// type: string "hunter2", expected u32`, `unknown variant `hunter2`, expected
+/// `sealed` or `federated``.
+const VALUE_BEARING_KINDS: [&str; 3] = ["invalid type", "invalid value", "unknown variant"];
 
-fn backtick_segments(s: &str) -> Vec<String> {
-    s.split('`')
-        .enumerate()
-        .filter(|(i, _)| i % 2 == 1)
-        .map(|(_, seg)| seg.to_owned())
-        .collect()
-}
+/// What serde writes after the value in each of [`VALUE_BEARING_KINDS`].
+/// Everything past it is fixed text from the code: a type name, or the
+/// variants an enum accepts.
+const EXPECTED: &str = ", expected ";
+
+/// How serde ends an `unknown variant` for an enum that has no variants. That
+/// message has no [`EXPECTED`] of its own, so one found in it is the value's.
+const NO_VARIANTS: &str = ", there are no variants";
+
+/// What a message of unknown shape that quotes something is replaced with.
+const OPAQUE: &str = "invalid value";
 
 /// A config parse error that never echoes a value from the file.
 ///
@@ -400,15 +377,23 @@ fn backtick_segments(s: &str) -> Vec<String> {
 /// own messages quote values (`invalid type: string "hunter2"`, `unknown
 /// variant `hunter2``) — either can put a secret pasted into the wrong field
 /// into a terminal, a journal, or an agent transcript. This keeps the line and
-/// column, keeps the message, and replaces every quoted or backticked segment
-/// with `…` unless it is a known field name or a key actually present in the
-/// document (keys are names, not secrets).
-pub fn sanitized_parse_error(raw: &str, err: &toml::de::Error, known_names: &[String]) -> String {
-    let mut keep: Vec<String> = known_names.to_vec();
-    if let Ok(doc) = toml::from_str::<Value>(raw) {
-        collect_keys(&doc, &mut keep);
-    }
-    let message = scrub_quoted(err.message(), &keep);
+/// column and removes the value from the message:
+///
+/// - A message of one of [`VALUE_BEARING_KINDS`] is rebuilt from its kind and
+///   the text after its *last* [`EXPECTED`]. The value sits between those two,
+///   so it is cut whole; nothing inside it (a quote, a backtick, `, expected `
+///   itself) can end the cut early, which is how a scrubber that looked for
+///   the closing quote leaked the rest of such a value (#638). The cost is
+///   that a type error no longer says what type the value had.
+/// - `missing field` and `unknown field` are kept: they name only keys, and
+///   keys are names, not secrets. So is the TOML parser's own message for a
+///   file that is not valid TOML, which describes syntax and names at most a
+///   key.
+/// - Any other message is kept only if it quotes nothing; otherwise it
+///   becomes [`OPAQUE`], since a quoted segment of unknown origin may be a
+///   value.
+pub fn sanitized_parse_error(raw: &str, err: &toml::de::Error) -> String {
+    let message = value_free_message(raw, err);
     match err.span() {
         Some(span) => {
             let (line, column) = line_column(raw, span.start);
@@ -418,44 +403,39 @@ pub fn sanitized_parse_error(raw: &str, err: &toml::de::Error, known_names: &[St
     }
 }
 
-fn collect_keys(node: &Value, out: &mut Vec<String>) {
-    if let Value::Table(table) = node {
-        for (key, value) in table {
-            out.push(key.clone());
-            collect_keys(value, out);
-        }
+fn value_free_message(raw: &str, err: &toml::de::Error) -> String {
+    let message = err.message();
+    // Checked before anything is asked of the file: these are the messages
+    // that carry a value, so none may reach a branch that keeps its message.
+    if let Some(kind) = VALUE_BEARING_KINDS
+        .into_iter()
+        .find(|kind| message.starts_with(kind))
+    {
+        let expected = message
+            .rsplit_once(EXPECTED)
+            .filter(|_| !message.ends_with(NO_VARIANTS));
+        return match expected {
+            Some((_, expected)) => format!("{kind}{EXPECTED}{expected}"),
+            None => kind.to_owned(),
+        };
+    }
+    let names_only_keys =
+        message.starts_with("missing field `") || message.starts_with("unknown field `");
+    if names_only_keys || !message.contains(['`', '"', '\'']) || is_syntax_error(raw, err) {
+        message.to_owned()
+    } else {
+        OPAQUE.to_owned()
     }
 }
 
-fn scrub_quoted(message: &str, keep: &[String]) -> String {
-    let mut out = String::with_capacity(message.len());
-    let mut rest = message;
-    while let Some(start) = rest.find(['`', '"']) {
-        let quote = rest[start..].chars().next().unwrap_or('"');
-        out.push_str(&rest[..start]);
-        let after = &rest[start + 1..];
-        match after.find(quote) {
-            Some(end) => {
-                let segment = &after[..end];
-                out.push(quote);
-                if keep.iter().any(|k| k == segment) {
-                    out.push_str(segment);
-                } else {
-                    out.push('…');
-                }
-                out.push(quote);
-                rest = &after[end + 1..];
-            }
-            None => {
-                // An unterminated quote: drop everything after it.
-                out.push(quote);
-                out.push('…');
-                rest = "";
-            }
-        }
-    }
-    out.push_str(rest);
-    out
+/// Whether `err` is the TOML parser's own: reading `raw` with no target type
+/// fails in the same place with the same message. Comparing the two errors,
+/// rather than only asking whether the second read fails, keeps a
+/// deserializer's message from passing as a syntax error should
+/// `toml::Value` ever refuse a file the parser accepted.
+fn is_syntax_error(raw: &str, err: &toml::de::Error) -> bool {
+    toml::from_str::<Value>(raw)
+        .is_err_and(|syntax| syntax.message() == err.message() && syntax.span() == err.span())
 }
 
 fn line_column(raw: &str, offset: usize) -> (usize, usize) {
@@ -568,8 +548,89 @@ mod tests {
         assert!(!out.contains("hunter2-long"), "{out}");
         assert!(!out.contains("ingest-secret-1"), "{out}");
         assert!(out.contains("motd = \"REDACTED\""), "{out}");
-        assert!(out.contains("prefix REDACTED suffix"), "{out}");
+        assert!(out.contains("note = \"REDACTED\""), "{out}");
         assert!(out.contains("https://h/ingest?key=REDACTED&x=1"), "{out}");
+    }
+
+    #[test]
+    fn a_secret_that_starts_with_another_secret_leaves_no_remainder() {
+        // #689: the secrets are sorted, so `fleet-demo` was replaced first and
+        // `--unlock=REDACTED-recovery-7742` was printed.
+        let doc: Value = toml::from_str(
+            "password = \"fleet-demo\"\n\
+             recovery_passphrase = \"fleet-demo-recovery-7742\"\n\
+             arg = \"--unlock=fleet-demo-recovery-7742\"\n\
+             echo = \"fleet-demo\"\n",
+        )
+        .unwrap();
+        let fields = vec![
+            SecretField {
+                path: "password",
+                kind: SecretKind::Whole,
+            },
+            SecretField {
+                path: "recovery_passphrase",
+                kind: SecretKind::Whole,
+            },
+        ];
+        let out = render_document(doc, &fields, true).unwrap();
+        assert!(!out.contains("fleet-demo"), "{out}");
+        assert!(!out.contains("recovery-7742"), "{out}");
+        assert!(out.contains("arg = \"REDACTED\""), "{out}");
+        assert!(out.contains("echo = \"REDACTED\""), "{out}");
+    }
+
+    #[test]
+    fn overlapping_secrets_that_do_not_contain_each_other_are_each_hidden() {
+        // In `both` the matches share the same bytes. Replacing either
+        // secret first would leave part of the other visible (#689).
+        let doc: Value = toml::from_str(
+            "store_passphrase = \"alpha-bravo-charlie\"\n\
+             recovery_passphrase = \"bravo-charlie-delta\"\n\
+             a = \"x alpha-bravo-charlie y\"\n\
+             b = \"x bravo-charlie-delta y\"\n\
+             both = \"x alpha-bravo-charlie-delta y\"\n\
+             shared = \"x bravo-charlie y\"\n",
+        )
+        .unwrap();
+        let fields = vec![
+            SecretField {
+                path: "store_passphrase",
+                kind: SecretKind::Whole,
+            },
+            SecretField {
+                path: "recovery_passphrase",
+                kind: SecretKind::Whole,
+            },
+        ];
+        let out = render_document(doc, &fields, true).unwrap();
+        assert!(!out.contains("alpha-bravo"), "{out}");
+        assert!(!out.contains("charlie-delta"), "{out}");
+        assert!(out.contains("a = \"REDACTED\""), "{out}");
+        assert!(out.contains("b = \"REDACTED\""), "{out}");
+        assert!(out.contains("both = \"REDACTED\""), "{out}");
+        // The shared fragment is not itself a configured secret and stays.
+        assert!(out.contains("shared = \"x bravo-charlie y\""), "{out}");
+    }
+
+    #[test]
+    fn url_stays_readable_only_when_every_match_is_fully_masked() {
+        // Repeated matches fully inside userinfo, query and fragment values.
+        let secrets = ["éclair".to_owned()];
+        assert_eq!(
+            redact_string("https://user:éclair@h/?key=éclair&x=1#sig=éclair", &secrets),
+            "https://REDACTED@h/?key=REDACTED&x=1#sig=REDACTED"
+        );
+        // This match starts before the masked value.
+        assert_eq!(
+            redact_string("https://h/?key=éclair", &["key=éclair".to_owned()]),
+            REDACTED
+        );
+        // The second occurrence overlaps the first and extends into the host.
+        assert_eq!(
+            redact_string("https://demo@demo@demo/", &["demo@demo".to_owned()]),
+            REDACTED
+        );
     }
 
     #[test]
@@ -611,21 +672,157 @@ mod tests {
         );
     }
 
+    // ---- parse errors ------------------------------------------------------
+
+    /// A stand-in for `Config` with a field of each shape whose errors carry
+    /// the offending value. Only ever deserialized, never read.
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct Probe {
+        list: Vec<String>,
+        #[serde(default)]
+        count: u32,
+        #[serde(default)]
+        mode: Option<ProbeMode>,
+        #[serde(default)]
+        letter: Option<char>,
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "lowercase")]
+    enum ProbeMode {
+        Sealed,
+        Federated,
+    }
+
+    /// The sanitized error for `raw` read as a [`Probe`].
+    fn probe_error(raw: &str) -> String {
+        let Err(err) = toml::from_str::<Probe>(raw) else {
+            panic!("parsed:\n{raw}");
+        };
+        sanitized_parse_error(raw, &err)
+    }
+
+    /// A `toml` error carrying exactly `message`, the way a deserializer
+    /// reports one of its own.
+    fn custom(message: &str) -> toml::de::Error {
+        serde::de::Error::custom(message)
+    }
+
     #[test]
-    fn scrub_keeps_known_names_and_hides_everything_else() {
-        let keep = vec!["homeserver_mode".to_owned()];
+    fn the_whole_value_is_cut_whatever_characters_it_holds() {
+        // #638: a scrubber that looked for the closing quote stopped at a quote
+        // inside the value and printed the rest of it. These are serde's real
+        // messages for each value, so a change in their format fails here.
+        for value in [
+            "hunter2",
+            "hun\"ter2",
+            "hun`ter2",
+            "hun'ter2",
+            "\"hunter2\"",
+            "`hunter2`",
+            "hun\", expected ter2",
+            "hun`, expected `ter2",
+            "hun, there are no variants",
+            "hun\nter2",
+        ] {
+            let toml_value = toml::Value::from(value);
+            for (key, message) in [
+                ("list", "invalid type, expected a sequence"),
+                ("count", "invalid type, expected u32"),
+                ("mode", "unknown variant, expected `sealed` or `federated`"),
+                ("letter", "invalid value, expected a character"),
+            ] {
+                // `list` is the one mandatory field, so every other case
+                // supplies it and fails on its own line.
+                let (raw, line) = match key {
+                    "list" => (format!("{key} = {toml_value}\n"), 1),
+                    _ => (format!("list = []\n{key} = {toml_value}\n"), 2),
+                };
+                assert_eq!(
+                    probe_error(&raw),
+                    format!("line {line}, column {}: {message}", key.len() + 4),
+                    "{raw}"
+                );
+            }
+        }
+        // A number is a value too.
         assert_eq!(
-            scrub_quoted(
-                "unknown variant `hunter2`, expected `sealed` in `homeserver_mode`",
-                &keep
+            probe_error("list = []\ncount = -20260101\n"),
+            "line 2, column 9: invalid value, expected u32"
+        );
+    }
+
+    #[test]
+    fn a_value_bearing_message_with_nothing_after_the_value_keeps_only_its_kind() {
+        for (message, kind) in [
+            (
+                "unknown variant `hunter2`, there are no variants",
+                "unknown variant",
             ),
-            "unknown variant `…`, expected `…` in `homeserver_mode`"
-        );
+            // No `, expected ` of serde's own here, so this one is the value's.
+            (
+                "unknown variant `hun, expected ter2`, there are no variants",
+                "unknown variant",
+            ),
+            ("invalid value: `hunter2`", "invalid value"),
+        ] {
+            assert_eq!(sanitized_parse_error("", &custom(message)), kind);
+        }
+    }
+
+    #[test]
+    fn errors_that_name_only_keys_are_kept() {
         assert_eq!(
-            scrub_quoted("invalid type: string \"hunter2\", expected u32", &keep),
-            "invalid type: string \"…\", expected u32"
+            probe_error("lst = []\n"),
+            "line 1, column 1: unknown field `lst`, expected one of \
+             `list`, `count`, `mode`, `letter`"
         );
-        assert_eq!(scrub_quoted("bad `unterminated", &keep), "bad `…");
+        let missing = probe_error("count = 1\n");
+        assert!(missing.ends_with("missing field `list`"), "{missing}");
+    }
+
+    #[test]
+    fn the_parsers_own_error_is_kept_and_carries_no_value() {
+        for raw in [
+            // An unterminated string, an unquoted one, an unclosed list.
+            "list = \"hunter2\n",
+            "list = hunter2\n",
+            "list = [\"hunter2\"\n",
+            "list = 'hunter2' 'hunter2'\n",
+            "list = [\"hunter2\" \"hunter2\"]\n",
+            // A key defined twice names the key.
+            "count = 1\ncount = 'hunter2'\n",
+        ] {
+            let parser_error = toml::from_str::<Value>(raw).unwrap_err();
+            let sanitized = probe_error(raw);
+            assert!(sanitized.starts_with("line "), "{sanitized}");
+            assert!(sanitized.ends_with(parser_error.message()), "{sanitized}");
+            assert!(!sanitized.contains("hunter2"), "{sanitized}");
+        }
+    }
+
+    #[test]
+    fn a_message_of_unknown_shape_is_kept_only_if_it_quotes_nothing() {
+        assert_eq!(
+            sanitized_parse_error("", &custom("wanted string or table")),
+            "wanted string or table"
+        );
+        for message in [
+            "no good: `hunter2`",
+            "no good: \"hunter2\"",
+            "no good: 'hunter2'",
+        ] {
+            assert_eq!(sanitized_parse_error("", &custom(message)), OPAQUE);
+            // Nor does it pass as the parser's own error just because the file
+            // is not valid TOML: the parser said something else.
+            assert!(toml::from_str::<Value>("list = hunter2\n").is_err());
+            assert_eq!(
+                sanitized_parse_error("list = hunter2\n", &custom(message)),
+                OPAQUE
+            );
+        }
     }
 
     #[test]

@@ -63,7 +63,7 @@
 use std::{
     collections::HashSet,
     fs::OpenOptions,
-    io::Write as _,
+    io::Write,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -376,6 +376,12 @@ pub struct Egress {
 impl Egress {
     /// Open the egress subsystem: validate config, open (creating if needed) the
     /// durable delay-buffer store at `db_path`.
+    ///
+    /// The daemon has already run [`validate_egress_config`] on `config` by
+    /// the time it gets here: `run()` makes that check before it logs in
+    /// (#687), while this has to wait for the state lock, because it writes
+    /// to the state directory. The check is repeated here so that no caller
+    /// can open a feed the guard refuses.
     pub fn open(config: EgressConfig, db_path: &Path) -> Result<Arc<Self>> {
         validate_egress_config(&config)
             .map_err(|e| anyhow::anyhow!("invalid egress config: {e}"))?;
@@ -671,8 +677,9 @@ impl Egress {
         let mut body = json!({ "room_id": room_id, "event_id": event_id });
         body["payload"] = payload;
         match &self.sink {
-            Sink::File(path) => Self::write_to_file_sink(path, &body)
-                .map_err(|e| SinkError::Terminal(e.to_string())),
+            Sink::File(path) => {
+                Self::write_to_file_sink(path, body).map_err(|e| SinkError::Terminal(e.to_string()))
+            }
             Sink::Http { url, client } => {
                 let response = client.post(url).json(&body).send().await;
                 match response {
@@ -726,7 +733,10 @@ impl Egress {
 
     /// Append one published record to the local JSON-lines sink (the #30
     /// default, kept for `sink_path`-only configs).
-    fn write_to_file_sink(sink_path: &Path, body: &Value) -> Result<()> {
+    ///
+    /// Takes `body` by value: [`append_record`] turns it into the one line
+    /// that is written, and nothing here needs it afterwards.
+    fn write_to_file_sink(sink_path: &Path, body: Value) -> Result<()> {
         if let Some(parent) = sink_path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)
@@ -738,7 +748,7 @@ impl Egress {
             .append(true)
             .open(sink_path)
             .with_context(|| format!("opening sink {}", sink_path.display()))?;
-        writeln!(file, "{body}")
+        append_record(&mut file, body)
             .with_context(|| format!("writing to sink {}", sink_path.display()))?;
         Ok(())
     }
@@ -764,6 +774,19 @@ impl Egress {
             }
         }
     }
+}
+
+/// Hand one record to `out` as a single buffer: the JSON and the newline that
+/// frames it, formatted before the first write.
+///
+/// #640: the sink is an unbuffered append handle, and formatting the value
+/// straight into it issued one `write` per fragment of JSON — 122 of them for
+/// a 399-byte completion record — so another appender to the same file could
+/// land between two fragments of one record. Formatted first, a record
+/// normally reaches the file in one `write`. That is not an atomicity
+/// guarantee: `write_all` issues another `write` after a short one.
+fn append_record(out: &mut impl Write, body: Value) -> std::io::Result<()> {
+    out.write_all(crate::json_line(body)?.as_bytes())
 }
 
 /// Current wall-clock time in whole seconds since the Unix epoch.
@@ -1975,6 +1998,18 @@ mod tests {
         meta
     }
 
+    /// [`public_completion_meta`] plus strings that JSON has to escape — a line
+    /// feed, a CRLF, a tab, quotes, a backslash — beside text that is written
+    /// as is. A raw newline reaching the sink would split the record in two.
+    fn escaped_public_completion_meta() -> Value {
+        let mut meta = public_completion_meta();
+        meta["detail"] = json!({
+            "note": "first line\nsecond \"quoted\" line\r\n\tby rjwalters \\ café ✓",
+            "reviewers": ["a \"b\"\nc"],
+        });
+        meta
+    }
+
     #[tokio::test]
     async fn file_and_http_sinks_publish_the_same_redacted_body() {
         let dir = crate::test_support::tempdir("safehoused-egress-test");
@@ -1984,17 +2019,30 @@ mod tests {
             Egress::open_in_memory(config(&["!r:x"], &["rjwalters"], 0, sink.clone())).unwrap();
         let to_http =
             Egress::open_in_memory(http_config(&["!r:x"], &["rjwalters"], 0, url)).unwrap();
-        let completion = env("completion", Some(nested_public_completion_meta()));
-        for egress in [&to_file, &to_http] {
-            assert!(egress.consider("!r:x", "$1", &completion).await.unwrap());
-            let due = egress.publish_due(unix_now() + 10).await.unwrap();
-            assert_eq!(
-                due,
-                [PublishedRecord {
-                    room_id: "!r:x".to_owned(),
-                    event_id: "$1".to_owned(),
-                }]
-            );
+        // Two records, each published by its own poll: the second is appended
+        // to a file that already holds the first (#640).
+        let completions = [
+            (
+                "$1",
+                env("completion", Some(nested_public_completion_meta())),
+            ),
+            (
+                "$2",
+                env("completion", Some(escaped_public_completion_meta())),
+            ),
+        ];
+        for (event_id, completion) in &completions {
+            for egress in [&to_file, &to_http] {
+                assert!(egress.consider("!r:x", event_id, completion).await.unwrap());
+                let due = egress.publish_due(unix_now() + 10).await.unwrap();
+                assert_eq!(
+                    due,
+                    [PublishedRecord {
+                        room_id: "!r:x".to_owned(),
+                        event_id: (*event_id).to_owned(),
+                    }]
+                );
+            }
         }
 
         // Redaction reached the nested fields of the buffered payload...
@@ -2007,17 +2055,172 @@ mod tests {
                 "links": { "fork": "https://github.com/[REDACTED]/fork" },
             })
         );
-        // ...the file line is that payload wrapped with both ids, nothing more...
-        let sink_body = std::fs::read_to_string(&sink).unwrap();
-        assert!(!sink_body.contains("rjwalters"), "{sink_body}");
-        assert_eq!(sink_body.lines().count(), 1);
-        let line: Value = serde_json::from_str(sink_body.lines().next().unwrap()).unwrap();
+        // ...and left every other character of the escaped strings alone.
+        let queued_escaped: Value =
+            serde_json::from_str(&queued_payload_json(&to_file, "!r:x", "$2").await).unwrap();
         assert_eq!(
-            line,
-            json!({ "room_id": "!r:x", "event_id": "$1", "payload": queued })
+            queued_escaped["detail"],
+            json!({
+                "note": "first line\nsecond \"quoted\" line\r\n\tby [REDACTED] \\ café ✓",
+                "reviewers": ["a \"b\"\nc"],
+            })
         );
-        // ...and the HTTP sink POSTs the same body.
-        assert_eq!(*received.lock().await, [line]);
+        // Each file line is that payload wrapped with both ids, nothing more...
+        let expected = [
+            json!({ "room_id": "!r:x", "event_id": "$1", "payload": queued }),
+            json!({ "room_id": "!r:x", "event_id": "$2", "payload": queued_escaped }),
+        ];
+        let sink_bytes = std::fs::read(&sink).unwrap();
+        let sink_body = std::str::from_utf8(&sink_bytes).unwrap();
+        assert!(!sink_body.contains("rjwalters"), "{sink_body}");
+        // ...byte for byte: the compact JSON, then one newline, per record.
+        assert_eq!(
+            sink_body,
+            format!("{}\n{}\n", expected[0], expected[1]),
+            "the sink file is not exactly two framed records"
+        );
+        // The only raw newlines are the two that end a record: the embedded
+        // line breaks and quotes are on disk in their escaped form.
+        assert_eq!(sink_bytes.iter().filter(|b| **b == b'\n').count(), 2);
+        assert!(!sink_bytes.contains(&b'\r'), "{sink_body}");
+        assert!(!sink_bytes.contains(&b'\t'), "{sink_body}");
+        assert!(
+            sink_body.contains(
+                r#""note":"first line\nsecond \"quoted\" line\r\n\tby [REDACTED] \\ café ✓""#
+            ),
+            "{sink_body}"
+        );
+        assert!(
+            sink_body.contains(r#""reviewers":["a \"b\"\nc"]"#),
+            "{sink_body}"
+        );
+        let lines: Vec<Value> = sink_body
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines, expected);
+        // ...and the HTTP sink POSTs the same two bodies.
+        assert_eq!(*received.lock().await, lines);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    // ---- one write per file-sink record (#640) -----------------------------
+
+    /// Records each `write` call it is handed, and accepts at most `limit`
+    /// bytes of it — `usize::MAX` for a writer that never writes short.
+    struct WriteLog {
+        writes: Vec<Vec<u8>>,
+        limit: usize,
+    }
+
+    impl Write for WriteLog {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let taken = buf.len().min(self.limit);
+            self.writes.push(buf[..taken].to_vec());
+            Ok(taken)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn nested_record() -> Value {
+        json!({
+            "room_id": "!r:x",
+            "event_id": "$1",
+            "payload": nested_public_completion_meta(),
+        })
+    }
+
+    #[test]
+    fn a_file_sink_record_reaches_its_writer_in_one_write() {
+        let record = nested_record();
+        let line = format!("{record}\n");
+        let mut out = WriteLog {
+            writes: Vec::new(),
+            limit: usize::MAX,
+        };
+        append_record(&mut out, record).unwrap();
+        // The whole record and its newline, in a single call: nothing another
+        // appender to the same file could land in the middle of. Formatting
+        // the value straight into the handle made it one call per fragment.
+        assert_eq!(out.writes, [line.into_bytes()]);
+    }
+
+    #[test]
+    fn a_short_write_still_delivers_the_whole_file_sink_record() {
+        let record = nested_record();
+        let line = format!("{record}\n");
+        let mut out = WriteLog {
+            writes: Vec::new(),
+            limit: 64,
+        };
+        append_record(&mut out, record).unwrap();
+        // One write per record is the normal case, not a guarantee: a writer
+        // that takes 64 bytes at a time is offered the rest again, in order,
+        // until the record is complete.
+        assert_eq!(out.writes.len(), line.len().div_ceil(64));
+        assert_eq!(out.writes.concat(), line.into_bytes());
+    }
+
+    /// `/dev/full` opens for append and refuses every write with `ENOSPC` —
+    /// a sink whose disk has filled up.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_file_sink_write_failure_fails_the_row_without_retrying() {
+        let full = PathBuf::from("/dev/full");
+        let err = Egress::write_to_file_sink(&full, nested_record()).unwrap_err();
+        assert_eq!(err.to_string(), "writing to sink /dev/full");
+        let source = err
+            .downcast_ref::<std::io::Error>()
+            .expect("the write error is kept as the source");
+        assert_eq!(source.kind(), std::io::ErrorKind::StorageFull, "{err:#}");
+
+        let egress = Egress::open_in_memory(config(&["!r:x"], &["nothing"], 0, full)).unwrap();
+        let payload = redact(&nested_public_completion_meta(), &["nothing".to_owned()]);
+        egress.enqueue("!r:x", "$1", 1_000, &payload).await.unwrap();
+
+        let due = egress.publish_due(1_000).await.unwrap();
+        assert!(due.is_empty(), "a failed write must not count as published");
+        let failed = [("$1".to_owned(), false, true, 0)];
+        assert_eq!(row_outcomes(&egress).await, failed);
+
+        // A local write error is terminal: a much later poll leaves the row
+        // exactly as it was, with no retry counted.
+        let due = egress.publish_due(1_000_000).await.unwrap();
+        assert!(due.is_empty());
+        assert_eq!(row_outcomes(&egress).await, failed);
+    }
+
+    #[tokio::test]
+    async fn with_both_sinks_configured_only_the_http_sink_is_written() {
+        let dir = crate::test_support::tempdir("safehoused-egress-test");
+        let sink = dir.join("sink.jsonl");
+        let (url, received) = spawn_mock_sink(vec![200]).await;
+        let mut both = http_config(&["!r:x"], &["rjwalters"], 0, url);
+        both.sink_path = Some(sink.clone());
+        let egress = Egress::open_in_memory(both).unwrap();
+        let completion = env("completion", Some(nested_public_completion_meta()));
+        assert!(egress.consider("!r:x", "$1", &completion).await.unwrap());
+
+        let due = egress.publish_due(unix_now() + 10).await.unwrap();
+        assert_eq!(
+            due,
+            [PublishedRecord {
+                room_id: "!r:x".to_owned(),
+                event_id: "$1".to_owned(),
+            }]
+        );
+        // `sink_url` wins: one POST carries the record, and the file sink is
+        // not so much as created.
+        let queued: Value =
+            serde_json::from_str(&queued_payload_json(&egress, "!r:x", "$1").await).unwrap();
+        assert_eq!(
+            *received.lock().await,
+            [json!({ "room_id": "!r:x", "event_id": "$1", "payload": queued })]
+        );
+        assert!(!sink.exists(), "the file sink was written as well");
         std::fs::remove_dir_all(dir).ok();
     }
 

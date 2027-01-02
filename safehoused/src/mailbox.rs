@@ -488,6 +488,26 @@ fn redaction_envelope(sender: &str, room_id: &str, redacts: &str) -> Envelope {
 /// row older than the newest this-many can never be looked up again.
 const MAX_THREAD_TARGETS_PER_ROOM: i64 = crate::THREAD_REPLAY_MAX_EVENTS as i64;
 
+/// Drop every thread target of room `?1` except its newest `?2`, where newer
+/// means a higher rowid (see [`Mailbox::record_thread_target`]).
+///
+/// The inner query finds the newest row that is over the cap and the outer
+/// one deletes it and everything older. Both name the room: rowids are shared
+/// by every room in the table, so a cutoff alone would reach into the others.
+///
+/// #667: `idx_thread_targets_room` is what keeps this from sorting. The
+/// primary key keeps a room's rows in thread-root order, so finding the
+/// cutoff through it meant sorting the whole room by rowid on every write.
+/// An index on `room_id` alone keeps them in rowid order instead, because
+/// SQLite ends every index entry with the rowid: the inner query steps back
+/// from the room's newest entry to the cutoff, and the outer one reads only
+/// the entries it deletes.
+const CAP_THREAD_TARGETS_SQL: &str =
+    "DELETE FROM thread_targets WHERE room_id = ?1 AND rowid <= ( \
+         SELECT rowid FROM thread_targets WHERE room_id = ?1 \
+         ORDER BY rowid DESC LIMIT 1 OFFSET ?2 \
+     )";
+
 /// Cap on the events waiting for a room key, across all rooms (#377). Each is
 /// tried again after every sync, so this bounds that work too.
 const MAX_UNDECRYPTABLE: i64 = 500;
@@ -514,6 +534,10 @@ pub struct DeferredEvent {
     /// False for history that only seeds thread state.
     pub deliver: bool,
 }
+
+/// [`Mailbox::deferred_exceeds`]: a row exists at offset `?2` of room `?1`'s
+/// queue exactly when the room holds more than that many events.
+const DEFERRED_EXCEEDS_SQL: &str = "SELECT 1 FROM deferred WHERE room_id = ?1 LIMIT 1 OFFSET ?2";
 
 /// The original recipient of an event, including `*` for a broadcast.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -596,6 +620,7 @@ impl Mailbox {
                 event_id    TEXT NOT NULL,
                 PRIMARY KEY (room_id, thread_root)
             );
+            CREATE INDEX IF NOT EXISTS idx_thread_targets_room ON thread_targets(room_id);
             CREATE TABLE IF NOT EXISTS evicted (
                 persona TEXT PRIMARY KEY,
                 unread  INTEGER NOT NULL,
@@ -610,6 +635,10 @@ impl Mailbox {
             ",
         )
         .context("creating mailbox schema")?;
+        // #667: `idx_thread_targets_room` lets the per-room cap find its
+        // cutoff without sorting (see `CAP_THREAD_TARGETS_SQL`). `IF NOT
+        // EXISTS` is the whole upgrade here too: a store from before the
+        // index builds it over the rows it already holds, once, on this open.
         // #321: `evicted` is the per-persona count of unread rows the
         // retention cap has dropped and no advancing check has acknowledged
         // (no row = 0). `IF NOT EXISTS` is the whole upgrade: a store from
@@ -871,7 +900,7 @@ impl Mailbox {
         let offset = i64::try_from(limit).unwrap_or(i64::MAX);
         let conn = self.conn.lock().await;
         let mut stmt = conn
-            .prepare_cached("SELECT 1 FROM deferred WHERE room_id = ?1 LIMIT 1 OFFSET ?2")
+            .prepare_cached(DEFERRED_EXCEEDS_SQL)
             .context("preparing queued events check")?;
         stmt.exists(params![room_id, offset])
             .context("checking queued events")
@@ -1010,10 +1039,7 @@ impl Mailbox {
         )
         .context("recording thread target")?;
         conn.execute(
-            "DELETE FROM thread_targets WHERE room_id = ?1 AND rowid <= ( \
-                 SELECT rowid FROM thread_targets WHERE room_id = ?1 \
-                 ORDER BY rowid DESC LIMIT 1 OFFSET ?2 \
-             )",
+            CAP_THREAD_TARGETS_SQL,
             params![room_id, MAX_THREAD_TARGETS_PER_ROOM],
         )
         .context("capping recorded thread targets")?;
@@ -1371,6 +1397,19 @@ impl Mailbox {
             .unchecked_transaction()
             .context("beginning mailbox gc transaction")?;
         gc_persona(tx, persona, cap)
+    }
+
+    /// How many times [`Self::deferred_exceeds`] has asked the database since
+    /// this mailbox was opened: SQLite's own count of the runs of its cached
+    /// statement, which is how a test sees a read that changes no answer.
+    /// A run SQLite repeats because the schema changed under it counts twice.
+    #[cfg(test)]
+    pub(crate) async fn deferred_exceeds_runs(&self) -> i32 {
+        let conn = self.conn.lock().await;
+        let stmt = conn
+            .prepare_cached(DEFERRED_EXCEEDS_SQL)
+            .expect("queued events check");
+        stmt.get_status(rusqlite::StatementStatus::Run)
     }
 
     /// Overwrite one stored row's `matrix` blob verbatim — tests only.
@@ -3300,6 +3339,177 @@ mod tests {
         let mut ids: Vec<_> = elsewhere.keys().map(String::as_str).collect();
         ids.sort_unstable();
         assert_eq!(ids, ["$early", "$late"]);
+    }
+
+    /// #667: what SQLite plans for [`CAP_THREAD_TARGETS_SQL`] must find the
+    /// cutoff by stepping through `idx_thread_targets_room`, which holds a
+    /// room's rows in rowid order, and never by sorting the room.
+    fn assert_the_thread_target_cap_reads_the_room_index(conn: &Connection) {
+        let mut explain = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {CAP_THREAD_TARGETS_SQL}"))
+            .unwrap();
+        let plan: Vec<String> = explain
+            .query_map(params!["!room:x", MAX_THREAD_TARGETS_PER_ROOM], |row| {
+                row.get("detail")
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            plan.iter().all(|step| !step.contains("TEMP B-TREE")),
+            "the cap sorts: {plan:#?}"
+        );
+        // One read finds the cutoff and one finds the rows at or below it.
+        let reads: Vec<_> = plan
+            .iter()
+            .filter(|step| step.contains("thread_targets"))
+            .collect();
+        assert_eq!(reads.len(), 2, "{plan:#?}");
+        assert!(
+            reads
+                .iter()
+                .all(|step| step.contains("INDEX idx_thread_targets_room (room_id=?")),
+            "the cap reads something other than the room index: {plan:#?}"
+        );
+    }
+
+    /// #667: the cap's own statement, run on a room one row over its cap,
+    /// drops exactly the oldest row and sorts nothing to find it.
+    #[tokio::test]
+    async fn capping_thread_targets_walks_the_room_index_without_sorting() {
+        let mailbox = Mailbox::open_in_memory().unwrap();
+        let cap = MAX_THREAD_TARGETS_PER_ROOM as usize;
+        for i in 0..cap {
+            let id = format!("$root{i}");
+            mailbox
+                .record_thread_target("!room:x", &id, "writer_agent", &id)
+                .await
+                .unwrap();
+        }
+        let conn = mailbox.conn.lock().await;
+        assert_the_thread_target_cap_reads_the_room_index(&conn);
+
+        // Past the cap without the statement that enforces it.
+        conn.execute(
+            "INSERT INTO thread_targets (room_id, thread_root, persona, event_id) \
+             VALUES ('!room:x', '$new', 'writer_agent', '$new')",
+            [],
+        )
+        .unwrap();
+        let mut trim = conn.prepare(CAP_THREAD_TARGETS_SQL).unwrap();
+        let dropped = trim
+            .execute(params!["!room:x", MAX_THREAD_TARGETS_PER_ROOM])
+            .unwrap();
+        assert_eq!(dropped, 1);
+        assert_eq!(
+            trim.get_status(rusqlite::StatementStatus::Sort),
+            0,
+            "finding the cutoff sorted the room"
+        );
+        let oldest: String = conn
+            .query_row(
+                "SELECT thread_root FROM thread_targets WHERE room_id = '!room:x' \
+                 ORDER BY rowid LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(oldest, "$root1", "only `$root0` was over the cap");
+    }
+
+    /// #667: a store written before `idx_thread_targets_room` existed gains
+    /// it on its next open, and the cap that index now serves still counts
+    /// each room alone and still drops the thread addressed longest ago.
+    ///
+    /// Three rooms sit at the cap with their rows interleaved, so a rowid
+    /// cutoff in one falls among the rows of the other two, and the thread
+    /// roots sort in an order that says nothing about their age.
+    #[tokio::test]
+    async fn an_upgraded_store_caps_thread_targets_per_room_oldest_first_across_reopens() {
+        const ROOMS: [&str; 3] = ["!a:x", "!b:x", "!c:x"];
+        let cap = MAX_THREAD_TARGETS_PER_ROOM as usize;
+        let root = |i: usize| format!("$root{:03}", (i * 127 + 250) % cap);
+        let target = |persona: &str, thread_root: String| ThreadTarget {
+            persona: persona.to_owned(),
+            addressed_root: Some(thread_root),
+        };
+        let own = |i: usize| (root(i), target("writer_agent", root(i)));
+        let dir = Scratch::new("sh-mbx-thread-targets");
+        let db_path = dir.join("mailbox.sqlite3");
+        {
+            // The table as #302 created it: the primary key's index is the
+            // only one. That key also rejects a repeated root, so this
+            // fixture fails here unless `root` names `cap` distinct threads.
+            let old = Connection::open(&db_path).unwrap();
+            old.execute_batch(
+                "CREATE TABLE thread_targets (
+                    room_id     TEXT NOT NULL,
+                    thread_root TEXT NOT NULL,
+                    persona     TEXT NOT NULL,
+                    event_id    TEXT NOT NULL,
+                    PRIMARY KEY (room_id, thread_root)
+                );
+                BEGIN;",
+            )
+            .unwrap();
+            for i in 0..cap {
+                for room in ROOMS {
+                    old.execute(
+                        "INSERT INTO thread_targets (room_id, thread_root, persona, event_id) \
+                         VALUES (?1, ?2, 'writer_agent', ?2)",
+                        params![room, root(i)],
+                    )
+                    .unwrap();
+                }
+            }
+            old.execute_batch("COMMIT").unwrap();
+        }
+
+        {
+            let upgraded = Mailbox::open(&db_path).unwrap();
+            assert_the_thread_target_cap_reads_the_room_index(&*upgraded.conn.lock().await);
+            // One room's oldest thread is addressed again, which makes it
+            // that room's newest and leaves the room at its cap.
+            upgraded
+                .record_thread_target("!b:x", &root(0), "reviewer_agent", "$reply")
+                .await
+                .unwrap();
+        }
+        {
+            let reopened = Mailbox::open(&db_path).unwrap();
+            let kept = reopened.thread_targets("!b:x", &[]).await.unwrap();
+            assert_eq!(kept.len(), cap, "a refresh at the cap drops nothing");
+            reopened
+                .record_thread_target("!b:x", "$new", "writer_agent", "$new")
+                .await
+                .unwrap();
+        }
+
+        let reopened = Mailbox::open(&db_path).unwrap();
+        assert_the_thread_target_cap_reads_the_room_index(&*reopened.conn.lock().await);
+        let untouched: std::collections::HashMap<_, _> = (0..cap).map(own).collect();
+        let mut capped: std::collections::HashMap<_, _> = (2..cap).map(own).collect();
+        capped.insert("$reply".to_owned(), target("reviewer_agent", root(0)));
+        capped.insert("$new".to_owned(), target("writer_agent", "$new".to_owned()));
+        for room in ROOMS {
+            let kept = reopened.thread_targets(room, &[]).await.unwrap();
+            // The events of the old store that no longer name a thread.
+            let gone: Vec<_> = (0..cap)
+                .map(root)
+                .filter(|event_id| !kept.contains_key(event_id))
+                .collect();
+            if room == "!b:x" {
+                assert_eq!(
+                    gone,
+                    [root(0), root(1)],
+                    "`$reply` replaced the oldest address and only the next-oldest expired"
+                );
+                assert_eq!(kept, capped);
+            } else {
+                assert!(gone.is_empty(), "{room} lost {gone:?}");
+                assert_eq!(kept, untouched, "{room}");
+            }
+        }
     }
 
     /// #323: a handoff's logical `in_reply_to` and a nested extension field

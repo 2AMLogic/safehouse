@@ -15,6 +15,9 @@
 //! - **Bounded.** Once a sync response has been routed, at most
 //!   [`MAX_WAITING_PER_ROOM`] events wait in a room. Beyond that the note at
 //!   the front is delivered untranscribed (a later `read` backfills it).
+//! - **One writer.** Only [`Deferred::defer`] adds to the queue and only
+//!   [`Deferred::pump`] takes from it, between sync responses. So one read of
+//!   a room's queue answers for all of its events in a response (#625).
 //! - **Leaving a room** does not discard what arrived while the daemon was in
 //!   it, unless the room is forgotten *and* the daemon restarts before it has
 //!   been delivered.
@@ -155,13 +158,27 @@ impl Deferred {
     /// Queue `raw` if it has to wait: it is a note to transcribe, or its room
     /// already has events waiting. `false` means the caller routes it now.
     /// `deliver` is false for history that only seeds thread state.
+    ///
+    /// `waiting` is what the caller already knows about the room's queue:
+    /// `None` until a read of it has succeeded, then whether anything waits
+    /// there. One read answers for every event of a room in a sync response
+    /// (#625), because nothing else changes the queue meanwhile: routing is
+    /// serial, only this function adds to the queue, and only [`Self::pump`]
+    /// takes from it, between responses. Anywhere else, pass a fresh `None`.
     pub async fn defer(
         &mut self,
         room: &Room,
         contexts: &HandlerContexts,
         raw: &Event,
         deliver: bool,
+        waiting: &mut Option<bool>,
     ) -> bool {
+        // Only mail can be a note to transcribe.
+        let voice = contexts.transcriber.as_ref().filter(|_| deliver);
+        // Nothing waits and this cannot start a queue: routed now, unparsed.
+        if *waiting == Some(false) && voice.is_none() {
+            return false;
+        }
         let Ok(shape) = serde_json::from_str::<Shape>(raw.json().get()) else {
             return false;
         };
@@ -179,18 +196,27 @@ impl Deferred {
         let mailbox = &contexts.registry.mailbox;
         // The durable queue decides, not this run's settings: what a previous
         // run left waiting is not overtaken with transcription turned off.
-        let waiting = mailbox
-            .deferred_exceeds(room_id, 0)
-            .await
-            .unwrap_or_else(|err| {
-                eprintln!("safehoused: reading the waiting events of {room_id} failed: {err:#}");
-                false
-            });
-        if !waiting {
-            let Some(voice) = &contexts.transcriber else {
+        let queued = match *waiting {
+            Some(queued) => queued,
+            None => match mailbox.deferred_exceeds(room_id, 0).await {
+                Ok(queued) => {
+                    *waiting = Some(queued);
+                    queued
+                }
+                // Still unknown, so the next event asks again.
+                Err(err) => {
+                    eprintln!(
+                        "safehoused: reading the waiting events of {room_id} failed: {err:#}"
+                    );
+                    false
+                }
+            },
+        };
+        if !queued {
+            let Some(voice) = voice else {
                 return false;
             };
-            if !deliver || !shape.needs_transcription(voice).await {
+            if !shape.needs_transcription(voice).await {
                 return false;
             }
         }
@@ -219,8 +245,11 @@ impl Deferred {
         {
             // Routed now instead: out of order, or stalling, but not lost.
             eprintln!("safehoused: could not queue {event_id} in {room_id}: {err:#}");
+            // Whatever the write left behind, the next event reads it.
+            *waiting = None;
             return false;
         }
+        *waiting = Some(true);
         match (kind, target.as_deref()) {
             ("m.room.message", _) if deliver => {
                 stop_waiting_for_key(mailbox, room_id, event_id).await

@@ -3,30 +3,21 @@
 #![cfg(all(target_os = "linux", target_env = "gnu"))]
 
 mod common;
+#[path = "common/memory.rs"]
+mod memory;
 
 use std::{
-    env, fs,
+    fs,
     io::{BufRead, BufReader, Write},
     os::unix::net::UnixListener,
     thread,
-    time::Duration,
 };
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use common::{finish, shim};
+use common::finish;
+use memory::{measured_shim, rss_kib};
 use serde_json::{json, Value};
 use tempfile::tempdir;
-
-fn rss_kib(pid: u32) -> u64 {
-    // Allow the server to finish dropping the reply and block on stdin.
-    thread::sleep(Duration::from_millis(120));
-    let rollup = fs::read_to_string(format!("/proc/{pid}/smaps_rollup")).unwrap();
-    let rss = rollup
-        .lines()
-        .find_map(|line| line.strip_prefix("Rss:"))
-        .expect("Rss in smaps_rollup");
-    rss.split_whitespace().next().unwrap().parse().unwrap()
-}
 
 fn read_json(reader: &mut impl BufRead) -> Value {
     let mut line = String::new();
@@ -56,14 +47,10 @@ fn measure(op: &'static str, sizes_mib: &[usize]) -> u64 {
     let dir = tempdir().unwrap();
     let socket = dir.path().join("daemon.sock");
     let listener = UnixListener::bind(&socket).unwrap();
-    let mut command = shim(&socket, "10", &[]);
-    // Inherited thresholds can hide retention even on an unfixed server.
-    for (key, _) in env::vars_os() {
-        if key == "GLIBC_TUNABLES" || key.as_encoded_bytes().starts_with(b"MALLOC_") {
-            command.env_remove(key);
-        }
-    }
-    let mut child = command.env("TMPDIR", dir.path()).spawn().unwrap();
+    let mut child = measured_shim(&socket, "10", &[])
+        .env("TMPDIR", dir.path())
+        .spawn()
+        .unwrap();
     let mut stdin = child.stdin.take().unwrap();
     let mut stdout = BufReader::new(child.stdout.take().unwrap());
     let ping = json!({"jsonrpc": "2.0", "id": 0, "method": "ping"});
