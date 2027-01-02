@@ -435,7 +435,12 @@ async fn wait_for_ack<'a>(
     }
 }
 
-#[tokio::main]
+// No worker pool: each step below is awaited in turn, and the reply handler
+// runs inside `wait_for_ack`'s own `sync_once` calls, so the run fits on the
+// calling thread. A worker per CPU would only sit idle, and a host that
+// refuses new threads would fail at startup, before any command is sent
+// (issue #772). Resolving a hostname can still start a thread on demand.
+#[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let mode = env::args().nth(1).context(
         "usage: provision-host <create|deactivate> (run via scripts/provision-host.sh \
