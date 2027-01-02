@@ -30,7 +30,7 @@ use std::{
     future::Future,
     path::PathBuf,
     process::ExitCode,
-    sync::Arc,
+    sync::{Arc, Weak},
     time::{Duration, Instant},
 };
 
@@ -762,7 +762,10 @@ async fn start_routing(
 ) -> RoomTracking {
     client.add_event_handler(on_invite);
     client.add_event_handler(on_member_change);
-    client.add_event_handler_context(contexts.registry.clone());
+    // With voice notes enabled, Registry owns a TranscriptStore that holds
+    // this client. A strong reference back would keep the SQLite stores
+    // open after shutdown. HandlerContexts owns the registry throughout sync.
+    client.add_event_handler_context(Arc::downgrade(&contexts.registry));
     client.add_event_handler_context(contexts.invite_allowlist.clone());
     client.add_event_handler_context(contexts.alone_watch.clone());
 
@@ -1572,8 +1575,11 @@ async fn on_invite(
     room: Room,
     client: Client,
     Ctx(invite_allowlist): Ctx<Arc<Option<Vec<String>>>>,
-    Ctx(registry): Ctx<Arc<Registry>>,
+    Ctx(registry): Ctx<Weak<Registry>>,
 ) {
+    let Some(registry) = registry.upgrade() else {
+        return;
+    };
     // #85: counts as liveness too — see `on_message`'s doc comment.
     registry.record_event_received();
     let Some(own_user) = client.user_id() else {
@@ -1605,8 +1611,11 @@ async fn on_member_change(
     room: Room,
     client: Client,
     Ctx(alone_watch): Ctx<AloneWatchHandle>,
-    Ctx(registry): Ctx<Arc<Registry>>,
+    Ctx(registry): Ctx<Weak<Registry>>,
 ) {
+    let Some(registry) = registry.upgrade() else {
+        return;
+    };
     // #85: counts as liveness too — see `on_message`'s doc comment.
     registry.record_event_received();
     let Some(watch) = alone_watch.as_ref() else {

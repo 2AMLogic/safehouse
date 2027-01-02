@@ -652,3 +652,16 @@ async fn an_invite_during_forget_survives_a_failed_join_and_is_retried_at_boot()
     drop(daemon);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// A restart must release the old registry and its crypto store even
+/// when the registry's transcript store has its own clone of the client.
+#[tokio::test]
+async fn membership_handlers_release_the_invite_store_on_shutdown() {
+    let (_hs, dir, gate, daemon) = voice_daemon("safehoused-invite-store").await;
+    let markers = Arc::downgrade(daemon.contexts.registry.invite_markers().expect("markers"));
+    finish(daemon, &gate, &dir);
+    assert!(
+        markers.upgrade().is_none(),
+        "the invite store is still held"
+    );
+}
