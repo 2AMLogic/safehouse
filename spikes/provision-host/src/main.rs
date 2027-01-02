@@ -56,11 +56,12 @@
 //! warning, not a failure — the command was still sent, and the operator (or
 //! calling script) can verify with `!admin users list` before trusting the
 //! minted credential. A *definite* rejection (a duplicate account, a
-//! disallowed username — any failed-command reply) is the exception: the
-//! handoff file is removed and the process exits non-zero. Only a reply that
-//! names the event id of the command this run sent is considered, and the
-//! first one decides; anything else in the admin room (another run's reply,
-//! chatter, a later answer) is skipped without being kept.
+//! disallowed username, arguments the server cannot parse — any failed-command
+//! reply) makes either mode exit non-zero. In create mode it also removes the
+//! handoff file. Only a reply that names the event id of the command this run
+//! sent is considered, and the first one decides; anything else in the admin
+//! room (another run's reply, chatter, a later answer) is skipped without
+//! being kept.
 //!
 //! Deliberately NOT a persistent session: a fresh login every run,
 //! matrix-sdk's default in-memory store, nothing written to disk.
@@ -162,42 +163,44 @@ fn select_password(
     }
 }
 
-/// What an admin-room reply says about a `create_user` command.
+/// What an admin-room reply says about a `create_user` or `deactivate` command.
 #[derive(Debug, PartialEq, Eq)]
-enum CreateOutcome {
-    /// The server definitively refused the command (duplicate account,
-    /// disallowed username, any failed-command reply): the handoff
-    /// credential does NOT belong to a usable account.
+enum ReplyOutcome {
+    /// The server explicitly refused the command, even if it named the user.
     Rejected,
-    /// The reply mentions the new username and carries no rejection.
+    /// The reply mentions the target username and carries no rejection.
     Acknowledged,
     /// The reply is ambiguous — a best-effort warning, not a failure.
     Unconfirmed,
 }
 
-/// Classifies a reply to a create-user command, on the text exactly as the
-/// server sent it: nothing derived from the credential is removed first, so a
-/// password override cannot hide the server's wording. (Redaction is for
-/// display only — [`redact_reply`].) Matches Tuwunel v1.8.2's `create_user`:
-/// success is `Created user with user_id: {id} and password: ...`; failures
-/// are `User {id} already exists`, `Username {id} contains disallowed
-/// characters ...`, inside `Command failed with error:`.
+/// A refusal can name the target account, so check for failure before
+/// accepting a username match in either mode. Classify the original text
+/// so a password override cannot hide a rejection during [`redact_reply`].
 ///
-/// The success statement is checked first because it echoes the password,
-/// which may itself contain a rejection phrase. A failed command never says it.
-fn classify_create_reply(reply_body: &str, username: &str) -> CreateOutcome {
+/// Match `Command failed with error:` as well as Tuwunel v1.8.2's
+/// unwrapped duplicate-account and disallowed-username errors, and the
+/// plain text its argument parser (Clap) sends when the command never ran:
+/// an `error: ` message, or help with a `Usage: ` line if the username reads
+/// as a help flag.
+/// Check for `create_user` success first because it echoes the password,
+/// which may itself contain a rejection phrase.
+fn classify_reply(reply_body: &str, username: &str) -> ReplyOutcome {
     let lower = reply_body.to_lowercase();
     let created = lower.contains("created user with user_id:");
+    let never_ran = reply_body.starts_with("error: ")
+        || reply_body.lines().any(|line| line.starts_with("Usage: "));
     if !created
-        && ["already exists", "command failed", "disallowed characters"]
-            .iter()
-            .any(|marker| lower.contains(marker))
+        && (never_ran
+            || ["already exists", "command failed", "disallowed characters"]
+                .iter()
+                .any(|marker| lower.contains(marker)))
     {
-        CreateOutcome::Rejected
+        ReplyOutcome::Rejected
     } else if ack_mentions_user(reply_body, username) {
-        CreateOutcome::Acknowledged
+        ReplyOutcome::Acknowledged
     } else {
-        CreateOutcome::Unconfirmed
+        ReplyOutcome::Unconfirmed
     }
 }
 
@@ -320,15 +323,9 @@ fn render_command_for_log(template: &str, user: &str) -> String {
     template.replace("{user}", user)
 }
 
-/// Best-effort success signal for a reply observed in the admin room after
-/// the create-user command was sent: does the reply mention the new
-/// account's username? Tuwunel's exact admin-room reply wording is not
-/// pinned by this tool (it varies by server/version, and #94's own curation
-/// found the underscore form `users create_user` verified live while the
-/// issue text itself uses a hyphenated `create-user` — see
-/// `PROVISION_CREATE_CMD_TEMPLATE`'s doc comment below), so this is
-/// deliberately loose: a substring match, not a full parse. Absence of a
-/// match is a warning, never a hard failure (see module doc "Best-effort").
+/// Best-effort acknowledgement after [`classify_reply`] rules out rejection.
+/// Reply wording varies by server version, so look for the target username
+/// as a substring. A missing match only produces a warning.
 fn ack_mentions_user(reply_body: &str, username: &str) -> bool {
     reply_body.contains(username)
 }
@@ -583,33 +580,30 @@ async fn main() -> Result<()> {
                 reply.sender,
                 redact_reply(body, &new_password)
             );
-            let outcome = if is_create {
-                classify_create_reply(body, &bot_localpart)
-            } else if ack_mentions_user(body, &bot_localpart) {
-                CreateOutcome::Acknowledged
-            } else {
-                CreateOutcome::Unconfirmed
-            };
-            match outcome {
-                CreateOutcome::Rejected => {
+            match classify_reply(body, &bot_localpart) {
+                ReplyOutcome::Rejected => {
+                    let Some(file) = &password_file_path else {
+                        anyhow::bail!(
+                            "the server refused to deactivate {bot_localpart:?} — the account may \
+                             still be active"
+                        );
+                    };
                     // Nothing was minted with this password: drop the handoff
                     // so it cannot be delivered, and fail so no caller reports
                     // a usable credential. A retry may reuse the same path.
-                    if let Some(file) = &password_file_path {
-                        let _ = fs::remove_file(file);
-                    }
+                    let _ = fs::remove_file(file);
                     anyhow::bail!(
                         "the server rejected the create-user command for {bot_localpart:?} \
                          (e.g. the account already exists) — no account was minted with the \
                          generated password and the handoff file was removed"
                     );
                 }
-                CreateOutcome::Acknowledged => {
+                ReplyOutcome::Acknowledged => {
                     println!(
                         "provision-host: reply mentions {bot_localpart:?} — treating as success"
                     );
                 }
-                CreateOutcome::Unconfirmed => {
+                ReplyOutcome::Unconfirmed => {
                     println!(
                         "provision-host: warning: reply does not mention {bot_localpart:?} — \
                          verify manually (e.g. `!admin users list`) before trusting the minted \
@@ -697,37 +691,28 @@ mod tests {
     #[test]
     fn classify_flags_tuwunel_duplicate_user_as_rejected() {
         let dup = "User @bot-a:example.com already exists";
-        assert_eq!(classify_create_reply(dup, "bot-a"), CreateOutcome::Rejected);
+        assert_eq!(classify_reply(dup, "bot-a"), ReplyOutcome::Rejected);
         let wrapped =
             "Command failed with error:\n\n```\nUser @bot-a:example.com already exists\n```";
-        assert_eq!(
-            classify_create_reply(wrapped, "bot-a"),
-            CreateOutcome::Rejected
-        );
+        assert_eq!(classify_reply(wrapped, "bot-a"), ReplyOutcome::Rejected);
     }
 
     #[test]
     fn classify_flags_disallowed_username_as_rejected() {
         let r = "Username @bad name:example.com contains disallowed characters or spaces: x";
-        assert_eq!(classify_create_reply(r, "bad"), CreateOutcome::Rejected);
+        assert_eq!(classify_reply(r, "bad"), ReplyOutcome::Rejected);
     }
 
     #[test]
     fn classify_accepts_success_reply() {
         let ok = "Created user with user_id: @bot-a:example.com and password: `s3cret`";
-        assert_eq!(
-            classify_create_reply(ok, "bot-a"),
-            CreateOutcome::Acknowledged
-        );
+        assert_eq!(classify_reply(ok, "bot-a"), ReplyOutcome::Acknowledged);
     }
 
     #[test]
     fn classify_password_containing_marker_cannot_flip_success() {
         let ok = "Created user with user_id: @bot-a:example.com and password: `already exists`";
-        assert_eq!(
-            classify_create_reply(ok, "bot-a"),
-            CreateOutcome::Acknowledged
-        );
+        assert_eq!(classify_reply(ok, "bot-a"), ReplyOutcome::Acknowledged);
     }
 
     /// An override that is part of the server's rejection wording must not
@@ -737,7 +722,7 @@ mod tests {
         let dup = "Command failed with error:\n```\nUser @bot-a:example.com already exists\n```";
         // The classifier takes no password at all; display redaction still does.
         for secret in ["exists", "already", "command failed", "a"] {
-            assert_eq!(classify_create_reply(dup, "bot-a"), CreateOutcome::Rejected);
+            assert_eq!(classify_reply(dup, "bot-a"), ReplyOutcome::Rejected);
             assert!(!redact_reply(dup, secret).is_empty());
         }
     }
@@ -797,10 +782,7 @@ mod tests {
 
     #[test]
     fn classify_unrelated_reply_is_unconfirmed_not_rejected() {
-        assert_eq!(
-            classify_create_reply("pong", "bot-a"),
-            CreateOutcome::Unconfirmed
-        );
+        assert_eq!(classify_reply("pong", "bot-a"), ReplyOutcome::Unconfirmed);
     }
 
     #[test]

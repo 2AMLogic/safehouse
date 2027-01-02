@@ -294,29 +294,10 @@ impl BootSecrets {
     }
 }
 
-/// Every key name a config file may contain (top level plus the nested
-/// blocks), for keeping names readable in a sanitized parse error.
-fn config_field_names() -> Vec<String> {
-    let mut names = config_secrets::struct_field_names::<Config>();
-    names.extend(config_secrets::struct_field_names::<EgressConfig>());
-    names.extend(config_secrets::struct_field_names::<TranscribeConfig>());
-    names.extend(config_secrets::struct_field_names::<TtsConfig>());
-    // Enum values are not secrets either; keep them readable in "unknown
-    // variant" errors.
-    names.extend(["sealed".to_owned(), "federated".to_owned()]);
-    names.extend([
-        "voice_reply".to_owned(),
-        "explicit".to_owned(),
-        "always".to_owned(),
-    ]);
-    names
-}
-
 /// Parse a config file's contents, with an error that never echoes a value
 /// from the file (see [`config_secrets::sanitized_parse_error`]).
 fn parse_config(raw: &str) -> std::result::Result<Config, String> {
-    toml::from_str(raw)
-        .map_err(|err| config_secrets::sanitized_parse_error(raw, &err, &config_field_names()))
+    toml::from_str(raw).map_err(|err| config_secrets::sanitized_parse_error(raw, &err))
 }
 
 /// `safehoused --print-config [--no-redact] [<config.toml>]` (issue #215):
@@ -504,6 +485,20 @@ async fn run() -> Result<()> {
     // otherwise come up accepting invites from anyone on any server (#198).
     validate_homeserver_mode(config.homeserver_mode, &config.invite_allowlist)
         .map_err(|err| anyhow::anyhow!(err))?;
+    // #687: every other check that reads only the config fails fast up here
+    // as well — this one, and the `[egress]`, `[transcribe]` and `[tts]`
+    // guards below. They used to run after `boot()`, so a typo was reported
+    // only once the daemon had logged in and synced: on a first start that
+    // registered a device and left a session and a store behind for a daemon
+    // that never served an agent, and with the homeserver down the typo was
+    // not reported at all. A new check that needs neither the homeserver nor
+    // the state directory belongs here, not after `boot()`.
+    for persona in &config.personas {
+        anyhow::ensure!(
+            envelope::valid_persona(persona),
+            "invalid persona {persona:?} in config"
+        );
+    }
     // Before any handler or RPC can send: every envelope event this process
     // writes takes its msgtype from here.
     envelope::set_envelope_msgtype(config.envelope_msgtype);
@@ -511,12 +506,32 @@ async fn run() -> Result<()> {
     // before any homeserver I/O, so a missing/ambiguous/over-permissive
     // reference fails the boot by name instead of halfway through login.
     let secrets = BootSecrets::resolve(&config, &config_dir)?;
+    // The egress boot guard runs here too (#687), on the config `Egress::open`
+    // is handed after `boot()`. Opening the delay buffer has to wait for the
+    // state lock; refusing a feed with no deny patterns does not.
     let egress_config = config
         .egress
         .clone()
-        .map(|cfg| egress::resolve_sink_url(cfg, &config_dir))
+        .map(|cfg| {
+            let cfg = egress::resolve_sink_url(cfg, &config_dir)?;
+            egress::validate_egress_config(&cfg)?;
+            Ok::<_, String>(cfg)
+        })
         .transpose()
         .map_err(|err| anyhow::anyhow!("invalid egress config: {err}"))?;
+    // Both `open`s validate their block and build in-memory state: no disk,
+    // no homeserver. So they run here (#687) and the results are kept for the
+    // wiring after `boot()`, which is where the client they attach to exists.
+    let transcriber = config
+        .transcribe
+        .clone()
+        .map(|cfg| Transcriber::open(cfg).context("initializing transcription"))
+        .transpose()?;
+    let synthesizer = config
+        .tts
+        .clone()
+        .map(|cfg| Synthesizer::open(cfg).context("initializing text-to-speech"))
+        .transpose()?;
     // #309: one process per state directory. Taken after the checks above,
     // which only read the config and its secret files, and before `boot()`:
     // a second start on a held directory exits here, with the session, the
@@ -530,12 +545,6 @@ async fn run() -> Result<()> {
     std::mem::forget(state_lock);
     let (client, catch_up) = boot(&config, &secrets).await?;
 
-    for persona in &config.personas {
-        anyhow::ensure!(
-            envelope::valid_persona(persona),
-            "invalid persona {persona:?} in config"
-        );
-    }
     let mailbox_path = config
         .mailbox_path
         .clone()
@@ -548,9 +557,10 @@ async fn run() -> Result<()> {
         .clone()
         .unwrap_or_else(|| config.state_dir.join("safehoused.sock"));
 
-    // Optional public-feed egress (#30). Built (and its boot guard enforced)
-    // only when configured; otherwise `None` threads through every handler as a
-    // no-op, so the daemon runs exactly as it did before this feature existed.
+    // Optional public-feed egress (#30). Built only when configured (its boot
+    // guard already passed, before `boot()`); otherwise `None` threads through
+    // every handler as a no-op, so the daemon runs exactly as it did before
+    // this feature existed.
     let egress: EgressHandle = match egress_config {
         Some(cfg) => {
             let db_path = config.state_dir.join("egress.sqlite3");
@@ -565,16 +575,15 @@ async fn run() -> Result<()> {
     };
 
     // Optional local voice-note transcription (#200). Same shape as egress:
-    // built (and its boot guard enforced) only when configured, otherwise
-    // `None` threads through `on_message` and the daemon behaves exactly as
-    // it did before this feature existed.
+    // wired in only when configured (built, and its boot guard passed, before
+    // `boot()`), otherwise `None` threads through `on_message` and the daemon
+    // behaves exactly as it did before this feature existed.
     //
     // #231: with it comes the encrypted per-event transcript store (in the
     // state store opened with `store_passphrase`) and the background worker
     // that transcribes old voice notes the `read` op queues, one at a time.
-    let transcriber: TranscribeHandle = match config.transcribe.clone() {
-        Some(cfg) => {
-            let transcriber = Transcriber::open(cfg).context("initializing transcription")?;
+    let transcriber: TranscribeHandle = match transcriber {
+        Some(transcriber) => {
             println!(
                 "safehoused: voice-note transcription enabled: {}",
                 transcriber.describe()
@@ -593,12 +602,11 @@ async fn run() -> Result<()> {
         None => None,
     };
 
-    // Optional local text-to-speech (#277). Same shape once more: built (and
-    // its boot guard enforced) only when configured, and handed to the
-    // registry for the `send` op; otherwise `Registry::tts` stays unset and
-    // no reply is ever synthesized.
-    if let Some(cfg) = config.tts.clone() {
-        let synth = Synthesizer::open(cfg).context("initializing text-to-speech")?;
+    // Optional local text-to-speech (#277). Same shape once more: handed to
+    // the registry for the `send` op only when configured (built, and its
+    // boot guard passed, before `boot()`); otherwise `Registry::tts` stays
+    // unset and no reply is ever synthesized.
+    if let Some(synth) = synthesizer {
         println!("safehoused: text-to-speech enabled: {}", synth.describe());
         registry.set_tts(synth);
     }
@@ -1724,6 +1732,7 @@ async fn on_message(
     // a failed write costs that one fallback, not this delivery.
     if addressed_thread {
         if let Err(err) = registry
+            .mailbox
             .record_thread_target(room.room_id().as_str(), thread_root, &env.to, &event_id)
             .await
         {
@@ -2161,8 +2170,14 @@ async fn retry_undecryptable(
             _ => None,
         };
         // Queued before it is forgotten, so a stop cannot lose it (#389).
+        // Kept events can be from any room, so each reads its own queue.
         let queued = match (&room, &decrypted) {
-            (Some(room), Some(event)) => rooms.deferred.defer(room, contexts, event, true).await,
+            (Some(room), Some(event)) => {
+                rooms
+                    .deferred
+                    .defer(room, contexts, event, true, &mut None)
+                    .await
+            }
             _ => false,
         };
         // Forgotten first: if this fails, delivering would repeat every sync.
@@ -2336,8 +2351,9 @@ mod config_tests {
 
     #[test]
     fn egress_rooms_without_deny_patterns_is_a_boot_error() {
-        // The daemon must refuse to boot (via `Egress::open` -> the guard) when
-        // a room is opted in but no deny patterns are configured.
+        // The daemon must refuse to boot (via the guard: `run()` calls it
+        // before `boot()`, and `Egress::open` again) when a room is opted in
+        // but no deny patterns are configured.
         let config: Config = toml::from_str(&config_toml(
             "[egress]\n\
              rooms = [\"!feed:example\"]\n\
@@ -2717,6 +2733,32 @@ mod config_tests {
         );
     }
 
+    /// Field names a `#[serde(deny_unknown_fields)]` struct accepts, recovered
+    /// from serde's own "unknown field `x`, expected one of `a`, `b`" message.
+    /// The drift test below asserts on names it must find, so a change to that
+    /// message format fails the test rather than emptying the list unnoticed.
+    fn struct_field_names<T: serde::de::DeserializeOwned>() -> Vec<String> {
+        const PROBE: &str = "__safehoused_field_probe__";
+        let Err(err) = toml::from_str::<T>(&format!("{PROBE} = 0\n")) else {
+            return Vec::new();
+        };
+        let Some((_, expected)) = err.message().split_once("expected") else {
+            return Vec::new();
+        };
+        backtick_segments(expected)
+            .into_iter()
+            .filter(|name| name != PROBE)
+            .collect()
+    }
+
+    fn backtick_segments(s: &str) -> Vec<String> {
+        s.split('`')
+            .enumerate()
+            .filter(|(i, _)| i % 2 == 1)
+            .map(|(_, seg)| seg.to_owned())
+            .collect()
+    }
+
     /// The drift guard the issue asks for: a field whose *name* looks secret
     /// (the same key-name rule `--print-config` applies) must be declared in
     /// `SECRET_FIELDS` — directly, or as the `_file` reference of a declared
@@ -2724,20 +2766,20 @@ mod config_tests {
     /// declared secret must exist, with its `_file` sibling.
     #[test]
     fn every_sensitive_looking_field_is_a_declared_secret() {
-        let mut fields: Vec<String> = config_secrets::struct_field_names::<Config>();
+        let mut fields: Vec<String> = struct_field_names::<Config>();
         assert!(fields.contains(&"homeserver".to_owned()), "{fields:?}");
         fields.extend(
-            config_secrets::struct_field_names::<EgressConfig>()
+            struct_field_names::<EgressConfig>()
                 .into_iter()
                 .map(|f| format!("egress.{f}")),
         );
         fields.extend(
-            config_secrets::struct_field_names::<TranscribeConfig>()
+            struct_field_names::<TranscribeConfig>()
                 .into_iter()
                 .map(|f| format!("transcribe.{f}")),
         );
         fields.extend(
-            config_secrets::struct_field_names::<TtsConfig>()
+            struct_field_names::<TtsConfig>()
                 .into_iter()
                 .map(|f| format!("tts.{f}")),
         );
@@ -2862,21 +2904,57 @@ mod config_tests {
         }
     }
 
+    /// [`ALL_FOUR_SECRETS`] with `line` in place of its `personas` line, which
+    /// puts `line` at the top level. A line appended to that fixture lands
+    /// inside `[egress]` instead.
+    fn with_top_level_line(line: &str) -> String {
+        let raw = ALL_FOUR_SECRETS.replace("personas = [\"writer_agent\"]", line);
+        assert_ne!(raw, ALL_FOUR_SECRETS);
+        raw
+    }
+
     #[test]
     fn a_parse_error_does_not_echo_the_offending_value() {
         // A secret pasted where a number/enum belongs: serde quotes the value,
         // toml's Display quotes the whole source line. Neither may surface.
-        for raw in [
+        let mut cases = vec![
+            // Appended, so inside `[egress]`: an unknown field there, then a
+            // known one of the wrong type.
             format!("{ALL_FOUR_SECRETS}schema_version = \"Leaky-Value-9\"\n"),
-            ALL_FOUR_SECRETS.replace(
-                "personas = [\"writer_agent\"]",
-                "homeserver_mode = \"Leaky-Value-9\"",
-            ),
+            format!("{ALL_FOUR_SECRETS}delay_seconds = 'Leaky\"-Value-9'\n"),
             // Not even valid TOML: an unterminated string.
             "password = \"Leaky-Value-9\n".to_owned(),
+        ];
+        // At the top level, in a list, a number, a flag and two enums. #638: a
+        // quote, a backtick or serde's own `, expected ` inside the value used
+        // to end the redaction early and print what followed, so each half of
+        // the value is looked for on its own.
+        for value in [
+            "Leaky-Value-9",
+            "Leaky\"-Value-9",
+            "Leaky`-Value-9",
+            "Leaky'-Value-9",
+            "Leaky\", expected -Value-9",
+            "Leaky`, expected `-Value-9",
+            "\"Leaky-Value-9\"",
+            "`Leaky-Value-9`",
         ] {
+            let value = toml::Value::from(value);
+            for key in [
+                "personas",
+                "schema_version",
+                "unknown_persona_ack",
+                "homeserver_mode",
+                "envelope_msgtype",
+            ] {
+                cases.push(with_top_level_line(&format!("{key} = {value}")));
+            }
+        }
+        for raw in cases {
             let err = render_config(&raw, true).unwrap_err();
-            assert!(!err.contains("Leaky-Value-9"), "{err}");
+            for part in ["Leaky", "Value-9"] {
+                assert!(!err.contains(part), "{err}\n{raw}");
+            }
             for secret in FIXTURE_SECRETS {
                 assert!(!err.contains(secret), "{err}");
             }
@@ -2887,6 +2965,54 @@ mod config_tests {
         assert!(err.contains("`bogus_key`"), "{err}");
         let err = render_config(&config_toml("homeserver_mode = \"typo\"\n"), true).unwrap_err();
         assert!(err.contains("`sealed`"), "{err}");
+    }
+
+    /// With the value cut out, the error still says where, what kind, and
+    /// what the field accepts. The first three are the cases in #638.
+    #[test]
+    fn a_parse_error_names_what_the_field_accepts() {
+        for (extra, line, message) in [
+            (
+                "personas = 'correct\"horse-battery'\n",
+                7,
+                "invalid type, expected a sequence",
+            ),
+            (
+                "homeserver_mode = \"fed`erated\"\n",
+                7,
+                "unknown variant, expected `sealed` or `federated`",
+            ),
+            // The choices come from serde, so an enum added later is named
+            // here without anyone remembering to list its variants.
+            (
+                "envelope_msgtype = \"txt\"\n",
+                7,
+                "unknown variant, expected `notice` or `text`",
+            ),
+            (
+                "[tts]\ncommand = [\"/bin/true\"]\nwhen = \"never\"\n",
+                9,
+                "unknown variant, expected one of `voice_reply`, `explicit`, `always`",
+            ),
+            ("schema_version = -1\n", 7, "invalid value, expected u32"),
+            (
+                "[egress]\ndelay_seconds = \"soon\"\n",
+                8,
+                "invalid type, expected u64",
+            ),
+        ] {
+            let raw = config_toml(extra);
+            let err = render_config(&raw, true).unwrap_err();
+            let (position, said) = err.split_once(": ").unwrap_or(("", err.as_str()));
+            assert_eq!(said, message, "{err}\n{raw}");
+            assert!(
+                position.starts_with(&format!("line {line}, column ")),
+                "{err}\n{raw}"
+            );
+        }
+        // A missing key is named too.
+        let err = render_config("username = \"u\"\n", true).unwrap_err();
+        assert!(err.ends_with("missing field `homeserver`"), "{err}");
     }
 }
 
@@ -3601,7 +3727,7 @@ mod redaction_tests {
         redacts: &str,
     ) {
         for persona in personas {
-            let got = registry.check(persona, true, None).await.unwrap();
+            let got = registry.mailbox.check(persona, true, None).await.unwrap();
             assert_eq!(got.len(), 1, "persona {persona} must see the redaction");
             assert_eq!(got[0].room_id, room_id);
             assert_eq!(got[0].event_id, event_id);
@@ -3730,7 +3856,11 @@ mod redaction_tests {
         ] {
             on_redaction(registry.as_ref(), None, "!room:x", raw).await;
         }
-        let got = registry.check("writer_agent", true, None).await.unwrap();
+        let got = registry
+            .mailbox
+            .check("writer_agent", true, None)
+            .await
+            .unwrap();
         assert!(
             got.is_empty(),
             "an invalid redaction must not produce deletion signals"
@@ -3780,6 +3910,7 @@ mod redaction_tests {
         assert!(registry.status()["last_event_received_secs_ago"].is_number());
         assert_eq!(registry.mailbox.undecryptable().await.unwrap().len(), 1);
         assert!(registry
+            .mailbox
             .check("writer_agent", true, None)
             .await
             .unwrap()
@@ -4098,35 +4229,7 @@ mod sync_retry_tests {
 #[cfg(test)]
 mod live_transcript_tests {
     use super::*;
-
-    async fn offline_client() -> Client {
-        Client::builder()
-            .homeserver_url("http://127.0.0.1:1")
-            .build()
-            .await
-            .expect("building a client does not require network access")
-    }
-
-    async fn voice(client: &Client, runs: &std::path::Path) -> Arc<VoiceNotes> {
-        let transcriber = Transcriber::open(TranscribeConfig {
-            command: vec![
-                "/bin/sh".into(),
-                "-c".into(),
-                format!("echo run >>{}; cat", runs.display()),
-            ],
-            max_seconds: 600,
-            timeout_seconds: 10,
-            max_bytes: transcribe::DEFAULT_MAX_BYTES,
-            post_transcript: true,
-            backfill_per_read: 2,
-        })
-        .unwrap();
-        let store = TranscriptStore::with_cipher(
-            client.clone(),
-            matrix_sdk_store_encryption::StoreCipher::new().unwrap(),
-        );
-        VoiceNotes::new(transcriber, store).0
-    }
+    use crate::test_support::{live_voice_notes, offline_client};
 
     fn audio_event() -> (OriginalSyncRoomMessageEvent, Value) {
         audio_event_lasting(41_500)
@@ -4152,9 +4255,8 @@ mod live_transcript_tests {
 
     #[tokio::test]
     async fn a_transient_live_failure_is_delivered_but_not_stored() {
-        let dir = test_support::tempdir("safehoused-live-voice");
         let client = offline_client().await;
-        let voice = voice(&client, &dir.join("runs")).await;
+        let voice = live_voice_notes(&client, None);
         let (event, mut content) = audio_event();
         // The offline client cannot download the media: a failure note, but a
         // passing one, so a later `read` may still backfill the transcript.
@@ -4172,14 +4274,12 @@ mod live_transcript_tests {
         assert!(body.contains("voice-message-recording.ogg"), "{body}");
         assert!(body.contains("transcription failed"), "{body}");
         assert_eq!(voice.stored("$voice:example.org").await, None);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
     async fn a_final_live_failure_is_stored_under_the_event_id() {
-        let dir = test_support::tempdir("safehoused-live-voice");
         let client = offline_client().await;
-        let voice = voice(&client, &dir.join("runs")).await;
+        let voice = live_voice_notes(&client, None);
         // Twenty minutes, over the 600s cap with no placeholder to trim with:
         // no retry can change that.
         let (event, mut content) = audio_event_lasting(20 * 60 * 1000);
@@ -4198,7 +4298,6 @@ mod live_transcript_tests {
             voice.stored("$voice:example.org").await.as_deref(),
             Some(body.as_str())
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -4206,7 +4305,7 @@ mod live_transcript_tests {
         let dir = test_support::tempdir("safehoused-live-voice");
         let runs = dir.join("runs");
         let client = offline_client().await;
-        let voice = voice(&client, &runs).await;
+        let voice = live_voice_notes(&client, Some(&runs));
         voice
             .persist(
                 "$voice:example.org",
@@ -4877,6 +4976,7 @@ mod catch_up_tests {
         async fn check(&self, persona: &str) -> Vec<(String, String, String, Option<String>)> {
             self.contexts
                 .registry
+                .mailbox
                 .check(persona, true, None)
                 .await
                 .expect("check")
@@ -6183,6 +6283,7 @@ mod catch_up_tests {
         let pending = daemon
             .contexts
             .registry
+            .mailbox
             .check("reviewer_agent", false, None)
             .await
             .unwrap();
@@ -6346,7 +6447,11 @@ mod catch_up_tests {
         daemon.sync_until_caught_up(&hs).await;
 
         let registry = &daemon.contexts.registry;
-        let received = registry.check("writer_agent", true, None).await.unwrap();
+        let received = registry
+            .mailbox
+            .check("writer_agent", true, None)
+            .await
+            .unwrap();
         let [entry] = received.entries.as_slice() else {
             panic!("expected one correction, got {:?}", received.entries);
         };
@@ -6440,6 +6545,7 @@ mod catch_up_tests {
         let reviewer = daemon
             .contexts
             .registry
+            .mailbox
             .check("reviewer_agent", true, None)
             .await
             .unwrap();
@@ -6448,6 +6554,7 @@ mod catch_up_tests {
         let writer = daemon
             .contexts
             .registry
+            .mailbox
             .check("writer_agent", true, None)
             .await
             .unwrap();
@@ -6563,6 +6670,7 @@ mod catch_up_tests {
             let mail = daemon
                 .contexts
                 .registry
+                .mailbox
                 .check(&persona, true, None)
                 .await
                 .unwrap();
@@ -6655,7 +6763,7 @@ mod catch_up_tests {
         assert_eq!(rows[0]["envelope"]["to"], "*");
         assert_eq!(rows[0]["envelope"]["body"], "use 2025");
         for persona in personas() {
-            let mail = registry.check(&persona, true, None).await.unwrap();
+            let mail = registry.mailbox.check(&persona, true, None).await.unwrap();
             let [entry] = mail.entries.as_slice() else {
                 panic!(
                     "expected one correction for {persona}, got {:?}",
@@ -6758,7 +6866,7 @@ mod catch_up_tests {
             assert_eq!(rows[0]["envelope"]["to"], to);
             assert_eq!(rows[0]["envelope"]["body"], body);
             for persona in &configured {
-                let mail = registry.check(persona, true, None).await.unwrap();
+                let mail = registry.mailbox.check(persona, true, None).await.unwrap();
                 if to == "*" || to == persona {
                     let [entry] = mail.entries.as_slice() else {
                         panic!(
@@ -7177,6 +7285,7 @@ mod catch_up_tests {
             let registry = daemon.contexts.registry.clone();
             async move {
                 registry
+                    .mailbox
                     .check(persona, false, None)
                     .await
                     .expect("check")
