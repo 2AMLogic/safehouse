@@ -23,6 +23,7 @@ use tokio::{
 };
 
 use crate::{
+    egress::EgressConfig,
     envelope::Envelope,
     transcribe::{render_command, TranscribeConfig, Transcriber, DEFAULT_MAX_BYTES},
     transcripts::{BackfillJob, TranscriptStore, VoiceNotes},
@@ -236,6 +237,24 @@ pub(crate) async fn read_voice_notes(
 /// `Envelope { meta, ..envelope(...) }`.
 pub(crate) fn envelope(from: &str, to: &str, kind: &str, body: &str) -> Envelope {
     Envelope::new(from, to, kind, body)
+}
+
+/// An `[egress]` table with a file sink, shared by the egress suite and the
+/// daemon's redaction tests so a new field is one edit (#1070).
+pub(crate) fn file_egress_config(
+    rooms: &[&str],
+    deny: &[&str],
+    delay_seconds: u64,
+    sink: PathBuf,
+) -> EgressConfig {
+    EgressConfig {
+        rooms: rooms.iter().map(|s| (*s).to_owned()).collect(),
+        deny_patterns: deny.iter().map(|s| (*s).to_owned()).collect(),
+        delay_seconds,
+        sink_path: Some(sink),
+        sink_url: None,
+        sink_url_file: None,
+    }
 }
 
 /// A valid `completion-v1` payload without `visibility` (#149). Egress
