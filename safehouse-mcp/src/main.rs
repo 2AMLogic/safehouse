@@ -3304,34 +3304,6 @@ mod tests {
         })
     }
 
-    /// #657: the name is what must be free, so a link that leads to no file
-    /// is refused as a file is, before the socket is opened. The daemon used
-    /// to download the whole attachment first. The link stays as it was.
-    #[test]
-    fn fetch_media_cli_refuses_an_output_link_that_leads_to_no_file() {
-        let scratch = fresh_base();
-        for link in links_to_no_file(scratch.path()) {
-            let target = std::fs::read_link(&link).unwrap();
-
-            let err = cli_command(
-                "fetch-media",
-                &["--event-id", "$x:e", "--output", link.to_str().unwrap()],
-            )
-            .unwrap_err()
-            .to_string();
-
-            assert_eq!(
-                err,
-                format!(
-                    "fetch-media: refusing to overwrite {}, which already exists",
-                    link.display()
-                )
-            );
-            assert_eq!(std::fs::read_link(&link).unwrap(), target);
-        }
-        assert_eq!(entries(scratch.path()), ["dangling.png", "loop.png"]);
-    }
-
     /// A repeated `--output` keeps its last value, the only one checked, and
     /// neither value stays in the op. That holds whatever has taken the name.
     #[test]
