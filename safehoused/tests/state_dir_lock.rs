@@ -13,17 +13,21 @@
 //! so a typo neither creates the state directory nor logs in and registers a
 //! device first.
 
+mod common;
+
 use std::{
     collections::BTreeSet,
     fs::{self, File, OpenOptions},
     io::{ErrorKind, Write},
     net::TcpListener,
     os::unix::fs::PermissionsExt,
-    path::{Path, PathBuf},
+    path::Path,
     process::{Command, Output, Stdio},
     thread,
     time::{Duration, Instant},
 };
+
+use common::{write_config, write_config_with};
 
 const SAFEHOUSED: &str = env!("CARGO_BIN_EXE_safehoused");
 
@@ -42,32 +46,6 @@ use scratch_dir::tempdir;
 
 /// The prefix [`tempdir`] gives this suite's scratch directories.
 const SCRATCH: &str = "safehoused-state-dir-lock";
-
-/// A minimal valid config pointing at `state_dir` and `homeserver`.
-fn write_config(dir: &Path, state_dir: &Path, homeserver: &str) -> PathBuf {
-    write_config_with(dir, state_dir, homeserver, "")
-}
-
-/// [`write_config`] with `extra` TOML appended: top-level keys first, then
-/// any `[table]`.
-fn write_config_with(dir: &Path, state_dir: &Path, homeserver: &str, extra: &str) -> PathBuf {
-    let path = dir.join("config.toml");
-    fs::write(
-        &path,
-        format!(
-            "homeserver = \"{homeserver}\"\n\
-             username = \"safehoused\"\n\
-             password = \"pw\"\n\
-             state_dir = \"{}\"\n\
-             store_passphrase = \"sp\"\n\
-             recovery_passphrase = \"rp\"\n\
-             {extra}",
-            state_dir.display()
-        ),
-    )
-    .unwrap();
-    path
-}
 
 /// Hold the state directory the way a running `safehoused` does.
 fn hold(state_dir: &Path) -> File {
@@ -369,12 +347,12 @@ fn a_valid_config_using_every_optional_block_reaches_boot() {
              [egress]\n\
              rooms = [\"!feed:example\"]\n\
              deny_patterns = [\"secret\"]\n\
-             sink_path = \"{}\"\n\
+             sink_path = {}\n\
              [transcribe]\n\
              command = [\"/usr/local/bin/whisper-wrapper\"]\n\
              [tts]\n\
              command = [\"/usr/local/bin/piper-wrapper\"]\n",
-            dir.join("feed.jsonl").display()
+            toml::Value::try_from(dir.join(r#"feed"\t.jsonl"#)).unwrap()
         ),
     );
 
