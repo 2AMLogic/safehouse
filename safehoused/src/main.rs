@@ -4560,6 +4560,7 @@ mod live_transcript_tests {
 mod catch_up_tests {
     use std::path::Path;
 
+    use matrix_sdk_store_encryption::StoreCipher;
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
     use super::*;
@@ -5143,9 +5144,7 @@ mod catch_up_tests {
             let registry = Registry::new(personas, mailbox);
             let (transcriber, backfill) = match voice {
                 Some(gate) => {
-                    let store = TranscriptStore::open(client.clone(), "passphrase")
-                        .await
-                        .expect("transcript store");
+                    let store = TranscriptStore::with_cipher(client.clone(), gate.cipher());
                     let transcriber = Transcriber::open(gate.config()).expect("transcriber");
                     let (voice, backfill) = VoiceNotes::new(transcriber, store);
                     registry.set_voice_notes(voice.clone());
