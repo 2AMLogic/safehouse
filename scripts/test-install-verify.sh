@@ -22,10 +22,9 @@ pass() { echo "ok - $*"; }
 # The stand-in has to take SIGINT the way the real daemon does, and a shell
 # script cannot: the installer starts the daemon as a background job, which
 # inherits SIGINT as ignored, and a shell may not trap a signal that was
-# ignored when it started. perl (like the daemon) installs its handler anyway.
-command -v perl >/dev/null 2>&1 || fail "perl not found (the stand-in daemon is a perl script)"
+# ignored when it started. Python (like the daemon) installs its handler anyway.
 command -v jq >/dev/null 2>&1 || fail "jq not found (the installer and the stub cargo both need it)"
-command -v python3 >/dev/null 2>&1 || fail "python3 not found (its plistlib decodes the launchd agent)"
+command -v python3 >/dev/null 2>&1 || fail "python3 not found (the stand-in daemon is a Python script, and plistlib decodes the launchd agent)"
 
 # Every case's throwaway checkout is named with a space and double quotes. The
 # build step hands the installer its binaries' paths as JSON, and a path like
@@ -52,49 +51,53 @@ setup_case() {
 	# shape on stderr when that is non-zero. USR1 ends it with exit 0 instead,
 	# the way the daemon would if its sync loop returned: no shutdown was
 	# requested.
-	cat >"$dir/standin-daemon" <<'PERL'
-#!/usr/bin/env perl
-use strict;
-use warnings;
-$| = 1;
+	cat >"$dir/standin-daemon" <<'PYTHON'
+#!/usr/bin/env python3
+import os
+import signal
+import sys
+import time
 
-if (@ARGV && $ARGV[0] eq '--schema-version') { print "1\n"; exit 0; }
+if sys.argv[1:2] == ["--schema-version"]:
+    print(1)
+    sys.exit(0)
 
-my $shutdown_rc = $ENV{STANDIN_SHUTDOWN_RC} // 0;
-if (defined $ENV{STANDIN_PIDFILE}) {
-	open(my $fh, '>', $ENV{STANDIN_PIDFILE}) or die "stand-in: $ENV{STANDIN_PIDFILE}: $!\n";
-	print $fh "$$\n";
-	close($fh);
-}
-$SIG{INT} = sub {
-	print "safehoused: shutdown requested\n";
-	if ($shutdown_rc) {
-		print STDERR "safehoused: fatal: stand-in room-key backup flush failed\n";
-	} else {
-		print "safehoused: room-key backup flushed; bye\n";
-	}
-	exit $shutdown_rc;
-};
-$SIG{USR1} = sub {
-	print "safehoused: room-key backup flushed; bye\n";
-	exit 0;
-};
+shutdown_rc = int(os.environ.get("STANDIN_SHUTDOWN_RC", "0"))
+if "STANDIN_PIDFILE" in os.environ:
+    with open(os.environ["STANDIN_PIDFILE"], "w") as pidfile:
+        print(os.getpid(), file=pidfile)
+
+
+def on_sigint(*_):
+    print("safehoused: shutdown requested", flush=True)
+    if shutdown_rc:
+        print("safehoused: fatal: stand-in room-key backup flush failed", file=sys.stderr, flush=True)
+    else:
+        print("safehoused: room-key backup flushed; bye", flush=True)
+    sys.exit(shutdown_rc)
+
+
+def on_sigusr1(*_):
+    print("safehoused: room-key backup flushed; bye", flush=True)
+    sys.exit(0)
+
+
+signal.signal(signal.SIGINT, on_sigint)
+signal.signal(signal.SIGUSR1, on_sigusr1)
 
 # The installer also waits for the bound socket's NUL-terminated report. It is
 # written before the boot lines, so it is already there when the installer's
 # startup probe finds the sync loop.
-open(my $report, '>', $ENV{SAFEHOUSED_INSTALL_SOCKET_REPORT})
-	or die "stand-in: socket report: $!\n";
-print $report "/run/standin/safehoused.sock\0";
-close($report);
+with open(os.environ["SAFEHOUSED_INSTALL_SOCKET_REPORT"], "wb") as report:
+    report.write(b"/run/standin/safehoused.sock\0")
 
-print "safehoused: \@bot:example.org device STANDIN cross-signed; backup Enabled\n";
-print "safehoused: entering sync loop (sync v2); ctrl-c to stop\n";
+print("safehoused: @bot:example.org device STANDIN cross-signed; backup Enabled", flush=True)
+print("safehoused: entering sync loop (sync v2); ctrl-c to stop", flush=True)
 # Bounded (120s), so a missed signal can never leave a stand-in running.
-sleep 120;
-print STDERR "stand-in: no SIGINT within 120s\n";
-exit 97;
-PERL
+time.sleep(120)
+print("stand-in: no SIGINT within 120s", file=sys.stderr, flush=True)
+sys.exit(97)
+PYTHON
 	chmod +x "$dir/standin-daemon"
 
 	# Stub cargo, shared with test-install.sh: "builds" each requested package
