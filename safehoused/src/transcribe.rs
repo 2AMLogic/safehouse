@@ -85,6 +85,12 @@
 //!   says so. Silently transcribing an hour of audio because the config could
 //!   not express a limit is exactly the unbounded work the cap exists to
 //!   prevent.
+//!
+//! The cap is compared with the event's `info.duration` to the millisecond
+//! ([`Transcriber::plan`]): a note 250 ms over it is over it. Only what is
+//! shown is rounded to the second. Both placeholders stand for the configured
+//! cap whatever the note, so they are substituted once, at boot, and every
+//! run gets the same argv.
 
 use std::{
     future::Future,
@@ -162,7 +168,7 @@ pub struct TranscribeConfig {
     /// Duration cap. Audio longer than this is either trimmed by the command
     /// (when `command` carries a `{max_seconds}`/`{max_millis}` placeholder)
     /// or not transcribed at all — see the module docs. Never silently
-    /// partial.
+    /// partial. Exact: `info.duration` is compared in milliseconds.
     #[serde(default = "default_max_seconds")]
     pub max_seconds: u64,
     /// Wall-clock cap on the transcriber subprocess, and on the media
@@ -278,9 +284,16 @@ impl AudioNote {
 
     fn duration_secs(&self) -> Option<u64> {
         // Round to the nearest second for display; a 41_500 ms note reads
-        // "0:42", not "0:41".
-        self.duration_ms.map(|ms| (ms + 500) / 1000)
+        // "0:42", not "0:41". For display only: the duration cap is applied
+        // to the milliseconds ([`Transcriber::plan`]).
+        self.duration_ms.map(round_to_seconds)
     }
+}
+
+/// Milliseconds to the nearest second. `info.duration` is the sender's to
+/// choose, so this must hold for every `u64`: no `ms + 500`.
+fn round_to_seconds(ms: u64) -> u64 {
+    ms / 1000 + u64::from(ms % 1000 >= 500)
 }
 
 /// `Some` iff `content` is an `m.audio` message. Never looks at anything else:
@@ -308,50 +321,29 @@ pub fn audio_note_from_content(content: &Value) -> Option<AudioNote> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Plan {
     /// Download and transcribe. `truncate_to_seconds` is `Some` when the
-    /// duration cap applies and the configured command can honour it via a
-    /// placeholder — the body then says the transcript is partial.
+    /// note is over the duration cap and the configured command, handed the
+    /// cap through a placeholder, trims it — the body then says the
+    /// transcript is partial.
     Run { truncate_to_seconds: Option<u64> },
     /// Do not download at all; deliver the fallback body carrying this
     /// reason. Always a final outcome (an over-cap note stays over-cap).
     Skip(FailureKind, String),
 }
 
-/// Apply the pre-download caps. Unknown duration/size are *not* treated as
-/// over-cap: the sender simply omitted the field, and the post-download byte
-/// check still bounds the real work.
-pub fn plan(cfg: &TranscribeConfig, note: &AudioNote) -> Plan {
-    if let Some(size) = note.size_bytes {
-        if size > cfg.max_bytes {
-            return Plan::Skip(
-                FailureKind::OverSizeCap,
-                format!(
-                    "not transcribed: {size} bytes exceeds the {} byte transcribe.max_bytes cap",
-                    cfg.max_bytes
-                ),
-            );
-        }
-    }
-    if let Some(secs) = note.duration_secs() {
-        if secs > cfg.max_seconds {
-            if command_can_truncate(cfg) {
-                return Plan::Run {
-                    truncate_to_seconds: Some(cfg.max_seconds),
-                };
-            }
-            return Plan::Skip(
-                FailureKind::OverDurationCap,
-                format!(
-                    "not transcribed: {} is longer than the {} transcribe.max_seconds cap, and \
-                 transcribe.command has no {{max_seconds}}/{{max_millis}} placeholder to \
-                 trim with",
-                    format_duration(secs),
-                    format_duration(cfg.max_seconds)
-                ),
-            );
-        }
-    }
-    Plan::Run {
-        truncate_to_seconds: None,
+/// An over-cap note's duration as the skip reason shows it: to the second
+/// like everywhere else, unless that reads the same as the cap it is over (a
+/// note 1–499 ms past it). "10:00 is longer than the 10:00 cap" explains
+/// nothing, so then the milliseconds are shown: `10:00.250`.
+fn format_over_cap(duration_ms: u64, max_seconds: u64) -> String {
+    let rounded = round_to_seconds(duration_ms);
+    if rounded == max_seconds {
+        format!(
+            "{}.{:03}",
+            format_duration(duration_ms / 1000),
+            duration_ms % 1000
+        )
+    } else {
+        format_duration(rounded)
     }
 }
 
@@ -526,35 +518,71 @@ pub fn apply_body(content: &mut Value, body: &str) {
     map.remove("format");
 }
 
-/// Whether the configured command can itself honour the duration cap.
-fn command_can_truncate(cfg: &TranscribeConfig) -> bool {
-    cfg.command
-        .iter()
-        .any(|arg| arg.contains("{max_seconds}") || arg.contains("{max_millis}"))
-}
-
-/// Substitute the duration-cap placeholders into argv. With no truncation in
-/// play the placeholders still resolve (to the configured cap) so a command
-/// written with `-d {max_millis}` behaves consistently on short audio too.
-pub fn render_command(cfg: &TranscribeConfig, truncate_to_seconds: Option<u64>) -> Vec<String> {
-    let secs = truncate_to_seconds.unwrap_or(cfg.max_seconds);
+/// Substitute the duration-cap placeholders into argv. Both stand for the
+/// configured cap whatever the note (there is no per-note limit), so a
+/// command written with `-t {max_seconds}` is run the same way on short and
+/// on over-long audio, and [`Transcriber::open`] does this once.
+pub fn render_command(cfg: &TranscribeConfig) -> Vec<String> {
+    let seconds = cfg.max_seconds.to_string();
+    // Saturating: a cap too large to count in milliseconds is longer than
+    // any `info.duration`, itself a `u64` of milliseconds, in any case.
+    let millis = cfg.max_seconds.saturating_mul(1000).to_string();
     cfg.command
         .iter()
         .map(|arg| {
-            arg.replace("{max_seconds}", &secs.to_string())
-                .replace("{max_millis}", &(secs * 1000).to_string())
+            arg.replace("{max_seconds}", &seconds)
+                .replace("{max_millis}", &millis)
         })
         .collect()
 }
 
-/// Trim and bound a transcriber's stdout.
-fn clamp_transcript(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.chars().count() <= MAX_TRANSCRIPT_CHARS {
-        return trimmed.to_owned();
+/// The transcript left over when the cut falls inside the text.
+const TRUNCATED: &str = "… (transcript truncated)";
+
+/// Trim and bound a transcriber's stdout (#778). The result is what trimming
+/// the whole [`String::from_utf8_lossy`] decode would give, but a long buffer
+/// is never decoded into a second one first: one bad byte at the end of the
+/// kept MiB used to cost a 3 MiB copy before the cut. At most
+/// [`MAX_TRANSCRIPT_CHARS`] bytes are at most that many characters, so they
+/// are simply decoded; longer buffers are walked as they are decoded.
+fn clamp_transcript(raw: &[u8]) -> String {
+    if raw.len() <= MAX_TRANSCRIPT_CHARS {
+        return String::from_utf8_lossy(raw).trim().to_owned();
     }
-    let kept: String = trimmed.chars().take(MAX_TRANSCRIPT_CHARS).collect();
-    format!("{kept}… (transcript truncated)")
+    let mut chars = decoded(raw).peekable();
+    while matches!(chars.peek(), Some(c) if c.is_whitespace()) {
+        chars.next();
+    }
+    // Nothing left but whitespace: no text, and nothing kept.
+    let Some(first) = chars.next() else {
+        return String::new();
+    };
+    let mut kept = String::with_capacity(MAX_TRANSCRIPT_CHARS + TRUNCATED.len());
+    kept.push(first);
+    // Where the text ends: trailing whitespace is dropped unless the cut
+    // follows it, as `str::trim` followed by a character cut would.
+    let mut text_len = kept.len();
+    for c in chars.by_ref().take(MAX_TRANSCRIPT_CHARS - 1) {
+        kept.push(c);
+        if !c.is_whitespace() {
+            text_len = kept.len();
+        }
+    }
+    if chars.any(|c| !c.is_whitespace()) {
+        kept.push_str(TRUNCATED);
+    } else {
+        kept.truncate(text_len);
+    }
+    kept
+}
+
+/// The characters of a lossy UTF-8 decode of `raw`, without the string: each
+/// valid span's, then one U+FFFD per nonempty invalid span.
+fn decoded(raw: &[u8]) -> impl Iterator<Item = char> + '_ {
+    raw.utf8_chunks().flat_map(|chunk| {
+        let damaged = (!chunk.invalid().is_empty()).then_some(char::REPLACEMENT_CHARACTER);
+        chunk.valid().chars().chain(damaged)
+    })
 }
 
 /// The transcription runtime: config plus the single-flight slot. Constructed
@@ -562,7 +590,16 @@ fn clamp_transcript(raw: &str) -> String {
 /// event-dispatch path as an `Option<Arc<_>>` so the disabled case stays a
 /// pure no-op.
 pub struct Transcriber {
+    /// As configured. `config.command` is the template, placeholders and
+    /// all, and is what the startup log shows ([`Self::describe`]).
     config: TranscribeConfig,
+    /// What runs: `config.command` with its duration-cap placeholders
+    /// expanded ([`render_command`]).
+    argv: Vec<String>,
+    /// Whether the command was handed the cap, and so trims over-long audio
+    /// itself. Such a note is transcribed in part; without this it is not
+    /// transcribed at all ([`Self::plan`]).
+    command_trims: bool,
     /// Single-flight slot. One transcriber process at a time, daemon-wide —
     /// the acceptance criterion, and the reason a burst of voice notes cannot
     /// swamp a small host. Waiting for it is bounded by `timeout_seconds`.
@@ -602,8 +639,14 @@ impl Transcriber {
     pub fn open(config: TranscribeConfig) -> Result<Arc<Self>> {
         validate_transcribe_config(&config)
             .map_err(|e| anyhow::anyhow!("invalid transcribe config: {e}"))?;
+        let argv = render_command(&config);
+        // A placeholder expands to digits, never to itself, so the argv
+        // differs from the template exactly when the template has one.
+        let command_trims = argv != config.command;
         Ok(Arc::new(Self {
             config,
+            argv,
+            command_trims,
             slot: Arc::new(Mutex::new(())),
             live: watch::Sender::new(0),
         }))
@@ -637,10 +680,64 @@ impl Transcriber {
         )
     }
 
-    /// Keep the backfill from starting between one queued live note and the
-    /// next (#389).
+    /// Apply the pre-download caps. Unknown duration/size are *not* treated
+    /// as over-cap: the sender simply omitted the field, and the
+    /// post-download byte check still bounds the real work.
+    ///
+    /// The duration cap is exact (#707): the event's milliseconds against
+    /// `max_seconds`. Rounded to the second first, a note up to 499 ms over
+    /// the cap would pass for one within it, and be transcribed whole, or
+    /// trimmed by the command with no word of it in the body.
+    pub fn plan(&self, note: &AudioNote) -> Plan {
+        let cfg = &self.config;
+        if let Some(size) = note.size_bytes {
+            if size > cfg.max_bytes {
+                return Plan::Skip(
+                    FailureKind::OverSizeCap,
+                    format!(
+                        "not transcribed: {size} bytes exceeds the {} byte \
+                         transcribe.max_bytes cap",
+                        cfg.max_bytes
+                    ),
+                );
+            }
+        }
+        if let Some(ms) = note.duration_ms {
+            if Duration::from_millis(ms) > Duration::from_secs(cfg.max_seconds) {
+                if self.command_trims {
+                    return Plan::Run {
+                        truncate_to_seconds: Some(cfg.max_seconds),
+                    };
+                }
+                return Plan::Skip(
+                    FailureKind::OverDurationCap,
+                    format!(
+                        "not transcribed: {} is longer than the {} transcribe.max_seconds cap, \
+                         and transcribe.command has no {{max_seconds}}/{{max_millis}} \
+                         placeholder to trim with",
+                        format_over_cap(ms, cfg.max_seconds),
+                        format_duration(cfg.max_seconds)
+                    ),
+                );
+            }
+        }
+        Plan::Run {
+            truncate_to_seconds: None,
+        }
+    }
+
+    /// Keep backfill waiting until the live outcome is stored (#678) and
+    /// across the gap between queued live notes (#389).
     pub fn hold_backfill(&self) -> LiveGuard {
         LiveGuard::enter(&self.live)
+    }
+
+    /// How many backfill runs ([`Self::transcribe_backfill`]) are waiting for
+    /// the live notes to finish, or running: each watches the live count for
+    /// as long as it lasts.
+    #[cfg(test)]
+    pub fn backfill_runs(&self) -> usize {
+        self.live.receiver_count()
     }
 
     /// The whole pipeline for one live `m.audio` event: caps, download (via
@@ -668,8 +765,20 @@ impl Transcriber {
     /// as soon as one starts (dropping the run, which kills the transcriber
     /// and frees the slot). A cancelled run returns a
     /// [`FailureKind::Preempted`] fallback, which is not stored.
-    pub async fn transcribe_backfill<F, Fut>(&self, note: &AudioNote, fetch: F) -> Transcription
+    ///
+    /// `wanted` is asked once that wait is over, as the first step of the
+    /// run, and `false` ends it with `None` before anything is downloaded.
+    /// The live note waited for may be this very note, and then its outcome,
+    /// the one the mailbox got, is the one to keep (#678): an answer taken
+    /// before the wait would be out of date by the time it is acted on.
+    pub async fn transcribe_backfill<W, F, Fut>(
+        &self,
+        note: &AudioNote,
+        wanted: W,
+        fetch: F,
+    ) -> Option<Transcription>
     where
+        W: Future<Output = bool>,
         F: FnOnce() -> Fut,
         Fut: Future<Output = std::result::Result<Vec<u8>, String>>,
     {
@@ -678,12 +787,18 @@ impl Transcriber {
         let _ = live.wait_for(|n| *n == 0).await;
         tokio::select! {
             biased;
-            _ = live.wait_for(|n| *n > 0) => Transcription::fallback(
+            _ = live.wait_for(|n| *n > 0) => Some(Transcription::fallback(
                 note,
                 FailureKind::Preempted,
                 "transcription postponed: a live voice note took priority".to_owned(),
-            ),
-            outcome = self.pipeline(note, fetch) => outcome,
+            )),
+            outcome = async {
+                if wanted.await {
+                    Some(self.pipeline(note, fetch).await)
+                } else {
+                    None
+                }
+            } => outcome,
         }
     }
 
@@ -692,7 +807,7 @@ impl Transcriber {
         F: FnOnce() -> Fut,
         Fut: Future<Output = std::result::Result<Vec<u8>, String>>,
     {
-        let truncate_to_seconds = match plan(&self.config, note) {
+        let truncate_to_seconds = match self.plan(note) {
             Plan::Skip(kind, reason) => return Transcription::fallback(note, kind, reason),
             Plan::Run {
                 truncate_to_seconds,
@@ -741,7 +856,7 @@ impl Transcriber {
             );
         }
 
-        match self.run_command(audio, truncate_to_seconds).await {
+        match self.run_command(audio).await {
             Ok(transcript) if !transcript.is_empty() => Transcription::Transcribed {
                 body: transcript_body(note, &transcript, truncate_to_seconds),
                 transcript,
@@ -763,10 +878,9 @@ impl Transcriber {
     async fn run_command(
         &self,
         audio: Vec<u8>,
-        truncate_to_seconds: Option<u64>,
     ) -> std::result::Result<String, (FailureKind, String)> {
-        let argv = render_command(&self.config, truncate_to_seconds);
-        let (program, args) = argv
+        let (program, args) = self
+            .argv
             .split_first()
             .ok_or_else(|| (FailureKind::Spawn, "transcribe.command is empty".to_owned()))?;
         let seconds = self.config.timeout_seconds;
@@ -797,7 +911,7 @@ impl Transcriber {
             };
             return Err((kind, exit_message(program, &output)));
         }
-        Ok(clamp_transcript(&String::from_utf8_lossy(&output.stdout)))
+        Ok(clamp_transcript(&output.stdout))
     }
 }
 
@@ -1012,6 +1126,9 @@ impl Drop for Running {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
+    use futures_util::FutureExt;
     use serde_json::json;
 
     use super::*;
@@ -1035,6 +1152,11 @@ mod tests {
             size_bytes: size,
             is_voice: true,
         }
+    }
+
+    /// What a daemon booted with `config` plans for `note`.
+    fn plan(config: &TranscribeConfig, note: &AudioNote) -> Plan {
+        Transcriber::open(config.clone()).unwrap().plan(note)
     }
 
     // --- config validation (boot-time fail-safe) ------------------------
@@ -1138,7 +1260,7 @@ mod tests {
         );
         // ...and the placeholder is substituted with that cap.
         assert_eq!(
-            render_command(&config, Some(60)),
+            render_command(&config),
             vec![
                 "/bin/whisper".to_owned(),
                 "-d".to_owned(),
@@ -1171,6 +1293,93 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_size_cap_is_checked_before_the_duration_cap() {
+        // Over both: the size is what the reason names, as it always was.
+        let note = voice_note(Some(600_001), Some(99_999_999));
+        for command in [&["/bin/cat"][..], &["/bin/whisper", "{max_seconds}"][..]] {
+            match plan(&cfg(command), &note) {
+                Plan::Skip(kind, _) => assert_eq!(kind, FailureKind::OverSizeCap),
+                other => panic!("expected a skip, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn placeholders_are_expanded_once_at_boot_wherever_they_appear() {
+        // Alone, embedded, repeated and side by side. Near misses are text.
+        let mut config = cfg(&[
+            "/bin/whisper",
+            "-t",
+            "{max_seconds}",
+            "--duration={max_millis}ms",
+            "{max_seconds}:{max_seconds}:{max_millis}{max_millis}",
+            "{max_second}",
+            "max_millis",
+        ]);
+        config.max_seconds = 90;
+        let t = Transcriber::open(config.clone()).unwrap();
+        assert_eq!(
+            t.argv,
+            [
+                "/bin/whisper",
+                "-t",
+                "90",
+                "--duration=90000ms",
+                "90:90:9000090000",
+                "{max_second}",
+                "max_millis",
+            ]
+        );
+        assert!(t.command_trims);
+        // The startup log shows the command as the operator wrote it.
+        let template = config.command.join(" ");
+        assert!(t.describe().starts_with(&template), "{}", t.describe());
+
+        // Nothing to expand: the argv is the template, and it cannot trim.
+        let config = cfg(&["/bin/whisper", "-f", "-", "{max_second}", "max_millis"]);
+        let t = Transcriber::open(config.clone()).unwrap();
+        assert_eq!(t.argv, config.command);
+        assert!(!t.command_trims);
+    }
+
+    #[test]
+    fn a_cap_too_large_for_milliseconds_still_boots() {
+        let mut config = cfg(&["/bin/whisper", "{max_seconds}", "{max_millis}"]);
+        config.max_seconds = u64::MAX;
+        let t = Transcriber::open(config).unwrap();
+        let max = u64::MAX.to_string();
+        assert_eq!(t.argv, ["/bin/whisper", max.as_str(), max.as_str()]);
+        // No `info.duration` is over it.
+        assert_eq!(
+            t.plan(&voice_note(Some(u64::MAX), None)),
+            Plan::Run {
+                truncate_to_seconds: None
+            }
+        );
+    }
+
+    #[test]
+    fn an_absurd_advertised_duration_is_over_the_cap() {
+        // `info.duration` is the sender's to choose. Rounding `u64::MAX` ms
+        // overflowed: a panic in a debug build, "0:00" and a full run in a
+        // release one.
+        let note = voice_note(Some(u64::MAX), None);
+        match plan(&cfg(&["/bin/cat"]), &note) {
+            Plan::Skip(kind, reason) => {
+                assert_eq!(kind, FailureKind::OverDurationCap);
+                assert!(reason.contains("5124095576030:25:52 is longer"), "{reason}");
+            }
+            other => panic!("expected a skip, got {other:?}"),
+        }
+        assert_eq!(
+            plan(&cfg(&["/bin/whisper", "{max_millis}"]), &note),
+            Plan::Run {
+                truncate_to_seconds: Some(600)
+            }
+        );
+    }
+
     // --- body formatting -------------------------------------------------
 
     #[test]
@@ -1178,6 +1387,17 @@ mod tests {
         assert_eq!(format_duration(42), "0:42");
         assert_eq!(format_duration(600), "10:00");
         assert_eq!(format_duration(3_723), "1:02:03");
+    }
+
+    #[test]
+    fn an_over_cap_duration_shows_milliseconds_only_when_it_would_read_as_the_cap() {
+        assert_eq!(format_over_cap(600_001, 600), "10:00.001");
+        assert_eq!(format_over_cap(600_250, 600), "10:00.250");
+        assert_eq!(format_over_cap(600_499, 600), "10:00.499");
+        // From here the rounded duration already differs from the cap.
+        assert_eq!(format_over_cap(600_500, 600), "10:01");
+        assert_eq!(format_over_cap(1_200_000, 600), "20:00");
+        assert_eq!(format_over_cap(3_600_040, 3_600), "1:00:00.040");
     }
 
     #[test]
@@ -1228,6 +1448,91 @@ mod tests {
                 transcript: "ship the thing".to_owned(),
             }
         );
+    }
+
+    /// A transcriber that answers with its last argument: the cap as the
+    /// command was handed it when `limit` is a placeholder, and `limit`
+    /// itself for a command that cannot trim.
+    fn cap_echo(limit: &str) -> TranscribeConfig {
+        let script = "cat >/dev/null; echo \"heard $1\"";
+        cfg(&["/bin/sh", "-c", script, "sh", limit])
+    }
+
+    #[tokio::test]
+    async fn the_duration_cap_is_exact_to_the_millisecond() {
+        // At the default ten-minute cap, then 1, 499 and 500 ms over it.
+        // Rounded to the second the first three all read 10:00, and the two
+        // over the cap used to be planned as if they were within it (#707).
+        // Each: the duration the body shows, and the one a skip reason shows.
+        const NOTES: [(u64, &str, Option<&str>); 4] = [
+            (600_000, "10:00", None),
+            (600_001, "10:00", Some("10:00.001")),
+            (600_499, "10:00", Some("10:00.499")),
+            (600_500, "10:01", Some("10:01")),
+        ];
+        // The command's last argument, and what it is expanded to if at all.
+        const COMMANDS: [(&str, Option<&str>); 3] = [
+            ("{max_seconds}", Some("600")),
+            ("{max_millis}", Some("600000")),
+            ("untrimmed", None),
+        ];
+        for (limit, expanded) in COMMANDS {
+            let t = Transcriber::open(cap_echo(limit)).unwrap();
+            let transcript = format!("heard {}", expanded.unwrap_or(limit));
+            // A live note and the `read` backfill decide alike.
+            for (ms, shown, over) in NOTES {
+                for backfill in [false, true] {
+                    let case = format!("{ms} ms, {limit}, backfill: {backfill}");
+                    let note = voice_note(Some(ms), None);
+                    let mut fetches = 0;
+                    let fetch = || {
+                        fetches += 1;
+                        fetch_ok(b"audio")
+                    };
+                    let out = if backfill {
+                        t.transcribe_backfill(&note, async { true }, fetch)
+                            .await
+                            .expect("a requested backfill must produce an outcome")
+                    } else {
+                        t.transcribe(&note, fetch).await
+                    };
+
+                    let expected = match (over, expanded) {
+                        // Within the cap: the whole note, and no warning.
+                        (None, _) => Transcription::Transcribed {
+                            body: format!("🎙 (voice note, {shown}) {transcript}"),
+                            transcript: transcript.clone(),
+                        },
+                        // Over it, and the command trims: labelled partial.
+                        (Some(_), Some(_)) => Transcription::Transcribed {
+                            body: format!(
+                                "🎙 (voice note, {shown}, first 10:00 transcribed) {transcript}"
+                            ),
+                            transcript: transcript.clone(),
+                        },
+                        // Over it, and nothing trims: not downloaded at all.
+                        (Some(over), None) => {
+                            let reason = format!(
+                                "not transcribed: {over} is longer than the 10:00 \
+                                 transcribe.max_seconds cap, and transcribe.command has no \
+                                 {{max_seconds}}/{{max_millis}} placeholder to trim with"
+                            );
+                            Transcription::Fallback {
+                                body: format!(
+                                    "🎙 (voice note, {shown} — {reason}) Voice message.ogg"
+                                ),
+                                reason,
+                                kind: FailureKind::OverDurationCap,
+                            }
+                        }
+                    };
+                    assert_eq!(out, expected, "{case}");
+                    let skipped = over.is_some() && expanded.is_none();
+                    assert_eq!(fetches, usize::from(!skipped), "{case}");
+                    assert!(out.is_final(), "{case}");
+                }
+            }
+        }
     }
 
     #[tokio::test]
@@ -1680,7 +1985,11 @@ mod tests {
         let backfill = {
             let t = t.clone();
             let note = note.clone();
-            tokio::spawn(async move { t.transcribe_backfill(&note, || fetch_ok(b"slow")).await })
+            tokio::spawn(async move {
+                t.transcribe_backfill(&note, async { true }, || fetch_ok(b"slow"))
+                    .await
+                    .expect("a wanted run has an outcome")
+            })
         };
         // Wait until the backfill's transcriber is running and holds the slot.
         fake.wait_started().await;
@@ -1706,20 +2015,75 @@ mod tests {
     async fn a_backfill_waits_while_a_live_note_is_in_flight() {
         let t = Transcriber::open(cfg(&["/bin/cat"])).unwrap();
         let note = voice_note(Some(1_000), None);
-        let guard = LiveGuard::enter(&t.live);
-        let backfill = {
-            let t = t.clone();
-            let note = note.clone();
-            tokio::spawn(async move { t.transcribe_backfill(&note, || fetch_ok(b"old")).await })
-        };
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        let guard = t.hold_backfill();
+        let mut backfill = Box::pin(t.transcribe_backfill(&note, async { true }, || async {
+            assert_eq!(
+                *t.live.borrow(),
+                0,
+                "the backfill began its download beside a live note"
+            );
+            fetch_ok(b"old").await
+        }));
         assert!(
-            !backfill.is_finished(),
+            backfill.as_mut().now_or_never().is_none(),
             "the backfill ran beside a live note"
         );
         drop(guard);
-        let out = backfill.await.unwrap();
-        assert!(matches!(out, Transcription::Transcribed { .. }), "{out:?}");
+        let out = backfill.await;
+        assert!(
+            matches!(out, Some(Transcription::Transcribed { .. })),
+            "{out:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_backfill_asks_whether_it_is_wanted_only_once_the_live_note_is_done() {
+        // #678: what the live note stores while the backfill waits for it is
+        // what decides, so the question is not put before the wait is over.
+        // An unwanted run ends there, with nothing downloaded.
+        let t = Transcriber::open(cfg(&["/bin/cat"])).unwrap();
+        let note = voice_note(Some(1_000), None);
+        let guard = t.hold_backfill();
+        let asked = Cell::new(false);
+        let wanted = async {
+            asked.set(true);
+            false
+        };
+        let mut backfill = Box::pin(t.transcribe_backfill(&note, wanted, || async {
+            panic!("an unwanted run downloaded the audio")
+        }));
+        assert!(backfill.as_mut().now_or_never().is_none());
+        assert!(
+            !asked.get(),
+            "asked while the live note was still in flight"
+        );
+        drop(guard);
+        assert_eq!(backfill.await, None);
+        assert!(asked.get());
+    }
+
+    #[tokio::test]
+    async fn a_live_note_cancels_a_backfill_that_is_still_asking() {
+        // The question is part of the run: a live note does not wait for it.
+        let t = Transcriber::open(cfg(&["/bin/cat"])).unwrap();
+        let note = voice_note(Some(1_000), None);
+        let asked = Cell::new(false);
+        let wanted = async {
+            asked.set(true);
+            std::future::pending::<bool>().await
+        };
+        let mut backfill = Box::pin(t.transcribe_backfill(&note, wanted, || fetch_ok(b"old")));
+        assert!(backfill.as_mut().now_or_never().is_none());
+        assert!(asked.get());
+        let _live = t.hold_backfill();
+        let out = backfill
+            .now_or_never()
+            .expect("the live note waited behind the backfill's question");
+        assert_eq!(
+            out.as_ref().and_then(kind_of),
+            Some(FailureKind::Preempted),
+            "{out:?}"
+        );
     }
 
     // --- folding the outcome back into the event content ------------------
@@ -1792,9 +2156,143 @@ mod tests {
 
     #[test]
     fn an_absurd_transcript_is_length_clamped() {
-        let huge = "x".repeat(MAX_TRANSCRIPT_CHARS + 500);
+        let huge = vec![b'x'; MAX_TRANSCRIPT_CHARS + 500];
         let clamped = clamp_transcript(&huge);
-        assert!(clamped.ends_with("… (transcript truncated)"));
-        assert!(clamped.chars().count() < huge.chars().count());
+        assert_eq!(
+            clamped,
+            format!("{}{TRUNCATED}", "x".repeat(MAX_TRANSCRIPT_CHARS))
+        );
+    }
+
+    // --- the clamp decodes only what it keeps (#778) -----------------------
+
+    /// The clamp before #778, on the whole decoded buffer: the oracle for
+    /// the streaming one.
+    fn legacy_clamp(raw: &[u8]) -> String {
+        let decoded = String::from_utf8_lossy(raw);
+        let trimmed = decoded.trim();
+        if trimmed.chars().count() <= MAX_TRANSCRIPT_CHARS {
+            return trimmed.to_owned();
+        }
+        let kept: String = trimmed.chars().take(MAX_TRANSCRIPT_CHARS).collect();
+        format!("{kept}{TRUNCATED}")
+    }
+
+    #[test]
+    fn the_clamp_matches_decoding_the_whole_buffer_first() {
+        const CUT: usize = MAX_TRANSCRIPT_CHARS;
+        let fillers = ["x", "語", "é", "\u{3000}", " ", "\n\t"];
+        let edges = ["", " ", "\n", "\u{a0}\u{2028}", " \u{3000} "];
+        let tails = ["", " ", " \n", "\t y", "\u{3000}\u{fffd}"];
+        let mut compared = 0;
+        for filler in fillers {
+            for lead in edges {
+                for tail in tails {
+                    for n in [CUT - 2, CUT - 1, CUT, CUT + 1, CUT + 2] {
+                        let short = format!("{lead}{}{tail}", filler.repeat(n));
+                        // Padding past the simple-decode path: trailing, it is
+                        // trimmed away; with text after it, it is kept and the
+                        // marker follows.
+                        let padded = format!("{short}{}", " \n".repeat(CUT / 2 + 1));
+                        let resumed = format!("{padded}y");
+                        for raw in [short, padded, resumed] {
+                            assert_eq!(
+                                clamp_transcript(raw.as_bytes()),
+                                legacy_clamp(raw.as_bytes()),
+                                "{raw:?}"
+                            );
+                            compared += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(compared, 6 * 5 * 5 * 5 * 3);
+    }
+
+    #[test]
+    fn malformed_bytes_read_as_the_lossy_decode_wherever_they_fall() {
+        // A bad byte as the 16,000th character is kept, not skipped over.
+        let mut raw = vec![b'x'; MAX_TRANSCRIPT_CHARS - 1];
+        raw.extend_from_slice(b"\xff trailing text");
+        assert_eq!(
+            clamp_transcript(&raw),
+            format!(
+                "{}\u{fffd}{TRUNCATED}",
+                "x".repeat(MAX_TRANSCRIPT_CHARS - 1)
+            )
+        );
+        // A scalar split by the kept-MiB boundary is one U+FFFD after the
+        // padding that is skipped, with nothing left to mark.
+        let mut raw = vec![b' '; MAX_STDOUT_BYTES as usize - 3];
+        raw.extend_from_slice(b"x\xe8\xaa");
+        assert_eq!(clamp_transcript(&raw), "x\u{fffd}");
+        // Every malformed sequence, at each end and across the cut.
+        let bad: [&[u8]; 6] = [
+            b"\xff",
+            b"\xc3\x28",
+            b"\xe8\xaa",
+            b"\xed\xa0\x80",
+            b"\xf4\x90\x80\x80",
+            b"\xff\xfe\xfd",
+        ];
+        let n = MAX_TRANSCRIPT_CHARS;
+        for bad in bad {
+            let mut lead = vec![b' '; n + 1];
+            lead.extend_from_slice(bad);
+            let mut cut = vec![b'x'; n - 1];
+            cut.extend_from_slice(bad);
+            cut.extend_from_slice(b" tail");
+            let mut across = vec![b'x'; n - 3];
+            across.extend_from_slice(bad);
+            across.extend_from_slice(bad);
+            across.extend_from_slice(&vec![b'y'; n]);
+            for raw in [bad.to_vec(), lead, cut, across] {
+                assert_eq!(
+                    clamp_transcript(&raw),
+                    legacy_clamp(&raw),
+                    "{bad:?}: {raw:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_malformed_megabyte_through_cat_is_clamped_live_and_on_backfill() {
+        // `cat` echoes the audio, so the kept MiB is malformed: ending in a
+        // bad byte past the cut, or ending in a scalar the boundary splits,
+        // after padding. Either way the transcript is cut from the bytes.
+        let mut bad_tail = vec![b'x'; MAX_STDOUT_BYTES as usize - 1];
+        bad_tail.push(0xff);
+        let mut split = vec![b' '; MAX_STDOUT_BYTES as usize - 2];
+        split.extend_from_slice(b"x\xe8\xaa\x9e");
+        let t = Transcriber::open(cfg(&["/bin/cat"])).unwrap();
+        let note = voice_note(Some(41_500), None);
+        for (audio, transcript) in [
+            (
+                bad_tail,
+                format!("{}{TRUNCATED}", "x".repeat(MAX_TRANSCRIPT_CHARS)),
+            ),
+            (split, "x\u{fffd}".to_owned()),
+        ] {
+            let live = t
+                .transcribe(&note, || {
+                    let audio = audio.clone();
+                    async move { Ok::<_, String>(audio) }
+                })
+                .await;
+            let backfill = t
+                .transcribe_backfill(&note, async { true }, || {
+                    let audio = audio.clone();
+                    async move { Ok::<_, String>(audio) }
+                })
+                .await;
+            let expected = Transcription::Transcribed {
+                body: format!("🎙 (voice note, 0:42) {transcript}"),
+                transcript,
+            };
+            assert_eq!(live, expected);
+            assert_eq!(backfill, Some(expected));
+        }
     }
 }

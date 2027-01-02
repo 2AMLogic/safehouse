@@ -44,12 +44,15 @@ pub const SUPPORTED_VERSION: u32 = 1;
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug)]
 pub enum Inbound {
-    /// A supported-version envelope, or one synthesized for a human message
-    /// (§5), plus — when a human's leading `@token` failed to resolve to any
-    /// locally-known persona — the raw token as typed (`Some("typo-agent")`).
-    /// Messages that already carried an envelope (agent traffic) never
-    /// produce a token. Safe to dispatch to local agents.
-    Envelope(Envelope, Option<String>),
+    /// A supported envelope or one synthesized for a human message (§5).
+    /// Safe to dispatch to local agents.
+    Envelope {
+        env: Envelope,
+        /// The raw token for the §5.1 ack when a human's leading `@token`
+        /// failed to resolve to a local persona (e.g. `Some("typo-agent")`).
+        unknown_persona: Option<String>,
+        addressing: Addressing,
+    },
     /// The event carried an `org.safehouse.envelope` whose `v` this daemon does
     /// not support (§7.2, §9). The receiver MUST NOT dispatch or guess-parse
     /// it; the caller logs it and surfaces it to the human instead. Carries the
@@ -57,7 +60,8 @@ pub enum Inbound {
     UnsupportedVersion(u64),
 }
 
-/// Where replay can look for evidence of the original recipient.
+/// How the recipient was determined, for startup replay and history reads.
+#[derive(Clone, Debug)]
 pub(crate) enum Addressing {
     Carried,
     HumanExplicit,
@@ -306,43 +310,41 @@ static UNKNOWN_TYPES_SEEN: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new())
 /// set: the real tracker is process-global and shared across every test in the
 /// binary, so a test that saturated it would break every other test that
 /// depends on a fresh type being newly noted.
-fn note_unknown_type_in(seen: &mut BTreeSet<String>, kind: &str) -> bool {
+///
+/// Returns the number of types tracked *after* inserting `kind`, or `None` if
+/// nothing was inserted. Each count is therefore returned at most once per set.
+fn note_unknown_type_in(seen: &mut BTreeSet<String>, kind: &str) -> Option<usize> {
     let key = truncate_type(kind);
     if seen.contains(key) {
-        return false;
+        return None;
     }
     // Saturated: stay silent rather than evict. Eviction would let a peer that
     // cycles `type` values re-report the same type forever, which is exactly
     // the flood the cap is here to stop — the first 64 types seen are the ones
     // most likely to be the genuine skew.
     if seen.len() >= MAX_UNKNOWN_TYPES_TRACKED {
-        return false;
+        return None;
     }
     seen.insert(key.to_owned());
-    true
+    Some(seen.len())
 }
 
-/// Record `kind` as an unknown type seen this session; `true` the first time
-/// this process sees it, `false` for every repeat **and** for every new type
-/// once the tracker is full ([`MAX_UNKNOWN_TYPES_TRACKED`]).
+/// Record `kind` as an unknown type seen this session; `Some(count)` the first
+/// time this process sees it, `None` for every repeat **and** for every new
+/// type once the tracker is full ([`MAX_UNKNOWN_TYPES_TRACKED`]).
+///
+/// `count` is the number of distinct types tracked including this one, read
+/// under the same lock as the insertion, so exactly one caller per process can
+/// ever see it reach the cap.
 ///
 /// Never panics: a poisoned lock is recovered rather than propagated, since
 /// the worst case is warning about the same type twice — not a reason to take
 /// the daemon down mid-dispatch.
-pub fn note_unknown_type(kind: &str) -> bool {
+pub fn note_unknown_type(kind: &str) -> Option<usize> {
     let mut seen = UNKNOWN_TYPES_SEEN
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     note_unknown_type_in(&mut seen, kind)
-}
-
-/// How many distinct unknown types this process is currently tracking, for the
-/// one-time "tracker is full" notice.
-fn unknown_types_tracked() -> usize {
-    UNKNOWN_TYPES_SEEN
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .len()
 }
 
 /// The §9 forward-compatibility rule, applied to `kind`: an unrecognized type
@@ -359,7 +361,7 @@ pub fn degrade_unknown_type<'a>(kind: &'a str, context: &str) -> &'a str {
     if KNOWN_TYPES.contains(&kind) {
         return kind;
     }
-    if note_unknown_type(kind) {
+    if let Some(tracked) = note_unknown_type(kind) {
         // Never echo the raw `kind`: it is unvalidated remote input and can be
         // as long as a Matrix event body. One log line stays one log line.
         let shown = truncate_type(kind);
@@ -374,9 +376,10 @@ pub fn degrade_unknown_type<'a>(kind: &'a str, context: &str) -> &'a str {
              This host is likely older than its peer; further {shown:?} \
              envelopes are degraded silently."
         );
-        // Exactly once per process: only a successful note can reach the cap,
-        // and the note that reaches it is the last one ever accepted.
-        if unknown_types_tracked() >= MAX_UNKNOWN_TYPES_TRACKED {
+        // Exactly once per process: `tracked` was counted under the lock that
+        // inserted this type, so only the last note ever accepted can equal the
+        // cap. Re-reading the count here would let concurrent notes both see it.
+        if tracked == MAX_UNKNOWN_TYPES_TRACKED {
             eprintln!(
                 "safehoused: warning: unknown-envelope-type tracker is full \
                  ({MAX_UNKNOWN_TYPES_TRACKED} distinct types this session) — further \
@@ -474,38 +477,40 @@ pub fn render_parts(
 /// that — [`sanitize_link_event`] applies the same allowlist here, at the
 /// only place that renders.
 ///
-/// The parsed events are collected once, because a colour opener can only be
-/// accepted after its closer has been seen ([`pair_color_tags`]). Everything
-/// after that is one lazy pass straight into the HTML writer.
+/// Only collect events when the body could contain a colour opener. Accepting
+/// one requires looking ahead for its closer ([`pair_color_tags`]).
 fn push_body(body: &str, plain: &mut String, html: &mut String) {
     use pulldown_cmark::{html::push_html, CowStr, Event, Options, Parser};
-    let parsed: Vec<(Event<'_>, std::ops::Range<usize>)> =
-        Parser::new_ext(body, Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES)
-            .into_offset_iter()
-            .collect();
-    let colors = pair_color_tags(&parsed);
+    use std::ops::Range;
 
-    plain.reserve(body.len());
+    let parsed = Parser::new_ext(body, Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES)
+        .into_offset_iter();
     let mut copied_to = 0;
     let mut open_links = Vec::new();
-    let events = parsed
-        .into_iter()
-        .zip(colors)
-        .filter_map(|((event, range), color)| match (event, color) {
-            (Event::InlineHtml(_), Some(markup)) => {
-                // Validated colour wrapper: drop its source from the plain
-                // fallback, and emit the freshly built markup for the HTML.
-                plain.push_str(&body[copied_to..range.start]);
-                copied_to = range.end;
-                Some(Event::InlineHtml(CowStr::from(markup)))
+    let render = |((event, Range { start, end }), color)| match (event, color) {
+        (Event::InlineHtml(_), Some(markup)) => {
+            // Validated colour wrapper: drop its source from the plain
+            // fallback, and emit the freshly built markup for the HTML.
+            if copied_to == 0 {
+                plain.reserve(body.len());
             }
-            (Event::Html(raw) | Event::InlineHtml(raw), _) => Some(Event::Text(raw)),
-            (other, _) => sanitize_link_event(&mut open_links, other),
-        });
+            plain.push_str(&body[copied_to..start]);
+            copied_to = end;
+            Some(Event::InlineHtml(CowStr::from(markup)))
+        }
+        (Event::Html(raw) | Event::InlineHtml(raw), _) => Some(Event::Text(raw)),
+        (other, _) => sanitize_link_event(&mut open_links, other),
+    };
     let body_start = html.len();
-    push_html(html, events);
-    // The closure above fills `plain` as the writer pulls events, so the text
-    // after the last colour wrapper can only be added once the writer is done.
+    if body.contains(COLOR_ATTRIBUTE_PREFIX) {
+        let parsed: Vec<_> = parsed.collect();
+        let colors = pair_color_tags(&parsed);
+        push_html(html, parsed.into_iter().zip(colors).filter_map(render));
+    } else {
+        push_html(html, parsed.map(|item| (item, None)).filter_map(render));
+    }
+    // Append the tail after the writer has pulled every event. With no accepted
+    // tags, this copies the entire body once the parser has been dropped.
     plain.push_str(&body[copied_to..]);
     // The writer ends its last block with a newline. Trim the body alone: the
     // header before it is not this function's to shorten.
@@ -576,11 +581,13 @@ fn parse_color_tag(raw: &str) -> Option<ColorTag<'_>> {
     Some(ColorTag::Open(name, color))
 }
 
+const COLOR_ATTRIBUTE_PREFIX: &str = "data-mx-color=";
+
 /// Exactly one quoted hex colour, with only spaces or tabs around the attribute.
 fn parse_color_attribute(rest: &str) -> Option<&str> {
     let rest = rest
         .trim_start_matches([' ', '\t'])
-        .strip_prefix("data-mx-color=")?;
+        .strip_prefix(COLOR_ATTRIBUTE_PREFIX)?;
     let quote = match rest.as_bytes().first()? {
         b'"' => '"',
         b'\'' => '\'',
@@ -871,6 +878,18 @@ fn relation_target(content: &Value, rel_type: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// The event a native Matrix edit (`m.relates_to.rel_type == "m.replace"`)
+/// names as the one it replaces, whatever else the edit carries. Used to
+/// suppress a pending completion whose source message a human/agent edited
+/// inside the delay window — the same "undo" Element already gives them,
+/// reused rather than inventing a bespoke retract envelope.
+///
+/// The id is the edit sender's claim. Matrix honours an edit only from the
+/// sender of the original; nothing here checks that.
+pub fn edit_target(content: &Value) -> Option<String> {
+    relation_target(content, "m.replace")
+}
+
 /// The event a human's native Matrix edit replaces (§5.4): the target of an
 /// `m.replace` relation on an event that carries no envelope. `None` for
 /// every other event, an edit that does carry an envelope included: no
@@ -882,7 +901,7 @@ pub fn correction_target(content: &Value) -> Option<String> {
     if content.get(ENVELOPE_KEY).is_some() {
         return None;
     }
-    relation_target(content, "m.replace")
+    edit_target(content)
 }
 
 /// Read a human's edit as the message it turns its target into (§5.4), in
@@ -904,9 +923,8 @@ pub fn correction_target(content: &Value) -> Option<String> {
 /// content whole. It is still an edit, and its target is still returned.
 ///
 /// `m.new_content` itself stays in `content` as it was sent, and only those
-/// four values are copied out of it. The voice queue downloads an edited note
-/// from the corrected content, and the SDK does not read an `m.replace` as a
-/// message without its replacement.
+/// four values are copied out of it. An edited voice note keeps its outer
+/// message type and media source.
 pub fn apply_correction(content: &mut Value) -> Option<String> {
     let target = correction_target(content)?;
     if replacement(content, "body").is_some_and(Value::is_string) {
@@ -1074,12 +1092,8 @@ pub fn thread_relation(root_event_id: &str, latest_event_id: &str) -> Value {
 /// to human-message synthesis. Guessing would let a future `v: 2` envelope be
 /// dispatched as though the daemon user were a human speaker.
 ///
-/// The [`Inbound::Envelope`] variant carries, alongside the resolved envelope,
-/// the raw `@token` as typed when a human's leading `@token` failed to
-/// resolve to any locally-known persona (`Some("typo-agent")`). Messages that
-/// already carried an envelope (agent traffic) never produce a token — the
-/// caller uses it to post the visible ack §5.1 requires; silent misdelivery
-/// is explicitly disallowed there.
+/// [`Inbound::Envelope`] records how the recipient was determined. Only human
+/// messages can also yield an unknown persona token for the visible §5.1 ack.
 ///
 /// `thread_agent` is the persona the caller has already resolved (from its
 /// own thread-tracking state) as "the agent for the thread this event
@@ -1095,15 +1109,6 @@ pub fn from_event_json(
     personas: &[String],
     thread_agent: Option<&str>,
 ) -> Inbound {
-    from_event_json_with_addressing(content, sender, personas, thread_agent).0
-}
-
-pub(crate) fn from_event_json_with_addressing(
-    content: &Value,
-    sender: &str,
-    personas: &[String],
-    thread_agent: Option<&str>,
-) -> (Inbound, Addressing) {
     if let Some(raw) = content.get(ENVELOPE_KEY) {
         // Read `v` before attempting to interpret the rest. An envelope with a
         // present-but-unsupported integer `v` is never guess-parsed and never
@@ -1111,7 +1116,7 @@ pub(crate) fn from_event_json_with_addressing(
         // another daemon, never from Element (§5).
         if let Some(v) = raw.get("v").and_then(Value::as_u64) {
             if v != u64::from(SUPPORTED_VERSION) {
-                return (Inbound::UnsupportedVersion(v), Addressing::Carried);
+                return Inbound::UnsupportedVersion(v);
             }
         }
         // Supported version (or a malformed envelope with no integer `v`):
@@ -1145,7 +1150,11 @@ pub(crate) fn from_event_json_with_addressing(
                     env.meta = None;
                 }
             }
-            return (Inbound::Envelope(env, None), Addressing::Carried);
+            return Inbound::Envelope {
+                env,
+                unknown_persona: None,
+                addressing: Addressing::Carried,
+            };
         }
     }
     let body = content
@@ -1154,7 +1163,11 @@ pub(crate) fn from_event_json_with_addressing(
         .unwrap_or_default();
     let (env, unknown_persona, addressing) =
         synthesize_for_human(sender, body, personas, thread_agent);
-    (Inbound::Envelope(env, unknown_persona), addressing)
+    Inbound::Envelope {
+        env,
+        unknown_persona,
+        addressing,
+    }
 }
 
 /// §5 synthesis, in priority order: §5.1 explicit `@token` address, §5.2
@@ -1265,13 +1278,17 @@ mod tests {
     fn supported_version_parses_to_envelope() {
         let content = envelope_content(u64::from(SUPPORTED_VERSION));
         match from_event_json(&content, "@robb:safehouse.local", &personas(), None) {
-            Inbound::Envelope(env, unknown) => {
+            Inbound::Envelope {
+                env,
+                unknown_persona,
+                addressing: Addressing::Carried,
+            } => {
                 assert_eq!(env.v, SUPPORTED_VERSION);
                 assert_eq!(env.from, "writer_agent");
                 assert_eq!(env.to, "research_agent");
                 assert_eq!(env.kind, "handoff");
                 assert_eq!(env.body, "confirm sources");
-                assert!(unknown.is_none());
+                assert!(unknown_persona.is_none());
             }
             other => panic!("expected Envelope, got {other:?}"),
         }
@@ -1303,13 +1320,17 @@ mod tests {
         let content =
             json!({ "msgtype": "m.text", "body": "@research-agent confirm the source list" });
         match from_event_json(&content, "@robb:safehouse.local", &personas(), None) {
-            Inbound::Envelope(env, unknown) => {
+            Inbound::Envelope {
+                env,
+                unknown_persona,
+                addressing: Addressing::HumanExplicit,
+            } => {
                 assert_eq!(env.v, SUPPORTED_VERSION);
                 assert_eq!(env.from, "@robb:safehouse.local");
                 assert_eq!(env.to, "research_agent");
                 assert_eq!(env.kind, "chat");
                 assert_eq!(env.body, "confirm the source list");
-                assert!(unknown.is_none());
+                assert!(unknown_persona.is_none());
             }
             other => panic!("expected Envelope, got {other:?}"),
         }
@@ -1319,11 +1340,15 @@ mod tests {
     fn unaddressed_human_message_broadcasts() {
         let content = json!({ "msgtype": "m.text", "body": "hmm, the timeline looks off" });
         match from_event_json(&content, "@robb:safehouse.local", &personas(), None) {
-            Inbound::Envelope(env, unknown) => {
+            Inbound::Envelope {
+                env,
+                unknown_persona,
+                addressing: Addressing::HumanImplicit,
+            } => {
                 assert_eq!(env.to, "*");
                 assert_eq!(env.kind, "chat");
                 assert_eq!(env.body, "hmm, the timeline looks off");
-                assert!(unknown.is_none());
+                assert!(unknown_persona.is_none());
             }
             other => panic!("expected Envelope, got {other:?}"),
         }
@@ -1995,9 +2020,23 @@ mod tests {
     fn render_nested_link_and_image_close_only_their_own_tag() {
         // #471: the link filter sees one event at a time. The end of a dropped
         // image must not close the kept link around it, and an image that
-        // became a link still closes inside a dropped link. The colour wrapper
-        // and the text after it reach both outputs.
+        // became a link still closes inside a dropped link.
+        let literal =
+            "[<span>![logo](img/logo.png)</span> docs](https://example.org/docs) then more";
+        let with_code = format!("{literal} `data-mx-color=`");
         for (body, plain_body, html_body) in [
+            (
+                // Without a colour attribute the streamed span stays escaped.
+                literal,
+                literal,
+                "<p><a href=\"https://example.org/docs\">&lt;span&gt;logo&lt;/span&gt; docs</a> then more</p>",
+            ),
+            (
+                // The code span triggers pairing but authorizes no markup.
+                with_code.as_str(),
+                with_code.as_str(),
+                "<p><a href=\"https://example.org/docs\">&lt;span&gt;logo&lt;/span&gt; docs</a> then more <code>data-mx-color=</code></p>",
+            ),
             (
                 // Relative image inside an HTTPS link.
                 "[<span data-mx-color=\"#21918c\">![logo](img/logo.png)</span> docs](https://example.org/docs) then more",
@@ -2104,14 +2143,18 @@ mod tests {
             }
         });
         match from_event_json(&content, "@robb:safehouse.local", &[], None) {
-            Inbound::Envelope(env, unknown) => {
+            Inbound::Envelope {
+                env,
+                unknown_persona,
+                ..
+            } => {
                 assert_eq!(env.v, 1);
                 assert_eq!(env.from, "writer_agent");
                 assert_eq!(env.to, "research_agent");
                 assert_eq!(env.kind, "handoff");
                 assert_eq!(env.task_id.as_deref(), Some("source_check"));
                 assert_eq!(env.body, "Need the source list confirmed.");
-                assert!(unknown.is_none());
+                assert!(unknown_persona.is_none());
             }
             other => panic!("expected Envelope, got {other:?}"),
         }
@@ -2135,7 +2178,7 @@ mod tests {
             }
         });
         match from_event_json(&content, "@robb:safehouse.local", &[], None) {
-            Inbound::Envelope(env, _unknown) => {
+            Inbound::Envelope { env, .. } => {
                 assert_eq!(env.wake, Some(true));
                 // And it survives round-tripping back out to event content.
                 let rendered = to_event_content(&env, None);
@@ -2155,7 +2198,7 @@ mod tests {
     fn synthesized_human_envelope_omits_wake_when_absent() {
         let content = json!({ "msgtype": "m.text", "body": "hmm" });
         match from_event_json(&content, "@robb:safehouse.local", &[], None) {
-            Inbound::Envelope(env, _unknown) => {
+            Inbound::Envelope { env, .. } => {
                 assert_eq!(env.wake, None);
                 let rendered = to_event_content(&env, None);
                 assert!(rendered[ENVELOPE_KEY].get("wake").is_none());
@@ -2174,12 +2217,16 @@ mod tests {
             ENVELOPE_KEY: { "v": 1, "from": "someone" }
         });
         match from_event_json(&content, "@robb:safehouse.local", &[], None) {
-            Inbound::Envelope(env, unknown) => {
+            Inbound::Envelope {
+                env,
+                unknown_persona,
+                addressing: Addressing::HumanImplicit,
+            } => {
                 assert_eq!(env.from, "@robb:safehouse.local");
                 assert_eq!(env.to, "*");
                 assert_eq!(env.kind, "chat");
                 assert_eq!(env.body, "hmm, the timeline looks off");
-                assert!(unknown.is_none());
+                assert!(unknown_persona.is_none());
             }
             other => panic!("expected Envelope, got {other:?}"),
         }
@@ -2189,7 +2236,7 @@ mod tests {
     fn from_event_json_no_body_field_defaults_to_empty() {
         let content = json!({});
         match from_event_json(&content, "@robb:safehouse.local", &[], None) {
-            Inbound::Envelope(env, _unknown) => {
+            Inbound::Envelope { env, .. } => {
                 assert_eq!(env.body, "");
                 assert_eq!(env.to, "*");
             }
@@ -2235,8 +2282,15 @@ mod tests {
         let content = handoff_with_extensions(1);
         let raw = content[ENVELOPE_KEY].clone();
         match from_event_json(&content, "@safehoused-hostb:server", &personas(), None) {
-            Inbound::Envelope(env, unknown) => {
-                assert!(unknown.is_none(), "agent traffic never yields a token");
+            Inbound::Envelope {
+                env,
+                unknown_persona,
+                ..
+            } => {
+                assert!(
+                    unknown_persona.is_none(),
+                    "agent traffic never yields a token"
+                );
                 assert_eq!(env.kind, "handoff");
                 assert_eq!(env.task_id.as_deref(), Some("source_check"));
                 assert_eq!(env.in_reply_to.as_deref(), Some("request_7"));
@@ -2273,7 +2327,7 @@ mod tests {
         });
         let raw = content[ENVELOPE_KEY].clone();
         match from_event_json(&content, "@safehoused-hostb:server", &personas(), None) {
-            Inbound::Envelope(env, _unknown) => {
+            Inbound::Envelope { env, .. } => {
                 assert!(env.extra.is_empty(), "{:?}", env.extra);
                 assert_eq!(env.in_reply_to.as_deref(), Some("request_7"));
                 assert_eq!(env.wake, Some(true));
@@ -2341,7 +2395,7 @@ mod tests {
     fn synthesized_envelopes_carry_no_extensions() {
         let content = json!({ "msgtype": "m.text", "body": "hmm" });
         match from_event_json(&content, "@robb:safehouse.local", &[], None) {
-            Inbound::Envelope(env, _unknown) => {
+            Inbound::Envelope { env, .. } => {
                 assert!(env.in_reply_to.is_none());
                 assert!(env.extra.is_empty());
                 assert_eq!(
@@ -2452,10 +2506,14 @@ mod tests {
             }
         });
         match from_event_json(&content, "@safehoused-hosta:server", &personas(), None) {
-            Inbound::Envelope(env, unknown) => {
+            Inbound::Envelope {
+                env,
+                unknown_persona,
+                ..
+            } => {
                 assert_eq!(env.from, "writer_agent");
                 assert_eq!(env.to, "does_not_exist");
-                assert!(unknown.is_none());
+                assert!(unknown_persona.is_none());
             }
             other => panic!("expected Envelope, got {other:?}"),
         }
@@ -2496,7 +2554,7 @@ mod tests {
             &personas(),
             thread_agent,
         ) {
-            Inbound::Envelope(env, _unknown) => env,
+            Inbound::Envelope { env, .. } => env,
             other => panic!("expected Envelope, got {other:?}"),
         }
     }
@@ -2632,8 +2690,12 @@ mod tests {
                 }
             }
             match from_event_json(&content, "@bot:example.org", &personas(), None) {
-                Inbound::Envelope(env, unknown) => {
-                    assert!(unknown.is_none());
+                Inbound::Envelope {
+                    env,
+                    unknown_persona,
+                    ..
+                } => {
+                    assert!(unknown_persona.is_none());
                     parsed.push(env);
                 }
                 other => panic!("{msgtype:?}: expected Envelope, got {other:?}"),
@@ -2652,7 +2714,7 @@ mod tests {
     fn from_event_json_synthesizes_from_human_notice() {
         let content = json!({ "msgtype": "m.notice", "body": "@research-agent check this" });
         match from_event_json(&content, "@alice:example.org", &personas(), None) {
-            Inbound::Envelope(env, _) => {
+            Inbound::Envelope { env, .. } => {
                 assert_eq!(env.to, "research_agent");
                 assert_eq!(env.body, "check this");
             }
@@ -2666,7 +2728,7 @@ mod tests {
             let mut content = completion_content(valid_completion_meta());
             content["msgtype"] = json!(msgtype);
             match from_event_json(&content, "@bot:example.org", &personas(), None) {
-                Inbound::Envelope(env, _) => {
+                Inbound::Envelope { env, .. } => {
                     assert_eq!(env.kind, "completion", "{msgtype}");
                     assert_eq!(env.meta.as_ref(), Some(&valid_completion_meta()));
                 }
@@ -2705,6 +2767,48 @@ mod tests {
     fn thread_root_from_content_none_when_absent() {
         let content = json!({ "body": "no relation here" });
         assert!(thread_root_from_content(&content).is_none());
+    }
+
+    #[test]
+    fn edit_target_extracts_replace_relation() {
+        let content = json!({
+            "body": "* edited",
+            "m.relates_to": { "rel_type": "m.replace", "event_id": "$orig" },
+        });
+        assert_eq!(edit_target(&content).as_deref(), Some("$orig"));
+    }
+
+    #[test]
+    fn edit_target_ignores_non_replace_relations() {
+        let thread = json!({
+            "m.relates_to": { "rel_type": "m.thread", "event_id": "$root" },
+        });
+        assert!(edit_target(&thread).is_none());
+        assert!(edit_target(&json!({ "body": "no relation" })).is_none());
+    }
+
+    /// An edit that carries an envelope is still an edit to the feed: only
+    /// the mailbox correction, which the envelope overrides, is not made.
+    #[test]
+    fn edit_target_sees_an_edit_however_it_is_addressed() {
+        let mut enveloped = element_edit("$orig", "ignored");
+        enveloped[ENVELOPE_KEY] =
+            serde_json::to_value(env("writer_agent", "*", "chat", "hi")).unwrap();
+        assert_eq!(edit_target(&enveloped).as_deref(), Some("$orig"));
+        assert!(correction_target(&enveloped).is_none());
+        assert_eq!(
+            correction_target(&element_edit("$orig", "fixed")).as_deref(),
+            Some("$orig")
+        );
+        // Not edits at all: a replacement that names no event, and one whose
+        // target is not a string.
+        for content in [
+            json!({ "m.relates_to": { "rel_type": "m.replace" } }),
+            json!({ "m.relates_to": { "rel_type": "m.replace", "event_id": 42 } }),
+        ] {
+            assert!(edit_target(&content).is_none(), "{content}");
+            assert!(correction_target(&content).is_none(), "{content}");
+        }
     }
 
     #[test]
@@ -2775,7 +2879,11 @@ mod tests {
     ) -> (Option<String>, Envelope, Option<String>) {
         let replaces = apply_correction(&mut content);
         match from_event_json(&content, "@robb:safehouse.local", &personas(), original_to) {
-            Inbound::Envelope(env, unknown) => (replaces, env, unknown),
+            Inbound::Envelope {
+                env,
+                unknown_persona,
+                ..
+            } => (replaces, env, unknown_persona),
             other => panic!("expected Envelope, got {other:?}"),
         }
     }
@@ -2992,8 +3100,12 @@ mod tests {
     fn completion_with_valid_meta_round_trips() {
         let content = completion_content(valid_completion_meta());
         let env = match from_event_json(&content, "@safehoused-hosta:server", &personas(), None) {
-            Inbound::Envelope(env, unknown) => {
-                assert!(unknown.is_none());
+            Inbound::Envelope {
+                env,
+                unknown_persona,
+                ..
+            } => {
+                assert!(unknown_persona.is_none());
                 env
             }
             other => panic!("expected Envelope, got {other:?}"),
@@ -3039,7 +3151,7 @@ mod tests {
             }
         });
         match from_event_json(&content, "@safehoused-hosta:server", &personas(), None) {
-            Inbound::Envelope(env, _unknown) => {
+            Inbound::Envelope { env, .. } => {
                 assert_eq!(env.kind, "chat");
                 assert!(env.meta.is_none());
                 // Prose body is untouched — the human still reads it.
@@ -3079,7 +3191,7 @@ mod tests {
         for meta in malformed {
             let content = completion_content(meta.clone());
             match from_event_json(&content, "@safehoused-hosta:server", &personas(), None) {
-                Inbound::Envelope(env, _unknown) => {
+                Inbound::Envelope { env, .. } => {
                     assert_eq!(env.kind, "chat", "meta {meta} should degrade");
                     assert!(env.meta.is_none(), "meta {meta} should be cleared");
                     assert_eq!(env.body, "Merged PR #42.");
@@ -3115,8 +3227,12 @@ mod tests {
         let content = completion_content(meta.clone());
         let raw = content[ENVELOPE_KEY].clone();
         match from_event_json(&content, "@safehoused-hosta:server", &personas(), None) {
-            Inbound::Envelope(env, unknown) => {
-                assert!(unknown.is_none());
+            Inbound::Envelope {
+                env,
+                unknown_persona,
+                ..
+            } => {
+                assert!(unknown_persona.is_none());
                 assert_eq!(env.kind, "completion");
                 assert_eq!(env.meta.as_ref(), Some(&meta));
                 assert_eq!(serde_json::to_value(&env).unwrap(), raw);
@@ -3221,8 +3337,15 @@ mod tests {
 
     fn ingest(content: &Value) -> Envelope {
         match from_event_json(content, "@safehoused-hosta:server", &personas(), None) {
-            Inbound::Envelope(env, unknown) => {
-                assert!(unknown.is_none(), "agent traffic never yields a token");
+            Inbound::Envelope {
+                env,
+                unknown_persona,
+                ..
+            } => {
+                assert!(
+                    unknown_persona.is_none(),
+                    "agent traffic never yields a token"
+                );
                 env
             }
             other => panic!("expected Envelope, got {other:?}"),
@@ -3287,20 +3410,20 @@ mod tests {
 
     /// The degrade is diagnosable but not a flood: one warning per unknown
     /// type per session. `note_unknown_type` is the tracker the warning is
-    /// gated on — `true` exactly once per type.
+    /// gated on — `Some` exactly once per type.
     #[test]
     fn unknown_type_warns_once_per_type() {
         // Names are unique to this test: the tracker is process-global, and
         // tests share a process.
         assert_eq!(degrade_unknown_type("warn_once_alpha", "test"), "chat");
         assert!(
-            !note_unknown_type("warn_once_alpha"),
+            note_unknown_type("warn_once_alpha").is_none(),
             "second sighting of the same type must not re-warn"
         );
 
         // Per *type*, not once globally: a different unknown type still warns.
         assert!(
-            note_unknown_type("warn_once_beta"),
+            note_unknown_type("warn_once_beta").is_some(),
             "a distinct unknown type must warn on its first sighting"
         );
 
@@ -3317,7 +3440,7 @@ mod tests {
     fn known_type_is_never_noted_as_unknown() {
         assert_eq!(degrade_unknown_type("handoff", "test"), "handoff");
         assert!(
-            note_unknown_type("handoff"),
+            note_unknown_type("handoff").is_some(),
             "\"handoff\" must not have been recorded by degrade_unknown_type"
         );
     }
@@ -3336,17 +3459,26 @@ mod tests {
     fn unknown_type_tracker_saturates_at_the_cap() {
         let mut seen = BTreeSet::new();
         for i in 0..MAX_UNKNOWN_TYPES_TRACKED {
-            assert!(
+            // Counts run 1..=cap, so only the last accepted type returns the
+            // cap — the condition the one-time "tracker is full" notice uses.
+            assert_eq!(
                 note_unknown_type_in(&mut seen, &format!("skew_type_{i}")),
+                Some(i + 1),
                 "type {i} is within the cap and must be newly noted"
+            );
+            assert_eq!(
+                note_unknown_type_in(&mut seen, &format!("skew_type_{i}")),
+                None,
+                "a repeat of type {i} must not report an insertion"
             );
         }
         assert_eq!(seen.len(), MAX_UNKNOWN_TYPES_TRACKED);
 
         // Full: new types are silently degraded, never tracked, never logged.
         for i in 0..10 {
-            assert!(
-                !note_unknown_type_in(&mut seen, &format!("overflow_type_{i}")),
+            assert_eq!(
+                note_unknown_type_in(&mut seen, &format!("overflow_type_{i}")),
+                None,
                 "past the cap, a new type must not warn"
             );
         }
@@ -3358,7 +3490,7 @@ mod tests {
 
         // A type already tracked still reports "already seen" (not "new") once
         // the set is full — saturation must not resurrect duplicate warnings.
-        assert!(!note_unknown_type_in(&mut seen, "skew_type_0"));
+        assert_eq!(note_unknown_type_in(&mut seen, "skew_type_0"), None);
     }
 
     /// A remote `type` can be as long as a Matrix event body (~64 KiB); only a
@@ -3367,7 +3499,7 @@ mod tests {
     fn unknown_type_tracker_truncates_over_long_types() {
         let huge = "x".repeat(70_000);
         let mut seen = BTreeSet::new();
-        assert!(note_unknown_type_in(&mut seen, &huge));
+        assert_eq!(note_unknown_type_in(&mut seen, &huge), Some(1));
         let stored = seen.iter().next().expect("one entry");
         assert_eq!(
             stored.len(),
@@ -3377,10 +3509,10 @@ mod tests {
 
         // Two over-long types sharing the clamped prefix collapse to one entry
         // — fewer log lines, never more.
-        assert!(!note_unknown_type_in(
-            &mut seen,
-            &format!("{huge}_and_more")
-        ));
+        assert_eq!(
+            note_unknown_type_in(&mut seen, &format!("{huge}_and_more")),
+            None
+        );
         assert_eq!(seen.len(), 1);
     }
 

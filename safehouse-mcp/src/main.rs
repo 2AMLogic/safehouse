@@ -57,6 +57,8 @@ mod counting_alloc;
 #[cfg(test)]
 #[path = "../tests/common/media_fixture.rs"]
 mod media_fixture;
+#[cfg(test)]
+mod media_reply;
 
 use std::{
     env,
@@ -65,7 +67,13 @@ use std::{
 };
 
 use anyhow::{bail, Context, Result};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
+
+// Only the socket, persona and deadline override belong to the daemon fixture.
+#[cfg(not(test))]
+use std::env as daemon_env;
+#[cfg(test)]
+use tests::daemon_env;
 
 /// Message `type` values this shim can fully construct — the subset of
 /// `safehoused::envelope::KNOWN_TYPES` that needs no field the CLI has no flag
@@ -78,6 +86,11 @@ use serde_json::{json, Value};
 /// refusing the send, so a shim that lags the daemon costs fidelity — never a
 /// message. The authoritative list is whatever `hello`/`status` report as
 /// `known_types`.
+///
+/// It is written once, here (#677): `send --type` is checked against it, and
+/// the usage text and the `safehouse_send` schema offer it as it stands. A
+/// `safehouse_send` call is not checked against it (`handle_tool_call`
+/// forwards `type` as given), so a client can still send a newer type.
 const KNOWN_MESSAGE_TYPES: [&str; 5] = ["chat", "task", "handoff", "ack", "digest"];
 
 fn main() -> Result<()> {
@@ -121,7 +134,7 @@ fn main() -> Result<()> {
     // bare invocation (no args) falls through unchanged to the stdio MCP
     // server below — see AC "no subcommand preserves existing behavior".
     if let Some(sub) = line.sub {
-        if let Some(command) = build_cli_op(sub, line.flags)? {
+        if let Some(command) = build_cli_op(sub, line.fields)? {
             return run_cli(sub, command);
         }
         if !sub.starts_with('-') {
@@ -168,6 +181,15 @@ impl Response {
             after_delivery: AfterDelivery::None,
         }
     }
+
+    /// A daemon reply, with the token [`daemon_call`] returned for it. Only a
+    /// deferred `check` has one, acknowledged once the reply is delivered (#364).
+    fn with_ack(value: Value, token: Option<String>) -> Self {
+        Self {
+            value,
+            after_delivery: token.map_or(AfterDelivery::None, AfterDelivery::Acknowledge),
+        }
+    }
 }
 
 impl AfterDelivery {
@@ -193,6 +215,9 @@ fn serve_stdio(input: impl BufRead, output: &mut impl Write, temp_dir: &Path) ->
             Ok(v) => v,
             Err(_) => continue,
         };
+        // `msg` owns everything it needs, and a tool call can wait on the daemon
+        // for a long time: do not hold the raw frame beside it (#822).
+        drop(line);
         let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
         // Only a missing id denotes a notification. Echo an explicit null.
         let Some(id) = msg.get("id") else { continue };
@@ -253,112 +278,48 @@ fn serve_stdio(input: impl BufRead, output: &mut impl Write, temp_dir: &Path) ->
 
 /// Usage note for humans who ran the binary directly. Written to stderr on
 /// the TTY-hang guard / unknown-subcommand error, stdout for `--help`.
+///
+/// One `writeln!`, so the text below reads as it prints and a stream that
+/// fails is not written to again. Best effort: the caller has already chosen
+/// the stream and the exit code.
 fn print_usage(out: &mut impl Write) {
     let _ = writeln!(
         out,
-        "safehouse-mcp {} — stdio MCP server, meant to be launched by an MCP client.",
-        env!("CARGO_PKG_VERSION")
-    );
-    let _ = writeln!(
-        out,
-        "Set SAFEHOUSED_SOCKET / SAFEHOUSE_PERSONA and connect via JSON-RPC MCP framing on stdin."
-    );
-    let _ = writeln!(out);
-    let _ = writeln!(
-        out,
-        "Or run a one-shot operator command against the same socket (SAFEHOUSED_SOCKET /"
-    );
-    let _ = writeln!(
-        out,
-        "SAFEHOUSE_PERSONA required for every command but status — see README \"Scripting the socket\"):"
-    );
-    let _ = writeln!(
-        out,
-        "  safehouse-mcp read [--room <id|name|alias>] [--limit N]"
-    );
-    let _ = writeln!(
-        out,
-        "  safehouse-mcp send --to <persona|*> --body <text> [--type chat|task|handoff|ack|digest]"
-    );
-    let _ = writeln!(
-        out,
-        "                      [--task-id ID] [--thread-root <$event>] [--room <id|name|alias>] [--wake] [--speak|--no-speak]"
-    );
-    let _ = writeln!(
-        out,
-        "  safehouse-mcp send-image --file PATH [--room <id|name|alias>] [--caption <text>] [--to <target>] [--reply-to <$event>]"
-    );
-    let _ = writeln!(
-        out,
-        "  safehouse-mcp check [--limit N] [--consume]   # defaults to peek: never advances the cursor"
-    );
-    let _ = writeln!(out, "  safehouse-mcp list-rooms");
-    let _ = writeln!(
-        out,
-        "  safehouse-mcp status   # last_event_received/last_sync_completed/retry state — a one-line liveness check"
-    );
-    let _ = writeln!(
-        out,
-        "                          # needs no SAFEHOUSE_PERSONA: works as soon as SAFEHOUSED_SOCKET is set"
-    );
-    let _ = writeln!(
-        out,
-        "  safehouse-mcp invite --room <id|name|alias> --user <@bot:server>   # onboard a new fleet host (#94)"
-    );
-    let _ = writeln!(
-        out,
-        "  safehouse-mcp leave --room <id|name|alias> [--reason <text>]   # leave AND forget a room (#201)"
-    );
-    let _ = writeln!(
-        out,
-        "  safehouse-mcp members [--room <id|name|alias>]   # who is in a room: joined and invited (#250)"
-    );
-    let _ = writeln!(
-        out,
-        "  safehouse-mcp fetch-media --event-id <$event> [--room <id|name|alias>] [--output <path>]"
-    );
-    let _ = writeln!(
-        out,
-        "                          # opens one attachment: saved to a private file, its path printed (#366)"
-    );
-    let _ = writeln!(out);
-    let _ = writeln!(
-        out,
-        "Each daemon call has one deadline: {}s for status, {}s for send and send-image, {}s otherwise.",
-        deadline::STATUS.as_secs(),
-        deadline::SEND.as_secs(),
-        deadline::OTHER.as_secs()
-    );
-    let _ = writeln!(
-        out,
-        "  ${} overrides all three (seconds, a positive number)",
-        deadline::ENV_VAR
-    );
-    let _ = writeln!(out);
-    let _ = writeln!(out, "Guards (see README \"Shim-side guards\"):");
-    let _ = writeln!(
-        out,
-        "  read/check output is fenced as UNTRUSTED room content (markers on stderr; stdout stays JSON)"
-    );
-    let _ = writeln!(
-        out,
-        "  fetch-media never prints attachment bytes: the file is 0600 in a new 0700 directory under"
-    );
-    let _ = writeln!(
-        out,
-        "    $TMPDIR (default /tmp), and --output never overwrites an existing file"
-    );
-    let _ = writeln!(
-        out,
-        "  send and send-image refuse credential-shaped bodies and captions before connecting"
-    );
-    let _ = writeln!(
-        out,
-        "  invention firewall: refuses to run from a repo listed in $SAFEHOUSE_FIREWALL"
-    );
-    let _ = writeln!(
-        out,
-        "    (default ~/.config/safehouse/firewall; lines: `path <dir>` / `remote <substring>`)"
+        "safehouse-mcp {version} — stdio MCP server, meant to be launched by an MCP client.
+Set SAFEHOUSED_SOCKET / SAFEHOUSE_PERSONA and connect via JSON-RPC MCP framing on stdin.
+
+Or run a one-shot operator command against the same socket (SAFEHOUSED_SOCKET /
+SAFEHOUSE_PERSONA required for every command but status — see README \"Scripting the socket\"):
+  safehouse-mcp read [--room <id|name|alias>] [--limit N]
+  safehouse-mcp send --to <persona|*> --body <text> [--type {types}]
+                      [--task-id ID] [--thread-root <$event>] [--room <id|name|alias>] [--wake] [--speak|--no-speak]
+  safehouse-mcp send-image --file PATH [--room <id|name|alias>] [--caption <text>] [--to <target>] [--reply-to <$event>]
+  safehouse-mcp check [--limit N] [--consume]   # defaults to peek: never advances the cursor
+  safehouse-mcp list-rooms
+  safehouse-mcp status   # last_event_received/last_sync_completed/retry state — a one-line liveness check
+                          # needs no SAFEHOUSE_PERSONA: works as soon as SAFEHOUSED_SOCKET is set
+  safehouse-mcp invite --room <id|name|alias> --user <@bot:server>   # onboard a new fleet host (#94)
+  safehouse-mcp leave --room <id|name|alias> [--reason <text>]   # leave AND forget a room (#201)
+  safehouse-mcp members [--room <id|name|alias>]   # who is in a room: joined and invited (#250)
+  safehouse-mcp fetch-media --event-id <$event> [--room <id|name|alias>] [--output <path>]
+                          # opens one attachment: saved to a private file, its path printed (#366)
+
+Each daemon call has one deadline: {status}s for status, {send}s for send and send-image, {other}s otherwise.
+  ${env_var} overrides all three (seconds, a positive number)
+
+Guards (see README \"Shim-side guards\"):
+  read/check output is fenced as UNTRUSTED room content (markers on stderr; stdout stays JSON)
+  fetch-media never prints attachment bytes: the file is 0600 in a new 0700 directory under
+    $TMPDIR (default /tmp), and --output never overwrites an existing file
+  send and send-image refuse credential-shaped bodies and captions before connecting
+  invention firewall: refuses to run from a repo listed in $SAFEHOUSE_FIREWALL
+    (default ~/.config/safehouse/firewall; lines: `path <dir>` / `remote <substring>`)",
+        version = env!("CARGO_PKG_VERSION"),
+        types = KNOWN_MESSAGE_TYPES.join("|"),
+        status = deadline::STATUS.as_secs(),
+        send = deadline::SEND.as_secs(),
+        other = deadline::OTHER.as_secs(),
+        env_var = deadline::ENV_VAR,
     );
 }
 
@@ -464,10 +425,9 @@ fn count(flag: &str, raw: &str) -> Result<u64> {
         .with_context(|| format!("{flag} must be a non-negative integer, got {raw:?}"))
 }
 
-/// The flags of a command line in the order given: each one's name, what it
-/// does, and its value as borrowed from the command line (empty for a flag
-/// that takes none).
-type Flags<'a> = Vec<(&'a str, Flag, &'a str)>;
+/// What the flags of a command line set: each op field named by a [`Flag`],
+/// with its value already decoded. A repeated flag's last value wins.
+type Fields = Map<String, Value>;
 
 /// A command line, as [`parse_args`] read it.
 struct Parsed<'a> {
@@ -475,8 +435,8 @@ struct Parsed<'a> {
     sub: Option<&'a str>,
     /// `--help` or `--version`, if the command line asks for one.
     request: Option<Request>,
-    /// The flags after the first word, or what is wrong with them.
-    flags: Result<Flags<'a>>,
+    /// What the flags after the first word set, or what is wrong with them.
+    fields: Result<Fields>,
 }
 
 /// The one reading of the command line (#648), left to right. It touches
@@ -502,7 +462,7 @@ fn parse_args(args: &[String]) -> Parsed<'_> {
     let sub = args.next();
     let sub_name = sub.unwrap_or_default();
     let mut request = sub.and_then(Request::named);
-    let mut flags = Vec::new();
+    let mut fields = Fields::new();
     // Kept rather than returned: a later word can still be a request.
     let mut mistake = None;
     while let Some(arg) = args.next() {
@@ -514,69 +474,73 @@ fn parse_args(args: &[String]) -> Parsed<'_> {
             mistake.get_or_insert_with(|| anyhow::anyhow!("{sub_name}: unknown argument {arg:?}"));
             continue;
         };
-        let mut value = "";
-        if matches!(kind, Flag::Text(_) | Flag::Count(_)) {
-            let Some(given) = args.next() else {
-                mistake.get_or_insert_with(|| anyhow::anyhow!("{arg} requires a value"));
-                break;
-            };
-            if let Some(asked) = Request::named(given) {
-                let asked = match asked {
-                    Request::Help => "help",
-                    Request::Version => "the version",
+        let (field, value) = match kind {
+            Flag::Default => continue,
+            Flag::Set(field, on) => (field, json!(on)),
+            Flag::Text(field) | Flag::Count(field) => {
+                let Some(given) = args.next() else {
+                    mistake.get_or_insert_with(|| anyhow::anyhow!("{arg} requires a value"));
+                    break;
                 };
-                let flags = Err(anyhow::anyhow!(
-                    "{sub_name}: {arg} cannot take {given:?} as its value, because that \
-                     word asks for {asked}; nothing was run"
-                ));
-                return Parsed {
-                    sub,
-                    request: None,
-                    flags,
-                };
+                if let Some(asked) = Request::named(given) {
+                    let asked = match asked {
+                        Request::Help => "help",
+                        Request::Version => "the version",
+                    };
+                    let fields = Err(anyhow::anyhow!(
+                        "{sub_name}: {arg} cannot take {given:?} as its value, because that \
+                         word asks for {asked}; nothing was run"
+                    ));
+                    return Parsed {
+                        sub,
+                        request: None,
+                        fields,
+                    };
+                }
+                if let Flag::Count(_) = kind {
+                    // Every occurrence must be a number, not only the last.
+                    match count(arg, given) {
+                        Ok(number) => (field, json!(number)),
+                        Err(err) => {
+                            mistake.get_or_insert(err);
+                            continue;
+                        }
+                    }
+                } else {
+                    (field, json!(given))
+                }
             }
-            value = given;
-        }
-        if let Flag::Count(_) = kind {
-            if let Err(err) = count(arg, value) {
-                mistake.get_or_insert(err);
-            }
-        }
-        flags.push((arg, kind, value));
+        };
+        fields.insert(field.to_owned(), value);
     }
-    let flags = mistake.map_or(Ok(flags), Err);
+    let fields = mistake.map_or(Ok(fields), Err);
     Parsed {
         sub,
         request,
-        flags,
+        fields,
     }
 }
 
-/// Builds a CLI subcommand from its flags as [`parse_args`] read them.
+/// Builds a CLI subcommand from the fields [`parse_args`] read its flags into.
 /// Returns `Ok(None)` when `sub` isn't a recognized subcommand name, signaling
 /// the caller to fall through to stdio-MCP-server mode instead. Never opens
 /// the socket — the unit tests below exercise this directly, no daemon
 /// required — but `send-image` reads its file and `fetch-media` looks at its
 /// `--output` path here, so `main` calls this only once the firewall has let
 /// the invocation through.
-fn build_cli_op(sub: &str, flags: Result<Flags<'_>>) -> Result<Option<CliCommand>> {
+fn build_cli_op(sub: &str, fields: Result<Fields>) -> Result<Option<CliCommand>> {
     let apply_flags = |mut op: Value, required: &[&str]| -> Result<Value> {
         // Only a recognized subcommand reports flag errors.
-        let flags = flags?;
-        // A repeated flag's last value wins.
-        for &(flag, kind, value) in &flags {
-            match kind {
-                Flag::Text(field) => op[field] = json!(value),
-                Flag::Count(field) => op[field] = json!(count(flag, value)?),
-                Flag::Set(field, on) => op[field] = json!(on),
-                Flag::Default => {}
-            }
-        }
+        let fields = fields?;
         for &needed in required {
-            anyhow::ensure!(
-                flags.iter().any(|&(flag, ..)| flag == needed),
-                "{sub}: {needed} is required"
-            );
+            let given = match flag_kind(sub, needed) {
+                Some(Flag::Text(field) | Flag::Count(field)) => fields.contains_key(field),
+                _ => false,
+            };
+            anyhow::ensure!(given, "{sub}: {needed} is required");
+        }
+        for (field, value) in fields {
+            op[field] = value;
         }
         Ok(op)
     };
@@ -596,7 +560,7 @@ fn build_cli_op(sub: &str, flags: Result<Flags<'_>>) -> Result<Option<CliCommand
         }
         "send-image" => {
             let args = apply_flags(json!({}), &[])?;
-            send_image::build_op(&args)?
+            send_image::build_op(args)?
         }
         // `check` inverts the MCP tool's default: run bare, this is always a
         // stateless peek (no cursor advance). Advancing the persona's mailbox
@@ -668,6 +632,10 @@ fn build_cli_op(sub: &str, flags: Result<Flags<'_>>) -> Result<Option<CliCommand
     Ok(Some(CliCommand { op, output }))
 }
 
+fn succeeded(reply: &Value) -> bool {
+    reply.get("ok").and_then(Value::as_bool) == Some(true)
+}
+
 /// #364: tells the daemon that a `check` reply has been written out, so its
 /// entries are read. Call only after a successful flush. The daemon commits
 /// before it answers, so an `ack` whose reply is lost has an unknown outcome
@@ -676,7 +644,7 @@ fn build_cli_op(sub: &str, flags: Result<Flags<'_>>) -> Result<Option<CliCommand
 /// effort at that: a stderr nobody reads must not take the server down.
 fn acknowledge(token: String) {
     let err = match daemon_call(json!({"op": "ack", "token": token})) {
-        Ok((reply, _)) if reply.get("ok") == Some(&Value::Bool(true)) => return,
+        Ok((reply, _)) if succeeded(&reply) => return,
         Ok((reply, _)) => anyhow::anyhow!(
             "daemon refused: {}",
             reply["error"].as_str().unwrap_or("unknown error")
@@ -736,14 +704,11 @@ fn run_cli_to(
         .to_owned();
     let (reply, token) = daemon_call(op).with_context(|| format!("safehouse-mcp {sub}"))?;
 
-    let ok = reply.get("ok").and_then(Value::as_bool).unwrap_or(false);
+    let ok = succeeded(&reply);
     let response = if op_name == "fetch_media" {
         media::cli_reply(reply, output.as_deref(), temp_dir)?
     } else {
-        Response {
-            value: guard::annotate_reply(&op_name, reply),
-            after_delivery: token.map_or(AfterDelivery::None, AfterDelivery::Acknowledge),
-        }
+        Response::with_ack(guard::annotate_reply(&op_name, reply), token)
     };
     let text = serde_json::to_string_pretty(&response.value)?;
     let fence = guard::returns_room_content(&op_name).then(|| guard::fence_for(&text));
@@ -819,7 +784,7 @@ fn handle_tool_call(mut msg: Value, temp_dir: &Path) -> Result<Response> {
                 "speak",
             ],
         ),
-        "safehouse_send_image" => match send_image::build_op(&args) {
+        "safehouse_send_image" => match send_image::build_op(args) {
             Ok(op) => op,
             Err(err) => return Ok(tool_error(err)),
         },
@@ -838,10 +803,7 @@ fn handle_tool_call(mut msg: Value, temp_dir: &Path) -> Result<Response> {
         .to_owned();
     match daemon_call(op) {
         Ok((reply, _)) if op_name == "fetch_media" => media::tool_result(reply, temp_dir),
-        Ok((reply, token)) => Ok(Response {
-            value: tool_result(&op_name, reply)?,
-            after_delivery: token.map_or(AfterDelivery::None, AfterDelivery::Acknowledge),
-        }),
+        Ok((reply, token)) => Ok(Response::with_ack(tool_result(&op_name, reply)?, token)),
         Err(err) => Ok(tool_error(err)),
     }
 }
@@ -866,11 +828,11 @@ fn tool_error(err: anyhow::Error) -> Response {
 ///
 /// `fetch_media` uses [`media::tool_result`] instead (#366).
 fn tool_result(op_name: &str, reply: Value) -> Result<Value> {
-    let ok = reply.get("ok").and_then(Value::as_bool).unwrap_or(false);
+    let ok = succeeded(&reply);
     let text = serde_json::to_string_pretty(&guard::annotate_reply(op_name, reply))?;
     // MCP carries the read/check fence in the tool text (#181).
     let text = if guard::returns_room_content(op_name) {
-        guard::fenced(&text)
+        guard::fenced(text)
     } else {
         text
     };
@@ -914,11 +876,11 @@ fn daemon_call(mut op: Value) -> Result<(Value, Option<String>)> {
             bail!("{op_name} `{field}` must be a string");
         }
     }
-    let socket = env::var("SAFEHOUSED_SOCKET").context("SAFEHOUSED_SOCKET must be set")?;
+    let socket = daemon_env::var("SAFEHOUSED_SOCKET").context("SAFEHOUSED_SOCKET must be set")?;
     let persona = if op_name == "status" {
         None
     } else {
-        Some(env::var("SAFEHOUSE_PERSONA").context("SAFEHOUSE_PERSONA must be set")?)
+        Some(daemon_env::var("SAFEHOUSE_PERSONA").context("SAFEHOUSE_PERSONA must be set")?)
     };
     let deadline = deadline::Deadline::for_op(&op)?;
     let stream = deadline
@@ -933,7 +895,7 @@ fn daemon_call(mut op: Value) -> Result<(Value, Option<String>)> {
         let reply = send_line(&mut writer, &hello)
             .and_then(|()| read_reply(&mut reader))
             .map_err(|err| deadline.explain(err, &op, &socket, deadline::Phase::Hello))?;
-        if !reply.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+        if !succeeded(&reply) {
             bail!(
                 "daemon rejected persona {persona:?}: {}",
                 reply
@@ -973,7 +935,7 @@ fn daemon_call(mut op: Value) -> Result<(Value, Option<String>)> {
         Some(obj) if is_check => obj.remove("ack_token"),
         _ => None,
     };
-    if !deferred || reply["ok"] != true {
+    if !deferred || !succeeded(&reply) {
         return Ok((reply, None));
     }
     // The caller asked to consume, and will have once it acknowledges.
@@ -1051,7 +1013,7 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "to": {"type": "string", "description": "Target persona, Matrix user id, or \"*\""},
                     "body": {"type": "string", "description": "Message content (plain text)"},
-                    "type": {"type": "string", "enum": ["chat", "task", "handoff", "ack", "digest"], "description": "Message type (default chat)"},
+                    "type": {"type": "string", "enum": KNOWN_MESSAGE_TYPES, "description": "Message type (default chat)"},
                     "task_id": {"type": "string", "description": "Stable task identifier, [A-Za-z0-9_]"},
                     "thread_root": {"type": "string", "description": "Matrix event id of a thread root; threads this message under it regardless of task_id. Use a received message's `matrix.thread_root` to answer inside a human-started thread"},
                     "room": {"type": "string", "description": "Room id, name, or alias; optional when only one room is joined. An ambiguous name/alias (matching more than one joined room) is an error, never a guess"},
@@ -1179,7 +1141,7 @@ mod tests {
     /// as `main` does either side of the firewall.
     fn cli_command(sub: &str, flags: &[&str]) -> Result<Option<CliCommand>> {
         let line = args(&[&[sub], flags].concat());
-        build_cli_op(sub, parse_args(&line).flags)
+        build_cli_op(sub, parse_args(&line).fields)
     }
 
     /// The op [`cli_command`] builds for a word that is a subcommand.
@@ -1235,6 +1197,53 @@ mod tests {
     }
 
     #[test]
+    fn the_last_of_a_repeated_limit_wins_but_every_one_must_be_a_number() {
+        // One past the largest `u64`.
+        let too_big = "18446744073709551616";
+        for (sub, defaults) in [
+            ("read", json!({"op": "read"})),
+            ("check", json!({"op": "check", "peek": true})),
+        ] {
+            let max = u64::MAX.to_string();
+            for (last, number) in [("7", 7), (max.as_str(), u64::MAX)] {
+                let mut expected = defaults.clone();
+                expected["limit"] = json!(number);
+                let op = cli_op(sub, &["--limit", "5", "--limit", last]).unwrap();
+                assert_eq!(op, expected, "{sub} {last}");
+            }
+            for bad in ["many", "-1", "", too_big] {
+                for limits in [[bad, "7"], ["7", bad]] {
+                    let flags = ["--limit", limits[0], "--limit", limits[1]];
+                    let err = cli_op(sub, &flags).unwrap_err();
+                    assert_eq!(
+                        err.to_string(),
+                        format!("--limit must be a non-negative integer, got {bad:?}")
+                    );
+                    // The reason the number was refused is kept beneath it.
+                    let cause = err.downcast_ref::<std::num::ParseIntError>();
+                    assert_eq!(cause, bad.parse::<u64>().as_ref().err(), "{sub} {flags:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_first_missing_flag_is_the_one_reported() {
+        for (sub, needed) in [
+            ("send", "--to"),
+            ("invite", "--room"),
+            ("leave", "--room"),
+            ("fetch-media", "--event-id"),
+        ] {
+            let err = cli_command(sub, &[]).unwrap_err().to_string();
+            assert_eq!(err, format!("{sub}: {needed} is required"));
+        }
+        // An empty value is still a value.
+        let op = cli_op("send", &["--to", "", "--body", ""]).unwrap();
+        assert_eq!(op, json!({"op": "send", "to": "", "body": ""}));
+    }
+
+    #[test]
     fn every_subcommand_words_a_flag_mistake_the_same_way() {
         let err = |sub: &str, flags: &[&str]| cli_command(sub, flags).unwrap_err().to_string();
         assert_eq!(
@@ -1285,7 +1294,7 @@ mod tests {
     fn read(line: &[&str]) -> (Option<Request>, Result<(), String>) {
         let line = args(line);
         let parsed = parse_args(&line);
-        let flags = parsed.flags.map(drop).map_err(|err| err.to_string());
+        let flags = parsed.fields.map(drop).map_err(|err| err.to_string());
         (parsed.request, flags)
     }
 
@@ -1520,6 +1529,50 @@ mod tests {
         assert!(err.contains("\"not-a-real-type\""), "{err}");
     }
 
+    // ---- one list of message types (#677) ----------------------------------
+
+    /// The usage text offers `send --type` the list the CLI checks it
+    /// against, and the CLI takes each type the text offers.
+    #[test]
+    fn the_help_offers_the_known_message_types() {
+        let mut help = Vec::new();
+        print_usage(&mut help);
+        let help = String::from_utf8(help).unwrap();
+        let (_, rest) = help.split_once("[--type ").expect("the help shows --type");
+        let (choices, _) = rest.split_once(']').unwrap();
+        let choices: Vec<&str> = choices.split('|').collect();
+        assert_eq!(choices, KNOWN_MESSAGE_TYPES, "{help}");
+        for kind in choices {
+            let op = cli_op("send", &["--to", "x", "--body", "hi", "--type", kind]).unwrap();
+            assert_eq!(op["type"], kind);
+        }
+    }
+
+    /// An MCP client is offered the same list: the `enum` of `safehouse_send`'s
+    /// `type`, read from the reply to `tools/list` as a client reads it.
+    #[test]
+    fn the_tools_list_reply_offers_the_known_message_types() {
+        let frame = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).to_string();
+        let mut out = Vec::new();
+        serve_stdio(frame.as_bytes(), &mut out, &env::temp_dir()).unwrap();
+        let reply: Value = serde_json::from_slice(&out).unwrap();
+        let tools = reply["result"]["tools"].as_array().unwrap();
+        let send = tools.iter().find(|tool| tool["name"] == "safehouse_send");
+        let send = send.expect("tools/list names safehouse_send");
+        assert_eq!(
+            send["inputSchema"]["properties"]["type"]["enum"],
+            json!(KNOWN_MESSAGE_TYPES)
+        );
+        // The description is prose, written by hand. It explains each type.
+        let description = send["description"].as_str().unwrap();
+        for kind in KNOWN_MESSAGE_TYPES {
+            assert!(
+                description.contains(&format!("{kind} (")),
+                "safehouse_send's description should explain {kind:?}: {description}"
+            );
+        }
+    }
+
     #[test]
     fn send_takes_a_thread_root_and_the_help_lists_it() {
         let flags = ["--to", "x", "--body", "hi", "--thread-root", "$root:x"];
@@ -1603,6 +1656,23 @@ mod tests {
         for flags in [["--consume", "--peek"], ["--peek", "--consume"]] {
             let op = cli_op("check", &flags).unwrap();
             assert_eq!(op, json!({"op": "check", "peek": false}), "{flags:?}");
+        }
+    }
+
+    #[test]
+    fn only_boolean_true_in_ok_marks_a_daemon_reply_as_successful() {
+        assert!(succeeded(&json!({"ok": true})));
+        for reply in [
+            json!(true),
+            json!({}),
+            json!({"ok": false}),
+            json!({"ok": null}),
+            json!({"ok": 1}),
+            json!({"ok": "true"}),
+            json!({"ok": [true]}),
+            json!({"ok": {"ok": true}}),
+        ] {
+            assert!(!succeeded(&reply), "{reply}");
         }
     }
 
@@ -1868,36 +1938,57 @@ mod tests {
 
     // ---- `status` needs no persona (#300) ---------------------------------
 
-    /// Serializes the tests that touch the process-wide environment
-    /// `daemon_call` reads: the harness runs tests on parallel threads and
-    /// `env` is global.
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    /// `daemon_call` reads all three settings before spawning the connect
+    /// thread. An invalid inherited timeout would fail the call before it
+    /// could reach either kind of fixture (#725).
+    pub(super) mod daemon_env {
+        use std::{cell::RefCell, env::VarError, ffi::OsString};
 
-    /// The process-wide state one socket test touches: `SAFEHOUSED_SOCKET`
-    /// and `SAFEHOUSE_PERSONA`, plus the fixture's socket file and the worker
-    /// that [`SocketEnv::serve`] or [`SocketEnv::serve_once`] starts. All of
-    /// it is cleared again on drop, so a failed assertion can't strand any of
-    /// it for the next test.
+        thread_local! {
+            pub(super) static SOCKET: RefCell<Option<OsString>> = const { RefCell::new(None) };
+            pub(super) static PERSONA: RefCell<Option<OsString>> = const { RefCell::new(None) };
+        }
+
+        pub fn var_os(name: &str) -> Option<OsString> {
+            match name {
+                "SAFEHOUSED_SOCKET" => SOCKET.with_borrow(Clone::clone),
+                "SAFEHOUSE_PERSONA" => PERSONA.with_borrow(Clone::clone),
+                crate::deadline::ENV_VAR => None,
+                _ => panic!("unexpected daemon setting {name}"),
+            }
+        }
+
+        pub fn var(name: &str) -> Result<String, VarError> {
+            var_os(name)
+                .ok_or(VarError::NotPresent)?
+                .into_string()
+                .map_err(VarError::NotUnicode)
+        }
+    }
+
+    /// Limit the number of file descriptors used by parallel socket tests.
+    static SOCKET_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Owns this thread's settings, the socket file and the worker started by
+    /// [`SocketEnv::serve`] or [`SocketEnv::serve_once`]. Cleans up all three
+    /// on drop, even if a test assertion fails.
     struct SocketEnv {
         socket: PathBuf,
         worker: Option<JoinHandle<()>>,
-        _env: MutexGuard<'static, ()>,
+        _lock: MutexGuard<'static, ()>,
     }
 
     impl SocketEnv {
         fn new(tag: &str, persona: Option<&str>) -> Self {
-            let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let lock = SOCKET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let socket =
                 env::temp_dir().join(format!("safehouse-mcp-{tag}-{}.sock", std::process::id()));
-            env::set_var("SAFEHOUSED_SOCKET", &socket);
-            match persona {
-                Some(p) => env::set_var("SAFEHOUSE_PERSONA", p),
-                None => env::remove_var("SAFEHOUSE_PERSONA"),
-            }
+            daemon_env::SOCKET.set(Some(socket.clone().into_os_string()));
+            daemon_env::PERSONA.set(persona.map(Into::into));
             Self {
                 socket,
                 worker: None,
-                _env: lock,
+                _lock: lock,
             }
         }
 
@@ -1999,8 +2090,8 @@ mod tests {
                     _ => Ok(worker.join()),
                 }
             });
-            env::remove_var("SAFEHOUSED_SOCKET");
-            env::remove_var("SAFEHOUSE_PERSONA");
+            daemon_env::SOCKET.set(None);
+            daemon_env::PERSONA.set(None);
             let _ = std::fs::remove_file(&self.socket);
             // A test that is already failing reports its own panic. A second
             // one from here would abort the whole run.
@@ -2013,6 +2104,57 @@ mod tests {
                 Some(Ok(Ok(()))) | None => {}
             }
         }
+    }
+
+    #[test]
+    fn socket_settings_are_local_to_the_fixture_thread() {
+        const NAMES: [&str; 3] = ["SAFEHOUSED_SOCKET", "SAFEHOUSE_PERSONA", deadline::ENV_VAR];
+        let inherited = NAMES.map(env::var_os);
+        let settings = || NAMES.map(daemon_env::var_os);
+        let unset = [None, None, None];
+
+        for fails in [false, true] {
+            let outcome = std::panic::catch_unwind(|| {
+                let fixture = SocketEnv::new("settings", Some("reader_agent"));
+                assert_eq!(
+                    settings(),
+                    [
+                        Some(fixture.socket.clone().into_os_string()),
+                        Some("reader_agent".into()),
+                        None,
+                    ]
+                );
+                assert_eq!(NAMES.map(env::var_os), inherited);
+                assert_eq!(std::thread::spawn(settings).join().unwrap(), unset);
+                assert!(!fails, "a failed assertion");
+            });
+            assert_eq!(outcome.is_err(), fails);
+            assert_eq!(settings(), unset);
+            assert_eq!(NAMES.map(env::var_os), inherited);
+        }
+    }
+
+    /// #725: exercise cleanup and a real handshake with all three variables
+    /// set, without changing the environment of other tests in this process.
+    #[test]
+    fn socket_tests_ignore_inherited_daemon_settings() {
+        let child = std::process::Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::socket_settings_are_local_to_the_fixture_thread",
+                "tests::read_still_requires_an_accepted_handshake",
+            ])
+            .env("SAFEHOUSED_SOCKET", "/dev/null")
+            .env("SAFEHOUSE_PERSONA", "inherited")
+            .env(deadline::ENV_VAR, "invalid")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            child.status.success() && stdout.contains("2 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&child.stderr)
+        );
     }
 
     /// #576: the worker ends with its guard, and with it the listener and the
@@ -2413,7 +2555,7 @@ mod tests {
             "ok": false, "error": "linking the room to its space failed",
             "room_id": "!new:x", "parent_space": "!space:x",
         });
-        let image = media_reply("image/png", "shot.png", &png);
+        let image = media_reply("$shot:example.org", "image/png", "shot.png", &png);
         let replies = json!({
             "hello": {"ok": true, "ops": []},
             "read": history,
@@ -2764,6 +2906,20 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_empty_consuming_check_has_nothing_to_acknowledge() {
+        let mut env = SocketEnv::new("ack-empty", Some("writer_agent"));
+        let daemon = FakeMailbox::start(&mut env, true, &[]);
+        let mut out = Vec::new();
+
+        mcp_check(json!({}), &mut out).unwrap();
+        let reply: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(reply["result"]["isError"], false);
+        assert!(cli_check(&["--consume"], &mut Vec::new()).unwrap());
+
+        assert_eq!(daemon.ops(), ["check", "check"]);
+    }
+
     /// Mail that arrives after the read is not covered by the `ack`.
     #[test]
     fn mail_arriving_before_the_acknowledgement_stays_unread() {
@@ -2903,6 +3059,44 @@ mod tests {
         }
     }
 
+    /// A tool call can wait on the daemon for the whole deadline. By then its
+    /// arguments have been moved into the request, and the frame they were
+    /// parsed from is not held beside them (#822).
+    #[test]
+    fn a_tool_call_awaiting_the_daemon_does_not_hold_its_raw_frame() {
+        const BODY: usize = 256 * 1024;
+        let mut env = SocketEnv::new("frame-held", Some("writer_agent"));
+        let held_at_send = Arc::new(Mutex::new(None));
+        let seen = held_at_send.clone();
+        env.serve(move |req| match req["op"].as_str().unwrap() {
+            "hello" => json!({"ok": true}),
+            // The shim has sent this and now only waits for the answer.
+            "send" => {
+                assert_eq!(req["body"].as_str().unwrap().len(), BODY);
+                *seen.lock().unwrap() = Some(held());
+                json!({"ok": true, "event_id": "$sent:x"})
+            }
+            other => panic!("unexpected op {other}"),
+        });
+        let frame = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": "safehouse_send",
+            "arguments": {"to": ["*"], "body": "b".repeat(BODY)},
+        }})
+        .to_string();
+        let mut out = Vec::new();
+
+        held_while(|| serve_stdio(frame.as_bytes(), &mut out, &env::temp_dir())).unwrap();
+
+        let reply: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+        let held = held_at_send.lock().unwrap().expect("the message is sent");
+        // The request keeps one copy of the body. The frame would be a second.
+        assert!(
+            held < (BODY + BODY / 2) as isize,
+            "{held} bytes held while waiting for the reply"
+        );
+    }
+
     #[test]
     fn build_cli_op_dispatches_by_subcommand() {
         let built = |sub: &str, flags: &[&str]| cli_command(sub, flags).unwrap().unwrap().op;
@@ -2942,24 +3136,8 @@ mod tests {
     // ---- opening an attachment (#366) ---------------------------------------
 
     use crate::media_fixture::fresh_base;
-    use base64::Engine as _;
+    use crate::media_reply::{b64, media_reply};
     use std::os::unix::fs::PermissionsExt;
-
-    fn b64(bytes: &[u8]) -> String {
-        base64::engine::general_purpose::STANDARD.encode(bytes)
-    }
-
-    /// A `fetch_media` reply in the shape the daemon sends.
-    fn media_reply(content_type: &str, name: &str, bytes: &[u8]) -> Value {
-        json!({
-            "ok": true,
-            "event_id": "$shot:example.org",
-            "content_type": content_type,
-            "name": name,
-            "size": bytes.len(),
-            "data_base64": b64(bytes),
-        })
-    }
 
     fn fetch_media_call(arguments: Value) -> Value {
         handle_tool_call(
@@ -3159,7 +3337,7 @@ mod tests {
         let png = b"\x89PNG\r\n\x1a\n\x00\x01".as_slice();
         let requests = env.serve_once(vec![
             json!({"ok": true, "ops": ["fetch_media"]}),
-            media_reply("image/png", "../../shot.png", png),
+            media_reply("$shot:example.org", "image/png", "../../shot.png", png),
         ]);
 
         let result = fetch_media_call(json!({"event_id": "$shot:example.org", "room": "ops"}));
@@ -3195,7 +3373,7 @@ mod tests {
         let mut env = SocketEnv::new("fetch-room", Some("reader_agent"));
         let requests = env.serve_once(vec![
             json!({"ok": true, "ops": ["fetch_media"]}),
-            media_reply("text/plain", "notes.txt", b"notes"),
+            media_reply("$shot:example.org", "text/plain", "notes.txt", b"notes"),
         ]);
         let invalid = [json!(42), Value::Null, json!(false), json!([]), json!({})];
         let mut frames = Vec::new();
@@ -3233,8 +3411,14 @@ mod tests {
     fn undelivered_fetch_media_removes_automatic_files() {
         let scratch = fresh_base();
         let frame = fetch_media_frame(1, json!({"event_id": "$shot:example.org"}));
-        let pdf = media_reply("application/pdf", "report.pdf", b"%PDF-1.7");
+        let pdf = media_reply(
+            "$shot:example.org",
+            "application/pdf",
+            "report.pdf",
+            b"%PDF-1.7",
+        );
         let long = media_reply(
+            "$shot:example.org",
             "text/plain",
             "log.txt",
             &vec![b'x'; media::INLINE_TEXT_MAX + 1],
@@ -3271,7 +3455,12 @@ mod tests {
         let mut env = SocketEnv::new("fetch-text", Some("reader_agent"));
         let requests = env.serve_once(vec![
             json!({"ok": true, "ops": ["fetch_media"]}),
-            media_reply("text/plain", "notes.txt", b"line one\nline two\n"),
+            media_reply(
+                "$shot:example.org",
+                "text/plain",
+                "notes.txt",
+                b"line one\nline two\n",
+            ),
         ]);
 
         let result = fetch_media_call(json!({"event_id": "$n:example.org"}));
@@ -3301,7 +3490,12 @@ mod tests {
         let pdf = b"%PDF-1.7 stub".as_slice();
         let requests = env.serve_once(vec![
             json!({"ok": true, "ops": ["fetch_media"]}),
-            media_reply("application/pdf", "../../report.pdf", pdf),
+            media_reply(
+                "$shot:example.org",
+                "application/pdf",
+                "../../report.pdf",
+                pdf,
+            ),
         ]);
         let scratch = fresh_base();
         let output = scratch.path().join("report.pdf");
@@ -3349,7 +3543,12 @@ mod tests {
     /// leaves no file behind.
     #[test]
     fn fetch_media_failures_are_reported_and_write_no_file() {
-        let good = media_reply("image/png", "p.png", b"\x89PNG\r\n\x1a\n");
+        let good = media_reply(
+            "$shot:example.org",
+            "image/png",
+            "p.png",
+            b"\x89PNG\r\n\x1a\n",
+        );
         let mut bad_base64 = good.clone();
         bad_base64["data_base64"] = json!("not base64!");
         let mut wrong_size = good.clone();
@@ -3491,7 +3690,7 @@ mod tests {
             .collect();
         let requests = env.serve_once(vec![
             json!({"ok": true, "ops": ["fetch_media"]}),
-            media_reply("image/png", "shot.png", &png),
+            media_reply("$shot:example.org", "image/png", "shot.png", &png),
         ]);
 
         let frame = fetch_media_frame(7, json!({"event_id": "$shot:example.org"}));
@@ -3536,7 +3735,7 @@ mod tests {
         // A daemon that accepts every op.
         let requests = env.serve(|request| match request["op"].as_str().unwrap() {
             "hello" => json!({"ok": true, "ops": []}),
-            "fetch_media" => media_reply("text/plain", "notes.txt", b"notes"),
+            "fetch_media" => media_reply("$shot:example.org", "text/plain", "notes.txt", b"notes"),
             _ => json!({"ok": true}),
         });
         let scratch = tempfile::tempdir().unwrap();
