@@ -2885,6 +2885,20 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_empty_consuming_check_has_nothing_to_acknowledge() {
+        let mut env = SocketEnv::new("ack-empty", Some("writer_agent"));
+        let daemon = FakeMailbox::start(&mut env, true, &[]);
+        let mut out = Vec::new();
+
+        mcp_check(json!({}), &mut out).unwrap();
+        let reply: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(reply["result"]["isError"], false);
+        assert!(cli_check(&["--consume"], &mut Vec::new()).unwrap());
+
+        assert_eq!(daemon.ops(), ["check", "check"]);
+    }
+
     /// Mail that arrives after the read is not covered by the `ack`.
     #[test]
     fn mail_arriving_before_the_acknowledgement_stays_unread() {
