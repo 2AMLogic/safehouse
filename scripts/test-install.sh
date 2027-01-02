@@ -91,7 +91,7 @@ chmod 0755 "$T/stub-daemon"
 # the stub daemon (STUB_DAEMON, set by run_installer) as safehoused.
 cp "$HERE/fixtures/stub-cargo.sh" "$T/bin/cargo"
 for cmd in systemctl launchctl; do
-	printf '#!/usr/bin/env bash\nexit 0\n' >"$T/bin/$cmd"
+	printf '#!/usr/bin/env bash\necho "%s $*" >>"%s"\n' "$cmd" "$T/service-calls" >"$T/bin/$cmd"
 done
 printf '#!/usr/bin/env bash\necho Linger=yes\n' >"$T/bin/loginctl"
 # The reachability probe is unreachable (exit 22). Given TEST_SAVE_CONFIG, it
@@ -123,7 +123,8 @@ except subprocess.TimeoutExpired:
 sys.exit(0 if rc == 0 else 1)'
 
 # run_installer [stub report mode] [config for the reachability probe to save]
-# — prints the installer's stdout, or dumps its stdout and stderr and returns 1.
+# [NAME=value ...] — prints the installer's stdout, or dumps its stdout and
+# stderr and returns 1. Any further arguments are added to its environment.
 # The watchdog caps the run so a regression can never hang the suite. It kills
 # a stalled installer outright, which skips the installer's EXIT trap, so TMPDIR
 # keeps the boot verification directory inside the fixture this suite removes
@@ -131,7 +132,7 @@ sys.exit(0 if rc == 0 else 1)'
 run_installer() {
 	local rc=0
 	(cd "$T/service" && exec env -i HOME="$T/home" PATH="$T/bin:/usr/bin:/bin" TMPDIR="$T" \
-		STUB_DAEMON="$T/stub-daemon" TEST_REPORT="${1:-}" TEST_SAVE_CONFIG="${2:-}" \
+		STUB_DAEMON="$T/stub-daemon" TEST_REPORT="${1:-}" TEST_SAVE_CONFIG="${2:-}" "${@:3}" \
 		python3 -c "$WATCHDOG" bash "$T/repo/scripts/install.sh") <<<"$STDIN" >"$T/out" 2>"$T/err" || rc=$?
 	if [ "$rc" -eq 124 ]; then
 		fail "installer did not exit within 120s; last output: $(tail -n 5 "$T/out" "$T/err")"
@@ -214,6 +215,8 @@ DEFAULT_SOCKET="$T/home/.local/state/safehoused/safehoused.sock"
 scenario "default config" "$DEFAULT_SOCKET"
 grep -q "^state_dir = \"$T/home/.local/state/safehoused\"$" "$CONFIG" ||
 	fail "fresh run did not write the default state_dir"
+[ "$(ls -A "${CONFIG%/*}")" = config.toml ] || fail "fresh run left more than config.toml in ${CONFIG%/*}"
+[ -n "$(find "$CONFIG" -perm 600)" ] || fail "fresh run did not write $CONFIG at 0600"
 
 # --- 2. custom state_dir (operator-edited config, with a space and a ') ------
 # The daemon puts the socket under the configured state_dir when socket_path
@@ -264,44 +267,78 @@ cp "$T/state-config" "$CONFIG"
 expect_rejected "empty report" "empty rpc socket" empty
 expect_rejected "unterminated report" "never reported its rpc socket" partial
 
-# --- a config saved while the prompts were open is left untouched ------------
-# The rerun check sees only what is there when the installer starts; the
-# reachability probe runs after the prompts and before the write, so its stub
-# stands in for a config saved in that window (#737). The installer must stop
-# there with the path named, before boot verification, and change no byte.
+# --- a config write that cannot complete stops the installer there -----------
+# expect_write_refused <label> [run_installer arguments] — a fresh run must fail
+# at the config write: no service call, no boot verification, no secret left
+# beside the config.
+expect_write_refused() {
+	local label=$1
+	shift
+	rm -f "$CONFIG" "$T/service-calls"
+	if run_installer "$@" >/dev/null 2>&1; then
+		fail "$label: installer succeeded"
+	fi
+	if grep -q 'Verifying boot' "$T/out" || [ -e "$T/service-calls" ]; then
+		fail "$label: installer went on to boot verification"
+	fi
+	if grep -rq '^password = ' "${CONFIG%/*}"; then
+		fail "$label: the password was left in ${CONFIG%/*}"
+	fi
+}
 SAVED="$T/saved-config"
 printf 'homeserver = "https://matrix.example.com"\nusername = "preserve-me"\n' >"$SAVED"
-rm -f "$CONFIG"
-if run_installer "" "$SAVED" >/dev/null 2>&1; then
-	fail "config saved during setup: installer succeeded"
-fi
+
+# The rerun check sees only what is there when the installer starts; the
+# reachability probe runs after the prompts and before the write, so its stub
+# stands in for a config saved in that window (#737).
+expect_write_refused "config saved during setup" "" "$SAVED"
 grep -qF "$CONFIG" "$T/err" || fail "config saved during setup: no diagnostic names $CONFIG: $(cat "$T/err")"
-if grep -q 'Verifying boot' "$T/out"; then
-	fail "config saved during setup: installer went on to boot verification"
-fi
 cmp "$SAVED" "$CONFIG" || fail "config saved during setup: installer modified the saved config"
 pass "config saved during setup: refused before boot verification, left as saved"
 
-# --- a failed chmod 600 on the fresh config stops before any secret is written
-# The chmod shares the subshell with the write (bash 3.2 would carry on past
-# its failure on its own), so a failure there must end the run with the
-# config still empty.
+# A save can also land during the write itself, as a rename over the path. A
+# chmod or ln stub does that right after the real command: once the installer
+# has made its file private but before any secret is written, or just as the
+# finished config appears. In automated setup the handoff is then the only copy
+# of the minted password, so it must survive.
+cat >"$T/repo/scripts/provision-host.sh" <<'STUB'
+#!/usr/bin/env bash
+(umask 077 && printf 'minted-password\n' >"$PROVISION_PASSWORD_FILE")
+echo USERNAME=minted-bot
+STUB
+chmod 0755 "$T/repo/scripts/provision-host.sh"
+for hook in chmod ln; do
+	label="config saved during the write, after $hook"
+	cat >"$T/bin/$hook" <<'STUB'
+#!/usr/bin/env bash
+"$(command -p -v "${0##*/}")" "$@" || exit
+if [ "${0##*/}" = ln ] || [ "${1:-}" = 600 ]; then
+	cp "$TEST_RENAME_CONFIG" "$HOME/saving"
+	mv "$HOME/saving" "$HOME/.config/safehoused/config.toml"
+fi
+STUB
+	command -p chmod 0755 "$T/bin/$hook"
+	STDIN=$'\nstub-recovery\n\n' expect_write_refused "$label" "" "" \
+		TEST_RENAME_CONFIG="$SAVED" SAFEHOUSE_HOST_LABEL=stub-host \
+		SAFEHOUSE_ADMIN_HOMESERVER=https://matrix.example.com SAFEHOUSE_ADMIN_USERNAME=stub-admin \
+		SAFEHOUSE_ADMIN_PASSWORD=stub-admin-password SAFEHOUSE_ADMIN_ROOM=stub-room
+	rm "$T/bin/$hook"
+	cmp "$SAVED" "$CONFIG" || fail "$label: installer modified the saved config"
+	handoff=$(sed -n 's/.*its handoff was kept in \(.*\) (0700).*/\1/p' "$T/err")
+	[ -n "$handoff" ] || fail "$label: no warning names the kept handoff: $(cat "$T/err")"
+	[ "$(cat "$handoff/password")" = minted-password ] || fail "$label: the minted password was lost"
+	pass "$label: refused, left as saved, minted password kept"
+done
+
+# A file that cannot be made private must never receive a secret.
 cat >"$T/bin/chmod" <<'STUB'
 #!/usr/bin/env bash
 [ "${1:-}" = 600 ] && exit 1
 exec "$(command -p -v chmod)" "$@"
 STUB
 chmod 0755 "$T/bin/chmod"
-rm -f "$CONFIG"
-if run_installer >/dev/null 2>&1; then
-	fail "chmod 600 failed: installer succeeded"
-fi
-if grep -q 'Verifying boot' "$T/out"; then
-	fail "chmod 600 failed: installer went on to boot verification"
-fi
-if grep -q '^password = ' "$CONFIG" 2>/dev/null; then
-	fail "chmod 600 failed: the password was written into $CONFIG"
-fi
+expect_write_refused "chmod 600 failed"
+[ ! -e "$CONFIG" ] || fail "chmod 600 failed: installer still created $CONFIG"
 rm "$T/bin/chmod"
 pass "chmod 600 failed: stopped before boot verification, no secret written"
 
