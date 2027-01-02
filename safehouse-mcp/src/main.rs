@@ -707,6 +707,13 @@ fn acknowledge(token: String) {
 /// holds the attachment's bytes, so those go to a private file and what is
 /// printed is the metadata and the path, with the untrusted marker on both
 /// streams as for `read`.
+///
+/// What goes to stderr is best effort (#729). By then the daemon has
+/// answered: one without `ack` has already marked the mail read, and a saved
+/// attachment is on disk. Nobody may be reading stderr, and stdout says the
+/// same in `untrusted_content`, so a failed write there is passed over. It
+/// must not stop the reply from being printed, change the exit status or
+/// skip the `ack`. Only stdout decides whether the reply was delivered.
 fn run_cli(sub: &str, command: CliCommand) -> Result<()> {
     let ok = run_cli_to(sub, command, &mut std::io::stdout(), &env::temp_dir())?;
     if ok {
@@ -742,11 +749,13 @@ fn run_cli_to(
     };
     let text = serde_json::to_string_pretty(&response.value)?;
     let fence = guard::returns_room_content(&op_name).then(|| guard::fence_for(&text));
+    // Not `eprint!`, which panics when stderr cannot be written.
+    let mut stderr = std::io::stderr();
     if let Some(fence) = &fence {
-        eprint!("{}", fence.open);
+        let _ = write!(stderr, "{}", fence.open);
     } else if op_name == "fetch_media" {
         if let Some(notice) = response.value["untrusted_content"].as_str() {
-            eprintln!("{notice}");
+            let _ = writeln!(stderr, "{notice}");
         }
     }
     // Each buffer goes at its last use (#784), so neither the parsed reply
@@ -758,7 +767,7 @@ fn run_cli_to(
     drop(text);
     stdout.flush()?;
     if let Some(fence) = fence {
-        eprint!("{}", fence.close);
+        let _ = write!(stderr, "{}", fence.close);
     }
     response.after_delivery.finish();
     Ok(ok)
