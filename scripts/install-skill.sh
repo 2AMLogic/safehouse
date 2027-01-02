@@ -60,12 +60,21 @@ if [ "$check" = 1 ]; then
     exit "$stale"
 fi
 
+mkdir -p "${targets[@]%/*}"
 for t in "${targets[@]}"; do
-    mkdir -p "${t%/*}"
+    if [[ ${t%/*} -ef ${SRC%/*} ]]; then
+        echo "install-skill: refusing to replace $SRC: $t is in the skill's own directory" >&2
+        exit 2
+    fi
+done
+
+for t in "${targets[@]}"; do
     # rm first: if $t is a symlink into some other checkout, replace the
     # link rather than writing through it.
-    rm -f "$t"
-    cp "$SRC" "$t"
+    if [[ $t == "${targets[0]}" || ! ${t%/*} -ef ${targets[0]%/*} ]]; then
+        rm -f "$t"
+        cp "$SRC" "$t"
+    fi
     echo "installed $t"
 done
 
