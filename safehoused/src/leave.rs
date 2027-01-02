@@ -31,7 +31,7 @@
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -40,7 +40,7 @@ use matrix_sdk::{
     ruma::{
         api::{client::membership::leave_room, error::ErrorKind},
         events::tag::{TagName, Tags},
-        MilliSecondsSinceUnixEpoch, OwnedUserId, RoomId, UserId,
+        MilliSecondsSinceUnixEpoch, OwnedRoomId, OwnedUserId, RoomId, UserId,
     },
     Client, HttpError, Room, RoomMemberships, RoomState, SqliteCryptoStore,
 };
@@ -250,10 +250,17 @@ pub fn systime_from_ms(ts: MilliSecondsSinceUnixEpoch) -> SystemTime {
 /// being left has a marker: opening a passphrase-protected store derives its
 /// key again, which takes noticeable time. Deliberately no `Debug`, like the
 /// boot secrets the passphrase comes from.
+///
+/// It also keeps the daemon's joins and leaves of one room apart
+/// ([`lock_room`]). The SDK writes the marker and the room's new state under
+/// its own state-store lock, which is private too, so a leave could otherwise
+/// find no marker while a join was about to write one.
 pub struct InviteMarkers {
     store_dir: PathBuf,
     passphrase: Option<String>,
     store: tokio::sync::OnceCell<SqliteCryptoStore>,
+    /// The rooms being joined or left right now.
+    rooms: Mutex<HashMap<OwnedRoomId, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl InviteMarkers {
@@ -264,6 +271,7 @@ impl InviteMarkers {
             store_dir: store_dir.into(),
             passphrase: passphrase.map(str::to_owned),
             store: tokio::sync::OnceCell::new(),
+            rooms: Mutex::new(HashMap::new()),
         }
     }
 
@@ -288,6 +296,28 @@ impl InviteMarkers {
             .await
             .with_context(|| format!("clearing the invite marker of {room_id}"))
     }
+}
+
+/// Wait until no other join or leave of `room_id` is under way, and hold off
+/// the next one until the guard is dropped. Other rooms are not affected.
+///
+/// Whoever joins or leaves a room holds this from before its request until the
+/// store has the outcome. The store then goes through the same joins and
+/// leaves as the server, in the same order, and a leave sees the marker of
+/// every join before it.
+///
+/// `None` without `markers`: there is then nothing to clear a marker with.
+pub async fn lock_room(
+    markers: Option<&InviteMarkers>,
+    room_id: &RoomId,
+) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+    let room = {
+        let mut rooms = markers?.rooms.lock().expect("room-lock mutex poisoned");
+        // An entry nobody else holds is neither locked nor waited for.
+        rooms.retain(|_, room| Arc::strong_count(room) > 1);
+        rooms.entry(room_id.to_owned()).or_default().clone()
+    };
+    Some(room.lock_owned().await)
 }
 
 /// `room_id`'s invite marker as the client itself sees it: the inviter, or
@@ -346,6 +376,8 @@ async fn clear_invite_marker(
 ///
 /// The invite marker is cleared first, as it is there. If that fails the room
 /// is still joined locally, and the caller can try again.
+///
+/// The caller holds [`lock_room`] for the room.
 pub async fn mark_left(
     client: &Client,
     room: &Room,
@@ -381,7 +413,9 @@ fn already_left(err: &HttpError) -> bool {
 /// the daemon stays in the older one (#760).
 ///
 /// One `/leave` request goes out, carrying the reason, which is exactly what
-/// the remaining members see in the `m.room.member` event. It is sent here
+/// the remaining members see in the `m.room.member` event. The client's retries
+/// are off for it: a refusal is the answer, rate limiting and server errors
+/// included, and whoever asked for the leave decides on another. It is sent here
 /// and not through `Room::leave()`, which in matrix-sdk 0.19 sends no reason
 /// and also leaves every predecessor of the room that it finds in the store.
 /// [`mark_left`] then makes the store's `Joined -> Left` transition, which is
@@ -391,6 +425,10 @@ fn already_left(err: &HttpError) -> bool {
 /// considers the daemon gone: the room is marked left and forgotten all the
 /// same. It is the one error the SDK's own leave tolerates. Any other failure,
 /// another 403 included, fails the leave and changes nothing in the store.
+///
+/// An invite to the room that arrives meanwhile is accepted after the leave is
+/// done, and a leave asked for while one is being accepted waits for the join
+/// ([`lock_room`]).
 pub async fn leave_and_forget(
     client: &Client,
     room: &Room,
@@ -398,13 +436,15 @@ pub async fn leave_and_forget(
     markers: Option<&InviteMarkers>,
 ) -> Result<()> {
     let room_id = room.room_id();
+    let _only_change = lock_room(markers, room_id).await;
     // Before the request, so that a store that will not open fails the leave
     // while the daemon is still in the room on both sides.
     marker_clearer(client, room_id, markers).await?;
 
     let mut request = leave_room::v3::Request::new(room_id.to_owned());
     request.reason = reason.map(str::to_owned);
-    match client.send(request).await {
+    let no_retry = client.request_config().disable_retry();
+    match client.send(request).with_request_config(no_retry).await {
         Ok(_) => {}
         Err(err) if already_left(&err) => println!(
             "safehoused: the server refused the leave of {room_id} with M_FORBIDDEN; \

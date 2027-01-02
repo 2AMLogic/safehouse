@@ -780,7 +780,7 @@ async fn start_routing(
 
     // #326: an invite that reached no handler is joined here, before the
     // loop starts — a room joined now is thread-replayed like any other.
-    join_pending_invites(client, &contexts.invite_allowlist).await;
+    join_pending_invites(client, &contexts.invite_allowlist, markers.map(Arc::as_ref)).await;
 
     // #201: the one-time boot check, before the thread replay below — a room
     // that emptied while this daemon was down is left here rather than having
@@ -1090,6 +1090,7 @@ async fn reconcile_left_rooms(client: &Client, markers: Option<&InviteMarkers>) 
         if server.contains(room.room_id()) {
             continue;
         }
+        let _only_change = leave::lock_room(markers, room.room_id()).await;
         match leave::mark_left(client, &room, markers).await {
             Ok(()) => println!(
                 "safehoused: evicted {} — left/forgotten out-of-band, server no longer lists it",
@@ -1112,7 +1113,11 @@ async fn reconcile_left_rooms(client: &Client, markers: Option<&InviteMarkers>) 
 /// invite, so the decision is the handler's own ([`accept_invite`]) and the
 /// allowlist costs no request. A join that failed on an earlier run is
 /// retried here, at every start; one that fails now is left for the next.
-async fn join_pending_invites(client: &Client, invite_allowlist: &Option<Vec<String>>) {
+async fn join_pending_invites(
+    client: &Client,
+    invite_allowlist: &Option<Vec<String>>,
+    markers: Option<&InviteMarkers>,
+) {
     for room in client.invited_rooms() {
         let inviter = match room.invite_details().await {
             Ok(invite) => invite.inviter_id,
@@ -1124,7 +1129,7 @@ async fn join_pending_invites(client: &Client, invite_allowlist: &Option<Vec<Str
                 continue;
             }
         };
-        accept_invite(&room, &inviter, invite_allowlist).await;
+        accept_invite(&room, &inviter, invite_allowlist, markers).await;
     }
 }
 
@@ -1534,7 +1539,15 @@ fn discard_new_store(store_dir: &std::path::Path) {
 /// The one place that decision is made, for an invite arriving live
 /// ([`on_invite`]) and one the store already holds ([`join_pending_invites`])
 /// alike, so the two cannot drift.
-async fn accept_invite(room: &Room, inviter: &UserId, invite_allowlist: &Option<Vec<String>>) {
+///
+/// The join waits for a leave of the same room that is under way, and holds off
+/// the next one until the store has recorded whose invite this was (#760).
+async fn accept_invite(
+    room: &Room,
+    inviter: &UserId,
+    invite_allowlist: &Option<Vec<String>>,
+    markers: Option<&InviteMarkers>,
+) {
     if let Some(allowlist) = invite_allowlist.as_ref() {
         if !allowlist.iter().any(|u| u == inviter.as_str()) {
             println!(
@@ -1550,6 +1563,7 @@ async fn accept_invite(room: &Room, inviter: &UserId, invite_allowlist: &Option<
         room.room_id(),
         inviter
     );
+    let _only_change = leave::lock_room(markers, room.room_id()).await;
     if let Err(err) = room.join().await {
         eprintln!("safehoused: joining {} failed: {err:#}", room.room_id());
     }
@@ -1573,7 +1587,8 @@ async fn on_invite(
     if event.state_key != own_user || room.state() != RoomState::Invited {
         return;
     }
-    accept_invite(&room, &event.sender, &invite_allowlist).await;
+    let markers = registry.invite_markers().map(Arc::as_ref);
+    accept_invite(&room, &event.sender, &invite_allowlist, markers).await;
 }
 
 /// Membership changes in rooms the daemon is already **joined** to (#201).
@@ -4551,6 +4566,11 @@ mod catch_up_tests {
         exits: Vec<Exit>,
         /// The status and body every `/leave` is refused with.
         refuse_leaves: Option<(u16, Value)>,
+        /// The same for the next `/leave` alone.
+        refuse_next_leave: Option<(u16, Value)>,
+        /// The request (`join` or `leave`) whose answer is held back, until
+        /// this is cleared. The request is recorded when it arrives.
+        hold: Option<&'static str>,
         /// Rooms the account has left: `/joined_rooms` no longer lists them.
         gone: Vec<String>,
     }
@@ -4676,6 +4696,35 @@ mod catch_up_tests {
         /// From now on `/leave` is refused with `status` and `body`.
         fn refuse_leaves(&self, status: u16, body: Value) {
             self.log.lock().unwrap().refuse_leaves = Some((status, body));
+        }
+
+        /// The next `/leave` is refused with `status` and `body`, and the ones
+        /// after it are not.
+        fn refuse_next_leave(&self, status: u16, body: Value) {
+            self.log.lock().unwrap().refuse_next_leave = Some((status, body));
+        }
+
+        /// From now on every `verb` request (`join` or `leave`) is recorded
+        /// and then waits for [`Self::release`].
+        fn hold(&self, verb: &'static str) {
+            self.log.lock().unwrap().hold = Some(verb);
+        }
+
+        /// Answer what [`Self::hold`] held back.
+        fn release(&self) {
+            self.log.lock().unwrap().hold = None;
+        }
+
+        /// Wait for the daemon to have sent `count` `/leave` and `/forget`
+        /// requests.
+        async fn wait_for_exits(&self, count: usize) {
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while self.exits().len() < count {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("the daemon never left");
         }
 
         /// Another client on the account leaves `room` and forgets it. The
@@ -4857,6 +4906,13 @@ mod catch_up_tests {
             .expect("room path")
     }
 
+    /// Wait for as long as the answer to `verb` is held back.
+    async fn while_held(log: &std::sync::Mutex<RoomLog>, verb: &str) {
+        while log.lock().unwrap().hold == Some(verb) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     async fn serve_one(
         stream: tokio::net::TcpStream,
         log: Arc<std::sync::Mutex<RoomLog>>,
@@ -4913,8 +4969,9 @@ mod catch_up_tests {
             // accepted an invite.
             ("POST", p) if p.starts_with("/_matrix/client/v3/rooms/") && p.ends_with("/join") => {
                 let room = room_of(p, "/join").to_owned();
+                log.lock().unwrap().joins.push(room.clone());
+                while_held(&log, "join").await;
                 let mut log = log.lock().unwrap();
-                log.joins.push(room.clone());
                 if log.refuse_joins {
                     (
                         403,
@@ -4938,10 +4995,18 @@ mod catch_up_tests {
                 };
                 let room = room_of(p, suffix).to_owned();
                 let sent = serde_json::from_slice(&body).expect("a JSON body");
+                log.lock().unwrap().exits.push((verb, room.clone(), sent));
+                while_held(&log, verb).await;
                 let mut log = log.lock().unwrap();
-                log.exits.push((verb, room.clone(), sent));
-                match log.refuse_leaves.clone() {
-                    Some(refusal) if verb == "leave" => refusal,
+                let refusal = match verb {
+                    "leave" => log
+                        .refuse_next_leave
+                        .take()
+                        .or_else(|| log.refuse_leaves.clone()),
+                    _ => None,
+                };
+                match refusal {
+                    Some(refusal) => refusal,
                     _ => {
                         if verb == "leave" {
                             log.gone.push(room);
@@ -5069,10 +5134,20 @@ mod catch_up_tests {
 
     /// A client on the store in `dir`, with the daemon's session restored.
     async fn open_store(hs: &Homeserver, dir: &Path) -> Client {
+        let no_retry = matrix_sdk::config::RequestConfig::new().disable_retry();
+        open_store_with(hs, dir, no_retry).await
+    }
+
+    /// [`open_store`] for a client that sends its requests as `config` says.
+    async fn open_store_with(
+        hs: &Homeserver,
+        dir: &Path,
+        config: matrix_sdk::config::RequestConfig,
+    ) -> Client {
         let client = Client::builder()
             .homeserver_url(&hs.url)
             .sqlite_store(dir.join("store"), None)
-            .request_config(matrix_sdk::config::RequestConfig::new().disable_retry())
+            .request_config(config)
             .build()
             .await
             .expect("client");

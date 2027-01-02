@@ -15,6 +15,15 @@ fn created_to_replace_fleet() -> Value {
     })
 }
 
+/// The daemon's account joining [`OTHER_ROOM`] again, as `/sync` reports it.
+fn rejoined() -> Value {
+    json!({
+        "type": "m.room.member", "state_key": BOT, "sender": BOT,
+        "event_id": "$rejoined", "origin_server_ts": 4,
+        "content": {"membership": "join"},
+    })
+}
+
 fn other_room() -> &'static RoomId {
     <&RoomId>::try_from(OTHER_ROOM).expect("room id")
 }
@@ -100,6 +109,19 @@ impl Daemon {
             Some(inviter),
             "the premise: the SDK recorded whose invite the daemon accepted"
         );
+    }
+
+    /// Run the live sync loop for as long as `work` takes. The loop waits for
+    /// the handler that accepts an invite, so a join that is held up has to
+    /// be looked at while the loop runs. What `work` needs from `/sync` must
+    /// be there already: a poll the homeserver holds does not wake for it.
+    async fn sync_during(&mut self, work: impl std::future::Future<Output = ()>) {
+        tokio::select! {
+            result = resilient_sync(&self.client, &self.contexts, &mut self.rooms) => {
+                panic!("the sync loop exited: {result:?}")
+            }
+            () = work => {}
+        }
     }
 }
 
@@ -346,11 +368,7 @@ async fn leaving_a_room_clears_the_record_of_who_invited_the_daemon_to_it() {
     );
 
     // Another client on the account joins the room again.
-    hs.join_other_elsewhere(json!({
-        "type": "m.room.member", "state_key": BOT, "sender": BOT,
-        "event_id": "$rejoined", "origin_server_ts": 4,
-        "content": {"membership": "join"},
-    }));
+    hs.join_other_elsewhere(rejoined());
     hs.post(human("$meanwhile", None, "meanwhile"));
     daemon.sync_until_caught_up(&hs).await;
     assert_eq!(
@@ -433,5 +451,153 @@ async fn a_room_whose_invite_marker_cannot_be_cleared_stays_joined_in_the_store(
         Some(INVITER)
     );
     drop(daemon);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// #760: one `/leave` goes out however the server refuses it. The client here
+/// has the daemon's own request settings, under which the SDK sends a request
+/// again after any of these refusals; the second `/leave` would succeed.
+#[tokio::test]
+async fn a_refused_leave_is_not_sent_again() {
+    let (hs, dir, daemon) = in_an_upgraded_room().await;
+    drop(daemon);
+    // What `boot`'s client has: it sets no request configuration.
+    let client = open_store_with(&hs, &dir, matrix_sdk::config::RequestConfig::new()).await;
+    let room = client.get_room(other_room()).expect("the room");
+    let markers = InviteMarkers::new(dir.join("store"), None);
+    let in_both_rooms = (Some(RoomState::Joined), Some(RoomState::Joined));
+
+    let mut sent = Vec::new();
+    for (status, errcode) in [
+        (403, "M_LIMIT_EXCEEDED"),
+        (429, "M_LIMIT_EXCEEDED"),
+        (503, "M_UNKNOWN"),
+    ] {
+        hs.refuse_next_leave(status, json!({"errcode": errcode, "error": "refused"}));
+
+        let left = leave::leave_and_forget(&client, &room, None, Some(&markers)).await;
+
+        sent.push(leave_of_the_other_room(None));
+        assert_eq!(hs.exits(), sent, "{status} {errcode}: one leave, no forget");
+        assert!(left.is_err(), "{status} {errcode}: the leave fails");
+        assert_eq!(memberships(&client), in_both_rooms, "{status} {errcode}");
+    }
+    drop((room, client));
+    assert_eq!(
+        memberships(&reopened(&hs, &dir).await),
+        in_both_rooms,
+        "and the store holds the same once reopened"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// #760: a leave that overlaps the accepting of an invite to the same room
+/// still ends with no record of the inviter. The join is caught between the
+/// server's answer and the SDK's write of the marker, where a leave that did
+/// not wait for it would find no marker to clear.
+#[tokio::test]
+async fn a_leave_during_a_join_clears_the_record_of_who_invited_the_daemon() {
+    let hs = Homeserver::start().await;
+    let dir = test_support::tempdir("safehoused-leave-test");
+    let mut daemon = Daemon::start(&hs, &dir).await;
+    daemon.sync_until_caught_up(&hs).await;
+    let client = daemon.client.clone();
+    let registry = daemon.contexts.registry.clone();
+    hs.hold("join");
+    hs.invite(OTHER_ROOM, INVITER);
+    let overlap = async {
+        hs.wait_for_joins(1).await;
+        // The marker is a write to this database, so it waits for this one.
+        let crypto_store = dir.join("store").join("matrix-sdk-crypto.sqlite3");
+        let writer = rusqlite::Connection::open(crypto_store).expect("the crypto store");
+        writer.execute_batch("BEGIN IMMEDIATE").expect("a write");
+        hs.release();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            memberships(&client).1,
+            Some(RoomState::Invited),
+            "the premise: the join is not in the store yet"
+        );
+
+        let room = client.get_room(other_room()).expect("the room");
+        let markers = registry.invite_markers().map(Arc::as_ref);
+        let ((), left) = tokio::join!(
+            async {
+                // Long enough for a leave that does not wait to get past its
+                // marker check.
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let sent_during_the_join = hs.exits();
+                writer.execute_batch("ROLLBACK").expect("the write ends");
+                assert_eq!(sent_during_the_join, [], "the leave waits for the join");
+            },
+            leave::leave_and_forget(&client, &room, None, markers),
+        );
+        left.expect("left");
+    };
+    daemon.sync_during(overlap).await;
+
+    assert_eq!(invite_marker(&client).await, None, "after leaving");
+    assert_eq!(memberships(&client).1, None);
+    assert_eq!(
+        hs.exits(),
+        [
+            leave_of_the_other_room(None),
+            ("forget", OTHER_ROOM.to_owned(), json!({})),
+        ]
+    );
+    drop((client, daemon));
+    let store = reopened(&hs, &dir).await;
+    assert_eq!(invite_marker(&store).await, None, "once reopened");
+    assert_eq!(memberships(&store).1, None, "once reopened");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// #760: the other way round. An invite that arrives while the room is being
+/// left is accepted once the leave is done, so the daemon ends up in the room
+/// in the store as it does on the server, and the earlier inviter is not the
+/// one on record.
+#[tokio::test]
+async fn an_invite_during_a_leave_is_accepted_after_it() {
+    let (hs, dir, mut daemon) = invited_to_the_other_room(INVITER).await;
+    let mut agent = Agent::connect(&daemon).await;
+    let client = daemon.client.clone();
+    let until_the_other_room_is = async |state: RoomState| {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while memberships(&client).1 != Some(state) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the room never became {state:?} in the store"));
+    };
+    hs.hold("leave");
+    let leaving = tokio::spawn(async move { agent.leave_the_other_room(None).await });
+    hs.wait_for_exits(1).await;
+    // The account was taken out of the room elsewhere, and invited again.
+    hs.invite(OTHER_ROOM, HUMAN);
+    let overlap = async {
+        until_the_other_room_is(RoomState::Invited).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(hs.joins().len(), 1, "the new join waits for the leave");
+        hs.release();
+        let reply = leaving.await.expect("the leave");
+        assert_eq!(reply["ok"], true, "{reply}");
+        hs.wait_for_joins(2).await;
+        until_the_other_room_is(RoomState::Joined).await;
+    };
+    daemon.sync_during(overlap).await;
+
+    // The SDK saves a room it had forgotten once `/sync` lists it.
+    hs.join_other_elsewhere(rejoined());
+    hs.post(human("$meanwhile", None, "meanwhile"));
+    daemon.sync_until_caught_up(&hs).await;
+    drop((client, daemon));
+    let store = reopened(&hs, &dir).await;
+    assert_eq!(memberships(&store).1, Some(RoomState::Joined));
+    assert_ne!(
+        invite_marker(&store).await.as_deref(),
+        Some(INVITER),
+        "the earlier inviter"
+    );
     let _ = std::fs::remove_dir_all(dir);
 }

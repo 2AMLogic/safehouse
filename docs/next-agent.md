@@ -87,6 +87,10 @@ See `decisions.md` for all nineteen (D1–D19) with rationale. The load-bearing 
     whose invite the daemon accepted, which lets that user supply the room's older keys for a
     day. The SDK's call for that is private, so `leave::InviteMarkers` deletes the row through a
     second handle on the crypto store, opened on first need with the store passphrase.
+    The SDK writes that row and the room's state under a lock it keeps private, so anything that
+    joins or leaves a room holds `leave::lock_room` from its request until the store is updated.
+    That `/leave` also turns off the client's retries: the SDK's default resends it after a 429, a
+    5xx or any `M_LIMIT_EXCEEDED`.
 
 ## Recommended first moves (in order)
 
