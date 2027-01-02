@@ -28,6 +28,7 @@ use std::{
     fs,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
+    range::Range,
 };
 
 use serde::de::DeserializeOwned;
@@ -185,82 +186,28 @@ pub fn config_dir(config_path: &Path) -> PathBuf {
 /// (case, percent-encoding, trailing slashes), and the operator should see the
 /// URL they wrote, minus the secrets.
 pub fn redact_url(url: &str) -> String {
-    let Some(scheme_end) = url.find("://") else {
-        return url.to_owned();
-    };
-    let authority_start = scheme_end + 3;
-    let rest = &url[authority_start..];
-    let authority_len = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let (authority, tail) = rest.split_at(authority_len);
-
-    let mut out = String::with_capacity(url.len());
-    out.push_str(&url[..authority_start]);
-    match authority.rfind('@') {
-        Some(at) => {
-            out.push_str(REDACTED);
-            out.push_str(&authority[at..]);
-        }
-        None => out.push_str(authority),
-    }
-
-    let (before_fragment, fragment) = match tail.find('#') {
-        Some(i) => tail.split_at(i),
-        None => (tail, ""),
-    };
-    match before_fragment.find('?') {
-        Some(q) => {
-            out.push_str(&before_fragment[..=q]);
-            out.push_str(&redact_params(&before_fragment[q + 1..]));
-        }
-        None => out.push_str(before_fragment),
-    }
-    if let Some(fragment) = fragment.strip_prefix('#') {
-        // OAuth-style `#access_token=...` fragments get the same treatment.
-        out.push('#');
-        out.push_str(&redact_params(fragment));
-    }
-    out
+    redact_string(url, &[])
 }
 
-fn redact_params(params: &str) -> String {
-    params
-        .split('&')
-        .map(|pair| match pair.split_once('=') {
-            Some((name, _)) if is_sensitive_param(name) => format!("{name}={REDACTED}"),
-            _ => pair.to_owned(),
-        })
-        .collect::<Vec<_>>()
-        .join("&")
-}
-
-/// The secret parts of a URL — its userinfo (whole, and the password half) and
-/// every sensitive parameter value — for value-based redaction elsewhere.
-fn url_secret_parts(url: &str) -> Vec<String> {
-    let mut parts = Vec::new();
-    let Some(scheme_end) = url.find("://") else {
-        return parts;
-    };
-    let rest = &url[scheme_end + 3..];
+/// Borrow the userinfo and sensitive parameter values in source order. Both
+/// secret collection and masking use these exact slices of the original URL.
+fn url_secret_parts(url: &str) -> (Option<&str>, impl Iterator<Item = &str>) {
+    let rest = url.split_once("://").map_or("", |(_, rest)| rest);
     let authority_len = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let (authority, tail) = rest.split_at(authority_len);
-    if let Some(at) = authority.rfind('@') {
-        let userinfo = &authority[..at];
-        parts.push(userinfo.to_owned());
-        if let Some((_, password)) = userinfo.split_once(':') {
-            parts.push(password.to_owned());
-        }
-    }
+    let userinfo = authority.rsplit_once('@').map(|(info, _)| info);
+
     let (before_fragment, fragment) = tail.split_once('#').unwrap_or((tail, ""));
     let query = before_fragment.split_once('?').map_or("", |(_, q)| q);
-    for pair in query.split('&').chain(fragment.split('&')) {
-        if let Some((name, value)) = pair.split_once('=') {
-            if is_sensitive_param(name) {
-                parts.push(value.to_owned());
-            }
-        }
-    }
-    parts.retain(|p| !p.is_empty());
-    parts
+    // OAuth-style `#access_token=...` fragments get the same treatment.
+    let params = query
+        .split('&')
+        .chain(fragment.split('&'))
+        .filter_map(|pair| {
+            let (name, value) = pair.split_once('=')?;
+            is_sensitive_param(name).then_some(value)
+        });
+    (userinfo, params)
 }
 
 // ---- document redaction ------------------------------------------------------
@@ -281,7 +228,16 @@ pub fn collect_secret_values(doc: &Value, fields: &[SecretField]) -> Vec<String>
         };
         match field.kind {
             SecretKind::Whole => secrets.push(value.clone()),
-            SecretKind::Url => secrets.extend(url_secret_parts(value)),
+            SecretKind::Url => {
+                let (userinfo, params) = url_secret_parts(value);
+                if let Some(info) = userinfo {
+                    secrets.push(info.to_owned());
+                    if let Some((_, password)) = info.split_once(':') {
+                        secrets.push(password.to_owned());
+                    }
+                }
+                secrets.extend(params.map(str::to_owned));
+            }
         }
     }
     secrets.retain(|s| !s.is_empty());
@@ -322,23 +278,54 @@ fn redact_node(node: &mut Value, under_sensitive_key: bool, secrets: &[String]) 
     }
 }
 
-/// A string under a non-sensitive key: hidden whole if it *is* a secret or
-/// contains one (long enough to check), otherwise returned with only its URL
-/// secrets removed.
-///
-/// Whole rather than the secret swapped out — the swap runs one secret at a
-/// time over the previous one's output, so with overlapping secrets (`pw` and
-/// `pw-recovery`) the shorter went first and left the rest of the longer one
-/// in the output (#689). One membership test per value cannot do that, and
-/// the text around a repeated secret is not worth the risk.
+/// Match against the original string (#689). Masking a URL first can split
+/// a passphrase at a delimiter such as `#`, leaving its suffix visible. Keep
+/// the URL readable only if every match fits entirely inside a masked field.
 fn redact_string(s: &str, secrets: &[String]) -> String {
-    let out = redact_url(s);
+    let (userinfo, params) = url_secret_parts(s);
+    let masks: Vec<_> = userinfo
+        .into_iter()
+        .chain(params)
+        .map(|part| {
+            s.substr_range(part)
+                .expect("URL part is a slice of the input")
+        })
+        .collect();
     if secrets.iter().any(|secret| {
-        secret == s || (secret.len() >= MIN_SUBSTRING_SECRET_LEN && out.contains(secret.as_str()))
+        secret == s
+            || (secret.len() >= MIN_SUBSTRING_SECRET_LEN && has_unmasked_match(s, secret, &masks))
     }) {
         return REDACTED.to_owned();
     }
+
+    let mut out = String::with_capacity(s.len());
+    let mut cursor = 0;
+    for mask in masks {
+        out.push_str(&s[cursor..mask.start]);
+        out.push_str(REDACTED);
+        cursor = mask.end;
+    }
+    out.push_str(&s[cursor..]);
     out
+}
+
+/// Check all occurrences, including ones that overlap another occurrence
+/// of the same secret. The masks are disjoint and in source order.
+fn has_unmasked_match(s: &str, secret: &str, masks: &[Range<usize>]) -> bool {
+    let mut masks = masks.iter();
+    let mut from = 0;
+    while let Some(i) = s[from..].find(secret) {
+        let start = from + i;
+        let Some(mask) = masks.find(|m| m.contains(&start)) else {
+            return true;
+        };
+        if start + secret.len() > mask.end {
+            return true;
+        }
+        // Skip all starts that would fit, but check for a match crossing the end.
+        from = s.ceil_char_boundary(mask.end - secret.len() + 1);
+    }
+    false
 }
 
 /// Render a parsed document as TOML, redacted unless `redact` is false.
@@ -604,15 +591,14 @@ mod tests {
 
     #[test]
     fn overlapping_secrets_that_do_not_contain_each_other_are_each_hidden() {
-        // #689: the two share `bravo-charlie`; neither is a substring of the
-        // other, so no sort order can make one replacement spoil the next.
-        // A value carrying either one is still hidden whole.
+        // In `both` the matches share the same bytes. Replacing either
+        // secret first would leave part of the other visible (#689).
         let doc: Value = toml::from_str(
             "store_passphrase = \"alpha-bravo-charlie\"\n\
              recovery_passphrase = \"bravo-charlie-delta\"\n\
              a = \"x alpha-bravo-charlie y\"\n\
              b = \"x bravo-charlie-delta y\"\n\
-             both = \"alpha-bravo-charlie bravo-charlie-delta\"\n\
+             both = \"x alpha-bravo-charlie-delta y\"\n\
              shared = \"x bravo-charlie y\"\n",
         )
         .unwrap();
@@ -634,6 +620,26 @@ mod tests {
         assert!(out.contains("both = \"REDACTED\""), "{out}");
         // The shared fragment is not itself a configured secret and stays.
         assert!(out.contains("shared = \"x bravo-charlie y\""), "{out}");
+    }
+
+    #[test]
+    fn url_stays_readable_only_when_every_match_is_fully_masked() {
+        // Repeated matches fully inside userinfo, query and fragment values.
+        let secrets = ["éclair".to_owned()];
+        assert_eq!(
+            redact_string("https://user:éclair@h/?key=éclair&x=1#sig=éclair", &secrets),
+            "https://REDACTED@h/?key=REDACTED&x=1#sig=REDACTED"
+        );
+        // This match starts before the masked value.
+        assert_eq!(
+            redact_string("https://h/?key=éclair", &["key=éclair".to_owned()]),
+            REDACTED
+        );
+        // The second occurrence overlaps the first and extends into the host.
+        assert_eq!(
+            redact_string("https://demo@demo@demo/", &["demo@demo".to_owned()]),
+            REDACTED
+        );
     }
 
     #[test]
