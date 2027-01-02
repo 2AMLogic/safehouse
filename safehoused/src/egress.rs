@@ -1887,18 +1887,16 @@ mod tests {
 
         let mut closed = tokio::net::TcpStream::connect(addr).await.unwrap();
         closed
-            .write_all(b"GET /landing HTTP/1.1\r\nhost: target\r\n")
+            .write_all(b"GET /landing HTTP/1.1\r\nhost: target\r\n\r")
             .await
             .unwrap();
-        drop(closed);
-
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while seen.lock().await.len() < 2 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("the server records both connections");
+        closed.shutdown().await.unwrap();
+        reply.clear();
+        tokio::time::timeout(Duration::from_secs(5), closed.read_to_string(&mut reply))
+            .await
+            .expect("the server closes the incomplete connection")
+            .unwrap();
+        assert!(reply.is_empty(), "{reply}");
         assert_eq!(
             *seen.lock().await,
             [

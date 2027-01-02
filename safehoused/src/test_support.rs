@@ -271,10 +271,7 @@ pub(crate) fn element_edit(target: &str, new_body: &str) -> Value {
 /// the catch-up one in `main.rs`, the RPC one in `rpc.rs` and the egress mock
 /// sink (#825). It borrows the caller's buffered reader because a fixture
 /// may keep reading the same stream after the request — to notice a client
-/// dropped during a long poll, or to stall a send. An EOF mid-head reads as
-/// an empty line, which a header loop alone cannot tell from the blank line
-/// that ends a head, so the caller gets `None` rather than a request with no
-/// method or path (#633).
+/// dropped during a long poll, or to stall a send.
 pub(crate) async fn read_http_request<R>(reader: &mut R) -> Option<(String, Vec<u8>)>
 where
     R: AsyncBufRead + Unpin,
@@ -283,11 +280,10 @@ where
     let mut content_length = 0usize;
     loop {
         let mut line = String::new();
-        match reader.read_line(&mut line).await {
-            Ok(0) | Err(_) => return None,
-            Ok(_) => {}
-        }
-        let trimmed = line.trim_end();
+        reader.read_line(&mut line).await.ok()?;
+        // At EOF read_line can return just the '\r' of the final CRLF.
+        // Require the newline before trimming the line to test for a blank.
+        let trimmed = line.strip_suffix('\n')?.trim_end();
         if trimmed.is_empty() {
             break;
         }
@@ -442,14 +438,15 @@ mod tests {
 
     #[tokio::test]
     async fn http_request_reader_refuses_a_connection_that_closes_mid_request() {
-        let partials: [&[u8]; 3] = [
+        let partials: [&[u8]; 4] = [
             b"",
             b"GET /landing HTTP/1.1\r\nhost: sink\r\n",
+            b"GET /landing HTTP/1.1\r\nhost: sink\r\n\r",
             b"PUT /send HTTP/1.1\r\nhost: sink\r\nContent-Length: 5\r\n\r\nhel",
         ];
         for partial in partials {
             let read = read_http_request(&mut std::io::Cursor::new(partial)).await;
-            assert!(read.is_none(), "{}", String::from_utf8_lossy(partial));
+            assert!(read.is_none(), "{:?}", String::from_utf8_lossy(partial));
         }
     }
 }
