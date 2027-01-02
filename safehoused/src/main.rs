@@ -487,7 +487,7 @@ async fn main() -> ExitCode {
 }
 
 async fn run() -> Result<()> {
-    let (config, config_dir) = load_config()?;
+    let (mut config, config_dir) = load_config()?;
     // Advisory only — boot continues either way. A stale schema means a
     // field like `egress` (#30) may exist that this config predates and
     // never picked up automatically, since `scripts/install.sh` is
@@ -531,7 +531,7 @@ async fn run() -> Result<()> {
     // state lock; refusing a feed with no deny patterns does not.
     let egress_config = config
         .egress
-        .clone()
+        .take()
         .map(|cfg| {
             let cfg = egress::resolve_sink_url(cfg, &config_dir)?;
             egress::validate_egress_config(&cfg)?;
@@ -544,12 +544,12 @@ async fn run() -> Result<()> {
     // wiring after `boot()`, which is where the client they attach to exists.
     let transcriber = config
         .transcribe
-        .clone()
+        .take()
         .map(|cfg| Transcriber::open(cfg).context("initializing transcription"))
         .transpose()?;
     let synthesizer = config
         .tts
-        .clone()
+        .take()
         .map(|cfg| Synthesizer::open(cfg).context("initializing text-to-speech"))
         .transpose()?;
     // #309: one process per state directory. Taken after the checks above,
@@ -567,14 +567,14 @@ async fn run() -> Result<()> {
 
     let mailbox_path = config
         .mailbox_path
-        .clone()
+        .take()
         .unwrap_or_else(|| config.state_dir.join("mailbox.sqlite3"));
     let mailbox = Mailbox::open(&mailbox_path)
         .with_context(|| format!("opening mailbox store {}", mailbox_path.display()))?;
-    let registry = Registry::new(config.personas.clone(), mailbox);
+    let registry = Registry::new(std::mem::take(&mut config.personas), mailbox);
     let socket_path = config
         .socket_path
-        .clone()
+        .take()
         .unwrap_or_else(|| config.state_dir.join("safehoused.sock"));
 
     // Optional public-feed egress (#30). Built only when configured (its boot
@@ -648,12 +648,17 @@ async fn run() -> Result<()> {
 
     let contexts = HandlerContexts {
         registry: registry.clone(),
-        invite_allowlist: Arc::new(config.invite_allowlist.clone()),
+        invite_allowlist: Arc::new(config.invite_allowlist.take()),
         unknown_persona_ack: config.unknown_persona_ack,
         egress,
         transcriber,
         alone_watch,
     };
+    // #790: nothing below reads either, and the sync loop runs for as long as
+    // the daemon does. Dropped here so the login password and both passphrases
+    // are not held until shutdown. This ends ownership; it does not wipe memory.
+    drop(secrets);
+    drop(config);
     let mut rooms = start_routing(&client, &contexts, catch_up).await;
     let transcription = rooms.deferred.stopper();
     let start_rpc = |stop| tokio::spawn(rpc::serve(client.clone(), registry, socket_path, stop));
