@@ -67,6 +67,12 @@ use std::{
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Map, Value};
 
+// Only the socket, persona and deadline override belong to the daemon fixture.
+#[cfg(not(test))]
+use std::env as daemon_env;
+#[cfg(test)]
+use tests::daemon_env;
+
 /// Message `type` values this shim can fully construct — the subset of
 /// `safehoused::envelope::KNOWN_TYPES` that needs no field the CLI has no flag
 /// for (hence no `completion`, which requires a `completion-v1` `meta`).
@@ -193,6 +199,9 @@ fn serve_stdio(input: impl BufRead, output: &mut impl Write, temp_dir: &Path) ->
             Ok(v) => v,
             Err(_) => continue,
         };
+        // `msg` owns everything it needs, and a tool call can wait on the daemon
+        // for a long time: do not hold the raw frame beside it (#822).
+        drop(line);
         let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
         // Only a missing id denotes a notification. Echo an explicit null.
         let Some(id) = msg.get("id") else { continue };
@@ -919,11 +928,11 @@ fn daemon_call(mut op: Value) -> Result<(Value, Option<String>)> {
             bail!("{op_name} `{field}` must be a string");
         }
     }
-    let socket = env::var("SAFEHOUSED_SOCKET").context("SAFEHOUSED_SOCKET must be set")?;
+    let socket = daemon_env::var("SAFEHOUSED_SOCKET").context("SAFEHOUSED_SOCKET must be set")?;
     let persona = if op_name == "status" {
         None
     } else {
-        Some(env::var("SAFEHOUSE_PERSONA").context("SAFEHOUSE_PERSONA must be set")?)
+        Some(daemon_env::var("SAFEHOUSE_PERSONA").context("SAFEHOUSE_PERSONA must be set")?)
     };
     let deadline = deadline::Deadline::for_op(&op)?;
     let stream = deadline
@@ -1920,36 +1929,57 @@ mod tests {
 
     // ---- `status` needs no persona (#300) ---------------------------------
 
-    /// Serializes the tests that touch the process-wide environment
-    /// `daemon_call` reads: the harness runs tests on parallel threads and
-    /// `env` is global.
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    /// `daemon_call` reads all three settings before spawning the connect
+    /// thread. An invalid inherited timeout would fail the call before it
+    /// could reach either kind of fixture (#725).
+    pub(super) mod daemon_env {
+        use std::{cell::RefCell, env::VarError, ffi::OsString};
 
-    /// The process-wide state one socket test touches: `SAFEHOUSED_SOCKET`
-    /// and `SAFEHOUSE_PERSONA`, plus the fixture's socket file and the worker
-    /// that [`SocketEnv::serve`] or [`SocketEnv::serve_once`] starts. All of
-    /// it is cleared again on drop, so a failed assertion can't strand any of
-    /// it for the next test.
+        thread_local! {
+            pub(super) static SOCKET: RefCell<Option<OsString>> = const { RefCell::new(None) };
+            pub(super) static PERSONA: RefCell<Option<OsString>> = const { RefCell::new(None) };
+        }
+
+        pub fn var_os(name: &str) -> Option<OsString> {
+            match name {
+                "SAFEHOUSED_SOCKET" => SOCKET.with_borrow(Clone::clone),
+                "SAFEHOUSE_PERSONA" => PERSONA.with_borrow(Clone::clone),
+                crate::deadline::ENV_VAR => None,
+                _ => panic!("unexpected daemon setting {name}"),
+            }
+        }
+
+        pub fn var(name: &str) -> Result<String, VarError> {
+            var_os(name)
+                .ok_or(VarError::NotPresent)?
+                .into_string()
+                .map_err(VarError::NotUnicode)
+        }
+    }
+
+    /// Limit the number of file descriptors used by parallel socket tests.
+    static SOCKET_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Owns this thread's settings, the socket file and the worker started by
+    /// [`SocketEnv::serve`] or [`SocketEnv::serve_once`]. Cleans up all three
+    /// on drop, even if a test assertion fails.
     struct SocketEnv {
         socket: PathBuf,
         worker: Option<JoinHandle<()>>,
-        _env: MutexGuard<'static, ()>,
+        _lock: MutexGuard<'static, ()>,
     }
 
     impl SocketEnv {
         fn new(tag: &str, persona: Option<&str>) -> Self {
-            let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let lock = SOCKET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let socket =
                 env::temp_dir().join(format!("safehouse-mcp-{tag}-{}.sock", std::process::id()));
-            env::set_var("SAFEHOUSED_SOCKET", &socket);
-            match persona {
-                Some(p) => env::set_var("SAFEHOUSE_PERSONA", p),
-                None => env::remove_var("SAFEHOUSE_PERSONA"),
-            }
+            daemon_env::SOCKET.set(Some(socket.clone().into_os_string()));
+            daemon_env::PERSONA.set(persona.map(Into::into));
             Self {
                 socket,
                 worker: None,
-                _env: lock,
+                _lock: lock,
             }
         }
 
@@ -2051,8 +2081,8 @@ mod tests {
                     _ => Ok(worker.join()),
                 }
             });
-            env::remove_var("SAFEHOUSED_SOCKET");
-            env::remove_var("SAFEHOUSE_PERSONA");
+            daemon_env::SOCKET.set(None);
+            daemon_env::PERSONA.set(None);
             let _ = std::fs::remove_file(&self.socket);
             // A test that is already failing reports its own panic. A second
             // one from here would abort the whole run.
@@ -2065,6 +2095,57 @@ mod tests {
                 Some(Ok(Ok(()))) | None => {}
             }
         }
+    }
+
+    #[test]
+    fn socket_settings_are_local_to_the_fixture_thread() {
+        const NAMES: [&str; 3] = ["SAFEHOUSED_SOCKET", "SAFEHOUSE_PERSONA", deadline::ENV_VAR];
+        let inherited = NAMES.map(env::var_os);
+        let settings = || NAMES.map(daemon_env::var_os);
+        let unset = [None, None, None];
+
+        for fails in [false, true] {
+            let outcome = std::panic::catch_unwind(|| {
+                let fixture = SocketEnv::new("settings", Some("reader_agent"));
+                assert_eq!(
+                    settings(),
+                    [
+                        Some(fixture.socket.clone().into_os_string()),
+                        Some("reader_agent".into()),
+                        None,
+                    ]
+                );
+                assert_eq!(NAMES.map(env::var_os), inherited);
+                assert_eq!(std::thread::spawn(settings).join().unwrap(), unset);
+                assert!(!fails, "a failed assertion");
+            });
+            assert_eq!(outcome.is_err(), fails);
+            assert_eq!(settings(), unset);
+            assert_eq!(NAMES.map(env::var_os), inherited);
+        }
+    }
+
+    /// #725: exercise cleanup and a real handshake with all three variables
+    /// set, without changing the environment of other tests in this process.
+    #[test]
+    fn socket_tests_ignore_inherited_daemon_settings() {
+        let child = std::process::Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::socket_settings_are_local_to_the_fixture_thread",
+                "tests::read_still_requires_an_accepted_handshake",
+            ])
+            .env("SAFEHOUSED_SOCKET", "/dev/null")
+            .env("SAFEHOUSE_PERSONA", "inherited")
+            .env(deadline::ENV_VAR, "invalid")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            child.status.success() && stdout.contains("2 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&child.stderr)
+        );
     }
 
     /// #576: the worker ends with its guard, and with it the listener and the
@@ -2953,6 +3034,44 @@ mod tests {
                 "cli={cli}: {held} bytes held while waiting for the ack"
             );
         }
+    }
+
+    /// A tool call can wait on the daemon for the whole deadline. By then its
+    /// arguments have been moved into the request, and the frame they were
+    /// parsed from is not held beside them (#822).
+    #[test]
+    fn a_tool_call_awaiting_the_daemon_does_not_hold_its_raw_frame() {
+        const BODY: usize = 256 * 1024;
+        let mut env = SocketEnv::new("frame-held", Some("writer_agent"));
+        let held_at_send = Arc::new(Mutex::new(None));
+        let seen = held_at_send.clone();
+        env.serve(move |req| match req["op"].as_str().unwrap() {
+            "hello" => json!({"ok": true}),
+            // The shim has sent this and now only waits for the answer.
+            "send" => {
+                assert_eq!(req["body"].as_str().unwrap().len(), BODY);
+                *seen.lock().unwrap() = Some(held());
+                json!({"ok": true, "event_id": "$sent:x"})
+            }
+            other => panic!("unexpected op {other}"),
+        });
+        let frame = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": "safehouse_send",
+            "arguments": {"to": ["*"], "body": "b".repeat(BODY)},
+        }})
+        .to_string();
+        let mut out = Vec::new();
+
+        held_while(|| serve_stdio(frame.as_bytes(), &mut out, &env::temp_dir())).unwrap();
+
+        let reply: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+        let held = held_at_send.lock().unwrap().expect("the message is sent");
+        // The request keeps one copy of the body. The frame would be a second.
+        assert!(
+            held < (BODY + BODY / 2) as isize,
+            "{held} bytes held while waiting for the reply"
+        );
     }
 
     #[test]

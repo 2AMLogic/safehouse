@@ -65,10 +65,11 @@ See `decisions.md` for all nineteen (D1–D19) with rationale. The load-bearing 
    live in Q-J: a key minted just before exit hadn't reached the server-side backup, and one message
    was permanently lost to the store wipe. Backup upload is a background task; treat an unflushed
    backup as not-yet-durable.
-9. **sqlite is vendored, not system-linked.** Workspace `Cargo.toml` enables matrix-sdk's
-   `bundled-sqlite` feature (covers the direct `rusqlite` dep too, via cargo feature unification on
-   `libsqlite3-sys`) so a bare Linux toolchain builds standalone — no `libsqlite3-dev` package
-   needed. Don't drop back to plain `sqlite` without re-adding that prerequisite to the README.
+9. **The daemon vendors SQLite.** `safehoused/Cargo.toml` enables `matrix-sdk`'s `bundled-sqlite`
+   feature. Cargo unifies `libsqlite3-sys` features, so the mailbox's direct `rusqlite` dependency
+   also builds without `libsqlite3-dev` on Linux. Keep SQLite out of the shared SDK features so
+   standalone `provision-host` builds skip it. Switching to plain `sqlite` would require adding
+   `libsqlite3-dev` back to the README prerequisites.
 10. **One process per `state_dir`, and the daemon enforces it (#309).** `run()` takes an exclusive
     `flock` on `<state_dir>/safehoused.lock` (`safehoused/src/state_lock.rs`) just before `boot()`
     and holds it until the process exits; a second start exits non-zero naming the directory.
