@@ -122,19 +122,16 @@ fn generate_password() -> Result<String> {
     generate_password_from(&mut file)
 }
 
+/// Hex-encodes 32 fresh random bytes read from `source`.
 fn generate_password_from(source: &mut impl std::io::Read) -> Result<String> {
-    random_hex_from(source, 32)
-}
-
-/// Hex-encodes `bytes` fresh random bytes read from `source`.
-fn random_hex_from(source: &mut impl std::io::Read, bytes: usize) -> Result<String> {
+    const BYTES: usize = 32;
     // Fill the buffer from the source itself (no literal-seeded buffer): take
-    // exactly `bytes` and fail if the source ends early.
-    let mut buf = Vec::with_capacity(bytes);
-    std::io::Read::read_to_end(&mut std::io::Read::take(source, bytes as u64), &mut buf)
+    // exactly `BYTES` and fail if the source ends early.
+    let mut buf = Vec::with_capacity(BYTES);
+    std::io::Read::read_to_end(&mut std::io::Read::take(source, BYTES as u64), &mut buf)
         .context("reading randomness")?;
-    anyhow::ensure!(buf.len() == bytes, "short read of randomness");
-    let mut hex = String::with_capacity(bytes * 2);
+    anyhow::ensure!(buf.len() == BYTES, "short read of randomness");
+    let mut hex = String::with_capacity(BYTES * 2);
     for byte in buf {
         write!(hex, "{byte:02x}").expect("writing to a String cannot fail");
     }
@@ -269,26 +266,22 @@ fn write_password_file(path: Option<&Path>, password: &str) -> Result<PathBuf> {
         })?;
         Ok(path.to_owned())
     } else {
-        for _ in 0..3 {
-            let mut file = fs::File::open("/dev/urandom")
-                .context("opening /dev/urandom to name the password file")?;
-            let random = random_hex_from(&mut file, 8).context("naming the password file")?;
-            let candidate = env::temp_dir().join(format!("provision-host-password-{random}"));
-            match write_exclusive(&candidate, password) {
-                Ok(()) => return Ok(candidate),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => {
-                    return Err(e).with_context(|| {
-                        format!("creating a password file in {}", env::temp_dir().display())
-                    })
-                }
-            }
-        }
-        anyhow::bail!(
-            "could not create a unique password file in {}",
-            env::temp_dir().display()
-        )
+        write_temp_file(password)
+            .with_context(|| format!("creating a password file in {}", env::temp_dir().display()))
     }
+}
+
+/// Writes `contents` to a fresh, exclusively created 0600 file in `$TMPDIR` and
+/// returns its path. `tempfile` deletes the file if anything fails before
+/// `keep`, so a partial handoff is never left behind.
+fn write_temp_file(contents: &str) -> std::io::Result<PathBuf> {
+    let mut file = tempfile::Builder::new()
+        .prefix("provision-host-password-")
+        .tempfile()?;
+    file.write_all(contents.as_bytes())?;
+    file.as_file().sync_all()?;
+    let (_, path) = file.keep()?;
+    Ok(path)
 }
 
 /// Creates `path` exclusively at 0600 and writes `contents` into it. A
@@ -1021,13 +1014,16 @@ mod tests {
     fn write_password_file_creates_its_own_0600_tmp_file() {
         let secret = generate_password().unwrap();
         let written = write_password_file(None, &secret).expect("self-chosen path must succeed");
-        assert!(written.starts_with(env::temp_dir()));
+        let _cleanup = tempfile::TempPath::try_from_path(&written).unwrap();
+        let tmp = std::path::absolute(env::temp_dir()).unwrap();
+        assert_eq!(written.parent(), Some(tmp.as_path()));
+        let name = written.file_name().unwrap().to_str().unwrap();
+        assert!(name.starts_with("provision-host-password-"), "{name}");
         assert_eq!(fs::read_to_string(&written).unwrap(), secret);
         #[cfg(unix)]
         assert_eq!(
             fs::metadata(&written).unwrap().permissions().mode() & 0o777,
             0o600
         );
-        let _ = fs::remove_file(&written);
     }
 }
