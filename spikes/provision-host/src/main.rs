@@ -308,19 +308,21 @@ fn write_exclusive(path: &Path, contents: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Substitutes `{user}`/`{password}` in the configured admin-room command
-/// template. Pure and unit-testable — no Matrix I/O.
-fn render_command(template: &str, user: &str, password: &str) -> String {
+/// Splits the configured admin-room command template at its `{password}`
+/// slots, with `{user}` filled into every other part. Only slots in the
+/// template itself are filled: a `{password}` or `{user}` inside the account
+/// name stays text, so create and deactivate address the same account (issue
+/// #680 — the former single pass substituted the password into the name).
+///
+/// Takes no password. The parts are joined with the password only when the
+/// command is sent, and with a marker (or nothing, for deactivate) for the
+/// log, so the password is never scanned for placeholders and never has to be
+/// handed to a renderer. Pure and unit-testable — no Matrix I/O.
+fn command_parts(template: &str, user: &str) -> Vec<String> {
     template
-        .replace("{user}", user)
-        .replace("{password}", password)
-}
-
-/// The create command as it may be echoed to a terminal: `{user}` filled in,
-/// the password placeholder left as an unfilled marker. Takes no password
-/// argument, so no secret (or secret-shaped literal) flows through it.
-fn render_command_for_log(template: &str, user: &str) -> String {
-    template.replace("{user}", user)
+        .split("{password}")
+        .map(|part| part.replace("{user}", user))
+        .collect()
 }
 
 /// Best-effort acknowledgement after [`classify_reply`] rules out rejection.
@@ -405,35 +407,44 @@ async fn on_message(
 /// previous sync token by default — see `SyncSettings::default()`'s
 /// `SyncToken::ReusePrevious` — so each call continues where the last left
 /// off) until either `watch` holds a reply to its command or `deadline`
-/// elapses. The slot is read before the deadline is, so a sync that runs past
-/// the deadline still has its reply honoured.
+/// elapses. Check the reply first so a sync already in flight can still
+/// deliver an answer up to about 10 seconds past the deadline.
 async fn wait_for_ack<'a>(
     client: &Client,
     watch: &'a AckWatch,
     deadline: Duration,
 ) -> Option<&'a OriginalSyncRoomMessageEvent> {
+    const SYNC_GRACE: Duration = Duration::from_secs(10);
+
     let start = tokio::time::Instant::now();
     loop {
         if let Some(reply) = watch.reply.get() {
             return Some(reply);
         }
-        if start.elapsed() >= deadline {
+        let remaining = deadline.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
             return None;
         }
-        let remaining = deadline.saturating_sub(start.elapsed());
-        let step = remaining
-            .min(Duration::from_secs(2))
-            .max(Duration::from_millis(100));
-        // A sync error here (e.g. a transient network blip) is not fatal to
-        // the wait — just fall through and retry on the next iteration,
-        // bounded by the same overall deadline.
-        let _ = client
-            .sync_once(SyncSettings::default().timeout(step))
-            .await;
+        // SyncSettings limits the server's long poll. Bound the whole call
+        // too, since the SDK can spend minutes retrying a 502 or 429.
+        let step = remaining.clamp(Duration::from_millis(100), Duration::from_secs(2));
+        let sync = client.sync_once(SyncSettings::default().timeout(step));
+        if !matches!(
+            tokio::time::timeout(step + SYNC_GRACE, sync).await,
+            Ok(Ok(_))
+        ) {
+            // A dropped connection can fail immediately. Pause before retrying.
+            tokio::time::sleep(step.min(Duration::from_millis(500))).await;
+        }
     }
 }
 
-#[tokio::main]
+// No worker pool: each step below is awaited in turn, and the reply handler
+// runs inside `wait_for_ack`'s own `sync_once` calls, so the run fits on the
+// calling thread. A worker per CPU would only sit idle, and a host that
+// refuses new threads would fail at startup, before any command is sent
+// (issue #772). Resolving a hostname can still start a thread on demand.
+#[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let mode = env::args().nth(1).context(
         "usage: provision-host <create|deactivate> (run via scripts/provision-host.sh \
@@ -482,7 +493,9 @@ async fn main() -> Result<()> {
         .parse()
         .context("PROVISION_ACK_TIMEOUT_SECS must be a non-negative integer")?;
 
-    let command = render_command(&cmd_template, &bot_localpart, &new_password);
+    // The password is joined in only at the send below, so a `{password}` in
+    // the account name is text, not a slot (issue #680).
+    let command = command_parts(&cmd_template, &bot_localpart);
 
     let client = Client::builder()
         .homeserver_url(&homeserver)
@@ -529,19 +542,18 @@ async fn main() -> Result<()> {
         None
     };
 
+    // The log shows each password slot as its marker; deactivate sends no
+    // password, so its log line is the command verbatim.
+    let logged = command.join(if is_create { "{password}" } else { "" });
     println!(
         "provision-host: sending to {}: {:?}",
         room.room_id(),
-        if is_create {
-            render_command_for_log(&cmd_template, &bot_localpart)
-        } else {
-            command.clone()
-        }
+        logged
     );
     let sent = room
         .send_raw(
             "m.room.message",
-            json!({"msgtype": "m.text", "body": command}),
+            json!({"msgtype": "m.text", "body": command.join(&new_password)}),
         )
         .await
         .with_context(|| match &password_file_path {
@@ -669,15 +681,17 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
-    fn render_command_substitutes_both_placeholders() {
-        let cmd = render_command("users create_user {user} {password}", "bot-a", "hunter2");
-        assert_eq!(cmd, "users create_user bot-a hunter2");
+    fn command_parts_join_substitutes_both_placeholders() {
+        let parts = command_parts("users create_user {user} {password}", "bot-a");
+        assert_eq!(parts, ["users create_user bot-a ", ""]);
+        assert_eq!(parts.join("hunter2"), "users create_user bot-a hunter2");
     }
 
     #[test]
-    fn render_command_leaves_unmatched_text_alone() {
-        let cmd = render_command("users deactivate {user}", "bot-a", "unused");
-        assert_eq!(cmd, "users deactivate bot-a");
+    fn command_parts_leaves_unmatched_text_alone() {
+        let parts = command_parts("users deactivate {user}", "bot-a");
+        assert_eq!(parts, ["users deactivate bot-a"]);
+        assert_eq!(parts.join("{password}"), "users deactivate bot-a");
     }
 
     #[test]
@@ -812,7 +826,7 @@ mod tests {
         let pw = select_password(None, || Ok("0123abcd".into())).unwrap();
         let written = write_password_file(Some(&path), &pw).unwrap();
         let delivered = fs::read_to_string(&written).unwrap();
-        let sent = render_command("users create_user {user} {password}", "bot-a", &pw);
+        let sent = command_parts("users create_user {user} {password}", "bot-a").join(&pw);
         assert!(sent.ends_with(&delivered), "{sent} vs {delivered}");
         // A retry after a rejection removes the file and may reuse the path.
         fs::remove_file(&written).unwrap();
@@ -829,17 +843,65 @@ mod tests {
     /// generated password ending up in the username slot (or vice versa)
     /// would mint the wrong account with no error.
     #[test]
-    fn render_command_does_not_swap_user_and_password() {
-        let cmd = render_command("users create_user {user} {password}", "USER", "PASSWORD");
+    fn command_parts_does_not_swap_user_and_password() {
+        let cmd = command_parts("users create_user {user} {password}", "USER").join("PASSWORD");
         let user_idx = cmd.find("USER").unwrap();
         let password_idx = cmd.find("PASSWORD").unwrap();
         assert!(user_idx < password_idx);
     }
 
+    /// The log is the parts joined with the marker, so no password is ever
+    /// handed to a renderer (issue #274).
     #[test]
-    fn render_command_for_log_never_fills_the_password() {
-        let cmd = render_command_for_log("users create_user {user} {password}", "bot-a");
-        assert_eq!(cmd, "users create_user bot-a {password}");
+    fn command_parts_log_never_fills_the_password() {
+        let parts = command_parts("users create_user {user} {password}", "bot-a");
+        assert_eq!(parts, ["users create_user bot-a ", ""]);
+        assert_eq!(
+            parts.join("{password}"),
+            "users create_user bot-a {password}"
+        );
+    }
+
+    /// #680: only the template's own slots are filled. A `{password}` in the
+    /// account name used to receive the password on create and vanish on
+    /// deactivate (which sends none), so the two modes addressed different
+    /// accounts.
+    #[test]
+    fn command_parts_keeps_placeholders_inside_the_name_as_text() {
+        let parts = command_parts("users create_user {user} {password}", "worker-{password}");
+        assert_eq!(parts, ["users create_user worker-{password} ", ""]);
+        assert_eq!(
+            parts.join("hunter2"),
+            "users create_user worker-{password} hunter2"
+        );
+        // Deactivate joins with nothing: the same account, marker intact.
+        assert_eq!(
+            command_parts("users deactivate {user}", "worker-{password}"),
+            ["users deactivate worker-{password}"]
+        );
+        assert_eq!(
+            command_parts("users deactivate {user}", "{user}-bot"),
+            ["users deactivate {user}-bot"]
+        );
+    }
+
+    /// A template with zero, one or several password slots keeps them all,
+    /// and the password — only ever a joiner — is inserted as text even when
+    /// it looks like a placeholder.
+    #[test]
+    fn command_parts_fills_every_slot_and_never_rescans_the_password() {
+        assert_eq!(
+            command_parts("users deactivate {user}", "bot-a").join("{user}"),
+            "users deactivate bot-a"
+        );
+        assert_eq!(
+            command_parts("{password} {user} {password} {user}", "bot-a").join("{user}"),
+            "{user} bot-a {user} bot-a"
+        );
+        assert_eq!(
+            command_parts("users create_user {user} {password}", "bot-a").join("{user}"),
+            "users create_user bot-a {user}"
+        );
     }
 
     #[test]

@@ -307,7 +307,9 @@ subprocess only** — the audio arrived E2E encrypted and a hosted API would und
 `max_bytes`, `max_seconds`, `timeout_seconds`, and a daemon-wide single-flight slot — with two
 caveats: `max_bytes`'s pre-download check relies on sender-controlled `info.size` (omit/understate
 it and the real memory bound is the homeserver's upload limit, as matrix-sdk (last verified on 0.18; not re-checked on 0.19) can't stream or
-cap downloads). Since #389 transcription runs in its own task (`deferred.rs`): only the note's room
+cap downloads). The command's stdout is bounded as well (#739): the first 1 MiB is kept and the rest
+is read and discarded, so runaway output cannot grow the daemon's memory and the command still runs
+to its own exit. Since #389 transcription runs in its own task (`deferred.rs`): only the note's room
 waits, in a durable `deferred` queue in the mailbox database, for up to ~3x `timeout_seconds`
 (download, slot wait, subprocess are sequential); live notes run one at a time and the #231
 backfill yields to them. Every failure falls back to the file name plus a visible reason. Optional

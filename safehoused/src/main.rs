@@ -309,7 +309,15 @@ impl BootSecrets {
 /// Parse a config file's contents, with an error that never echoes a value
 /// from the file (see [`config_secrets::sanitized_parse_error`]).
 fn parse_config(raw: &str) -> std::result::Result<Config, String> {
-    toml::from_str(raw).map_err(|err| config_secrets::sanitized_parse_error(raw, &err))
+    let sanitize = |err: toml::de::Error| config_secrets::sanitized_parse_error(raw, &err);
+    let config: Config = toml::from_str(raw).map_err(sanitize)?;
+    // `toml` 1.x reads an integer above `i64::MAX` into a `u64` field, where
+    // 0.8 refused it as a parse error (#591). Keep refusing it: `--print-config`
+    // cannot render such a value, and `egress.delay_seconds as i64` would wrap
+    // it into the past and publish at once. `toml::Value` holds integers as
+    // `i64`, so parsing into it fails on exactly those values.
+    toml::from_str::<toml::Value>(raw).map_err(sanitize)?;
+    Ok(config)
 }
 
 /// `safehoused --print-config [--no-redact] [<config.toml>]` (issue #215):
@@ -479,7 +487,7 @@ async fn main() -> ExitCode {
 }
 
 async fn run() -> Result<()> {
-    let (config, config_dir) = load_config()?;
+    let (mut config, config_dir) = load_config()?;
     // Advisory only — boot continues either way. A stale schema means a
     // field like `egress` (#30) may exist that this config predates and
     // never picked up automatically, since `scripts/install.sh` is
@@ -523,7 +531,7 @@ async fn run() -> Result<()> {
     // state lock; refusing a feed with no deny patterns does not.
     let egress_config = config
         .egress
-        .clone()
+        .take()
         .map(|cfg| {
             let cfg = egress::resolve_sink_url(cfg, &config_dir)?;
             egress::validate_egress_config(&cfg)?;
@@ -536,12 +544,12 @@ async fn run() -> Result<()> {
     // wiring after `boot()`, which is where the client they attach to exists.
     let transcriber = config
         .transcribe
-        .clone()
+        .take()
         .map(|cfg| Transcriber::open(cfg).context("initializing transcription"))
         .transpose()?;
     let synthesizer = config
         .tts
-        .clone()
+        .take()
         .map(|cfg| Synthesizer::open(cfg).context("initializing text-to-speech"))
         .transpose()?;
     // #309: one process per state directory. Taken after the checks above,
@@ -559,14 +567,14 @@ async fn run() -> Result<()> {
 
     let mailbox_path = config
         .mailbox_path
-        .clone()
+        .take()
         .unwrap_or_else(|| config.state_dir.join("mailbox.sqlite3"));
     let mailbox = Mailbox::open(&mailbox_path)
         .with_context(|| format!("opening mailbox store {}", mailbox_path.display()))?;
-    let registry = Registry::new(config.personas.clone(), mailbox);
+    let registry = Registry::new(std::mem::take(&mut config.personas), mailbox);
     let socket_path = config
         .socket_path
-        .clone()
+        .take()
         .unwrap_or_else(|| config.state_dir.join("safehoused.sock"));
 
     // Optional public-feed egress (#30). Built only when configured (its boot
@@ -640,12 +648,17 @@ async fn run() -> Result<()> {
 
     let contexts = HandlerContexts {
         registry: registry.clone(),
-        invite_allowlist: Arc::new(config.invite_allowlist.clone()),
+        invite_allowlist: Arc::new(config.invite_allowlist.take()),
         unknown_persona_ack: config.unknown_persona_ack,
         egress,
         transcriber,
         alone_watch,
     };
+    // #790: nothing below reads either, and the sync loop runs for as long as
+    // the daemon does. Dropped here so the login password and both passphrases
+    // are not held until shutdown. This ends ownership; it does not wipe memory.
+    drop(secrets);
+    drop(config);
     let mut rooms = start_routing(&client, &contexts, catch_up).await;
     let transcription = rooms.deferred.stopper();
     let start_rpc = |stop| tokio::spawn(rpc::serve(client.clone(), registry, socket_path, stop));
@@ -825,8 +838,10 @@ async fn start_routing(
 struct Turn {
     /// The finished transcription of this note.
     ready: Option<Transcription>,
-    /// A redaction or edit of this event is waiting behind it.
-    superseded: bool,
+    /// The event's ID in its room's queue, for one routed from there: a
+    /// redaction or edit of it may be waiting behind it. `None` for an event
+    /// routed as it arrives, which nothing can be waiting behind.
+    queued_id: Option<String>,
 }
 
 /// Dispatch the same original (non-state, unredacted) event shapes for sync
@@ -1715,9 +1730,7 @@ async fn on_message(
         &mut content,
         turn.ready,
     )
-    .await
-    // Not the transcript of something already taken back or replaced.
-    .filter(|_| !turn.superseded);
+    .await;
 
     if !own_event {
         println!(
@@ -1874,7 +1887,23 @@ async fn on_message(
     // routed to `retract` rather than treated as a fresh completion to queue.
     // A superseded event is not queued for publication; what supersedes it
     // was retracted on arrival.
-    if let Some(egress) = contexts.egress.as_ref().filter(|_| !turn.superseded) {
+    //
+    // #738: whether a redaction or edit of this event is waiting behind it
+    // in the queue. Only the feed and the transcript notice below act on the
+    // answer, so the queue is asked once, here, and only when one of them
+    // would otherwise go ahead: not for every event routed from the queue.
+    // Still current this late: the sync task alone changes the queue, and it
+    // is here, with this event at the head until routing returns
+    // (`deferred.rs`). A failed read is taken as "no", as it always was.
+    let superseded = match turn.queued_id.as_deref() {
+        Some(queued_id) if contexts.egress.is_some() || transcript_to_post.is_some() => registry
+            .mailbox
+            .deferred_targets(room.room_id().as_str(), queued_id)
+            .await
+            .unwrap_or(false),
+        _ => false,
+    };
+    if let Some(egress) = contexts.egress.as_ref().filter(|_| !superseded) {
         let room_id = room.room_id().as_str().to_owned();
         if let Some(target) = egress::edit_target(&content) {
             if let Err(err) = egress.retract(&room_id, &target).await {
@@ -1911,8 +1940,9 @@ async fn on_message(
     // room under the voice note so the humans can see exactly what the agents
     // were handed (and spot a mis-transcription). `None` whenever
     // transcription is off, the event was not audio, it failed, or the option
-    // is off — see `transcribe_audio_body`.
-    if let Some(transcript) = transcript_to_post {
+    // is off — see `transcribe_audio_body`. Nor is it the transcript of
+    // something already taken back or replaced.
+    if let Some(transcript) = transcript_to_post.filter(|_| !superseded) {
         post_transcript_notice(
             room,
             event.sender.as_str(),
@@ -1949,18 +1979,12 @@ async fn post_transcript_notice(
     event_id: &str,
     transcript: &str,
 ) {
-    let env = envelope::Envelope {
-        v: envelope::SUPPORTED_VERSION,
-        from: envelope::DAEMON_PERSONA.to_owned(),
-        to: sender.to_owned(),
-        kind: "ack".to_owned(),
-        task_id: None,
-        body: format!("🎙 transcript: {transcript}"),
-        wake: None,
-        meta: None,
-        in_reply_to: None,
-        extra: serde_json::Map::new(),
-    };
+    let env = envelope::Envelope::new(
+        envelope::DAEMON_PERSONA,
+        sender,
+        "ack",
+        format!("🎙 transcript: {transcript}"),
+    );
     let mut content =
         envelope::to_event_content(&env, Some(envelope::thread_relation(thread_root, event_id)));
     content["msgtype"] = Value::String("m.notice".to_owned());
@@ -2016,8 +2040,10 @@ async fn transcribe_audio_body(
         transcribe::apply_body(content, &body);
         return None;
     }
-    // A note that had to wait was transcribed already (`deferred.rs`); this
-    // runs the transcriber only if the queue could not take it.
+    // The queue holds backfill through the store write for a ready note.
+    // If it couldn't take the note, keep the same hold here so a waiting
+    // job sees the live outcome when it checks the store (#678).
+    let _until_stored = ready.is_none().then(|| transcriber.hold_backfill());
     let outcome = match ready {
         Some(outcome) => outcome,
         None => {
@@ -2028,7 +2054,7 @@ async fn transcribe_audio_body(
         }
     };
 
-    transcribe::apply_to_content(content, &outcome);
+    transcribe::apply_body(content, outcome.body());
     voice.persist(event_id, &outcome).await;
 
     match outcome {
@@ -2145,22 +2171,16 @@ async fn surface_unsupported_version(room: &Room, client: &Client, sender: &str,
         .user_id()
         .map(|u| u.to_string())
         .unwrap_or_else(|| "safehoused".to_owned());
-    let env = envelope::Envelope {
-        v: envelope::SUPPORTED_VERSION,
+    let env = envelope::Envelope::new(
         from,
-        to: "*".to_owned(),
-        kind: "ack".to_owned(),
-        task_id: None,
-        body: format!(
+        "*",
+        "ack",
+        format!(
             "Ignored a message from {sender} using unsupported safehouse envelope version {v} \
              (this daemon speaks v{}). It was not delivered to any agent.",
             envelope::SUPPORTED_VERSION
         ),
-        wake: None,
-        meta: None,
-        in_reply_to: None,
-        extra: serde_json::Map::new(),
-    };
+    );
     let content = envelope::to_event_content(&env, None);
     if let Err(err) = room.send_raw("m.room.message", content).await {
         eprintln!("safehoused: failed to surface unsupported-version notice for {sender}: {err:#}");
@@ -3091,6 +3111,41 @@ mod config_tests {
         assert!(err.contains("`bogus_key`"), "{err}");
         let err = render_config(&config_toml("homeserver_mode = \"typo\"\n"), true).unwrap_err();
         assert!(err.contains("`sealed`"), "{err}");
+    }
+
+    #[test]
+    fn an_integer_above_i64_max_is_a_parse_error() {
+        // `toml` 0.8 refused these while parsing. `toml` 1.x reads them into a
+        // `u64` field, so `parse_config` refuses them itself (#591): booting
+        // with one would wrap `egress.delay_seconds as i64` into the past.
+        for (extra, line) in [
+            ("[egress]\ndelay_seconds = 9223372036854775808\n", 8),
+            // The range check must not echo the source line, which can
+            // contain a secret alongside the number in an inline table.
+            (
+                "egress = { sink_url = 'https://h/?key=PrivateKey', delay_seconds = 18446744073709551615 }\n",
+                7,
+            ),
+            (
+                "[transcribe]\ncommand = [\"/bin/true\"]\nmax_bytes = 18446744073709551615\n",
+                9,
+            ),
+        ] {
+            let raw = config_toml(extra);
+            let err = parse_config(&raw)
+                .err()
+                .unwrap_or_else(|| panic!("accepted an out-of-range integer:\n{raw}"));
+            assert!(err.starts_with(&format!("line {line}, column ")), "{err}");
+            assert!(!err.contains("PrivateKey"), "{err}");
+            // `--print-config` reports the same error as boot, with its position.
+            assert_eq!(render_config(&raw, true).unwrap_err(), err);
+        }
+        // The largest integer TOML guarantees still loads.
+        let config = parse_config(&config_toml(
+            "[egress]\ndelay_seconds = 9223372036854775807\n",
+        ))
+        .unwrap_or_else(|err| panic!("{err}"));
+        assert_eq!(config.egress.unwrap().delay_seconds, i64::MAX as u64);
     }
 
     /// With the value cut out, the error still says where, what kind, and
@@ -4404,20 +4459,36 @@ mod live_transcript_tests {
 
     #[tokio::test]
     async fn a_final_live_failure_is_stored_under_the_event_id() {
+        use futures_util::FutureExt;
+
         let client = offline_client().await;
         let voice = live_voice_notes(&client, None);
         // Twenty minutes, over the 600s cap with no placeholder to trim with:
         // no retry can change that.
         let (event, mut content) = audio_event_lasting(20 * 60 * 1000);
-        transcribe_audio_body(
+        let note = transcribe::audio_note_from_content(&content).unwrap();
+        let mut live = Box::pin(transcribe_audio_body(
             Some(&voice),
             &client,
             &event,
             "!r:example.org",
             &mut content,
             None,
-        )
-        .await;
+        ));
+        // #678: with no queue and no download, the live path first yields
+        // at the store write. Backfill must still wait for that write.
+        assert!(live.as_mut().now_or_never().is_none());
+        let mut backfill = Box::pin(voice.transcriber().transcribe_backfill(
+            &note,
+            async { voice.stored(event.event_id.as_str()).await.is_none() },
+            || async { panic!("downloaded an overlong note") },
+        ));
+        assert!(
+            backfill.as_mut().now_or_never().is_none(),
+            "backfill started before the live outcome was stored"
+        );
+        live.await;
+        assert_eq!(backfill.await, None);
         let body = content["body"].as_str().unwrap().to_owned();
         assert!(body.contains("max_seconds"), "{body}");
         assert_eq!(
@@ -4508,8 +4579,6 @@ mod catch_up_tests {
 
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
-    use std::path::PathBuf;
-
     use super::*;
 
     include!("voice_queue_tests.rs");
@@ -4568,7 +4637,7 @@ mod catch_up_tests {
         stall_send_containing: Option<String>,
         /// Messages the daemon has sent.
         sends: usize,
-        /// Media the daemon has downloaded.
+        /// Media downloads the daemon has asked for.
         downloads: usize,
         /// Report [`ROOM`] as left.
         leaving: bool,
@@ -5036,6 +5105,9 @@ mod catch_up_tests {
         client: Client,
         contexts: HandlerContexts,
         rooms: RoomTracking,
+        /// The `read` backfill queue of a daemon that transcribes. No worker
+        /// runs here: a test takes the jobs and runs them itself.
+        backfill: Option<tokio::sync::mpsc::Receiver<transcripts::BackfillJob>>,
     }
 
     impl Daemon {
@@ -5086,15 +5158,17 @@ mod catch_up_tests {
 
             let mailbox = Mailbox::open(&dir.join("mailbox.sqlite3")).expect("mailbox");
             let registry = Registry::new(personas, mailbox);
-            let transcriber = match voice {
+            let (transcriber, backfill) = match voice {
                 Some(gate) => {
                     let store = TranscriptStore::open(client.clone(), "passphrase")
                         .await
                         .expect("transcript store");
                     let transcriber = Transcriber::open(gate.config()).expect("transcriber");
-                    Some(VoiceNotes::new(transcriber, store).0)
+                    let (voice, backfill) = VoiceNotes::new(transcriber, store);
+                    registry.set_voice_notes(voice.clone());
+                    (Some(voice), Some(backfill))
                 }
-                None => None,
+                None => (None, None),
             };
             let contexts = HandlerContexts {
                 registry,
@@ -5111,6 +5185,7 @@ mod catch_up_tests {
                 client,
                 contexts,
                 rooms,
+                backfill,
             }
         }
 
@@ -6071,6 +6146,43 @@ mod catch_up_tests {
         stopped_mid_response(true).await;
     }
 
+    /// #660: /messages supplies the first 90 events. Stop in the ack of
+    /// the first event from /sync, after filing it but before saving its ID.
+    #[tokio::test]
+    async fn a_stop_after_backfill_resumes_at_the_first_sync_event() {
+        let hs = Homeserver::start().await;
+        let dir = test_support::Scratch::new("safehoused-stop-after-backfill");
+        hs.post(human("$baseline", None, "history"));
+        let mut daemon = Daemon::start(&hs, dir.path()).await;
+
+        let mut expected = Vec::new();
+        for n in 1..=100 {
+            let id = format!("$event{n}");
+            hs.post(if n == 91 {
+                stopper(&id)
+            } else {
+                handoff(&id, "*", "handoff")
+            });
+            expected.push(id);
+        }
+        hs.log.lock().unwrap().stall_next_send = true;
+        daemon.sync_until_stalled(&hs).await;
+        assert_eq!(daemon.position().await.as_deref(), Some("$event90"));
+        drop(daemon);
+
+        let daemon = Daemon::start(&hs, dir.path()).await;
+        assert_eq!(daemon.position().await.as_deref(), Some("$event100"));
+        for persona in personas() {
+            assert_eq!(
+                event_ids(&daemon.check(&persona).await),
+                expected,
+                "{persona}"
+            );
+            assert!(daemon.check(&persona).await.is_empty());
+        }
+        assert_eq!(daemon.contexts.registry.status()["unfilled_sync_gaps"], 0);
+    }
+
     #[tokio::test]
     async fn a_stop_between_two_rooms_recovers_the_second() {
         let hs = Homeserver::start().await;
@@ -6600,7 +6712,7 @@ mod catch_up_tests {
             .contexts
             .registry
             .mailbox
-            .thread_targets(ROOM, &["$original"])
+            .thread_targets(ROOM, vec!["$original"])
             .await
             .unwrap();
         assert_eq!(recorded["$original"].persona, "writer_agent");
@@ -6805,7 +6917,7 @@ mod catch_up_tests {
             .contexts
             .registry
             .mailbox
-            .thread_targets(ROOM, &["$original"])
+            .thread_targets(ROOM, vec!["$original"])
             .await
             .unwrap();
         assert_eq!(
@@ -6906,7 +7018,7 @@ mod catch_up_tests {
             .contexts
             .registry
             .mailbox
-            .thread_targets(ROOM, &["$root", "$original"])
+            .thread_targets(ROOM, vec!["$root", "$original"])
             .await
             .unwrap();
         assert_eq!(saved["$root"].persona, "writer_agent");
@@ -6999,7 +7111,7 @@ mod catch_up_tests {
             .contexts
             .registry
             .mailbox
-            .thread_targets(ROOM, &["$handoff", "$before", "$original", "$retained"])
+            .thread_targets(ROOM, vec!["$handoff", "$before", "$original", "$retained"])
             .await
             .unwrap();
         assert_eq!(saved["$handoff"].persona, "*");

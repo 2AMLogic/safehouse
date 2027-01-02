@@ -51,6 +51,9 @@
 //! `{max_millis}` placeholders substituted, see [`render_command`]), the raw
 //! decrypted media bytes on stdin, and nothing else. Whatever it writes to
 //! stdout is the transcript; stderr is used only to explain a non-zero exit.
+//! Only the first 1 MiB of stdout is kept (the transcript is then cut to
+//! [`MAX_TRANSCRIPT_CHARS`]); the rest is read and discarded, so a command
+//! that writes more still runs to its own exit.
 //! Exit status 65 ([`EXIT_UNDECODABLE`], sysexits' `EX_DATAERR`) means "this
 //! audio cannot be decoded" and is stored as the note's final outcome (#231);
 //! any other failure is taken to be about the host and is retried by a later
@@ -117,6 +120,15 @@ const TERM_GRACE: Duration = Duration::from_secs(2);
 /// own debug log) must not be able to push an arbitrarily large body into
 /// every connected agent's mailbox.
 pub const MAX_TRANSCRIPT_CHARS: usize = 16_000;
+
+/// How much of a transcriber's stdout is kept (#739); the rest is read and
+/// discarded ([`StdoutLimit::Drain`]). [`MAX_TRANSCRIPT_CHARS`] is applied to
+/// what was collected, so alone it bounds the mailbox but not the daemon's
+/// memory. 16,000 characters are at most 64,000 bytes, so the transcript only
+/// differs from an unbounded read when whitespace fills nearly all of the
+/// first 1 MiB: leading, and the text starts too late to fit; or trailing,
+/// and text after the padding is dropped without the truncation marker.
+const MAX_STDOUT_BYTES: u64 = 1024 * 1024;
 
 /// Default download cap: 25 MiB, comfortably above any plausible voice note
 /// (minutes of Opus) and well below "someone dropped an album in the room".
@@ -491,28 +503,17 @@ impl Transcription {
     }
 }
 
-/// Fold an outcome into the event `content` that envelope synthesis will read,
-/// in place. Kept here (rather than inline in `on_message`) so the rewrite
-/// itself is unit-testable without a `Client` or a homeserver.
-///
-/// Rewrites `body`, and drops `formatted_body`/`format`: an `m.audio` event's
-/// HTML caption, if any, described the *file*, and leaving it would have
-/// `envelope::matrix_meta_from_content` hand agents markup that contradicts
-/// the body they were given. Nothing else about the content is touched — the
-/// `url`/`file`/`info` keys stay exactly as the sender wrote them, and the
-/// original room event is of course never modified at all.
-pub fn apply_to_content(content: &mut Value, outcome: &Transcription) {
-    apply_body(content, outcome.body());
-}
-
-/// [`apply_to_content`] for a body that was transcribed earlier and stored
-/// (#231): the `read` op and a replayed live event fold the stored body in
-/// exactly the way a fresh outcome is folded in.
+/// Apply a fresh or stored transcription outcome to the local copy of an
+/// audio event. Without an explicit `filename`, the sender's `body` names the
+/// attachment. Keep that name for both `check` and `read` (#643), and drop
+/// the old HTML caption so it cannot contradict the new envelope body.
 pub fn apply_body(content: &mut Value, body: &str) {
     let Some(map) = content.as_object_mut() else {
         return;
     };
-    map.insert("body".to_owned(), Value::String(body.to_owned()));
+    let original = map.insert("body".to_owned(), Value::String(body.to_owned()));
+    map.entry("filename")
+        .or_insert(original.unwrap_or_default());
     map.remove("formatted_body");
     map.remove("format");
 }
@@ -686,10 +687,18 @@ impl Transcriber {
         }
     }
 
-    /// Keep the backfill from starting between one queued live note and the
-    /// next (#389).
+    /// Keep backfill waiting until the live outcome is stored (#678) and
+    /// across the gap between queued live notes (#389).
     pub fn hold_backfill(&self) -> LiveGuard {
         LiveGuard::enter(&self.live)
+    }
+
+    /// How many backfill runs ([`Self::transcribe_backfill`]) are waiting for
+    /// the live notes to finish, or running: each watches the live count for
+    /// as long as it lasts.
+    #[cfg(test)]
+    pub fn backfill_runs(&self) -> usize {
+        self.live.receiver_count()
     }
 
     /// The whole pipeline for one live `m.audio` event: caps, download (via
@@ -717,8 +726,20 @@ impl Transcriber {
     /// as soon as one starts (dropping the run, which kills the transcriber
     /// and frees the slot). A cancelled run returns a
     /// [`FailureKind::Preempted`] fallback, which is not stored.
-    pub async fn transcribe_backfill<F, Fut>(&self, note: &AudioNote, fetch: F) -> Transcription
+    ///
+    /// `wanted` is asked once that wait is over, as the first step of the
+    /// run, and `false` ends it with `None` before anything is downloaded.
+    /// The live note waited for may be this very note, and then its outcome,
+    /// the one the mailbox got, is the one to keep (#678): an answer taken
+    /// before the wait would be out of date by the time it is acted on.
+    pub async fn transcribe_backfill<W, F, Fut>(
+        &self,
+        note: &AudioNote,
+        wanted: W,
+        fetch: F,
+    ) -> Option<Transcription>
     where
+        W: Future<Output = bool>,
         F: FnOnce() -> Fut,
         Fut: Future<Output = std::result::Result<Vec<u8>, String>>,
     {
@@ -727,12 +748,18 @@ impl Transcriber {
         let _ = live.wait_for(|n| *n == 0).await;
         tokio::select! {
             biased;
-            _ = live.wait_for(|n| *n > 0) => Transcription::fallback(
+            _ = live.wait_for(|n| *n > 0) => Some(Transcription::fallback(
                 note,
                 FailureKind::Preempted,
                 "transcription postponed: a live voice note took priority".to_owned(),
-            ),
-            outcome = self.pipeline(note, fetch) => outcome,
+            )),
+            outcome = async {
+                if wanted.await {
+                    Some(self.pipeline(note, fetch).await)
+                } else {
+                    None
+                }
+            } => outcome,
         }
     }
 
@@ -818,7 +845,8 @@ impl Transcriber {
             .split_first()
             .ok_or_else(|| (FailureKind::Spawn, "transcribe.command is empty".to_owned()))?;
         let seconds = self.config.timeout_seconds;
-        let output = run_subprocess(program, args, audio, seconds, &self.slot, None)
+        let stdout = StdoutLimit::Drain(MAX_STDOUT_BYTES);
+        let output = run_subprocess(program, args, audio, seconds, &self.slot, stdout)
             .await
             .map_err(|err| match err {
                 RunError::SlotTimeout => (
@@ -855,6 +883,19 @@ pub(crate) enum RunError {
     Failed(String),
 }
 
+/// How much of a command's stdout [`run_subprocess`] keeps, and what happens
+/// to a command that writes more. Every caller picks one: there is no
+/// unlimited read.
+pub(crate) enum StdoutLimit {
+    /// Close the pipe after this many bytes. A command still writing gets
+    /// SIGPIPE, which stops it early.
+    Close(u64),
+    /// Keep this many bytes, then read and discard the rest. The command
+    /// runs to its own exit (a wrapper deletes its temporary files) and its
+    /// status and the timeout still decide the outcome.
+    Drain(u64),
+}
+
 /// Run one local speech command. The slot wait and the process each get the
 /// full timeout. Dropping this future stops the stdin write, frees `input`
 /// and stops the process group.
@@ -864,7 +905,7 @@ pub(crate) async fn run_subprocess(
     input: impl AsRef<[u8]>,
     timeout_seconds: u64,
     slot: &Arc<Mutex<()>>,
-    stdout_limit: Option<u64>,
+    stdout_limit: StdoutLimit,
 ) -> Result<Output, RunError> {
     let bound = Duration::from_secs(timeout_seconds);
     let slot = timeout(bound, Arc::clone(slot).lock_owned())
@@ -896,11 +937,17 @@ pub(crate) async fn run_subprocess(
         let _ = stdin.write_all(input.as_ref()).await;
         let _ = stdin.shutdown().await;
     };
+    let read_stdout = async {
+        match stdout_limit {
+            StdoutLimit::Close(limit) => read_capped(stdout, limit).await,
+            StdoutLimit::Drain(keep) => read_prefix(stdout, keep).await,
+        }
+    };
     let collect = async {
         let (status, stdout, stderr) = tokio::join!(
             running.child_mut().wait(),
-            read_capped(stdout, stdout_limit.unwrap_or(u64::MAX)),
-            read_diagnostic(stderr)
+            read_stdout,
+            read_prefix(stderr, DIAGNOSTIC_BYTES)
         );
         Ok::<_, std::io::Error>(Output {
             status: status?,
@@ -947,8 +994,10 @@ async fn read_capped(pipe: impl AsyncRead + Unpin, cap: u64) -> std::io::Result<
 // Keep a prefix for the error reply and drain the rest so the child can exit.
 pub(crate) const DIAGNOSTIC_BYTES: u64 = 1024;
 
-async fn read_diagnostic(mut pipe: impl AsyncRead + Unpin) -> std::io::Result<Vec<u8>> {
-    let prefix = read_capped(&mut pipe, DIAGNOSTIC_BYTES).await?;
+/// Keep the first `keep` bytes of a child's pipe, then read and discard the
+/// rest, so a child that writes more is not blocked and can still exit.
+async fn read_prefix(mut pipe: impl AsyncRead + Unpin, keep: u64) -> std::io::Result<Vec<u8>> {
+    let prefix = read_capped(&mut pipe, keep).await?;
     tokio::io::copy(&mut pipe, &mut tokio::io::sink()).await?;
     Ok(prefix)
 }
@@ -1038,6 +1087,9 @@ impl Drop for Running {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
+    use futures_util::FutureExt;
     use serde_json::json;
 
     use super::*;
@@ -1393,17 +1445,18 @@ mod tests {
                 for backfill in [false, true] {
                     let case = format!("{ms} ms, {limit}, backfill: {backfill}");
                     let note = voice_note(Some(ms), None);
-                    let fetches = std::sync::atomic::AtomicUsize::new(0);
+                    let mut fetches = 0;
                     let fetch = || {
-                        fetches.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        fetches += 1;
                         fetch_ok(b"audio")
                     };
                     let out = if backfill {
-                        t.transcribe_backfill(&note, fetch).await
+                        t.transcribe_backfill(&note, async { true }, fetch)
+                            .await
+                            .expect("a requested backfill must produce an outcome")
                     } else {
                         t.transcribe(&note, fetch).await
                     };
-                    let fetched = fetches.into_inner();
 
                     let expected = match (over, expanded) {
                         // Within the cap: the whole note, and no warning.
@@ -1436,7 +1489,7 @@ mod tests {
                     };
                     assert_eq!(out, expected, "{case}");
                     let skipped = over.is_some() && expanded.is_none();
-                    assert_eq!(fetched, usize::from(!skipped), "{case}");
+                    assert_eq!(fetches, usize::from(!skipped), "{case}");
                     assert!(out.is_final(), "{case}");
                 }
             }
@@ -1536,6 +1589,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_transcript_over_the_kept_stdout_is_still_delivered_clamped() {
+        // 3 MiB of text, three times what is kept. The body is the one an
+        // unbounded read gave, and `tr` exits 0 only because it was not cut
+        // off: a non-zero exit here would be a fallback instead.
+        let script = "cat >/dev/null; head -c 3145728 /dev/zero | tr '\\000' x";
+        let t = Transcriber::open(cfg(&["/bin/sh", "-c", script])).unwrap();
+        let out = t
+            .transcribe(&voice_note(Some(41_500), None), || fetch_ok(b"audio"))
+            .await;
+        let transcript = format!(
+            "{}… (transcript truncated)",
+            "x".repeat(MAX_TRANSCRIPT_CHARS)
+        );
+        assert_eq!(
+            out,
+            Transcription::Transcribed {
+                body: format!("🎙 (voice note, 0:42) {transcript}"),
+                transcript,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn text_after_the_kept_stdout_is_not_read_into_the_transcript() {
+        // The cost of the bound (#739): padding fills everything that is
+        // kept, so the text after it is never seen.
+        let script = "cat >/dev/null; head -c 3145728 /dev/zero | tr '\\000' ' '; echo text";
+        let t = Transcriber::open(cfg(&["/bin/sh", "-c", script])).unwrap();
+        let out = t
+            .transcribe(&voice_note(Some(41_500), None), || fetch_ok(b"audio"))
+            .await;
+        assert!(out.body().contains("produced no text"), "{out:?}");
+        assert_eq!(kind_of(&out), Some(FailureKind::NoText));
+    }
+
+    #[tokio::test]
     async fn a_hung_transcriber_is_killed_at_the_timeout() {
         let mut config = cfg(&["/bin/sleep", "30"]);
         config.timeout_seconds = 1;
@@ -1594,15 +1683,18 @@ mod tests {
 
     // --- the runner feeds stdin itself (#481) ------------------------------
 
-    /// Run `script` under `/bin/sh` with `input` on stdin and a free slot.
+    /// Run `script` under `/bin/sh` with `input` on stdin and a free slot,
+    /// keeping the first `keep` bytes of its stdout.
     async fn run_sh(
         script: &str,
         input: impl AsRef<[u8]>,
         timeout_seconds: u64,
+        keep: u64,
     ) -> std::result::Result<Output, String> {
         let args = ["-c".to_owned(), script.to_owned()];
         let slot = Arc::new(Mutex::new(()));
-        run_subprocess("/bin/sh", &args, input, timeout_seconds, &slot, None)
+        let stdout = StdoutLimit::Drain(keep);
+        run_subprocess("/bin/sh", &args, input, timeout_seconds, &slot, stdout)
             .await
             .map_err(|err| match err {
                 RunError::SlotTimeout => "slot timeout".to_owned(),
@@ -1619,13 +1711,25 @@ mod tests {
         // timeout.
         const CHUNK: usize = 2 * 1024 * 1024;
         let script = format!("head -c {CHUNK} /dev/zero; head -c {CHUNK} /dev/zero >&2; cat");
-        let output = run_sh(&script, vec![b'a'; CHUNK], 10).await.unwrap();
+        let output = run_sh(&script, vec![b'a'; CHUNK], 10, u64::MAX)
+            .await
+            .unwrap();
         assert!(output.status.success(), "{}", output.status);
         assert_eq!(output.stdout.len(), 2 * CHUNK);
         let (zeros, echoed) = output.stdout.split_at(CHUNK);
         assert!(zeros.iter().all(|byte| *byte == 0));
         assert!(echoed.iter().all(|byte| *byte == b'a'));
         assert_eq!(output.stderr.len(), DIAGNOSTIC_BYTES as usize);
+    }
+
+    #[tokio::test]
+    async fn stdout_past_the_kept_bytes_is_drained_so_the_command_finishes() {
+        // Exit 9 only if head wrote all 8 MiB: a pipe closed at the limit
+        // makes head fail before the final command.
+        let script = "head -c 8388608 /dev/zero && exit 9";
+        let output = run_sh(script, b"", 10, MAX_STDOUT_BYTES).await.unwrap();
+        assert_eq!(output.status.code(), Some(9), "{}", output.status);
+        assert_eq!(output.stdout.len() as u64, MAX_STDOUT_BYTES);
     }
 
     #[tokio::test]
@@ -1636,7 +1740,7 @@ mod tests {
         // never finish.
         let script = "exec 3<&0; sleep 30 <&3 3<&- >/dev/null 2>&1 & echo $!";
         let input = vec![b'a'; 1024 * 1024];
-        let output = run_sh(script, input.as_slice(), 2).await.unwrap();
+        let output = run_sh(script, input.as_slice(), 2, u64::MAX).await.unwrap();
         let descendant: libc::pid_t = String::from_utf8_lossy(&output.stdout)
             .trim()
             .parse()
@@ -1842,7 +1946,11 @@ mod tests {
         let backfill = {
             let t = t.clone();
             let note = note.clone();
-            tokio::spawn(async move { t.transcribe_backfill(&note, || fetch_ok(b"slow")).await })
+            tokio::spawn(async move {
+                t.transcribe_backfill(&note, async { true }, || fetch_ok(b"slow"))
+                    .await
+                    .expect("a wanted run has an outcome")
+            })
         };
         // Wait until the backfill's transcriber is running and holds the slot.
         fake.wait_started().await;
@@ -1868,20 +1976,69 @@ mod tests {
     async fn a_backfill_waits_while_a_live_note_is_in_flight() {
         let t = Transcriber::open(cfg(&["/bin/cat"])).unwrap();
         let note = voice_note(Some(1_000), None);
-        let guard = LiveGuard::enter(&t.live);
-        let backfill = {
-            let t = t.clone();
-            let note = note.clone();
-            tokio::spawn(async move { t.transcribe_backfill(&note, || fetch_ok(b"old")).await })
-        };
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        let guard = t.hold_backfill();
+        let mut backfill =
+            Box::pin(t.transcribe_backfill(&note, async { true }, || fetch_ok(b"old")));
         assert!(
-            !backfill.is_finished(),
+            backfill.as_mut().now_or_never().is_none(),
             "the backfill ran beside a live note"
         );
         drop(guard);
-        let out = backfill.await.unwrap();
-        assert!(matches!(out, Transcription::Transcribed { .. }), "{out:?}");
+        let out = backfill.await;
+        assert!(
+            matches!(out, Some(Transcription::Transcribed { .. })),
+            "{out:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_backfill_asks_whether_it_is_wanted_only_once_the_live_note_is_done() {
+        // #678: what the live note stores while the backfill waits for it is
+        // what decides, so the question is not put before the wait is over.
+        // An unwanted run ends there, with nothing downloaded.
+        let t = Transcriber::open(cfg(&["/bin/cat"])).unwrap();
+        let note = voice_note(Some(1_000), None);
+        let guard = t.hold_backfill();
+        let asked = Cell::new(false);
+        let wanted = async {
+            asked.set(true);
+            false
+        };
+        let mut backfill = Box::pin(t.transcribe_backfill(&note, wanted, || async {
+            panic!("an unwanted run downloaded the audio")
+        }));
+        assert!(backfill.as_mut().now_or_never().is_none());
+        assert!(
+            !asked.get(),
+            "asked while the live note was still in flight"
+        );
+        drop(guard);
+        assert_eq!(backfill.await, None);
+        assert!(asked.get());
+    }
+
+    #[tokio::test]
+    async fn a_live_note_cancels_a_backfill_that_is_still_asking() {
+        // The question is part of the run: a live note does not wait for it.
+        let t = Transcriber::open(cfg(&["/bin/cat"])).unwrap();
+        let note = voice_note(Some(1_000), None);
+        let asked = Cell::new(false);
+        let wanted = async {
+            asked.set(true);
+            std::future::pending::<bool>().await
+        };
+        let mut backfill = Box::pin(t.transcribe_backfill(&note, wanted, || fetch_ok(b"old")));
+        assert!(backfill.as_mut().now_or_never().is_none());
+        assert!(asked.get());
+        let _live = t.hold_backfill();
+        let out = backfill
+            .now_or_never()
+            .expect("the live note waited behind the backfill's question");
+        assert_eq!(
+            out.as_ref().and_then(kind_of),
+            Some(FailureKind::Preempted),
+            "{out:?}"
+        );
     }
 
     // --- folding the outcome back into the event content ------------------
@@ -1906,9 +2063,10 @@ mod tests {
             })
             .await;
         let mut content = audio_content();
-        apply_to_content(&mut content, &outcome);
+        apply_body(&mut content, outcome.body());
 
         assert_eq!(content["body"], "🎙 (voice note, 0:42) ship the thing");
+        assert_eq!(content["filename"], "Voice message.ogg");
         // The file's HTML caption must not survive — it would contradict the
         // body agents were handed (#194's matrix meta reads it).
         assert!(content.get("formatted_body").is_none());
@@ -1928,11 +2086,27 @@ mod tests {
             .transcribe(&voice_note(Some(41_500), None), || fetch_ok(b"audio"))
             .await;
         let mut content = audio_content();
-        apply_to_content(&mut content, &outcome);
+        apply_body(&mut content, outcome.body());
 
+        assert_eq!(content["filename"], "Voice message.ogg");
         let body = content["body"].as_str().unwrap();
         assert!(body.contains("Voice message.ogg"), "{body}");
         assert!(body.contains("transcription failed"), "{body}");
+    }
+
+    #[test]
+    fn apply_body_preserves_filename_precedence_and_the_unicode_name_limit() {
+        let mut content = audio_content();
+        content["body"] = json!("🎵".repeat(201));
+        let mut named = content.clone();
+        named["filename"] = json!("recording.ogg");
+
+        let capped = "🎵".repeat(200);
+        for (mut audio, expected) in [(content, capped.as_str()), (named, "recording.ogg")] {
+            apply_body(&mut audio, "🎙 (audio) words");
+            let attachment = crate::envelope::attachment_from_content(&audio).unwrap();
+            assert_eq!(attachment["name"], expected);
+        }
     }
 
     #[test]

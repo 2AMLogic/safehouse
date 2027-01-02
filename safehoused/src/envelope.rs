@@ -107,6 +107,30 @@ pub struct Envelope {
     pub extra: Map<String, Value>,
 }
 
+impl Envelope {
+    /// Build a human message or daemon notice with only the required fields.
+    /// Agent sends in `rpc.rs` set every field explicitly, including the stamped sender.
+    pub fn new(
+        from: impl Into<String>,
+        to: impl Into<String>,
+        kind: impl Into<String>,
+        body: impl Into<String>,
+    ) -> Self {
+        Self {
+            v: SUPPORTED_VERSION,
+            from: from.into(),
+            to: to.into(),
+            kind: kind.into(),
+            task_id: None,
+            body: body.into(),
+            wake: None,
+            meta: None,
+            in_reply_to: None,
+            extra: Map::new(),
+        }
+    }
+}
+
 /// The strict `completion-v1` payload carried in [`Envelope::meta`] when
 /// `type == "completion"` (envelope-v1.md §4a). This is the public-feed shape
 /// #30 will publish; a `meta` that does not parse against it is never
@@ -644,43 +668,42 @@ fn pair_color_tags(
 /// `matrix` covers the `matrix:` URI scheme (MSC2312); ordinary
 /// `https://matrix.to/#/<mxid>` pills are already covered by `https` and need
 /// no special case.
+///
+/// Every entry is spelled in lowercase and is itself a valid scheme (RFC 3986
+/// §3.1: `ALPHA (ALPHA / DIGIT / "+" / "-" / ".")*`). [`scheme_allowed`]
+/// relies on both, and a test holds the list to them.
 const ALLOWED_URL_SCHEMES: [&str; 4] = ["http", "https", "mailto", "matrix"];
 
-/// Extract the URI scheme from `url`, lowercased, or `None` if it has no
-/// syntactically valid scheme (relative URL, protocol-relative `//host`,
-/// opaque text with no leading `ALPHA (ALPHA / DIGIT / "+" / "-" / ".")* ":"`
-/// prefix per RFC 3986 §3.1).
+/// Whether `url` may be rendered as a live link/image source: whether its
+/// scheme — the text before its first `:` — is on [`ALLOWED_URL_SCHEMES`],
+/// ignoring ASCII case. A URL with no scheme (relative, or protocol-relative
+/// `//host`) is not.
 ///
-/// Mirrors the WHATWG URL parser's leniency deliberately: it strips ASCII
-/// tab/newline from *anywhere* in the string and trims leading/trailing C0
-/// controls and space before looking for the scheme, so a trick like
-/// `"java\tscript:alert(1)"` or `"\u{0}javascript:alert(1)"` — built to dodge
-/// a naive `url.starts_with("javascript:")` check — is still recognized for
-/// what it is. A scheme found this way is still just text handed to
-/// [`scheme_allowed`]; nothing here rewrites or re-encodes the URL itself.
-fn url_scheme(url: &str) -> Option<String> {
-    let cleaned: String = url
-        .chars()
-        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
-        .collect();
-    let trimmed = cleaned.trim_matches(|c: char| c.is_ascii_control() || c == ' ');
-    let colon = trimmed.find(':')?;
-    let scheme = &trimmed[..colon];
-    let mut chars = scheme.chars();
-    let first = chars.next()?;
-    if !first.is_ascii_alphabetic() {
-        return None;
-    }
-    if !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')) {
-        return None;
-    }
-    Some(scheme.to_ascii_lowercase())
-}
-
-/// Whether `url` may be rendered as a live link/image source, per
-/// [`ALLOWED_URL_SCHEMES`].
+/// Mirrors the WHATWG URL parser's leniency deliberately: it ignores ASCII
+/// tab/newline *anywhere* in the scheme and skips leading C0 controls, DEL
+/// and space before it, so a trick like `"java\tscript:alert(1)"` or
+/// `"\u{0}javascript:alert(1)"` — built to dodge a naive
+/// `url.starts_with("javascript:")` check — is still recognized for what it
+/// is. Nothing else is ignored: a space before the colon, or any other stray
+/// character, makes the prefix a different scheme or none.
+///
+/// The prefix is compared where it lies, so a link costs no allocation here
+/// however long its URL is, and nothing rewrites or re-encodes the URL
+/// itself. There is no separate syntax check either: a prefix that equals an
+/// allowlist entry is a valid scheme because the entry is one, and every
+/// other prefix is refused whether or not it is well formed.
 fn scheme_allowed(url: &str) -> bool {
-    url_scheme(url).is_some_and(|scheme| ALLOWED_URL_SCHEMES.contains(&scheme.as_str()))
+    let Some((prefix, _)) = url.split_once(':') else {
+        return false;
+    };
+    let scheme = prefix
+        .trim_start_matches(|c: char| c.is_ascii_control() || c == ' ')
+        .bytes()
+        .filter(|b| !matches!(b, b'\t' | b'\n' | b'\r'))
+        .map(|b| b.to_ascii_lowercase());
+    ALLOWED_URL_SCHEMES
+        .iter()
+        .any(|allowed| scheme.clone().eq(allowed.bytes()))
 }
 
 /// Filter one Markdown event so a `Tag::Link` / `Tag::Image` only becomes
@@ -1151,23 +1174,9 @@ fn synthesize_for_human(
         if !token.is_empty() {
             let normalized = token.replace('-', "_");
             if personas.iter().any(|p| p == &normalized) {
-                let stripped = rest[token.len()..]
-                    .trim_start_matches([':', ','])
-                    .trim()
-                    .to_owned();
+                let stripped = rest[token.len()..].trim_start_matches([':', ',']).trim();
                 return (
-                    Envelope {
-                        v: 1,
-                        from: sender.to_owned(),
-                        to: normalized,
-                        kind: "chat".to_owned(),
-                        task_id: None,
-                        body: stripped,
-                        wake: None,
-                        meta: None,
-                        in_reply_to: None,
-                        extra: Map::new(),
-                    },
+                    Envelope::new(sender, normalized, "chat", stripped),
                     None,
                     Addressing::HumanExplicit,
                 );
@@ -1189,18 +1198,7 @@ fn synthesize_for_human(
     // is the token only has to be typed once per task.
     if let Some(agent) = thread_agent {
         return (
-            Envelope {
-                v: 1,
-                from: sender.to_owned(),
-                to: agent.to_owned(),
-                kind: "chat".to_owned(),
-                task_id: None,
-                body: body.to_owned(),
-                wake: None,
-                meta: None,
-                in_reply_to: None,
-                extra: Map::new(),
-            },
+            Envelope::new(sender, agent, "chat", body),
             None,
             Addressing::HumanImplicit,
         );
@@ -1210,18 +1208,7 @@ fn synthesize_for_human(
 }
 
 fn broadcast(sender: &str, body: &str) -> Envelope {
-    Envelope {
-        v: 1,
-        from: sender.to_owned(),
-        to: "*".to_owned(),
-        kind: "chat".to_owned(),
-        task_id: None,
-        body: body.to_owned(),
-        wake: None,
-        meta: None,
-        in_reply_to: None,
-        extra: Map::new(),
-    }
+    Envelope::new(sender, "*", "chat", body)
 }
 
 /// §5.1: the visible ack the daemon posts when a human's leading `@token`
@@ -1237,18 +1224,12 @@ pub fn unknown_persona_ack(to: &str, token: &str, personas: &[String]) -> Envelo
             .collect::<Vec<_>>()
             .join(", ")
     };
-    Envelope {
-        v: 1,
-        from: DAEMON_PERSONA.to_owned(),
-        to: to.to_owned(),
-        kind: "ack".to_owned(),
-        task_id: None,
-        body: format!("Unknown persona \"@{token}\" — known personas: {known}"),
-        wake: None,
-        meta: None,
-        in_reply_to: None,
-        extra: Map::new(),
-    }
+    Envelope::new(
+        DAEMON_PERSONA,
+        to,
+        "ack",
+        format!("Unknown persona \"@{token}\" — known personas: {known}"),
+    )
 }
 
 fn html_escape(s: &str) -> String {
@@ -1896,6 +1877,118 @@ mod tests {
             html_ok.contains("<a href=\"HTTPS://example.com\">a</a>"),
             "{html_ok}"
         );
+    }
+
+    #[test]
+    fn render_judges_the_scheme_of_a_bracketed_destination_as_written() {
+        // A `<…>` destination may hold a space or a tab, which a bare one
+        // cannot, so the scheme check sees them. A kept link keeps the
+        // destination it was written with: the check rewrites nothing.
+        for (body, html_body) in [
+            ("[a](<ja\tvascript:alert(1)>)", "<p>a</p>"),
+            ("[a](< JaVaScRiPt:alert(1)>)", "<p>a</p>"),
+            ("[a](<https ://example.org/>)", "<p>a</p>"),
+            (
+                "[a](< Ht\ttPs://example.org/>)",
+                "<p><a href=\"%20Ht%09tPs://example.org/\">a</a></p>",
+            ),
+        ] {
+            let (_, html) = render(&env("bot", "@a:x", "chat", body));
+            assert_eq!(
+                html,
+                format!("<b>bot → @a:x</b><br/>{html_body}"),
+                "{body:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn scheme_allowed_judges_the_prefix_before_the_first_colon() {
+        // #573: the scheme is compared in place, with no copy of the URL.
+        for url in [
+            "http:x",
+            "https://example.org/",
+            "mailto:a@example.org",
+            "matrix:r/room:example.org",
+            // Case, leading C0 controls, DEL and space, and a tab or line
+            // break anywhere in the scheme are all ignored. What follows the
+            // colon is never looked at.
+            "\u{7f} \tHt\rt\nPs://example.org/α",
+            "\u{0}\u{1f} MATRIX:u/a:example.org",
+            "https:",
+            "https:x \u{7f}",
+        ] {
+            assert!(scheme_allowed(url), "{url:?}");
+        }
+        for url in [
+            "",
+            ":",
+            ":x",
+            // No colon, so no scheme.
+            "https",
+            "//example.org/https:",
+            // A space before the colon is part of the prefix, not padding.
+            "https :x",
+            "ht tps:x",
+            // An allowed name is not a prefix match.
+            "https2:x",
+            "xhttps:x",
+            "x:https:",
+            // Only tab and line breaks are ignored inside a scheme.
+            "http\u{0}s:x",
+            "https\u{7f}:x",
+            // Only ASCII is trimmed or case-folded: U+00A0 is not padding and
+            // U+017F is not an `s`.
+            "\u{a0}https:x",
+            "http\u{17f}:x",
+            "javascript:alert(1)",
+            "java\tscript:alert(1)",
+            "\u{0}javascript:alert(1)",
+        ] {
+            assert!(!scheme_allowed(url), "{url:?}");
+        }
+    }
+
+    #[test]
+    fn scheme_allowed_ignores_only_padding_and_line_breaks_around_a_scheme() {
+        // One ASCII character inserted at every position of every allowed
+        // name, in both cases. The name survives a tab or line break anywhere
+        // and a C0 control, DEL or space before it. Anything else has to
+        // leave the prefix spelling an allowed name outright, as an `s` after
+        // `http` does, or a colon after the `http` of `https`.
+        for name in ALLOWED_URL_SCHEMES {
+            for name in [name.to_owned(), name.to_ascii_uppercase()] {
+                for at in 0..=name.len() {
+                    for c in (0u8..128).map(char::from) {
+                        let url = format!("{}{c}{}:x", &name[..at], &name[at..]);
+                        let ignored = matches!(c, '\t' | '\n' | '\r')
+                            || (at == 0 && (c.is_ascii_control() || c == ' '));
+                        let prefix = url.split(':').next().unwrap().to_ascii_lowercase();
+                        let spelled = ALLOWED_URL_SCHEMES.contains(&prefix.as_str());
+                        assert_eq!(scheme_allowed(&url), ignored || spelled, "{url:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn allowed_url_schemes_are_lowercase_rfc3986_schemes() {
+        // `scheme_allowed` lowercases the URL's prefix, never the entry, and
+        // leaves the scheme grammar to the entries themselves.
+        for scheme in ALLOWED_URL_SCHEMES {
+            let mut bytes = scheme.bytes();
+            assert!(
+                bytes.next().is_some_and(|b| b.is_ascii_lowercase()),
+                "{scheme:?}"
+            );
+            assert!(
+                bytes.all(|b| b.is_ascii_lowercase()
+                    || b.is_ascii_digit()
+                    || matches!(b, b'+' | b'-' | b'.')),
+                "{scheme:?}"
+            );
+        }
     }
 
     #[test]
