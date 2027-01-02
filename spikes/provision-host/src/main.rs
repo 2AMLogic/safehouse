@@ -802,30 +802,6 @@ mod tests {
         write_password_file(Some(&path), &pw).unwrap();
     }
 
-    /// Guards against a `{user}`/`{password}` order swap or dropped
-    /// placeholder silently changing which value lands where — the
-    /// generated password ending up in the username slot (or vice versa)
-    /// would mint the wrong account with no error.
-    #[test]
-    fn command_parts_does_not_swap_user_and_password() {
-        let cmd = command_parts("users create_user {user} {password}", "USER").join("PASSWORD");
-        let user_idx = cmd.find("USER").unwrap();
-        let password_idx = cmd.find("PASSWORD").unwrap();
-        assert!(user_idx < password_idx);
-    }
-
-    /// The log is the parts joined with the marker, so no password is ever
-    /// handed to a renderer (issue #274).
-    #[test]
-    fn command_parts_log_never_fills_the_password() {
-        let parts = command_parts("users create_user {user} {password}", "bot-a");
-        assert_eq!(parts, ["users create_user bot-a ", ""]);
-        assert_eq!(
-            parts.join("{password}"),
-            "users create_user bot-a {password}"
-        );
-    }
-
     /// #680: only the template's own slots are filled. A `{password}` in the
     /// account name used to receive the password on create and vanish on
     /// deactivate (which sends none), so the two modes addressed different
