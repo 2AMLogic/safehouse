@@ -2173,7 +2173,7 @@ mod tests {
         let short = "語".repeat(CUT - 1);
         let pad = " \n".repeat(CUT);
         for (raw, expected) in [
-            (format!("\u{a0} \u{3000}{full}{pad}"), full.clone()),
+            (format!("\u{a0} \u{3000}{full}\u{3000}{pad}"), full.clone()),
             (format!("{full}{pad}y"), format!("{full}{TRUNCATED}")),
             (format!("{short}\u{3000}{pad}"), short.clone()),
             (format!("{short} y"), format!("{short} {TRUNCATED}")),
