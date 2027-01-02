@@ -8959,11 +8959,13 @@ mod tests {
         // uploads above.
         let mut image = b"\x89PNG\r\n\x1a\n".to_vec();
         image.extend(random_bytes(4096));
+        // Put a multibyte character at the 200-character media name limit.
+        let name = format!("{}é", "a".repeat(199));
         let sent = call(
             &mut write,
             &mut read,
             json!({"op": "send_image", "id": 9, "content_type": "image/png",
-                   "image_base64": b64(&image), "filename": "s.png"}),
+                   "image_base64": b64(&image), "filename": format!("{name}.png")}),
         )
         .await;
         assert_eq!(sent["ok"], true, "{sent}");
@@ -8974,17 +8976,26 @@ mod tests {
             assert_eq!(files.events.last().unwrap().1, "m.room.encrypted");
             assert_ne!(files.media.last().unwrap(), &image);
         }
+        let downloads = hs.requests_matching("GET", "/download/").len();
         let got = call(
             &mut write,
             &mut read,
-            json!({"op": "fetch_media", "room": FAKE_ROOM, "event_id": sent["event_id"]}),
+            json!({"op": "fetch_media", "id": 7, "room": FAKE_ROOM,
+                   "event_id": sent["event_id"]}),
         )
         .await;
-        assert_eq!(got["ok"], true, "{got}");
-        assert_eq!(got["data_base64"], b64(&image));
-        assert_eq!(got["size"], image.len());
-        assert_eq!(got["content_type"], "image/png");
-        assert_eq!(got["name"], "s.png");
+        assert_eq!(
+            got,
+            json!({
+                "ok": true, "id": 7, "event_id": sent["event_id"],
+                "content_type": "image/png", "name": name,
+                "size": image.len(), "data_base64": b64(&image),
+            })
+        );
+        assert_eq!(
+            hs.requests_matching("GET", "/download/").len(),
+            downloads + 1
+        );
 
         // #533: the caption is the sender's header, with the caption under it
         // when there is one. `""` is no caption; whitespace is one.
@@ -9138,39 +9149,6 @@ mod tests {
         let after = call(&mut write, &mut read, json!({"op": "list_rooms", "id": 3})).await;
         assert_eq!(after["ok"], true, "{after}");
         assert_eq!(after["id"], 3);
-    }
-
-    #[tokio::test]
-    async fn fetch_media_round_trips_an_image() {
-        let hs = FakeHomeserver::with_files().await;
-        let (mut write, mut read) = spawn_live_conn(&hs).await;
-        let data = b"\x89PNG\r\n\x1a\n\xff\xff";
-        let encoded = b64(data);
-        // Put a multibyte character at the 200-character media name limit.
-        let name = format!("{}é", "a".repeat(199));
-        let sent = call(
-            &mut write,
-            &mut read,
-            json!({"op": "send_image", "content_type": "image/png",
-                   "image_base64": encoded, "filename": format!("{name}.png")}),
-        )
-        .await;
-        assert_eq!(sent["ok"], true, "{sent}");
-        let got = call(
-            &mut write,
-            &mut read,
-            json!({"op": "fetch_media", "id": 7, "event_id": sent["event_id"]}),
-        )
-        .await;
-        assert_eq!(
-            got,
-            json!({
-                "ok": true, "id": 7, "event_id": sent["event_id"],
-                "content_type": "image/png", "name": name,
-                "size": data.len(), "data_base64": encoded,
-            })
-        );
-        assert_eq!(hs.requests_matching("GET", "/download/").len(), 1);
     }
 
     /// #531: what `fetch_media` refuses from the request alone, and from the
