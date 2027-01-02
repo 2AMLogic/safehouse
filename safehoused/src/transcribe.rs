@@ -1917,13 +1917,9 @@ mod tests {
             ])
         }
 
-        fn path(&self, name: &str) -> std::path::PathBuf {
-            self.dir.join(name)
-        }
-
         /// Wait, bounded, until the slow run is under way.
         async fn wait_started(&self) {
-            let started = self.path("started");
+            let started = self.dir.join("started");
             timeout(Duration::from_secs(10), async {
                 while !started.exists() {
                     tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1934,7 +1930,7 @@ mod tests {
         }
 
         fn pid(&self, name: &str) -> libc::pid_t {
-            std::fs::read_to_string(self.path(name))
+            std::fs::read_to_string(self.dir.join(name))
                 .unwrap()
                 .trim()
                 .parse()
@@ -1961,7 +1957,7 @@ mod tests {
                 panic!("transcriber process group {pgid} (grandchild {grandchild}) survived");
             }
             assert!(
-                !self.path("audio.tmp").exists(),
+                !self.dir.join("audio.tmp").exists(),
                 "SIGTERM came too late or never: the wrapper left its temp file"
             );
         }
