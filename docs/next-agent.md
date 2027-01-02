@@ -14,10 +14,11 @@ hold no keys. The **room is the single source of truth** so a human on Element g
 ## Status: steps 1–5 done and verified live; next is the first real agent
 
 Two research rounds are done (8 passes, all 2026-07-26, archived in `research/`). **Every question
-that gated v0 is answered and live-verified** (Q-B, Q-C and Q-E still carry open items — see
-`open-questions.md`), including the phone check on the production stack: cold start, warm
-start, store-wipe disaster recovery (`research/2026-07-26-qj-integration-test.md`), envelope v1
-accepted and implemented, socket RPC + `safehouse-mcp` shipped, and the full chain proven —
+that gated v0 is answered** (Q-B and Q-C are partially answered and Q-E is open — see
+`open-questions.md`). **Q-J passed live on 2026-07-26**: cold start, warm start and store-wipe
+disaster recovery (`research/2026-07-26-qj-integration-test.md`), then the phone check on the
+production stack. Envelope v1 is accepted and implemented, socket RPC + `safehouse-mcp` are shipped,
+and the full chain is proven —
 MCP tool call → unix socket → encrypted room → the human's Element X. The production homeserver
 (tuwunel, federation off) runs on a dedicated always-on EC2 host (D15, executed 2026-07-27),
 reachable only over the fleet's tailnet, TLS via Caddy DNS-01 (D14); the Studio is a pure fleet

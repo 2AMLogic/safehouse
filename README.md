@@ -65,8 +65,9 @@ flowchart LR
 
 See [`docs/design.md`](docs/design.md) for the full design, [`docs/decisions.md`](docs/decisions.md)
 for the choices and why, and [`docs/open-questions.md`](docs/open-questions.md) for the question log
-(Q-A, Q-D and Q-F through Q-J answered and live-verified as of 2026-07-26; Q-B and Q-C partially
-answered; Q-E open). What comes next is in [`docs/ROADMAP.md`](docs/ROADMAP.md).
+(Q-B and Q-C are partially answered, Q-E is open, and the rest are answered; Q-J, the live test of
+cold start, warm start and store-wipe recovery, passed on 2026-07-26). What comes next is in
+[`docs/ROADMAP.md`](docs/ROADMAP.md).
 
 ## Status
 
