@@ -43,6 +43,10 @@ See `decisions.md` for all nineteen (D1–D19) with rationale. The load-bearing 
    `auto_enable_backups: true`, `backup_download_strategy: OneShot` must be set explicitly. A daemon
    missing these would have **silently stopped working** when Element's "exclude insecure devices"
    rollout landed (~Oct 2026; now cleared — see `open-questions.md`).
+   The SDK can sign the device locally before the homeserver accepts the cross-signing keys.
+   `boot()` checks the master and self-signing keys in `/keys/query` directly, including on a
+   restart after a failed upload. If the keys are missing, it retries the upload and answers
+   a password challenge when offered.
 2. **The recovery passphrase is required config, not `Option`.** It is the only headless path back
    after a crypto-store loss — bootstrap no-ops once a server-side identity exists.
 3. **Pin `matrix-sdk` ≥ 0.19 (the workspace `Cargo.toml` requires `0.19`).** CVE-2026-45056 (to-device sender-binding, fixed 0.16.1) is directly

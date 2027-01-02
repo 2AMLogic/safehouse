@@ -43,6 +43,7 @@ use matrix_sdk::{
     room::MessagesOptions,
     ruma::{
         api::client::{
+            keys::get_keys,
             membership::joined_rooms,
             session::login,
             uiaa::{self, MatrixUserIdentifier, UserIdentifier},
@@ -1409,8 +1410,8 @@ async fn boot(config: &Config, secrets: &BootSecrets) -> Result<(Client, Initial
         .encryption()
         .wait_for_e2ee_initialization_tasks()
         .await;
+    ensure_cross_signing_published(&client, &secrets.password).await?;
     let catch_up = initial_sync(&client).await?;
-    self_sign_with_password(&client, config, secrets).await?;
 
     let recovery = client.encryption().recovery();
     match recovery.state() {
@@ -1512,40 +1513,68 @@ async fn first_login(
     Ok(session)
 }
 
-/// Publish this device's cross-signing keys again, with the password.
-///
-/// The SDK publishes them without one, which a homeserver with MSC3967 accepts
-/// for an account that has none yet. One without it wants the password, and
-/// `restore_session` has no way to pass it on. This does nothing once the
-/// device is signed, or while another device holds the private keys: then
-/// recovery fetches them.
-async fn self_sign_with_password(
-    client: &Client,
-    config: &Config,
-    secrets: &BootSecrets,
-) -> Result<()> {
-    let encryption = client.encryption();
-    let signed = encryption
-        .get_own_device()
-        .await?
-        .is_some_and(|device| device.is_cross_signed_by_owner());
-    let has_private_keys = encryption
-        .cross_signing_status()
+/// The SDK saves the identity and signs the device *before* uploading the
+/// identity. Even a fresh SDK identity lookup can return that cached copy
+/// after a rejected upload. Check the homeserver's response directly.
+async fn cross_signing_published(client: &Client, user_id: &UserId) -> Result<bool> {
+    let mut request = get_keys::v3::Request::new();
+    request.device_keys.insert(user_id.to_owned(), Vec::new());
+    let keys = client
+        .send(request)
         .await
-        .is_some_and(|status| status.is_complete());
-    if signed || !has_private_keys {
+        .context("querying cross-signing keys")?;
+    match (
+        keys.master_keys.get(user_id),
+        keys.self_signing_keys.get(user_id),
+    ) {
+        (Some(master), Some(signing)) => {
+            master.deserialize()?;
+            signing.deserialize()?;
+            Ok(true)
+        }
+        (None, None) if keys.failures.is_empty() => Ok(false),
+        _ => bail!("incomplete cross-signing key response for {user_id}"),
+    }
+}
+
+/// Restore starts an unauthenticated upload and doesn't return its result.
+/// If the homeserver already has the keys, leave them alone, including when
+/// recovery still needs to fetch the private keys for a replacement device.
+async fn ensure_cross_signing_published(client: &Client, password: &str) -> Result<()> {
+    let user_id = client.user_id().context("no user id")?;
+    if cross_signing_published(client, user_id).await? {
         return Ok(());
     }
-    encryption
-        .bootstrap_cross_signing(Some(uiaa::AuthData::Password(uiaa::Password::new(
-            UserIdentifier::Matrix(MatrixUserIdentifier::new(config.username.clone())),
-            secrets.password.clone(),
-        ))))
+
+    let encryption = client.encryption();
+    if !encryption
+        .cross_signing_status()
         .await
-        .context("publishing the cross-signing keys with the password")?;
-    // Read the signature back: the check at the end of `boot` looks for it.
-    let user_id = client.user_id().context("no user id")?;
-    encryption.request_user_identity(user_id).await?;
+        .is_some_and(|status| status.is_complete())
+    {
+        bail!("no published cross-signing identity or complete local keys for {user_id}");
+    }
+
+    // Repeat the upload of the existing identity to get a fresh interactive
+    // auth session. Only answer a password challenge, and only once.
+    if let Err(err) = encryption.bootstrap_cross_signing(None).await {
+        let Some(challenge) = err.as_uiaa_response().filter(|info| {
+            info.flows
+                .iter()
+                .any(|flow| flow.stages == [uiaa::AuthType::Password])
+        }) else {
+            return Err(err).context("publishing the cross-signing keys");
+        };
+        let mut auth = uiaa::Password::new(user_id.to_owned().into(), password.to_owned());
+        auth.session = challenge.session.clone();
+        encryption
+            .bootstrap_cross_signing(Some(uiaa::AuthData::Password(auth)))
+            .await
+            .context("publishing the cross-signing keys with the password")?;
+    }
+    if !cross_signing_published(client, user_id).await? {
+        bail!("homeserver did not publish the cross-signing keys for {user_id}");
+    }
     Ok(())
 }
 

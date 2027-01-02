@@ -86,6 +86,8 @@ struct Homeserver {
 #[derive(Default)]
 struct Account {
     accept_logins: AtomicBool,
+    /// Reply to the next authenticated upload without storing the keys.
+    signing_reply: Mutex<Option<(&'static str, Value)>>,
     /// A store to fill with files when a login is accepted. Removing it then
     /// takes long enough for a start that is also publishing keys to be seen.
     fill_on_login: OnceLock<PathBuf>,
@@ -127,6 +129,12 @@ impl Homeserver {
         let requests = self.requests();
         requests.iter().filter(|r| *r == "POST v3/login").count()
     }
+
+    fn assert_identity_published(&self) {
+        let keys = self.account.keys.lock().unwrap();
+        assert!(keys["master_keys"][USER].is_object());
+        assert!(keys["self_signing_keys"][USER].is_object());
+    }
 }
 
 impl Account {
@@ -163,13 +171,26 @@ impl Account {
                 }
                 json!({"one_time_key_counts": {"signed_curve25519": 50}})
             }
-            "POST device_signing/upload" if body["auth"]["password"] != "pw" => {
+            "POST device_signing/upload" if body["auth"].is_null() => {
                 return (
                     "401 Unauthorized",
-                    json!({"flows": [{"stages": ["m.login.password"]}], "params": {}, "session": "s"}),
+                    json!({"flows": [{"stages": ["m.login.password"]}], "params": {}, "session": "signing"}),
                 )
             }
             "POST device_signing/upload" => {
+                let auth = &body["auth"];
+                if auth["type"] != "m.login.password"
+                    || auth["session"] != "signing"
+                    || auth["password"] != "pw"
+                {
+                    return (
+                        "403 Forbidden",
+                        json!({"errcode": "M_FORBIDDEN", "error": REFUSAL}),
+                    );
+                }
+                if let Some(reply) = self.signing_reply.lock().unwrap().take() {
+                    return reply;
+                }
                 for key in ["master_key", "self_signing_key", "user_signing_key"] {
                     keys[format!("{key}s")][USER] = body[key].clone();
                 }
@@ -490,6 +511,49 @@ fn a_homeserver_that_wants_the_password_for_cross_signing_keys_gets_it() {
         start.stderr,
         homeserver.requests()
     );
+    homeserver.assert_identity_published();
+}
+
+#[test]
+fn unpublished_cross_signing_keys_stop_boot_and_preserve_the_session() {
+    let scratch = Scratch::new();
+    let dir = &scratch.0;
+    let state_dir = dir.join("state");
+    fs::create_dir(&state_dir).unwrap();
+    let homeserver = Homeserver::start();
+    homeserver.accept_logins();
+    let config = write_config(dir, &state_dir, &homeserver.url);
+
+    // First reject the password retry, then acknowledge it without storing
+    // the keys. Neither response makes the identity visible to other clients.
+    let refusal = "Cross-signing upload refused";
+    for (status, body, expected) in [
+        (
+            "403 Forbidden",
+            json!({"errcode": "M_FORBIDDEN", "error": refusal}),
+            refusal,
+        ),
+        (
+            "200 OK",
+            json!({}),
+            "did not publish the cross-signing keys",
+        ),
+    ] {
+        *homeserver.account.signing_reply.lock().unwrap() = Some((status, body));
+        let start = safehoused(dir, &config, Some(CROSS_SIGNED));
+        assert_eq!(start.exit_code, Some(1), "stdout: {}", start.stdout);
+        assert!(start.stderr.contains(expected), "{}", start.stderr);
+        assert!(!start.stdout.contains("cross-signed"));
+        assert!(state_dir.join("session.json").is_file());
+        assert!(state_dir.join("store").is_dir());
+    }
+
+    // The SDK already saved the keys and signed the device locally. The next
+    // start must still publish the identity, using the same session.
+    let retry = safehoused(dir, &config, Some(CROSS_SIGNED));
+    assert!(retry.stdout.contains(CROSS_SIGNED), "{}", retry.stderr);
+    assert_eq!(homeserver.logins(), 1);
+    homeserver.assert_identity_published();
 }
 
 #[test]
