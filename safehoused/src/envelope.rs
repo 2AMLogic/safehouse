@@ -306,43 +306,41 @@ static UNKNOWN_TYPES_SEEN: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new())
 /// set: the real tracker is process-global and shared across every test in the
 /// binary, so a test that saturated it would break every other test that
 /// depends on a fresh type being newly noted.
-fn note_unknown_type_in(seen: &mut BTreeSet<String>, kind: &str) -> bool {
+///
+/// Returns the number of types tracked *after* inserting `kind`, or `None` if
+/// nothing was inserted. Each count is therefore returned at most once per set.
+fn note_unknown_type_in(seen: &mut BTreeSet<String>, kind: &str) -> Option<usize> {
     let key = truncate_type(kind);
     if seen.contains(key) {
-        return false;
+        return None;
     }
     // Saturated: stay silent rather than evict. Eviction would let a peer that
     // cycles `type` values re-report the same type forever, which is exactly
     // the flood the cap is here to stop — the first 64 types seen are the ones
     // most likely to be the genuine skew.
     if seen.len() >= MAX_UNKNOWN_TYPES_TRACKED {
-        return false;
+        return None;
     }
     seen.insert(key.to_owned());
-    true
+    Some(seen.len())
 }
 
-/// Record `kind` as an unknown type seen this session; `true` the first time
-/// this process sees it, `false` for every repeat **and** for every new type
-/// once the tracker is full ([`MAX_UNKNOWN_TYPES_TRACKED`]).
+/// Record `kind` as an unknown type seen this session; `Some(count)` the first
+/// time this process sees it, `None` for every repeat **and** for every new
+/// type once the tracker is full ([`MAX_UNKNOWN_TYPES_TRACKED`]).
+///
+/// `count` is the number of distinct types tracked including this one, read
+/// under the same lock as the insertion, so exactly one caller per process can
+/// ever see it reach the cap.
 ///
 /// Never panics: a poisoned lock is recovered rather than propagated, since
 /// the worst case is warning about the same type twice — not a reason to take
 /// the daemon down mid-dispatch.
-pub fn note_unknown_type(kind: &str) -> bool {
+pub fn note_unknown_type(kind: &str) -> Option<usize> {
     let mut seen = UNKNOWN_TYPES_SEEN
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     note_unknown_type_in(&mut seen, kind)
-}
-
-/// How many distinct unknown types this process is currently tracking, for the
-/// one-time "tracker is full" notice.
-fn unknown_types_tracked() -> usize {
-    UNKNOWN_TYPES_SEEN
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .len()
 }
 
 /// The §9 forward-compatibility rule, applied to `kind`: an unrecognized type
@@ -359,7 +357,7 @@ pub fn degrade_unknown_type<'a>(kind: &'a str, context: &str) -> &'a str {
     if KNOWN_TYPES.contains(&kind) {
         return kind;
     }
-    if note_unknown_type(kind) {
+    if let Some(tracked) = note_unknown_type(kind) {
         // Never echo the raw `kind`: it is unvalidated remote input and can be
         // as long as a Matrix event body. One log line stays one log line.
         let shown = truncate_type(kind);
@@ -374,9 +372,10 @@ pub fn degrade_unknown_type<'a>(kind: &'a str, context: &str) -> &'a str {
              This host is likely older than its peer; further {shown:?} \
              envelopes are degraded silently."
         );
-        // Exactly once per process: only a successful note can reach the cap,
-        // and the note that reaches it is the last one ever accepted.
-        if unknown_types_tracked() >= MAX_UNKNOWN_TYPES_TRACKED {
+        // Exactly once per process: `tracked` was counted under the lock that
+        // inserted this type, so only the last note ever accepted can equal the
+        // cap. Re-reading the count here would let concurrent notes both see it.
+        if tracked == MAX_UNKNOWN_TYPES_TRACKED {
             eprintln!(
                 "safehoused: warning: unknown-envelope-type tracker is full \
                  ({MAX_UNKNOWN_TYPES_TRACKED} distinct types this session) — further \
@@ -3287,20 +3286,20 @@ mod tests {
 
     /// The degrade is diagnosable but not a flood: one warning per unknown
     /// type per session. `note_unknown_type` is the tracker the warning is
-    /// gated on — `true` exactly once per type.
+    /// gated on — `Some` exactly once per type.
     #[test]
     fn unknown_type_warns_once_per_type() {
         // Names are unique to this test: the tracker is process-global, and
         // tests share a process.
         assert_eq!(degrade_unknown_type("warn_once_alpha", "test"), "chat");
         assert!(
-            !note_unknown_type("warn_once_alpha"),
+            note_unknown_type("warn_once_alpha").is_none(),
             "second sighting of the same type must not re-warn"
         );
 
         // Per *type*, not once globally: a different unknown type still warns.
         assert!(
-            note_unknown_type("warn_once_beta"),
+            note_unknown_type("warn_once_beta").is_some(),
             "a distinct unknown type must warn on its first sighting"
         );
 
@@ -3317,7 +3316,7 @@ mod tests {
     fn known_type_is_never_noted_as_unknown() {
         assert_eq!(degrade_unknown_type("handoff", "test"), "handoff");
         assert!(
-            note_unknown_type("handoff"),
+            note_unknown_type("handoff").is_some(),
             "\"handoff\" must not have been recorded by degrade_unknown_type"
         );
     }
@@ -3336,17 +3335,26 @@ mod tests {
     fn unknown_type_tracker_saturates_at_the_cap() {
         let mut seen = BTreeSet::new();
         for i in 0..MAX_UNKNOWN_TYPES_TRACKED {
-            assert!(
+            // Counts run 1..=cap, so only the last accepted type returns the
+            // cap — the condition the one-time "tracker is full" notice uses.
+            assert_eq!(
                 note_unknown_type_in(&mut seen, &format!("skew_type_{i}")),
+                Some(i + 1),
                 "type {i} is within the cap and must be newly noted"
+            );
+            assert_eq!(
+                note_unknown_type_in(&mut seen, &format!("skew_type_{i}")),
+                None,
+                "a repeat of type {i} must not report an insertion"
             );
         }
         assert_eq!(seen.len(), MAX_UNKNOWN_TYPES_TRACKED);
 
         // Full: new types are silently degraded, never tracked, never logged.
         for i in 0..10 {
-            assert!(
-                !note_unknown_type_in(&mut seen, &format!("overflow_type_{i}")),
+            assert_eq!(
+                note_unknown_type_in(&mut seen, &format!("overflow_type_{i}")),
+                None,
                 "past the cap, a new type must not warn"
             );
         }
@@ -3358,7 +3366,7 @@ mod tests {
 
         // A type already tracked still reports "already seen" (not "new") once
         // the set is full — saturation must not resurrect duplicate warnings.
-        assert!(!note_unknown_type_in(&mut seen, "skew_type_0"));
+        assert_eq!(note_unknown_type_in(&mut seen, "skew_type_0"), None);
     }
 
     /// A remote `type` can be as long as a Matrix event body (~64 KiB); only a
@@ -3367,7 +3375,7 @@ mod tests {
     fn unknown_type_tracker_truncates_over_long_types() {
         let huge = "x".repeat(70_000);
         let mut seen = BTreeSet::new();
-        assert!(note_unknown_type_in(&mut seen, &huge));
+        assert_eq!(note_unknown_type_in(&mut seen, &huge), Some(1));
         let stored = seen.iter().next().expect("one entry");
         assert_eq!(
             stored.len(),
@@ -3377,10 +3385,10 @@ mod tests {
 
         // Two over-long types sharing the clamped prefix collapse to one entry
         // — fewer log lines, never more.
-        assert!(!note_unknown_type_in(
-            &mut seen,
-            &format!("{huge}_and_more")
-        ));
+        assert_eq!(
+            note_unknown_type_in(&mut seen, &format!("{huge}_and_more")),
+            None
+        );
         assert_eq!(seen.len(), 1);
     }
 
