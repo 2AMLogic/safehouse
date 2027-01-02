@@ -37,12 +37,16 @@ use std::{
 use anyhow::{bail, Context, Result};
 use matrix_sdk::{
     authentication::matrix::MatrixSession,
-    config::SyncSettings,
+    config::{RequestConfig, SyncSettings},
     encryption::{recovery::RecoveryState, BackupDownloadStrategy, EncryptionSettings},
     event_handler::Ctx,
     room::MessagesOptions,
     ruma::{
-        api::client::membership::joined_rooms,
+        api::client::{
+            membership::joined_rooms,
+            session::login,
+            uiaa::{self, MatrixUserIdentifier, UserIdentifier},
+        },
         events::{
             room::{
                 encrypted::OriginalSyncRoomEncryptedEvent,
@@ -1347,10 +1351,11 @@ fn is_redacted(event: &Value) -> bool {
         || event["content"].as_object().is_none_or(|c| c.is_empty())
 }
 
-/// Cold/warm/recovery boot. The sequence Q-J verified live: build client on an
-/// encrypted sqlite store, login or restore, wait for the E2EE init tasks
-/// (cross-signing bootstrap via MSC3967), then reconcile recovery state with
-/// the mandatory passphrase.
+/// Cold/warm/recovery boot: build the client on an encrypted sqlite store, log
+/// in and save the session if there is none, give the client its session, wait
+/// for the E2EE init tasks (cross-signing bootstrap via MSC3967, or with the
+/// password where the homeserver asks for it), then reconcile recovery state
+/// with the mandatory passphrase.
 async fn boot(config: &Config, secrets: &BootSecrets) -> Result<(Client, InitialSync)> {
     let store_dir = config.state_dir.join("store");
 
@@ -1379,21 +1384,33 @@ async fn boot(config: &Config, secrets: &BootSecrets) -> Result<(Client, Initial
             Err(err) if err.kind() == std::io::ErrorKind::NotFound
         );
 
-    let client = match open_session(config, secrets, &store_dir, existing_session).await {
-        Ok(client) => client,
+    let start = match existing_session {
+        Some(_) => "warm start",
+        None => "cold start, new device",
+    };
+
+    let (client, session) = match open_session(config, secrets, &store_dir, existing_session).await
+    {
+        Ok(opened) => opened,
         Err(err) => {
             if store_is_new {
-                discard_new_store(&store_dir).await;
+                discard_new_store(&store_dir);
             }
             return Err(err);
         }
     };
+
+    // This creates the device's keys and starts publishing them, so it comes
+    // after the last point where the store may be removed.
+    client.restore_session(session).await?;
+    println!("safehoused: {start}");
 
     client
         .encryption()
         .wait_for_e2ee_initialization_tasks()
         .await;
     let catch_up = initial_sync(&client).await?;
+    self_sign_with_password(&client, config, secrets).await?;
 
     let recovery = client.encryption().recovery();
     match recovery.state() {
@@ -1438,16 +1455,16 @@ async fn boot(config: &Config, secrets: &BootSecrets) -> Result<(Client, Initial
     Ok((client, catch_up))
 }
 
-/// Open the store and give the client its session: the one saved by an
-/// earlier start, or a new login whose session is saved here. Once this
-/// returns `Ok`, store and session are both on disk. On an error the client is
-/// dropped before this returns.
+/// Open the store and get the session that goes with it: the one saved by an
+/// earlier start, or a new login's, saved here. Once this returns `Ok`, store
+/// and session are both on disk. The client does not have the session yet, so
+/// whatever fails here, no device keys have been created or published (#771).
 async fn open_session(
     config: &Config,
     secrets: &BootSecrets,
     store_dir: &std::path::Path,
     existing_session: Option<fs::File>,
-) -> Result<Client> {
+) -> Result<(Client, MatrixSession)> {
     let client = Client::builder()
         .homeserver_url(&config.homeserver)
         .sqlite_store(store_dir, Some(&secrets.store_passphrase))
@@ -1461,35 +1478,82 @@ async fn open_session(
         .build()
         .await?;
 
-    if let Some(file) = existing_session {
-        let session: MatrixSession = serde_json::from_reader(std::io::BufReader::new(file))?;
-        client.restore_session(session).await?;
-        println!("safehoused: warm start");
-    } else {
-        // Password login, not token restore: it supplies AuthData::Password to
-        // the cross-signing bootstrap, so we don't depend solely on MSC3967.
-        client
-            .matrix_auth()
-            .login_username(&config.username, &secrets.password)
-            .initial_device_display_name("safehoused")
-            .await?;
-        let session = client
-            .matrix_auth()
-            .session()
-            .context("no session after login")?;
-        let session_path = state_dir::session_path(&config.state_dir);
-        state_dir::write_session(&session_path, &serde_json::to_string(&session)?)
-            .with_context(|| format!("writing {}", session_path.display()))?;
-        println!("safehoused: cold start, new device");
+    let session = match existing_session {
+        Some(file) => serde_json::from_reader(std::io::BufReader::new(file))?,
+        None => first_login(&client, config, secrets).await?,
+    };
+    Ok((client, session))
+}
+
+/// Log in with the password and save the session. Not `login_username`: that
+/// also starts a background task which publishes the device's cross-signing
+/// keys and a key backup. If saving the session then failed, removing the
+/// store would delete the only copy of their private half, and the account
+/// could not be started again even from an empty state directory (#771).
+async fn first_login(
+    client: &Client,
+    config: &Config,
+    secrets: &BootSecrets,
+) -> Result<MatrixSession> {
+    let mut request =
+        login::v3::Request::new(login::v3::LoginInfo::Password(login::v3::Password::new(
+            UserIdentifier::Matrix(MatrixUserIdentifier::new(config.username.clone())),
+            secrets.password.clone(),
+        )));
+    request.initial_device_display_name = Some("safehoused".to_owned());
+    let response = client
+        .send(request)
+        .with_request_config(RequestConfig::short_retry())
+        .await?;
+    let session = MatrixSession::from(&response);
+    let session_path = state_dir::session_path(&config.state_dir);
+    state_dir::write_session(&session_path, &serde_json::to_string(&session)?)
+        .with_context(|| format!("writing {}", session_path.display()))?;
+    Ok(session)
+}
+
+/// Publish this device's cross-signing keys again, with the password.
+///
+/// The SDK publishes them without one, which a homeserver with MSC3967 accepts
+/// for an account that has none yet. One without it wants the password, and
+/// `restore_session` has no way to pass it on. This does nothing once the
+/// device is signed, or while another device holds the private keys: then
+/// recovery fetches them.
+async fn self_sign_with_password(
+    client: &Client,
+    config: &Config,
+    secrets: &BootSecrets,
+) -> Result<()> {
+    let encryption = client.encryption();
+    let signed = encryption
+        .get_own_device()
+        .await?
+        .is_some_and(|device| device.is_cross_signed_by_owner());
+    let has_private_keys = encryption
+        .cross_signing_status()
+        .await
+        .is_some_and(|status| status.is_complete());
+    if signed || !has_private_keys {
+        return Ok(());
     }
-    Ok(client)
+    encryption
+        .bootstrap_cross_signing(Some(uiaa::AuthData::Password(uiaa::Password::new(
+            UserIdentifier::Matrix(MatrixUserIdentifier::new(config.username.clone())),
+            secrets.password.clone(),
+        ))))
+        .await
+        .context("publishing the cross-signing keys with the password")?;
+    // Read the signature back: the check at the end of `boot` looks for it.
+    let user_id = client.user_id().context("no user id")?;
+    encryption.request_user_identity(user_id).await?;
+    Ok(())
 }
 
 /// Remove the store a first start created and then saved no session for, so
 /// that the next start is a first start again. The caller establishes that
 /// the store is this start's own.
-async fn discard_new_store(store_dir: &std::path::Path) {
-    match retry_store_removal(|| fs::remove_dir_all(store_dir)).await {
+fn discard_new_store(store_dir: &std::path::Path) {
+    match retry_store_removal(|| fs::remove_dir_all(store_dir)) {
         Ok(()) => eprintln!(
             "safehoused: first start failed before its session was saved; removed the \
              store it created at {}",
@@ -1506,14 +1570,11 @@ async fn discard_new_store(store_dir: &std::path::Path) {
 }
 
 /// A file can arrive between `remove_dir_all` scanning the store and its
-/// final `rmdir` (#771). Give late writes a moment to finish and scan again,
-/// but don't keep a failed boot waiting on a persistent writer.
-async fn retry_store_removal(mut remove: impl FnMut() -> io::Result<()>) -> io::Result<()> {
-    for delay_ms in [10, 20] {
+/// final `rmdir` (#771). Scan again, but give up on a writer that does not stop.
+fn retry_store_removal(mut remove: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    for _ in 0..2 {
         match remove() {
-            Err(err) if err.kind() == io::ErrorKind::DirectoryNotEmpty => {
-                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-            }
+            Err(err) if err.kind() == io::ErrorKind::DirectoryNotEmpty => {}
             result => return result,
         }
     }
@@ -2287,8 +2348,8 @@ mod store_cleanup_tests {
     use crate::test_support::Scratch;
     use std::{fs, io::ErrorKind};
 
-    #[tokio::test(start_paused = true)]
-    async fn a_file_arriving_during_removal_is_removed_on_the_next_pass() {
+    #[test]
+    fn a_file_arriving_during_removal_is_removed_on_the_next_pass() {
         let dir = Scratch::new("safehoused-store-cleanup");
         let store = dir.join("store");
         fs::create_dir(&store).unwrap();
@@ -2304,14 +2365,13 @@ mod store_cleanup_tests {
                 fs::remove_dir_all(&store)
             }
         })
-        .await
         .unwrap();
         assert_eq!(attempts, 2);
         assert!(!store.exists());
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn only_directory_not_empty_is_retried_and_retries_are_bounded() {
+    #[test]
+    fn only_directory_not_empty_is_retried_and_retries_are_bounded() {
         for (kind, limit) in [
             (ErrorKind::DirectoryNotEmpty, 3),
             (ErrorKind::PermissionDenied, 1),
@@ -2323,7 +2383,6 @@ mod store_cleanup_tests {
                 assert!(attempts <= limit, "too many attempts for {kind:?}");
                 Err(kind.into())
             })
-            .await
             .unwrap_err();
             assert_eq!(attempts, limit, "{kind:?}");
             assert_eq!(err.kind(), kind);

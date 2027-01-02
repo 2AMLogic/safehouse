@@ -55,6 +55,10 @@ See `decisions.md` for all nineteen (D1–D19) with rationale. The load-bearing 
    refused login, an unreachable homeserver, an unwritable `session.json`), so fixing the cause
    and starting again works (#644). A first start that is killed mid-login (Ctrl-C, SIGTERM) still
    leaves its store behind, and the next start refuses it: delete `<state_dir>/store` by hand.
+   Removing it is safe only because no device keys exist yet: a first start saves `session.json`
+   **before** it hands the session to the SDK. Don't go back to `login_username`, which starts
+   publishing cross-signing keys and a key backup at once. Losing their private half locks the
+   account out, even after a wipe (#771).
 5. **Never copy code from `baibot`** (AGPL) — it would make safehoused AGPL virally. Reading it is
    clean; copying is not. `mxlink` is LGPL — also read-only for us. See D8's decision table.
 6. **Never add a TCP listener or an in-process plugin ABI.** Security property *and* licensing

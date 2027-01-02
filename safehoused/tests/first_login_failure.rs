@@ -6,8 +6,9 @@
 //! password was corrected or the homeserver came back.
 //!
 //! These tests run the real binary. The homeserver is a loopback stub that
-//! answers the login and nothing else, which is all a start needs to reach
-//! the point where its session is on disk.
+//! answers the login and, so that a start which publishes keys is seen doing
+//! it, the encryption endpoints. It asks for the password before it takes
+//! cross-signing keys, as a homeserver without MSC3967 does.
 
 use std::{
     collections::BTreeMap,
@@ -17,22 +18,30 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex,
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use serde_json::{json, Value};
+
 const SAFEHOUSED: &str = env!("CARGO_BIN_EXE_safehoused");
 
 /// Every start here ends within seconds, by exiting or by being stopped at
 /// the line the test waits for. This only bounds a daemon that does neither.
-const EXIT_DEADLINE: Duration = Duration::from_secs(60);
+const EXIT_DEADLINE: Duration = Duration::from_secs(120);
 
 /// What the daemon prints once a first login has succeeded and its session
 /// is saved.
 const COLD_START: &str = "cold start, new device";
+
+/// What the daemon prints once its device is signed and its keys are backed up.
+const CROSS_SIGNED: &str = "cross-signed; backup Enabled";
+
+/// The account the stub logs in.
+const USER: &str = "@safehoused:stub.test";
 
 /// The stub's answer to a login it refuses.
 const REFUSAL: &str = "Invalid username or password";
@@ -65,12 +74,19 @@ impl Drop for Scratch {
     }
 }
 
-/// A loopback homeserver that knows two endpoints: the version list the SDK
-/// asks for first, and the password login. Anything else is a 404.
+/// A loopback homeserver with one account.
 struct Homeserver {
     url: String,
-    accept_logins: Arc<AtomicBool>,
-    logins: Arc<AtomicUsize>,
+    account: Arc<Account>,
+}
+
+#[derive(Default)]
+struct Account {
+    accept_logins: AtomicBool,
+    /// Every request so far, as `METHOD /last/two` path segments.
+    requests: Mutex<Vec<String>>,
+    /// The published keys, in the shape `/keys/query` returns them.
+    keys: Mutex<Value>,
 }
 
 impl Homeserver {
@@ -79,34 +95,99 @@ impl Homeserver {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let homeserver = Self {
             url: format!("http://{}", listener.local_addr().unwrap()),
-            accept_logins: Arc::default(),
-            logins: Arc::default(),
+            account: Arc::default(),
         };
-        let (accept_logins, logins) = (
-            Arc::clone(&homeserver.accept_logins),
-            Arc::clone(&homeserver.logins),
-        );
+        let account = Arc::clone(&homeserver.account);
         thread::spawn(move || {
             for stream in listener.incoming().flatten() {
-                let (accept_logins, logins) = (Arc::clone(&accept_logins), Arc::clone(&logins));
-                thread::spawn(move || serve(stream, &accept_logins, &logins));
+                let account = Arc::clone(&account);
+                thread::spawn(move || serve(stream, &account));
             }
         });
         homeserver
     }
 
     fn accept_logins(&self) {
-        self.accept_logins.store(true, Ordering::SeqCst);
+        self.account.accept_logins.store(true, Ordering::SeqCst);
+    }
+
+    /// Every request that has arrived so far.
+    fn requests(&self) -> Vec<String> {
+        self.account.requests.lock().unwrap().clone()
     }
 
     /// How many login requests have arrived so far.
     fn logins(&self) -> usize {
-        self.logins.load(Ordering::SeqCst)
+        let requests = self.requests();
+        requests.iter().filter(|r| *r == "POST v3/login").count()
+    }
+}
+
+impl Account {
+    /// The status and body that answer one request.
+    fn answer(&self, method: &str, path: &str, body: &Value) -> (&'static str, Value) {
+        let path = path.split('?').next().unwrap();
+        let mut segments = path.rsplitn(3, '/');
+        let last = segments.next().unwrap_or("");
+        let request = format!("{method} {}/{last}", segments.next().unwrap_or(""));
+        self.requests.lock().unwrap().push(request.clone());
+        let mut keys = self.keys.lock().unwrap();
+        let answer = match request.as_str() {
+            "GET client/versions" => json!({"versions": ["v1.11"]}),
+            "POST v3/login" if self.accept_logins.load(Ordering::SeqCst) => {
+                json!({"user_id": USER, "access_token": "t", "device_id": "STUB"})
+            }
+            "POST v3/login" => {
+                return (
+                    "403 Forbidden",
+                    json!({"errcode": "M_FORBIDDEN", "error": REFUSAL}),
+                )
+            }
+            "GET v3/sync" => json!({"next_batch": "s"}),
+            "POST keys/query" if keys.is_null() => json!({}),
+            "POST keys/query" => keys.clone(),
+            "POST keys/upload" => {
+                if body["device_keys"].is_object() {
+                    keys["device_keys"][USER]["STUB"] = body["device_keys"].clone();
+                }
+                json!({"one_time_key_counts": {"signed_curve25519": 50}})
+            }
+            "POST device_signing/upload" if body["auth"]["password"] != "pw" => {
+                return (
+                    "401 Unauthorized",
+                    json!({"flows": [{"stages": ["m.login.password"]}], "params": {}, "session": "s"}),
+                )
+            }
+            "POST device_signing/upload" => {
+                for key in ["master_key", "self_signing_key", "user_signing_key"] {
+                    keys[format!("{key}s")][USER] = body[key].clone();
+                }
+                json!({})
+            }
+            "POST signatures/upload" => {
+                // The daemon signs its own device; its new signature joins
+                // the one the device made itself.
+                let signed = &body[USER]["STUB"]["signatures"][USER];
+                for (id, signature) in signed.as_object().into_iter().flatten() {
+                    keys["device_keys"][USER]["STUB"]["signatures"][USER][id] = signature.clone();
+                }
+                json!({"failures": {}})
+            }
+            "POST room_keys/version" => json!({"version": "1"}),
+            _ if method == "PUT" && path.contains("/account_data/") => json!({}),
+            _ => {
+                return (
+                    "404 Not Found",
+                    json!({"errcode": "M_NOT_FOUND", "error": "not in this stub"}),
+                )
+            }
+        };
+        ("200 OK", answer)
     }
 }
 
 /// Answer the requests on one connection until the client closes it.
-fn serve(stream: TcpStream, accept_logins: &AtomicBool, logins: &AtomicUsize) {
+fn serve(stream: TcpStream, account: &Account) {
     let mut reader = BufReader::new(stream.try_clone().unwrap());
     let mut stream = stream;
     loop {
@@ -133,29 +214,10 @@ fn serve(stream: TcpStream, accept_logins: &AtomicBool, logins: &AtomicUsize) {
             return;
         }
         let mut request = request.split(' ');
-        let (method, path) = (request.next(), request.next().unwrap_or(""));
-        let (status, response) = if path.ends_with("/versions") {
-            ("200 OK", r#"{"versions":["v1.11"]}"#.to_owned())
-        } else if method == Some("POST") && path.ends_with("/login") {
-            logins.fetch_add(1, Ordering::SeqCst);
-            if accept_logins.load(Ordering::SeqCst) {
-                (
-                    "200 OK",
-                    r#"{"user_id":"@safehoused:stub.test","access_token":"t","device_id":"STUB"}"#
-                        .to_owned(),
-                )
-            } else {
-                (
-                    "403 Forbidden",
-                    format!(r#"{{"errcode":"M_FORBIDDEN","error":"{REFUSAL}"}}"#),
-                )
-            }
-        } else {
-            (
-                "404 Not Found",
-                r#"{"errcode":"M_NOT_FOUND","error":"not in this stub"}"#.to_owned(),
-            )
-        };
+        let (method, path) = (request.next().unwrap_or(""), request.next().unwrap_or(""));
+        let body = serde_json::from_slice(&body).unwrap_or_default();
+        let (status, response) = account.answer(method, path, &body);
+        let response = response.to_string();
         let written = write!(
             stream,
             "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{response}",
@@ -373,6 +435,15 @@ fn a_login_whose_session_cannot_be_saved_leaves_no_store_either() {
         start.stderr
     );
     assert!(!session.exists());
+    // That store would have held the only private half of anything published,
+    // and the account could never be started again (#771).
+    let requests = homeserver.requests();
+    assert!(
+        requests
+            .iter()
+            .all(|r| ["GET client/versions", "POST v3/login"].contains(&r.as_str())),
+        "a start that saved no session publishes no keys: {requests:?}"
+    );
 
     // With the obstacle gone, the same command is a first start again.
     fs::remove_dir(&in_the_way).unwrap();
@@ -386,6 +457,27 @@ fn a_login_whose_session_cannot_be_saved_leaves_no_store_either() {
     assert_eq!(homeserver.logins(), 2);
     assert!(session.is_file());
     assert!(store.is_dir());
+}
+
+#[test]
+fn a_homeserver_that_wants_the_password_for_cross_signing_keys_gets_it() {
+    let scratch = Scratch::new();
+    let dir = &scratch.0;
+    let state_dir = dir.join("state");
+    fs::create_dir(&state_dir).unwrap();
+    let homeserver = Homeserver::start();
+    homeserver.accept_logins();
+    let config = write_config(dir, &state_dir, &homeserver.url);
+
+    let start = safehoused(dir, &config, Some(CROSS_SIGNED));
+
+    assert!(
+        start.stdout.contains(CROSS_SIGNED),
+        "stdout: {} stderr: {} requests: {:?}",
+        start.stdout,
+        start.stderr,
+        homeserver.requests()
+    );
 }
 
 #[test]
