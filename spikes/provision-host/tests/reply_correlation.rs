@@ -368,6 +368,122 @@ fn refused_deactivation_never_reports_success() {
     }
 }
 
+/// Runs a teardown of host `t` directly and through
+/// `scripts/deprovision-host.sh`, whose `cargo` is a shim that runs the binary
+/// under test. Each run has a homeserver of its own, sending `replies`.
+/// Returns the entry point's name, its homeserver URL and its output.
+fn teardowns(replies: &[Reply], ack_timeout_secs: &str) -> [(&'static str, String, Output); 2] {
+    ["direct", "wrapped"].map(|entry| {
+        let (direct, _) = provision("deactivate", replies);
+        let url = direct
+            .get_envs()
+            .find(|(name, _)| *name == "PROVISION_HOMESERVER")
+            .and_then(|(_, value)| value?.to_str())
+            .unwrap()
+            .to_owned();
+        let mut command = if entry == "direct" {
+            direct
+        } else {
+            let package = env!("CARGO_MANIFEST_DIR");
+            let mut wrapper = Command::new("bash");
+            wrapper
+                .arg(format!("{package}/../../scripts/deprovision-host.sh"))
+                .args(["--host", "t"])
+                .env_clear()
+                .env("PATH", format!("{package}/tests/shim:/usr/bin:/bin"))
+                .env("PROVISION_HOST_BIN", env!("CARGO_BIN_EXE_provision-host"))
+                .env("SAFEHOUSE_ADMIN_HOMESERVER", &url)
+                .env("SAFEHOUSE_ADMIN_USERNAME", "admin")
+                .env("SAFEHOUSE_ADMIN_PASSWORD", "admin-fixture")
+                .env("SAFEHOUSE_ADMIN_ROOM", ROOM);
+            wrapper
+        };
+        let output = command
+            .env("PROVISION_ACK_TIMEOUT_SECS", ack_timeout_secs)
+            .output()
+            .unwrap();
+        (entry, url, output)
+    })
+}
+
+/// Checks what every teardown that exits zero prints, and returns its stdout
+/// and the human-readable text after the structured fields.
+fn teardown_summary(entry: &str, url: &str, output: &Output) -> (String, String) {
+    let stdout = String::from_utf8(output.stdout.clone()).unwrap();
+    assert!(output.status.success(), "{entry}: {output:?}");
+    let fields = format!("\nHOMESERVER={url}\nUSERNAME=safehoused-t\nSTATUS=deactivated\n");
+    let (_, summary) = stdout
+        .split_once(&fields)
+        .unwrap_or_else(|| panic!("{entry}: no structured fields: {stdout}"));
+    assert_eq!(
+        stdout.matches("member list").count(),
+        1,
+        "{entry}: {stdout}"
+    );
+    assert!(summary.contains("member list"), "{entry}: {stdout}");
+    assert!(!stdout.contains("===="), "{entry}: {stdout}");
+    let summary = summary.to_owned();
+    (stdout, summary)
+}
+
+#[test]
+fn acknowledged_teardown_is_summarized_once_at_both_entry_points() {
+    for (entry, url, output) in teardowns(&[(OURS, DEACTIVATED)], "20") {
+        let (stdout, summary) = teardown_summary(entry, &url, &output);
+        assert!(
+            summary
+                .contains(r#"The server acknowledged the deactivate command for "safehoused-t"."#),
+            "{entry}: {stdout}"
+        );
+        assert!(!stdout.contains("warning:"), "{entry}: {stdout}");
+        assert!(!stdout.contains("unconfirmed"), "{entry}: {stdout}");
+    }
+}
+
+#[test]
+fn inconclusive_teardown_is_reported_as_unconfirmed_at_both_entry_points() {
+    let missing: &[Reply] = &[("$other", DEACTIVATED)];
+    let ambiguous: &[Reply] = &[(OURS, "Done.")];
+    for (replies, timeout, warning) in [
+        (missing, "1", "no reply observed within 1s"),
+        (ambiguous, "20", r#"reply does not mention "safehoused-t""#),
+    ] {
+        for (entry, url, output) in teardowns(replies, timeout) {
+            let (stdout, summary) = teardown_summary(entry, &url, &output);
+            let warning = format!("provision-host: warning: {warning}");
+            assert!(stdout.contains(&warning), "{entry}: {stdout}");
+            assert!(
+                summary.contains(
+                    r#"The deactivate command for "safehoused-t" was sent, but deactivation is unconfirmed"#
+                ),
+                "{entry}: {stdout}"
+            );
+            assert!(summary.contains("`!admin users list`"), "{entry}: {stdout}");
+            for claim in ["acknowledged", "deactivated", "credential"] {
+                assert!(!summary.contains(claim), "{entry}: {stdout}");
+            }
+            assert!(!stdout.contains("minted credential"), "{entry}: {stdout}");
+        }
+    }
+}
+
+#[test]
+fn refused_teardown_fails_without_a_summary_at_both_entry_points() {
+    let refusal = "Command failed with error:\n```\nThe supplied username is not valid.\n```";
+    for (entry, _, output) in teardowns(&[(OURS, refusal)], "20") {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{entry}: {output:?}");
+        assert!(
+            stderr.contains(r#"the server refused to deactivate "safehoused-t""#),
+            "{entry}: {stderr}"
+        );
+        for absent in ["STATUS=", "member list", "acknowledged", "unconfirmed"] {
+            assert!(!stdout.contains(absent), "{entry}: {stdout}");
+        }
+    }
+}
+
 #[test]
 fn acknowledged_deactivation_reports_success() {
     let (mut command, _) = provision("deactivate", &[("$other", DUPLICATE), (OURS, DEACTIVATED)]);

@@ -27,6 +27,7 @@ cat >"$T/bin/cargo" <<'STUB'
 set -euo pipefail
 printf '%s\n' "$*" >>"$STUB_DIR/calls"
 pwd -P >>"$STUB_DIR/cwd"
+echo "stub: provisioner summary"
 STUB
 chmod +x "$T/bin/cargo"
 # The caller has a manifest and a scripts directory. The wrapper must find
@@ -57,15 +58,17 @@ run_case() {
 }
 
 # deactivated LABEL — the run succeeded, and its one Cargo call was the
-# deactivation, run in the checkout.
+# deactivation, run in the checkout. The provisioner's summary ends the
+# output: the wrapper cannot tell from a zero exit whether the server confirmed
+# the deactivation, so it must not add a claim of its own.
 deactivated() {
 	[ "$RC" -eq 0 ] || { cat "$CASE/stdout" "$CASE/stderr" >&2; fail "$1: the wrapper exited $RC"; }
 	[ "$(cat "$CASE/calls")" = "run --quiet -p provision-host -- deactivate" ] ||
 		fail "$1: expected one 'cargo run --quiet -p provision-host -- deactivate', got: $(cat "$CASE/calls")"
 	[ "$(cat "$CASE/cwd")" = "$ROOT" ] ||
 		fail "$1: cargo ran in $(cat "$CASE/cwd"), expected $ROOT"
-	grep -qF 'done — the account is deactivated' <<<"$OUT" ||
-		fail "$1: the wrapper did not report the deactivation: $OUT"
+	[ "${OUT##*$'\n'}" = "stub: provisioner summary" ] ||
+		fail "$1: the output does not end with the provisioner's summary: $OUT"
 }
 
 run_case direct

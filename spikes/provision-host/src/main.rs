@@ -248,6 +248,34 @@ fn create_summary(localpart: &str, server_name: &ServerName, password_file: &Pat
     )
 }
 
+/// The deactivate-mode summary: the structured fields, then the run's only
+/// account of the outcome and of fleet-room membership, which
+/// `scripts/deprovision-host.sh` passes through without adding its own.
+///
+/// `STATUS=deactivated` is best-effort: it is printed whenever the command was
+/// sent and not refused. Only the closing text says whether a reply
+/// `acknowledged` it.
+fn deactivate_summary(homeserver: &str, localpart: &str, acknowledged: bool) -> String {
+    let outcome = if acknowledged {
+        format!("The server acknowledged the deactivate command for {localpart:?}.")
+    } else {
+        format!(
+            "The deactivate command for {localpart:?} was sent, but deactivation is \
+             unconfirmed — check the account with `!admin users list`."
+        )
+    };
+    format!(
+        "\n\
+         HOMESERVER={homeserver}\n\
+         USERNAME={localpart}\n\
+         STATUS=deactivated\n\
+         \n\
+         {outcome}\n\
+         Deactivation normally removes an account from every room it joined. If the fleet \
+         room's member list still shows this one, remove it by hand.\n"
+    )
+}
+
 /// Writes `password` to `path` — or, when `path` is `None`, to a fresh file
 /// this function creates in `$TMPDIR` — creating it exclusively (`create_new`:
 /// an existing file is refused, never overwritten or truncated) at mode 0600.
@@ -574,6 +602,7 @@ async fn main() -> Result<()> {
          (best-effort — see module docs; absence of a reply is not treated as failure)"
     );
     let ack_timeout = Duration::from_secs(ack_timeout_secs);
+    let mut acknowledged = false;
     match wait_for_ack(&client, &watch, ack_timeout).await {
         Some(reply) => {
             // Classified on the body as sent; only the echo is redacted.
@@ -602,25 +631,32 @@ async fn main() -> Result<()> {
                     );
                 }
                 ReplyOutcome::Acknowledged => {
+                    acknowledged = true;
                     println!(
                         "provision-host: reply mentions {bot_localpart:?} — treating as success"
                     );
                 }
-                ReplyOutcome::Unconfirmed => {
+                ReplyOutcome::Unconfirmed if is_create => {
                     println!(
                         "provision-host: warning: reply does not mention {bot_localpart:?} — \
                          verify manually (e.g. `!admin users list`) before trusting the minted \
                          credential"
                     );
                 }
+                ReplyOutcome::Unconfirmed => {
+                    println!("provision-host: warning: reply does not mention {bot_localpart:?}");
+                }
             }
         }
-        None => {
+        None if is_create => {
             println!(
                 "provision-host: warning: no reply observed within {ack_timeout_secs}s — the \
                  command was sent, but the ack could not be confirmed. Verify manually before \
                  trusting the minted credential."
             );
+        }
+        None => {
+            println!("provision-host: warning: no reply observed within {ack_timeout_secs}s");
         }
     }
 
@@ -633,17 +669,9 @@ async fn main() -> Result<()> {
             create_summary(&bot_localpart, admin_user_id.server_name(), file)
         );
     } else {
-        println!();
-        println!("==================================================================");
-        println!("HOMESERVER={homeserver}");
-        println!("USERNAME={bot_localpart}");
-        println!("STATUS=deactivated");
-        println!("==================================================================");
-        println!(
-            "{bot_localpart} has been sent a deactivate command. Tuwunel's admin API mirrors \
-             Synapse's deactivate semantics, which force-leave every room the account was \
-             joined to — verify with the fleet room's member list if you need to confirm this \
-             account is gone from it."
+        print!(
+            "{}",
+            deactivate_summary(&homeserver, &bot_localpart, acknowledged)
         );
     }
 
