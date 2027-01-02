@@ -3945,10 +3945,8 @@ mod redaction_tests {
     /// A feed-eligible `completion` envelope (public visibility), so tests can
     /// queue a pending egress row through the public `consider` path.
     fn public_completion_env() -> Envelope {
-        let mut meta = crate::test_support::completion_meta();
-        meta["visibility"] = json!("public");
         Envelope {
-            meta: Some(meta),
+            meta: Some(crate::test_support::public_completion_meta()),
             ..crate::test_support::envelope("writer_agent", "*", "completion", "done")
         }
     }
@@ -5658,10 +5656,8 @@ mod catch_up_tests {
     /// Both candidates have a pending completion.
     async fn pending_completions(dir: &Path, db: &str) -> Arc<Egress> {
         let egress = delay_buffer(dir, db, ROOM);
-        let mut meta = test_support::completion_meta();
-        meta["visibility"] = json!("public");
         let completion = envelope::Envelope {
-            meta: Some(meta),
+            meta: Some(test_support::public_completion_meta()),
             ..test_support::envelope("writer_agent", "*", "completion", "done")
         };
         for id in ["$top", "$nested"] {
@@ -7669,10 +7665,8 @@ mod catch_up_tests {
         // Two public completions the earlier run left in the delay buffer
         // (queued the way its `on_message` does), both overdue by now ...
         {
-            let mut meta = test_support::completion_meta();
-            meta["visibility"] = json!("public");
             let completion = envelope::Envelope {
-                meta: Some(meta),
+                meta: Some(test_support::public_completion_meta()),
                 ..test_support::envelope("writer_agent", "*", "completion", "done")
             };
             let egress = open_egress();
@@ -7743,11 +7737,9 @@ mod catch_up_tests {
             Daemon::start_with(&hs, dir.path(), Vec::new(), Some(egress), None, None).await;
 
         let mut completion = handoff("$done", "*", "done");
-        let mut meta = test_support::completion_meta();
-        meta["visibility"] = json!("public");
         let env = &mut completion["content"][envelope::ENVELOPE_KEY];
         env["type"] = json!("completion");
-        env["meta"] = meta;
+        env["meta"] = test_support::public_completion_meta();
         hs.post(completion);
         hs.post(human("$who", None, "@nobody are you there"));
         daemon.sync_until_caught_up(&hs).await;
@@ -7805,8 +7797,7 @@ mod catch_up_tests {
         // does not read, and the envelope has an extension of its own (§9).
         let completion = |event_id: &str| {
             let mut event = handoff(event_id, "*", "Merged the secret plan.");
-            let mut meta = test_support::completion_meta();
-            meta["visibility"] = json!("public");
+            let mut meta = test_support::public_completion_meta();
             meta["x_trace"] = json!({
                 "note": "the secret plan",
                 "parent": {"id": 7, "tags": ["secret", "b"]},

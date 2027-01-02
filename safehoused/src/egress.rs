@@ -784,23 +784,12 @@ fn unix_now() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::refused;
+    use crate::test_support::{public_completion_meta, refused};
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt, BufReader},
         net::TcpListener,
         sync::Mutex as TokioMutex,
     };
-
-    /// [`crate::test_support::completion_meta`] plus `visibility: "public"` —
-    /// the shape needed to clear both `is_allowlisted` and the new
-    /// [`is_public_visibility`] gate, for tests that only care about
-    /// exercising the rest of `consider`/`publish_due` and would otherwise be
-    /// withheld by the visibility gate this issue adds.
-    fn public_completion_meta() -> Value {
-        let mut meta = crate::test_support::completion_meta();
-        meta["visibility"] = json!("public");
-        meta
-    }
 
     fn env(kind: &str, meta: Option<Value>) -> Envelope {
         Envelope {
@@ -992,9 +981,7 @@ mod tests {
 
     #[test]
     fn is_public_visibility_accepts_exact_public_string() {
-        let mut meta = crate::test_support::completion_meta();
-        meta["visibility"] = json!("public");
-        assert!(is_public_visibility(&meta));
+        assert!(is_public_visibility(&public_completion_meta()));
     }
 
     #[test]
@@ -1249,8 +1236,7 @@ mod tests {
         let egress =
             Egress::open_in_memory(config(&["!r:x"], &["secret"], 0, dir.join("sink.jsonl")))
                 .unwrap();
-        let mut meta = crate::test_support::completion_meta();
-        meta["visibility"] = json!("public");
+        let meta = public_completion_meta();
         let queued = egress
             .consider("!r:x", "$1", &env("completion", Some(meta)))
             .await
@@ -1272,9 +1258,7 @@ mod tests {
         let egress =
             Egress::open_in_memory(config(&["!r:x"], &["secret"], 0, dir.join("sink.jsonl")))
                 .unwrap();
-        let mut meta = crate::test_support::completion_meta();
-        meta["visibility"] = json!("public");
-        let completion = env("completion", Some(meta));
+        let completion = env("completion", Some(public_completion_meta()));
         let own = crate::envelope::to_event_content(&completion, None);
         assert_eq!(own["msgtype"], "m.notice");
         let mut legacy = own.clone();

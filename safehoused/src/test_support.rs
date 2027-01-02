@@ -237,9 +237,8 @@ pub(crate) fn envelope(from: &str, to: &str, kind: &str, body: &str) -> Envelope
     Envelope::new(from, to, kind, body)
 }
 
-/// A fixture `completion-v1` payload shared by `egress.rs`'s and `rpc.rs`'s
-/// `#[cfg(test)]`-only completion-metadata tests, consolidated here (#149) so
-/// the two byte-identical private copies don't drift.
+/// A valid `completion-v1` payload without `visibility` (#149). Egress
+/// withholds it unless the sender explicitly opts in to publication.
 pub(crate) fn completion_meta() -> Value {
     json!({
         "schema": "completion-v1",
@@ -250,6 +249,14 @@ pub(crate) fn completion_meta() -> Value {
         "started_at": "2026-07-29T10:00:00Z",
         "completed_at": "2026-07-29T10:05:00Z",
     })
+}
+
+/// [`completion_meta`] with the public visibility required to queue a
+/// completion for publication.
+pub(crate) fn public_completion_meta() -> Value {
+    let mut meta = completion_meta();
+    meta["visibility"] = json!("public");
+    meta
 }
 
 /// The `content` of an edit as Element sends it (#308): the corrected text
