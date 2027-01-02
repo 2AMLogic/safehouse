@@ -1336,7 +1336,7 @@ fn replay_thread_events(
             mut env,
             addressing,
             ..
-        } = envelope::from_event_json(&content, sender, personas, thread_agent.as_deref())
+        } = envelope::from_event_json(&content, sender, personas, thread_agent)
         else {
             continue;
         };
@@ -1803,11 +1803,14 @@ async fn on_message(
     // instead, to wherever that event went (`ThreadState::route_for`).
     let relation_root = envelope::thread_root_from_content(&content);
     let thread_root = relation_root.unwrap_or(event_id);
-    let thread_agent = registry.threads.lock().await.route_for(
-        room.room_id().as_str(),
-        thread_root,
-        replaces.as_deref(),
-    );
+    // Copied out, so the thread-state lock is not held while the event is
+    // decoded or an unsupported version is reported.
+    let thread_agent = registry
+        .threads
+        .lock()
+        .await
+        .route_for(room.room_id().as_str(), thread_root, replaces.as_deref())
+        .map(str::to_owned);
 
     // §7.2/§9: gate on envelope version. An unsupported `v` is never dispatched
     // or guess-parsed — it is logged and surfaced to the human once per sender.
@@ -3349,7 +3352,9 @@ mod replay_tests {
             threads
         };
         let target_after = |events: Vec<Value>, record: &[(&str, &str, &str)]| {
-            replayed(events, record).target_for_thread("$root")
+            replayed(events, record)
+                .target_for_thread("$root")
+                .map(str::to_owned)
         };
         let root = || agent_event("$root", None, "research_agent", None);
         let hand_over = || agent_event("$reply", Some("$root"), "writer_agent", None);
@@ -3413,12 +3418,9 @@ mod replay_tests {
                 vec![root(), addressed],
                 &[("$reply", "$root", "research_agent")],
             );
+            assert_eq!(threads.route_for(ROOM, "$root", None), Some("writer_agent"));
             assert_eq!(
-                threads.route_for(ROOM, "$root", None).as_deref(),
-                Some("writer_agent")
-            );
-            assert_eq!(
-                threads.route_for(ROOM, "$root", Some("$reply")).as_deref(),
+                threads.route_for(ROOM, "$root", Some("$reply")),
                 Some("research_agent")
             );
         }
@@ -3474,6 +3476,35 @@ mod replay_tests {
         })
     }
 
+    /// #943: an un-tokened reply borrows its thread's destination. What it
+    /// costs over a reply in a thread that addresses nobody is the record it
+    /// leaves (the thread root and the persona), not a copy of the lookup.
+    #[test]
+    fn replaying_a_routed_reply_does_not_copy_the_destination_it_looks_up() {
+        const REPLIES: usize = 50;
+        let replay_replies = |to: &str| {
+            let mut threads = rpc::ThreadState::default();
+            let root = agent_event("$root", None, to, None);
+            replay_thread_events(&mut threads, &personas(), None, ROOM, [root]);
+            let replies: Vec<Value> = (0..REPLIES)
+                .map(|n| human_thread_reply(&format!("$reply{n}"), "$root", "and then?"))
+                .collect();
+            let before = crate::test_support::allocations();
+            replay_thread_events(&mut threads, &personas(), None, ROOM, replies);
+            (crate::test_support::allocations() - before, threads)
+        };
+
+        let (broadcast, threads) = replay_replies("*");
+        assert_eq!(threads.target_for_thread("$root"), None);
+        let (routed, threads) = replay_replies("research_agent");
+        assert_eq!(threads.target_for_thread("$root"), Some("research_agent"));
+        assert_eq!(threads.latest_in_thread("$root"), "$reply49");
+        assert!(
+            routed <= broadcast + 2 * REPLIES,
+            "{routed} allocations replaying {REPLIES} routed replies, {broadcast} unrouted"
+        );
+    }
+
     #[test]
     fn replay_rebuilds_task_root_and_thread_target() {
         // A single agent task event establishes the whole index for its
@@ -3483,10 +3514,7 @@ mod replay_tests {
         replay_thread_events(&mut threads, &personas(), None, ROOM, events);
 
         assert_eq!(threads.root_for_task(ROOM, "t").as_deref(), Some("$root"));
-        assert_eq!(
-            threads.target_for_thread("$root").as_deref(),
-            Some("research_agent")
-        );
+        assert_eq!(threads.target_for_thread("$root"), Some("research_agent"));
         assert_eq!(threads.latest_in_thread("$root"), "$root");
     }
 
@@ -3538,10 +3566,7 @@ mod replay_tests {
 
         // Was empty before replay (the bug) — now resolves the last agent
         // addressed, so the un-tokened reply above routed to it, not "*".
-        assert_eq!(
-            threads.target_for_thread("$root").as_deref(),
-            Some("writer_agent")
-        );
+        assert_eq!(threads.target_for_thread("$root"), Some("writer_agent"));
         assert_eq!(threads.latest_in_thread("$root"), "$reply2");
         assert_eq!(
             threads.root_for_task(ROOM, "t").as_deref(),
@@ -3592,10 +3617,7 @@ mod replay_tests {
         let reply = agent_event("$reply", Some("$root"), "writer_agent", Some("t"));
         replay_thread_events(&mut threads, &personas(), None, ROOM, [root, reply]);
         assert_eq!(threads.root_for_task(ROOM, "t").as_deref(), Some("$root"));
-        assert_eq!(
-            threads.target_for_thread("$root").as_deref(),
-            Some("writer_agent")
-        );
+        assert_eq!(threads.target_for_thread("$root"), Some("writer_agent"));
     }
 
     /// #323: the live `message` event carries the envelope the daemon decoded
@@ -3820,20 +3842,11 @@ mod replay_tests {
             &recorded,
         );
 
-        assert_eq!(
-            threads.recipient_of(ROOM, "$sealed").as_deref(),
-            Some("writer_agent")
-        );
-        assert_eq!(
-            threads.recipient_of(ROOM, "$broadcast").as_deref(),
-            Some("*")
-        );
+        assert_eq!(threads.recipient_of(ROOM, "$sealed"), Some("writer_agent"));
+        assert_eq!(threads.recipient_of(ROOM, "$broadcast"), Some("*"));
         assert!(threads.recipient_of(ROOM, "$unknown").is_none());
         assert!(threads.recipient_of(ROOM, "$reply").is_none());
-        assert_eq!(
-            threads.target_for_thread("$root").as_deref(),
-            Some("research_agent")
-        );
+        assert_eq!(threads.target_for_thread("$root"), Some("research_agent"));
         assert_eq!(threads.latest_in_thread("$root"), "$reply");
     }
 
@@ -3874,14 +3887,9 @@ mod replay_tests {
                 &recorded(&[(saved, "$root", "research_agent")]),
             );
 
+            assert_eq!(threads.target_for_thread("$root"), Some("writer_agent"));
             assert_eq!(
-                threads.target_for_thread("$root").as_deref(),
-                Some("writer_agent")
-            );
-            assert_eq!(
-                threads
-                    .route_for(ROOM, "$next-edit", Some("$early"))
-                    .as_deref(),
+                threads.route_for(ROOM, "$next-edit", Some("$early")),
                 expected
             );
             // The edit could have arrived while the original route was
@@ -6907,10 +6915,7 @@ mod catch_up_tests {
         let registry = &daemon.contexts.registry;
         {
             let threads = registry.threads.lock().await;
-            assert_eq!(
-                threads.target_for_thread("$root").as_deref(),
-                Some("writer_agent")
-            );
+            assert_eq!(threads.target_for_thread("$root"), Some("writer_agent"));
             assert!(threads.recipient_of(ROOM, "$early").is_none());
         }
         assert!(daemon.check("reviewer_agent").await.is_empty());
@@ -7261,8 +7266,7 @@ mod catch_up_tests {
                 .threads
                 .lock()
                 .await
-                .target_for_thread("$original")
-                .as_deref(),
+                .target_for_thread("$original"),
             Some("editor_agent")
         );
         drop(daemon);
@@ -7501,8 +7505,7 @@ mod catch_up_tests {
                 .threads
                 .lock()
                 .await
-                .recipient_of(ROOM, "$first")
-                .as_deref(),
+                .recipient_of(ROOM, "$first"),
             Some("writer_agent")
         );
         hs.post(human("$reply", Some("$root"), "next reply"));
@@ -7613,8 +7616,7 @@ mod catch_up_tests {
                 .threads
                 .lock()
                 .await
-                .target_for_thread("$root")
-                .as_deref(),
+                .target_for_thread("$root"),
             Some("reviewer_agent")
         );
         let row = read_one(&daemon, &early).await;
