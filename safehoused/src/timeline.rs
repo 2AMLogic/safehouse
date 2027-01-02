@@ -513,17 +513,18 @@ mod tests {
         Raw::from_json_string(event.to_string()).expect("event json")
     }
 
-    fn flags(steps: &[Step], otherwise: bool) -> Vec<bool> {
-        let events: Vec<Event> = steps.iter().copied().map(event).collect();
-        sent_while_member(&events, Some(own()), otherwise)
-    }
-
     /// `absent` is what is expected when `otherwise` is false, `present` when
     /// it is true.
     #[track_caller]
     fn assert_flags(steps: &[Step], absent: &[bool], present: &[bool]) {
-        assert_eq!(flags(steps, false), absent, "{steps:?}, otherwise absent");
-        assert_eq!(flags(steps, true), present, "{steps:?}, otherwise present");
+        let events: Vec<Event> = steps.iter().copied().map(event).collect();
+        for (otherwise, flags) in [(false, absent), (true, present)] {
+            assert_eq!(
+                sent_while_member(&events, Some(own()), otherwise),
+                flags,
+                "{steps:?}, otherwise {otherwise}"
+            );
+        }
     }
 
     #[test]
@@ -652,19 +653,20 @@ mod tests {
     /// Every timeline of up to five events, under both defaults (#480).
     #[test]
     fn every_short_timeline_has_one_flag_per_event_by_the_rule() {
+        let fixtures = STEPS.map(event);
         let mut compared = 0;
         for len in 0..=5 {
             for mut code in 0..STEPS.len().pow(len) {
-                let steps: Vec<Step> = (0..len)
+                let (steps, events): (Vec<Step>, Vec<Event>) = (0..len)
                     .map(|_| {
-                        let step = STEPS[code % STEPS.len()];
+                        let digit = code % STEPS.len();
                         code /= STEPS.len();
-                        step
+                        (STEPS[digit], fixtures[digit].clone())
                     })
-                    .collect();
+                    .unzip();
                 for otherwise in [false, true] {
                     assert_eq!(
-                        flags(&steps, otherwise),
+                        sent_while_member(&events, Some(own()), otherwise),
                         expected(&steps, otherwise),
                         "{steps:?}, otherwise {otherwise}"
                     );
