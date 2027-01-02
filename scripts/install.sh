@@ -269,6 +269,26 @@ shell_quote() {
 	printf "'%s'" "$s"
 }
 
+# read_secret <variable> <prompt> <label> — print the prompt, read one line
+# without echoing it and store it in <variable> exactly as typed. `IFS=` keeps
+# leading/trailing spaces and tabs: a plain `read` strips them, so the config
+# would hold a different secret from the copy the operator keeps off-host
+# (#732). End of input, an empty line or one of only spaces and tabs stops the
+# install here, before any config is written.
+read_secret() {
+	local prompt=$2 label=$3 blank=$' \t'
+	printf '%s' "$prompt"
+	if ! IFS= read -r -s "$1"; then
+		printf '\n'
+		die "end of input while reading $label."
+	fi
+	printf '\n'
+	case ${!1} in
+	*[!"$blank"]*) ;;
+	*) die "$label must not be empty." ;;
+	esac
+}
+
 gen_passphrase() {
 	if command -v openssl >/dev/null 2>&1; then
 		openssl rand -hex 32
@@ -346,20 +366,14 @@ else
 		read -r USERNAME
 		USERNAME=${USERNAME:-safehouse-bot}
 
-		printf 'Bot password: '
-		read -r -s PASSWORD
-		printf '\n'
-		[ -n "$PASSWORD" ] || die "password must not be empty."
+		read_secret PASSWORD 'Bot password: ' password
 	fi
 
 	info "The recovery passphrase is the ONLY headless way back after a crypto-"
 	info "store loss (decisions.md D10). Store it OFF this host. On first-ever"
 	info "boot for this account it is minted into secret storage; re-use the"
 	info "same value on every future host/reinstall for this account."
-	printf 'Recovery passphrase: '
-	read -r -s RECOVERY
-	printf '\n'
-	[ -n "$RECOVERY" ] || die "recovery passphrase must not be empty."
+	read_secret RECOVERY 'Recovery passphrase: ' 'recovery passphrase'
 
 	STORE_PASSPHRASE=$(gen_passphrase)
 
