@@ -406,10 +406,10 @@ pub fn scan_secret(body: &str) -> Option<SecretFinding> {
                 excerpt: mask(word),
             });
         }
-        if url_with_credentials(word) {
+        if let Some(excerpt) = url_with_credentials(word) {
             return Some(SecretFinding {
                 rule: "URL with embedded credentials",
-                excerpt: mask_url(word),
+                excerpt,
             });
         }
     }
@@ -500,22 +500,18 @@ fn whole_token_rule(word: &str) -> Option<&'static str> {
     is_jwt.then_some("JSON Web Token")
 }
 
-/// `scheme://user:password@host` — a password in a URL is still a password.
-fn url_with_credentials(word: &str) -> bool {
-    let Some((_scheme, rest)) = word.split_once("://") else {
-        return false;
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let Some((userinfo, host)) = authority.rsplit_once('@') else {
-        return false;
-    };
+/// For `scheme://user:password@host`, return only the scheme and host (including port).
+/// Limit the search for `@` to the authority so later URL components stay private.
+fn url_with_credentials(word: &str) -> Option<String> {
+    let (scheme, rest) = word.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let (userinfo, host) = authority.rsplit_once('@')?;
     if host.is_empty() {
-        return false;
+        return None;
     }
-    match userinfo.split_once(':') {
-        Some((_user, password)) => password.len() >= 4 && !looks_like_placeholder(password),
-        None => false,
-    }
+    let (_, password) = userinfo.split_once(':')?;
+    (password.len() >= 4 && !looks_like_placeholder(password))
+        .then(|| format!("{scheme}://…@{host}"))
 }
 
 /// `token = <high-entropy value>` and friends, on a single line.
@@ -647,24 +643,6 @@ fn mask(value: &str) -> String {
     format!("{head}… ({} chars)", value.chars().count())
 }
 
-/// For a URL, keep the scheme and host (useful for finding the offending line)
-/// and drop the userinfo entirely.
-fn mask_url(word: &str) -> String {
-    match word.split_once("://") {
-        Some((scheme, rest)) => {
-            let host = rest
-                .rsplit_once('@')
-                .map(|(_, host)| host)
-                .unwrap_or(rest)
-                .split(['/', '?', '#'])
-                .next()
-                .unwrap_or("");
-            format!("{scheme}://…@{host}")
-        }
-        None => mask(word),
-    }
-}
-
 // ---------------------------------------------------------------------------
 // 3. Invention firewall (deny list of working directories / git remotes)
 // ---------------------------------------------------------------------------
@@ -677,13 +655,6 @@ pub enum Rule {
     /// Deny when any git remote of the invoking repository contains this
     /// substring (case-insensitive).
     Remote(String),
-}
-
-/// A rule that fired, plus what it fired on.
-#[derive(Debug, PartialEq, Eq)]
-pub struct DenyMatch {
-    pub rule: Rule,
-    pub evidence: String,
 }
 
 impl Rule {
@@ -730,87 +701,49 @@ pub fn parse_firewall(text: &str) -> Result<Vec<Rule>> {
 /// Every spelling of `path` worth comparing on: the literal path, plus its
 /// canonical form when it resolves.
 ///
-/// Both sides of a `path` comparison go through this, because a prefix test on
-/// strings is only meaningful when the two sides are spelled the same way. If
-/// the rule says `~/work/notebook` and `~/work` is a symlink to another mount,
-/// the canonicalized working directory the shim computes for itself never
-/// starts with the rule's literal text, and the rule silently never fires —
-/// the exact fail-*open* the firewall exists to prevent.
-///
-/// A rule path that does **not** resolve (it names a directory that doesn't
-/// exist yet, or one this process can't stat) keeps only its literal spelling
-/// rather than being dropped: a rule that cannot be canonicalized still gets
-/// enforced verbatim. That is the closed choice — the alternative, skipping the
-/// rule, would let an unreadable path disarm it. In practice a `path` rule that
-/// can match at all names an ancestor of the working directory, which must
-/// exist for the process to be running there, so the fallback is a safety net
-/// rather than the normal case.
-///
-/// Matching on *any* candidate pair denies, which is likewise the closed
-/// direction: extra spellings can only add refusals, never remove them.
-fn path_candidates(path: &Path) -> Vec<String> {
-    let mut out = Vec::new();
-    let literal = path.to_string_lossy().trim_end_matches('/').to_owned();
-    if !literal.is_empty() {
-        out.push(literal.clone());
+/// Keep the literal spelling even when the directory is missing or unreadable.
+/// A match on any pair of spellings denies, so resolving symlinks can only add
+/// refusals. `Path::starts_with` handles trailing separators and preserves `/`.
+fn path_candidates(path: &Path) -> Vec<PathBuf> {
+    match fs::canonicalize(path) {
+        Ok(resolved) if resolved != path => vec![path.to_owned(), resolved],
+        _ => vec![path.to_owned()],
     }
-    if let Ok(resolved) = fs::canonicalize(path) {
-        let resolved = resolved.to_string_lossy().trim_end_matches('/').to_owned();
-        if !resolved.is_empty() && resolved != literal {
-            out.push(resolved);
-        }
-    }
-    out
 }
 
-fn is_at_or_under(cwd: &str, prefix: &str) -> bool {
-    cwd == prefix || cwd.starts_with(&format!("{prefix}/"))
-}
-
-/// Matcher: does this working directory / remote set hit a deny rule?
+/// Matcher: the first deny rule this working directory / remote set hits.
 ///
 /// Path comparison canonicalizes both sides (see [`path_candidates`]) so a
 /// symlinked rule path or a symlinked working directory cannot walk past a rule
 /// that was meant to cover it.
-pub fn match_firewall(
-    rules: &[Rule],
+///
+/// Returns the rule alone, not the remote it fired on (#592). A remote URL can
+/// carry a credential (`https://user:token@host/…`), and the refusal this
+/// feeds is printed where [`SecretFinding`]'s is: to a terminal, and from
+/// there into a transcript or a CI log.
+pub fn match_firewall<'a>(
+    rules: &'a [Rule],
     cwd: &Path,
     remotes: &[String],
-    home: Option<&str>,
-) -> Option<DenyMatch> {
+    home: Option<&Path>,
+) -> Option<&'a Rule> {
     let cwds = path_candidates(cwd);
-    for rule in rules {
-        match rule {
-            Rule::Path(p) => {
-                let expanded = expand_tilde(p, home);
-                for prefix in path_candidates(Path::new(&expanded)) {
-                    if let Some(hit) = cwds.iter().find(|c| is_at_or_under(c, &prefix)) {
-                        return Some(DenyMatch {
-                            rule: rule.clone(),
-                            evidence: format!("working directory {hit}"),
-                        });
-                    }
-                }
-            }
-            Rule::Remote(needle) => {
-                for remote in remotes {
-                    if remote.to_ascii_lowercase().contains(needle) {
-                        return Some(DenyMatch {
-                            rule: rule.clone(),
-                            evidence: format!("git remote {remote}"),
-                        });
-                    }
-                }
-            }
-        }
-    }
-    None
+    rules.iter().find(|rule| match rule {
+        Rule::Path(p) => path_candidates(&expand_tilde(p, home))
+            .iter()
+            .any(|prefix| cwds.iter().any(|c| c.starts_with(prefix))),
+        Rule::Remote(needle) => remotes
+            .iter()
+            .any(|remote| remote.to_ascii_lowercase().contains(needle)),
+    })
 }
 
-fn expand_tilde(path: &str, home: Option<&str>) -> String {
-    match (path.strip_prefix("~/"), home) {
-        (Some(rest), Some(home)) => format!("{}/{rest}", home.trim_end_matches('/')),
-        _ => path.to_owned(),
+fn expand_tilde(path: &str, home: Option<&Path>) -> PathBuf {
+    match (Path::new(path).strip_prefix("~"), home) {
+        // Preserve the absolute expansion of `~/dir` to `/dir` for an empty HOME.
+        (Ok(rest), Some(home)) if home.as_os_str().is_empty() => Path::new("/").join(rest),
+        (Ok(rest), Some(home)) => home.join(rest),
+        _ => PathBuf::from(path),
     }
 }
 
@@ -888,22 +821,23 @@ fn resolve_relative(base: &Path, target: &str) -> PathBuf {
 /// `$XDG_CONFIG_HOME/safehouse/firewall`, else `~/.config/safehouse/firewall`.
 /// The bool is "the operator named this path explicitly", which makes a missing
 /// file an error instead of "no firewall configured".
+///
+/// The inputs are paths, not strings (#642): they are only ever used to find
+/// a file, and a directory name need not be UTF-8.
 pub fn firewall_path(
-    explicit: Option<&str>,
-    xdg_config_home: Option<&str>,
-    home: Option<&str>,
+    explicit: Option<&Path>,
+    xdg_config_home: Option<&Path>,
+    home: Option<&Path>,
 ) -> Option<(PathBuf, bool)> {
-    if let Some(path) = explicit.filter(|p| !p.is_empty()) {
-        return Some((PathBuf::from(path), true));
+    let set = |path: &&Path| !path.as_os_str().is_empty();
+    if let Some(path) = explicit.filter(set) {
+        return Some((path.to_owned(), true));
     }
-    if let Some(xdg) = xdg_config_home.filter(|p| !p.is_empty()) {
-        return Some((PathBuf::from(xdg).join("safehouse/firewall"), false));
-    }
-    let home = home.filter(|p| !p.is_empty())?;
-    Some((
-        PathBuf::from(home).join(".config/safehouse/firewall"),
-        false,
-    ))
+    let config = match xdg_config_home.filter(set) {
+        Some(xdg) => xdg.to_owned(),
+        None => home.filter(set)?.join(".config"),
+    };
+    Some((config.join("safehouse/firewall"), false))
 }
 
 /// Enforces the invention firewall for this invocation. Call once, before any
@@ -914,9 +848,11 @@ pub fn firewall_path(
 /// repository config cannot be read are all refusals, because "the firewall
 /// couldn't tell" must never read as "the firewall said yes".
 pub fn enforce_firewall() -> Result<()> {
-    let explicit = env::var("SAFEHOUSE_FIREWALL").ok();
-    let xdg = env::var("XDG_CONFIG_HOME").ok();
-    let home = env::var("HOME").ok();
+    // `var_os`, not `var`: `var` reports a value that isn't UTF-8 as an error,
+    // and reading that as "unset" skipped the deny file it named (#642).
+    let explicit = env::var_os("SAFEHOUSE_FIREWALL").map(PathBuf::from);
+    let xdg = env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
+    let home = env::var_os("HOME").map(PathBuf::from);
     let Some((path, is_explicit)) =
         firewall_path(explicit.as_deref(), xdg.as_deref(), home.as_deref())
     else {
@@ -960,13 +896,19 @@ pub fn enforce_firewall() -> Result<()> {
         }
     }
 
-    if let Some(hit) = match_firewall(&rules, &cwd, &remotes, home.as_deref()) {
+    if let Some(rule) = match_firewall(&rules, &cwd, &remotes, home.as_deref()) {
+        // Names the kind of thing that matched, never the remote itself —
+        // see `match_firewall`.
+        let matched = match rule {
+            Rule::Path(_) => "This working directory",
+            Rule::Remote(_) => "A git remote of this repository",
+        };
         bail!(
-            "invention firewall: refusing to run here. {} matches the deny rule `{}` in {}. \
-             A safehouse room is an outward surface, and this repository is marked as one whose \
-             material must not leave the session. Run from outside it, or remove the rule.",
-            hit.evidence,
-            hit.rule.render(),
+            "invention firewall: refusing to run in {}. {matched} matches the deny rule `{}` in \
+             {}. A safehouse room is an outward surface, and this repository is marked as one \
+             whose material must not leave the session. Run from outside it, or remove the rule.",
+            cwd.display(),
+            rule.render(),
             path.display()
         );
     }
@@ -978,6 +920,8 @@ mod tests {
     use std::{
         alloc::{GlobalAlloc, Layout, System},
         cell::Cell,
+        ffi::OsStr,
+        os::unix::ffi::OsStrExt,
     };
 
     use super::*;
@@ -1501,6 +1445,21 @@ mod tests {
     }
 
     #[test]
+    fn url_excerpt_ignores_at_signs_in_the_path_query_and_fragment() {
+        for suffix in ["/@team/project", "?owner=@team&tab=build", "#@section"] {
+            let url = format!("https://robb:s3cr3tpassw0rd@git.example.org:8443{suffix}");
+            assert_eq!(
+                scan_secret(&url),
+                Some(SecretFinding {
+                    rule: "URL with embedded credentials",
+                    excerpt: "https://…@git.example.org:8443".into(),
+                }),
+                "{suffix}"
+            );
+        }
+    }
+
+    #[test]
     fn refuses_credential_shaped_assignments() {
         for body in [
             "export API_KEY=9f3Ac7vQ2pLzR8mX1sT4",
@@ -1762,10 +1721,10 @@ mod tests {
     #[test]
     fn path_rule_matches_the_directory_and_everything_under_it() {
         let rules = vec![Rule::Path("/home/robb/2am/notebook".into())];
-        let hit =
-            match_firewall(&rules, Path::new("/home/robb/2am/notebook/src"), &[], None).unwrap();
-        assert_eq!(hit.rule, rules[0]);
-        assert!(hit.evidence.contains("/home/robb/2am/notebook/src"));
+        assert_eq!(
+            match_firewall(&rules, Path::new("/home/robb/2am/notebook/src"), &[], None),
+            Some(&rules[0])
+        );
         assert!(match_firewall(&rules, Path::new("/home/robb/2am/notebook"), &[], None).is_some());
         // A sibling whose name merely starts with the same characters is not
         // "under" the denied directory.
@@ -1780,22 +1739,71 @@ mod tests {
     }
 
     #[test]
+    fn path_rules_match_root_and_home_by_component() {
+        let cwd = Path::new("/home/robb/src");
+        for (prefix, denied) in [
+            ("/", true),
+            ("//", true),
+            ("~", true),
+            ("~/", true),
+            ("/home//robb/", true),
+            ("~robb", false),
+            ("/home/rob", false),
+            ("~/src/deeper", false),
+        ] {
+            let rules = [Rule::Path(prefix.into())];
+            assert_eq!(
+                match_firewall(&rules, cwd, &[], Some(Path::new("/home/robb"))).is_some(),
+                denied,
+                "path {prefix}"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_home_keeps_tilde_rules_rooted() {
+        let home = Some(Path::new(""));
+        assert_eq!(expand_tilde("~", home), Path::new("/"));
+        assert_eq!(expand_tilde("~/dir", home), Path::new("/dir"));
+    }
+
+    #[test]
     fn path_rule_expands_tilde_against_home() {
         let rules = vec![Rule::Path("~/2am/notebook".into())];
         assert!(match_firewall(
             &rules,
             Path::new("/home/robb/2am/notebook/x"),
             &[],
-            Some("/home/robb")
+            Some(Path::new("/home/robb"))
         )
         .is_some());
         assert!(match_firewall(
             &rules,
             Path::new("/home/robb/2am/notebook/x"),
             &[],
-            Some("/home/other")
+            Some(Path::new("/home/other"))
         )
         .is_none());
+    }
+
+    #[test]
+    fn tilde_rule_expands_against_a_home_that_is_not_utf8() {
+        // #642: a home directory named in Latin-1. While HOME was read as a
+        // string this one counted as unset, so `~` stayed literal and the rule
+        // matched nothing. Nothing is created here, so the test does not
+        // depend on the file system accepting the name.
+        let home = Path::new(OsStr::from_bytes(b"/home/caf\xe9"));
+        assert!(home.to_str().is_none());
+        let rules = vec![Rule::Path("~/secret".into())];
+        assert_eq!(
+            match_firewall(&rules, &home.join("secret/src"), &[], Some(home)),
+            Some(&rules[0])
+        );
+        assert!(match_firewall(&rules, &home.join("secret-public"), &[], Some(home)).is_none());
+        // Same bytes, read as UTF-8 with a replacement character: a different
+        // directory, which is why the value must not pass through a string.
+        let lossy = PathBuf::from(home.to_string_lossy().into_owned());
+        assert!(match_firewall(&rules, &lossy.join("secret/src"), &[], Some(home)).is_none());
     }
 
     #[test]
@@ -1806,7 +1814,7 @@ mod tests {
         // was compared against the resolved cwd `<root>/real/notebook/...`,
         // never matched, and the invocation was **allowed** — a firewall that
         // fails open on exactly the spelling an operator types every day.
-        let tmp = TempDir::new("firewall-symlink");
+        let tmp = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(tmp.path()).unwrap();
         let real = root.join("real");
         fs::create_dir_all(real.join("notebook/src")).unwrap();
@@ -1842,7 +1850,7 @@ mod tests {
         // Fail closed: a rule naming a directory that doesn't exist (yet)
         // cannot be canonicalized, and must keep being matched verbatim rather
         // than being dropped from the rule set.
-        let tmp = TempDir::new("firewall-missing");
+        let tmp = tempfile::tempdir().unwrap();
         let missing = tmp.path().join("not-created-yet");
         assert!(fs::canonicalize(&missing).is_err());
         let rules = vec![Rule::Path(missing.to_string_lossy().into_owned())];
@@ -1857,8 +1865,10 @@ mod tests {
             "https://github.com/rjwalters/safehouse.git".to_owned(),
             "git@github.com:2amlogic/Notebook.git".to_owned(),
         ];
-        let hit = match_firewall(&rules, Path::new("/tmp/x"), &remotes, None).unwrap();
-        assert!(hit.evidence.contains("2amlogic/Notebook"));
+        assert_eq!(
+            match_firewall(&rules, Path::new("/tmp/x"), &remotes, None),
+            Some(&rules[0])
+        );
         let unrelated = vec!["https://github.com/rjwalters/safehouse.git".to_owned()];
         assert!(match_firewall(&rules, Path::new("/tmp/x"), &unrelated, None).is_none());
     }
@@ -1880,38 +1890,53 @@ mod tests {
 
     #[test]
     fn firewall_path_precedence() {
+        let explicit = Some(Path::new("/etc/safehouse/deny"));
+        let xdg = Some(Path::new("/x/config"));
+        let home = Some(Path::new("/home/robb"));
+        let empty = Some(Path::new(""));
+        let under_home = Some((
+            PathBuf::from("/home/robb/.config/safehouse/firewall"),
+            false,
+        ));
         assert_eq!(
-            firewall_path(
-                Some("/etc/safehouse/deny"),
-                Some("/x/config"),
-                Some("/home/robb")
-            ),
+            firewall_path(explicit, xdg, home),
             Some((PathBuf::from("/etc/safehouse/deny"), true))
         );
         assert_eq!(
-            firewall_path(None, Some("/x/config"), Some("/home/robb")),
+            firewall_path(None, xdg, home),
             Some((PathBuf::from("/x/config/safehouse/firewall"), false))
         );
-        assert_eq!(
-            firewall_path(None, None, Some("/home/robb")),
-            Some((
-                PathBuf::from("/home/robb/.config/safehouse/firewall"),
-                false
-            ))
-        );
+        assert_eq!(firewall_path(None, None, home), under_home);
         assert_eq!(firewall_path(None, None, None), None);
+        assert_eq!(firewall_path(empty, None, home), under_home);
+        // An empty value is skipped at every level, not just the first.
+        assert_eq!(firewall_path(empty, empty, home), under_home);
+        assert_eq!(firewall_path(empty, empty, empty), None);
+    }
+
+    #[test]
+    fn firewall_path_keeps_a_value_that_is_not_utf8() {
+        // #642: each of the three is a path and is used byte for byte. None
+        // of them may fall through to the next location, or to "no deny file".
+        let latin1 = Path::new(OsStr::from_bytes(b"/srv/caf\xe9"));
+        let home = Some(Path::new("/home/robb"));
         assert_eq!(
-            firewall_path(Some(""), None, Some("/home/robb")),
-            Some((
-                PathBuf::from("/home/robb/.config/safehouse/firewall"),
-                false
-            ))
+            firewall_path(Some(latin1), None, home),
+            Some((latin1.to_owned(), true))
+        );
+        assert_eq!(
+            firewall_path(None, Some(latin1), home),
+            Some((latin1.join("safehouse/firewall"), false))
+        );
+        assert_eq!(
+            firewall_path(None, None, Some(latin1)),
+            Some((latin1.join(".config/safehouse/firewall"), false))
         );
     }
 
     #[test]
     fn git_config_path_finds_plain_repos_worktrees_and_nothing() {
-        let tmp = TempDir::new("git-config");
+        let tmp = tempfile::tempdir().unwrap();
         let repo = tmp.path().join("repo");
         fs::create_dir_all(repo.join(".git")).unwrap();
         fs::write(repo.join(".git/config"), "[remote \"origin\"]\n\turl = x\n").unwrap();
@@ -1945,33 +1970,5 @@ mod tests {
                 .is_none_or(|path| !path.starts_with(tmp.path())),
             "unexpected git config under the temp root: {found:?}"
         );
-    }
-
-    /// Minimal self-cleaning temp directory — the crate is dependency-light on
-    /// purpose (`main.rs` module docs), so no `tempfile` dev-dependency.
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(tag: &str) -> Self {
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
-            let path = env::temp_dir().join(format!(
-                "safehouse-guard-{tag}-{}-{nanos}",
-                std::process::id()
-            ));
-            fs::create_dir_all(&path).unwrap();
-            TempDir(path)
-        }
-        fn path(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
     }
 }

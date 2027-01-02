@@ -107,6 +107,30 @@ pub struct Envelope {
     pub extra: Map<String, Value>,
 }
 
+impl Envelope {
+    /// Build a human message or daemon notice with only the required fields.
+    /// Agent sends in `rpc.rs` set every field explicitly, including the stamped sender.
+    pub fn new(
+        from: impl Into<String>,
+        to: impl Into<String>,
+        kind: impl Into<String>,
+        body: impl Into<String>,
+    ) -> Self {
+        Self {
+            v: SUPPORTED_VERSION,
+            from: from.into(),
+            to: to.into(),
+            kind: kind.into(),
+            task_id: None,
+            body: body.into(),
+            wake: None,
+            meta: None,
+            in_reply_to: None,
+            extra: Map::new(),
+        }
+    }
+}
+
 /// The strict `completion-v1` payload carried in [`Envelope::meta`] when
 /// `type == "completion"` (envelope-v1.md §4a). This is the public-feed shape
 /// #30 will publish; a `meta` that does not parse against it is never
@@ -814,11 +838,13 @@ pub fn to_event_content(env: &Envelope, relates_to: Option<Value>) -> Value {
     let (plain, html) = render(env);
     let mut content = json!({
         "msgtype": msgtype_for(env, envelope_msgtype()),
-        "body": plain,
         "format": "org.matrix.custom.html",
-        "formatted_body": html,
         ENVELOPE_KEY: env,
     });
+    // Move the rendered strings into the event. Interpolating them in json!
+    // copies each one.
+    content["body"] = Value::String(plain);
+    content["formatted_body"] = Value::String(html);
     if let Some(relates_to) = relates_to {
         content["m.relates_to"] = relates_to;
     }
@@ -877,21 +903,30 @@ pub fn correction_target(content: &Value) -> Option<String> {
 ///
 /// An edit whose `m.new_content` has no string `body` keeps its fallback
 /// content whole. It is still an edit, and its target is still returned.
+///
+/// `m.new_content` itself stays in `content` as it was sent, and only those
+/// four values are copied out of it. The voice queue downloads an edited note
+/// from the corrected content, and the SDK does not read an `m.replace` as a
+/// message without its replacement.
 pub fn apply_correction(content: &mut Value) -> Option<String> {
     let target = correction_target(content)?;
-    let replacement = content
-        .get("m.new_content")
-        .filter(|new| new.get("body").is_some_and(Value::is_string))
-        .cloned();
-    if let (Some(replacement), Some(map)) = (replacement, content.as_object_mut()) {
+    if replacement(content, "body").is_some_and(Value::is_string) {
         for key in ["body", "format", "formatted_body", "m.mentions"] {
-            match replacement.get(key) {
-                Some(value) => map.insert(key.to_owned(), value.clone()),
-                None => map.remove(key),
-            };
+            let value = replacement(content, key).cloned();
+            if let Some(map) = content.as_object_mut() {
+                match value {
+                    Some(value) => map.insert(key.to_owned(), value),
+                    None => map.remove(key),
+                };
+            }
         }
     }
     Some(target)
+}
+
+/// `key` of an edit's replacement, its `m.new_content`, when it has one.
+fn replacement<'a>(content: &'a Value, key: &str) -> Option<&'a Value> {
+    content.get("m.new_content")?.get(key)
 }
 
 /// Daemon-observed Matrix addressing metadata for one event (#194). Not part
@@ -1140,23 +1175,9 @@ fn synthesize_for_human(
         if !token.is_empty() {
             let normalized = token.replace('-', "_");
             if personas.iter().any(|p| p == &normalized) {
-                let stripped = rest[token.len()..]
-                    .trim_start_matches([':', ','])
-                    .trim()
-                    .to_owned();
+                let stripped = rest[token.len()..].trim_start_matches([':', ',']).trim();
                 return (
-                    Envelope {
-                        v: 1,
-                        from: sender.to_owned(),
-                        to: normalized,
-                        kind: "chat".to_owned(),
-                        task_id: None,
-                        body: stripped,
-                        wake: None,
-                        meta: None,
-                        in_reply_to: None,
-                        extra: Map::new(),
-                    },
+                    Envelope::new(sender, normalized, "chat", stripped),
                     None,
                     Addressing::HumanExplicit,
                 );
@@ -1178,18 +1199,7 @@ fn synthesize_for_human(
     // is the token only has to be typed once per task.
     if let Some(agent) = thread_agent {
         return (
-            Envelope {
-                v: 1,
-                from: sender.to_owned(),
-                to: agent.to_owned(),
-                kind: "chat".to_owned(),
-                task_id: None,
-                body: body.to_owned(),
-                wake: None,
-                meta: None,
-                in_reply_to: None,
-                extra: Map::new(),
-            },
+            Envelope::new(sender, agent, "chat", body),
             None,
             Addressing::HumanImplicit,
         );
@@ -1199,18 +1209,7 @@ fn synthesize_for_human(
 }
 
 fn broadcast(sender: &str, body: &str) -> Envelope {
-    Envelope {
-        v: 1,
-        from: sender.to_owned(),
-        to: "*".to_owned(),
-        kind: "chat".to_owned(),
-        task_id: None,
-        body: body.to_owned(),
-        wake: None,
-        meta: None,
-        in_reply_to: None,
-        extra: Map::new(),
-    }
+    Envelope::new(sender, "*", "chat", body)
 }
 
 /// §5.1: the visible ack the daemon posts when a human's leading `@token`
@@ -1226,18 +1225,12 @@ pub fn unknown_persona_ack(to: &str, token: &str, personas: &[String]) -> Envelo
             .collect::<Vec<_>>()
             .join(", ")
     };
-    Envelope {
-        v: 1,
-        from: DAEMON_PERSONA.to_owned(),
-        to: to.to_owned(),
-        kind: "ack".to_owned(),
-        task_id: None,
-        body: format!("Unknown persona \"@{token}\" — known personas: {known}"),
-        wake: None,
-        meta: None,
-        in_reply_to: None,
-        extra: Map::new(),
-    }
+    Envelope::new(
+        DAEMON_PERSONA,
+        to,
+        "ack",
+        format!("Unknown persona \"@{token}\" — known personas: {known}"),
+    )
 }
 
 fn html_escape(s: &str) -> String {
@@ -1726,6 +1719,7 @@ mod tests {
         let content = to_event_content(&e, None);
         assert_eq!(content["org.safehouse.envelope"]["body"], body);
         assert_eq!(content["body"], plain);
+        assert_eq!(content["formatted_body"], html);
     }
 
     #[test]
@@ -2764,11 +2758,28 @@ mod tests {
         formatted["m.new_content"]["format"] = json!("org.matrix.custom.html");
         formatted["m.new_content"]["formatted_body"] = json!("bot, now <b>bold</b>");
         formatted["m.new_content"]["m.mentions"] = json!({ "user_ids": ["@bot:x"] });
+        // Something the replacement carries that does not describe its text.
+        formatted["m.new_content"]["org.example.draft"] = json!({ "saved": true });
+        let replacement = formatted["m.new_content"].clone();
         apply_correction(&mut formatted);
         assert_eq!(formatted["body"], "bot, now bold");
         let meta = matrix_meta_from_content(&formatted);
         assert_eq!(meta.formatted_body.as_deref(), Some("bot, now <b>bold</b>"));
         assert_eq!(meta.mentions, vec!["@bot:x"]);
+        // The replacement is read, not taken apart: it is still in the
+        // content exactly as sent, and nothing else of it is lifted out.
+        assert_eq!(
+            formatted,
+            json!({
+                "msgtype": "m.text",
+                "body": "bot, now bold",
+                "format": "org.matrix.custom.html",
+                "formatted_body": "bot, now <b>bold</b>",
+                "m.mentions": { "user_ids": ["@bot:x"] },
+                "m.new_content": replacement,
+                "m.relates_to": { "rel_type": "m.replace", "event_id": "$orig" },
+            })
+        );
 
         // A replacement in plain text that mentions nobody leaves neither:
         // the fallback's would contradict the body the agent is given.
@@ -2781,6 +2792,15 @@ mod tests {
         let meta = matrix_meta_from_content(&plain);
         assert!(meta.formatted_body.is_none());
         assert!(meta.mentions.is_empty());
+        assert_eq!(
+            plain,
+            json!({
+                "msgtype": "m.text",
+                "body": "now plain",
+                "m.new_content": { "msgtype": "m.text", "body": "now plain" },
+                "m.relates_to": { "rel_type": "m.replace", "event_id": "$orig" },
+            })
+        );
     }
 
     #[test]

@@ -128,7 +128,12 @@ content:
   marked `failed` (inspectable, not silently dropped) rather than retried forever. A `4xx` is treated
   as a config/schema problem to surface to the operator, not a transient fault — it is marked
   `failed` immediately, without consuming retry attempts, on the reasoning that hammering a
-  provably-broken request will never succeed.
+  provably-broken request will never succeed. A redirect (`3xx`) gets the same treatment: the sink
+  client never follows one, so `sink_url` must be the sink's final address. Following it could mark
+  a row published on the `200` of a page that never received the completion (a `301`/`302`/`303`
+  turns the `POST` into a bodiless `GET`), deliver the completion to a host the operator never
+  configured (`307`/`308`), and pass `sink_url`'s query string, ingest secret included, to that
+  host as `Referer`.
 - **At-least-once delivery.** A crash between a successful sink write and marking the row published
   re-emits that row on the next flush after restart. The published body
   (`{"room_id", "event_id", "payload"}`) carries `(room_id, event_id)` as a natural dedup key — a
@@ -169,7 +174,12 @@ When configured (`safehoused/src/transcribe.rs`, applied in `on_message` *before
   upload limit, not `max_bytes`. `timeout_seconds` bounds three sequential stages (download, slot
   wait, subprocess), so one note can take up to ~3x it. A streaming download remains an open
   follow-on. The transcript folded into the body is length-clamped too — a mis-configured command
-  must not be able to push an unbounded body into every mailbox.
+  must not be able to push an unbounded body into every mailbox. Nor into the daemon's memory
+  (#739): only the first 1 MiB of the command's stdout is kept and the rest is read and discarded,
+  so the command still runs to its own exit and its status and the timeout decide the outcome.
+  The cost shows only when whitespace fills nearly all of that first 1 MiB: a transcript that
+  starts after it reads as "produced no text", and one that resumes after it ends at the padding,
+  without the truncation marker.
 - **Only the note's own room waits (#389, `safehoused/src/deferred.rs`).** The transcriber runs in
   its own task; routing stays on the sync task. A note, and everything that follows it in its
   room, is queued in the mailbox database and routed in order once the note is ready. Other rooms,
@@ -197,8 +207,10 @@ When configured (`safehoused/src/transcribe.rs`, applied in `on_message` *before
 - **Never a silent drop.** Every failure path — download/decrypt error, missing binary, non-zero
   exit, timeout, empty output, over-cap audio — falls back to today's behavior (the file name) plus
   a visible note naming the reason. The message is always delivered.
-- **The event stays the source of truth.** Only the synthesized envelope's `body` is rewritten; the
-  original `m.audio` event is never modified or redacted. The wire format is unchanged
+- **The event stays the source of truth.** Transcription rewrites the synthesized envelope's `body`
+  and leaves the original `m.audio` event untouched. Both `check` and `read` use the sender's
+  `filename` for the attachment name, falling back to the message body after any edit and before
+  transcription. The usual 200-character limit applies. The wire format is unchanged
   (`protocol/envelope-v1.md` §10). Optionally (`post_transcript`) the transcript is echoed back into
   the room as a threaded `m.notice` under the voice note, addressed at the note's sender so §7
   routing matches no persona and it reaches no agent mailbox — the agents already have the
@@ -225,7 +237,10 @@ When configured (`safehoused/src/transcribe.rs`, applied in `on_message` *before
     at `timeout_seconds`, or exits any other way (OOM kill, binary mid-upgrade), and a preempted
     backfill run. A transient live failure is still delivered with its note; a later `read` finds
     nothing stored and backfills the note. A note that keeps failing transiently is retried at most
-    3 times per daemon run, so it cannot hold the per-read budget for ever.
+    3 times per daemon run, so it cannot hold the per-read budget for ever. Whether a note is queued
+    or running and how often it has failed are one record under one lock, so reads that overlap the
+    end of a run cannot queue it a fourth time: it is passed over, and the slot goes to the next
+    older note (#589).
   - *Live notes come first.* A live note holds up its room while it waits, so it must never wait
     behind a backfill. The backfill worker starts a run only while no live note is in flight or
     waiting, and a live note that starts during a run cancels it at once

@@ -56,11 +56,12 @@
 //! warning, not a failure — the command was still sent, and the operator (or
 //! calling script) can verify with `!admin users list` before trusting the
 //! minted credential. A *definite* rejection (a duplicate account, a
-//! disallowed username — any failed-command reply) is the exception: the
-//! handoff file is removed and the process exits non-zero. Only a reply that
-//! names the event id of the command this run sent is considered, and the
-//! first one decides; anything else in the admin room (another run's reply,
-//! chatter, a later answer) is skipped without being kept.
+//! disallowed username, arguments the server cannot parse — any failed-command
+//! reply) makes either mode exit non-zero. In create mode it also removes the
+//! handoff file. Only a reply that names the event id of the command this run
+//! sent is considered, and the first one decides; anything else in the admin
+//! room (another run's reply, chatter, a later answer) is skipped without
+//! being kept.
 //!
 //! Deliberately NOT a persistent session: a fresh login every run,
 //! matrix-sdk's default in-memory store, nothing written to disk.
@@ -162,42 +163,44 @@ fn select_password(
     }
 }
 
-/// What an admin-room reply says about a `create_user` command.
+/// What an admin-room reply says about a `create_user` or `deactivate` command.
 #[derive(Debug, PartialEq, Eq)]
-enum CreateOutcome {
-    /// The server definitively refused the command (duplicate account,
-    /// disallowed username, any failed-command reply): the handoff
-    /// credential does NOT belong to a usable account.
+enum ReplyOutcome {
+    /// The server explicitly refused the command, even if it named the user.
     Rejected,
-    /// The reply mentions the new username and carries no rejection.
+    /// The reply mentions the target username and carries no rejection.
     Acknowledged,
     /// The reply is ambiguous — a best-effort warning, not a failure.
     Unconfirmed,
 }
 
-/// Classifies a reply to a create-user command, on the text exactly as the
-/// server sent it: nothing derived from the credential is removed first, so a
-/// password override cannot hide the server's wording. (Redaction is for
-/// display only — [`redact_reply`].) Matches Tuwunel v1.8.2's `create_user`:
-/// success is `Created user with user_id: {id} and password: ...`; failures
-/// are `User {id} already exists`, `Username {id} contains disallowed
-/// characters ...`, inside `Command failed with error:`.
+/// A refusal can name the target account, so check for failure before
+/// accepting a username match in either mode. Classify the original text
+/// so a password override cannot hide a rejection during [`redact_reply`].
 ///
-/// The success statement is checked first because it echoes the password,
-/// which may itself contain a rejection phrase. A failed command never says it.
-fn classify_create_reply(reply_body: &str, username: &str) -> CreateOutcome {
+/// Match `Command failed with error:` as well as Tuwunel v1.8.2's
+/// unwrapped duplicate-account and disallowed-username errors, and the
+/// plain text its argument parser (Clap) sends when the command never ran:
+/// an `error: ` message, or help with a `Usage: ` line if the username reads
+/// as a help flag.
+/// Check for `create_user` success first because it echoes the password,
+/// which may itself contain a rejection phrase.
+fn classify_reply(reply_body: &str, username: &str) -> ReplyOutcome {
     let lower = reply_body.to_lowercase();
     let created = lower.contains("created user with user_id:");
+    let never_ran = reply_body.starts_with("error: ")
+        || reply_body.lines().any(|line| line.starts_with("Usage: "));
     if !created
-        && ["already exists", "command failed", "disallowed characters"]
-            .iter()
-            .any(|marker| lower.contains(marker))
+        && (never_ran
+            || ["already exists", "command failed", "disallowed characters"]
+                .iter()
+                .any(|marker| lower.contains(marker)))
     {
-        CreateOutcome::Rejected
+        ReplyOutcome::Rejected
     } else if ack_mentions_user(reply_body, username) {
-        CreateOutcome::Acknowledged
+        ReplyOutcome::Acknowledged
     } else {
-        CreateOutcome::Unconfirmed
+        ReplyOutcome::Unconfirmed
     }
 }
 
@@ -305,30 +308,26 @@ fn write_exclusive(path: &Path, contents: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Substitutes `{user}`/`{password}` in the configured admin-room command
-/// template. Pure and unit-testable — no Matrix I/O.
-fn render_command(template: &str, user: &str, password: &str) -> String {
+/// Splits the configured admin-room command template at its `{password}`
+/// slots, with `{user}` filled into every other part. Only slots in the
+/// template itself are filled: a `{password}` or `{user}` inside the account
+/// name stays text, so create and deactivate address the same account (issue
+/// #680 — the former single pass substituted the password into the name).
+///
+/// Takes no password. The parts are joined with the password only when the
+/// command is sent, and with a marker (or nothing, for deactivate) for the
+/// log, so the password is never scanned for placeholders and never has to be
+/// handed to a renderer. Pure and unit-testable — no Matrix I/O.
+fn command_parts(template: &str, user: &str) -> Vec<String> {
     template
-        .replace("{user}", user)
-        .replace("{password}", password)
+        .split("{password}")
+        .map(|part| part.replace("{user}", user))
+        .collect()
 }
 
-/// The create command as it may be echoed to a terminal: `{user}` filled in,
-/// the password placeholder left as an unfilled marker. Takes no password
-/// argument, so no secret (or secret-shaped literal) flows through it.
-fn render_command_for_log(template: &str, user: &str) -> String {
-    template.replace("{user}", user)
-}
-
-/// Best-effort success signal for a reply observed in the admin room after
-/// the create-user command was sent: does the reply mention the new
-/// account's username? Tuwunel's exact admin-room reply wording is not
-/// pinned by this tool (it varies by server/version, and #94's own curation
-/// found the underscore form `users create_user` verified live while the
-/// issue text itself uses a hyphenated `create-user` — see
-/// `PROVISION_CREATE_CMD_TEMPLATE`'s doc comment below), so this is
-/// deliberately loose: a substring match, not a full parse. Absence of a
-/// match is a warning, never a hard failure (see module doc "Best-effort").
+/// Best-effort acknowledgement after [`classify_reply`] rules out rejection.
+/// Reply wording varies by server version, so look for the target username
+/// as a substring. A missing match only produces a warning.
 fn ack_mentions_user(reply_body: &str, username: &str) -> bool {
     reply_body.contains(username)
 }
@@ -485,7 +484,9 @@ async fn main() -> Result<()> {
         .parse()
         .context("PROVISION_ACK_TIMEOUT_SECS must be a non-negative integer")?;
 
-    let command = render_command(&cmd_template, &bot_localpart, &new_password);
+    // The password is joined in only at the send below, so a `{password}` in
+    // the account name is text, not a slot (issue #680).
+    let command = command_parts(&cmd_template, &bot_localpart);
 
     let client = Client::builder()
         .homeserver_url(&homeserver)
@@ -532,19 +533,18 @@ async fn main() -> Result<()> {
         None
     };
 
+    // The log shows each password slot as its marker; deactivate sends no
+    // password, so its log line is the command verbatim.
+    let logged = command.join(if is_create { "{password}" } else { "" });
     println!(
         "provision-host: sending to {}: {:?}",
         room.room_id(),
-        if is_create {
-            render_command_for_log(&cmd_template, &bot_localpart)
-        } else {
-            command.clone()
-        }
+        logged
     );
     let sent = room
         .send_raw(
             "m.room.message",
-            json!({"msgtype": "m.text", "body": command}),
+            json!({"msgtype": "m.text", "body": command.join(&new_password)}),
         )
         .await
         .with_context(|| match &password_file_path {
@@ -583,33 +583,30 @@ async fn main() -> Result<()> {
                 reply.sender,
                 redact_reply(body, &new_password)
             );
-            let outcome = if is_create {
-                classify_create_reply(body, &bot_localpart)
-            } else if ack_mentions_user(body, &bot_localpart) {
-                CreateOutcome::Acknowledged
-            } else {
-                CreateOutcome::Unconfirmed
-            };
-            match outcome {
-                CreateOutcome::Rejected => {
+            match classify_reply(body, &bot_localpart) {
+                ReplyOutcome::Rejected => {
+                    let Some(file) = &password_file_path else {
+                        anyhow::bail!(
+                            "the server refused to deactivate {bot_localpart:?} — the account may \
+                             still be active"
+                        );
+                    };
                     // Nothing was minted with this password: drop the handoff
                     // so it cannot be delivered, and fail so no caller reports
                     // a usable credential. A retry may reuse the same path.
-                    if let Some(file) = &password_file_path {
-                        let _ = fs::remove_file(file);
-                    }
+                    let _ = fs::remove_file(file);
                     anyhow::bail!(
                         "the server rejected the create-user command for {bot_localpart:?} \
                          (e.g. the account already exists) — no account was minted with the \
                          generated password and the handoff file was removed"
                     );
                 }
-                CreateOutcome::Acknowledged => {
+                ReplyOutcome::Acknowledged => {
                     println!(
                         "provision-host: reply mentions {bot_localpart:?} — treating as success"
                     );
                 }
-                CreateOutcome::Unconfirmed => {
+                ReplyOutcome::Unconfirmed => {
                     println!(
                         "provision-host: warning: reply does not mention {bot_localpart:?} — \
                          verify manually (e.g. `!admin users list`) before trusting the minted \
@@ -675,15 +672,17 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
-    fn render_command_substitutes_both_placeholders() {
-        let cmd = render_command("users create_user {user} {password}", "bot-a", "hunter2");
-        assert_eq!(cmd, "users create_user bot-a hunter2");
+    fn command_parts_join_substitutes_both_placeholders() {
+        let parts = command_parts("users create_user {user} {password}", "bot-a");
+        assert_eq!(parts, ["users create_user bot-a ", ""]);
+        assert_eq!(parts.join("hunter2"), "users create_user bot-a hunter2");
     }
 
     #[test]
-    fn render_command_leaves_unmatched_text_alone() {
-        let cmd = render_command("users deactivate {user}", "bot-a", "unused");
-        assert_eq!(cmd, "users deactivate bot-a");
+    fn command_parts_leaves_unmatched_text_alone() {
+        let parts = command_parts("users deactivate {user}", "bot-a");
+        assert_eq!(parts, ["users deactivate bot-a"]);
+        assert_eq!(parts.join("{password}"), "users deactivate bot-a");
     }
 
     #[test]
@@ -697,37 +696,28 @@ mod tests {
     #[test]
     fn classify_flags_tuwunel_duplicate_user_as_rejected() {
         let dup = "User @bot-a:example.com already exists";
-        assert_eq!(classify_create_reply(dup, "bot-a"), CreateOutcome::Rejected);
+        assert_eq!(classify_reply(dup, "bot-a"), ReplyOutcome::Rejected);
         let wrapped =
             "Command failed with error:\n\n```\nUser @bot-a:example.com already exists\n```";
-        assert_eq!(
-            classify_create_reply(wrapped, "bot-a"),
-            CreateOutcome::Rejected
-        );
+        assert_eq!(classify_reply(wrapped, "bot-a"), ReplyOutcome::Rejected);
     }
 
     #[test]
     fn classify_flags_disallowed_username_as_rejected() {
         let r = "Username @bad name:example.com contains disallowed characters or spaces: x";
-        assert_eq!(classify_create_reply(r, "bad"), CreateOutcome::Rejected);
+        assert_eq!(classify_reply(r, "bad"), ReplyOutcome::Rejected);
     }
 
     #[test]
     fn classify_accepts_success_reply() {
         let ok = "Created user with user_id: @bot-a:example.com and password: `s3cret`";
-        assert_eq!(
-            classify_create_reply(ok, "bot-a"),
-            CreateOutcome::Acknowledged
-        );
+        assert_eq!(classify_reply(ok, "bot-a"), ReplyOutcome::Acknowledged);
     }
 
     #[test]
     fn classify_password_containing_marker_cannot_flip_success() {
         let ok = "Created user with user_id: @bot-a:example.com and password: `already exists`";
-        assert_eq!(
-            classify_create_reply(ok, "bot-a"),
-            CreateOutcome::Acknowledged
-        );
+        assert_eq!(classify_reply(ok, "bot-a"), ReplyOutcome::Acknowledged);
     }
 
     /// An override that is part of the server's rejection wording must not
@@ -737,7 +727,7 @@ mod tests {
         let dup = "Command failed with error:\n```\nUser @bot-a:example.com already exists\n```";
         // The classifier takes no password at all; display redaction still does.
         for secret in ["exists", "already", "command failed", "a"] {
-            assert_eq!(classify_create_reply(dup, "bot-a"), CreateOutcome::Rejected);
+            assert_eq!(classify_reply(dup, "bot-a"), ReplyOutcome::Rejected);
             assert!(!redact_reply(dup, secret).is_empty());
         }
     }
@@ -797,10 +787,7 @@ mod tests {
 
     #[test]
     fn classify_unrelated_reply_is_unconfirmed_not_rejected() {
-        assert_eq!(
-            classify_create_reply("pong", "bot-a"),
-            CreateOutcome::Unconfirmed
-        );
+        assert_eq!(classify_reply("pong", "bot-a"), ReplyOutcome::Unconfirmed);
     }
 
     #[test]
@@ -825,18 +812,16 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn credential_sent_and_delivered_agree() {
-        let dir = env::temp_dir().join(format!("ph-agree-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("pw");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pw");
         let pw = select_password(None, || Ok("0123abcd".into())).unwrap();
         let written = write_password_file(Some(&path), &pw).unwrap();
         let delivered = fs::read_to_string(&written).unwrap();
-        let sent = render_command("users create_user {user} {password}", "bot-a", &pw);
+        let sent = command_parts("users create_user {user} {password}", "bot-a").join(&pw);
         assert!(sent.ends_with(&delivered), "{sent} vs {delivered}");
         // A retry after a rejection removes the file and may reuse the path.
         fs::remove_file(&written).unwrap();
         write_password_file(Some(&path), &pw).unwrap();
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -849,17 +834,65 @@ mod tests {
     /// generated password ending up in the username slot (or vice versa)
     /// would mint the wrong account with no error.
     #[test]
-    fn render_command_does_not_swap_user_and_password() {
-        let cmd = render_command("users create_user {user} {password}", "USER", "PASSWORD");
+    fn command_parts_does_not_swap_user_and_password() {
+        let cmd = command_parts("users create_user {user} {password}", "USER").join("PASSWORD");
         let user_idx = cmd.find("USER").unwrap();
         let password_idx = cmd.find("PASSWORD").unwrap();
         assert!(user_idx < password_idx);
     }
 
+    /// The log is the parts joined with the marker, so no password is ever
+    /// handed to a renderer (issue #274).
     #[test]
-    fn render_command_for_log_never_fills_the_password() {
-        let cmd = render_command_for_log("users create_user {user} {password}", "bot-a");
-        assert_eq!(cmd, "users create_user bot-a {password}");
+    fn command_parts_log_never_fills_the_password() {
+        let parts = command_parts("users create_user {user} {password}", "bot-a");
+        assert_eq!(parts, ["users create_user bot-a ", ""]);
+        assert_eq!(
+            parts.join("{password}"),
+            "users create_user bot-a {password}"
+        );
+    }
+
+    /// #680: only the template's own slots are filled. A `{password}` in the
+    /// account name used to receive the password on create and vanish on
+    /// deactivate (which sends none), so the two modes addressed different
+    /// accounts.
+    #[test]
+    fn command_parts_keeps_placeholders_inside_the_name_as_text() {
+        let parts = command_parts("users create_user {user} {password}", "worker-{password}");
+        assert_eq!(parts, ["users create_user worker-{password} ", ""]);
+        assert_eq!(
+            parts.join("hunter2"),
+            "users create_user worker-{password} hunter2"
+        );
+        // Deactivate joins with nothing: the same account, marker intact.
+        assert_eq!(
+            command_parts("users deactivate {user}", "worker-{password}"),
+            ["users deactivate worker-{password}"]
+        );
+        assert_eq!(
+            command_parts("users deactivate {user}", "{user}-bot"),
+            ["users deactivate {user}-bot"]
+        );
+    }
+
+    /// A template with zero, one or several password slots keeps them all,
+    /// and the password — only ever a joiner — is inserted as text even when
+    /// it looks like a placeholder.
+    #[test]
+    fn command_parts_fills_every_slot_and_never_rescans_the_password() {
+        assert_eq!(
+            command_parts("users deactivate {user}", "bot-a").join("{user}"),
+            "users deactivate bot-a"
+        );
+        assert_eq!(
+            command_parts("{password} {user} {password} {user}", "bot-a").join("{user}"),
+            "{user} bot-a {user} bot-a"
+        );
+        assert_eq!(
+            command_parts("users create_user {user} {password}", "bot-a").join("{user}"),
+            "users create_user bot-a {user}"
+        );
     }
 
     #[test]
@@ -972,8 +1005,8 @@ mod tests {
 
     #[test]
     fn write_password_file_writes_exclusive_at_0600_and_refuses_existing() {
-        let path = env::temp_dir().join(format!("provision-host-test-{}-a", std::process::id()));
-        let _ = fs::remove_file(&path);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pw");
         let secret = generate_password().unwrap();
         let written = write_password_file(Some(&path), &secret).expect("fresh path must succeed");
         assert_eq!(written, path);
@@ -990,7 +1023,6 @@ mod tests {
             "an existing file must be refused, never overwritten"
         );
         assert_eq!(fs::read_to_string(&path).unwrap(), "do not clobber");
-        let _ = fs::remove_file(&path);
     }
 
     #[test]
