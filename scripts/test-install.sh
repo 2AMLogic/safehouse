@@ -68,11 +68,15 @@ with socket.socket(socket.AF_UNIX) as listener:
     listener.bind(str(path))
     try:
         listener.listen()
-        time.sleep(1.5)
+        mode = os.environ.get("TEST_REPORT")
+        # The unterminated report comes with no delay: the stub has printed the
+        # sync line and exited before the installer's second poll, so the
+        # installer can only learn that the sync loop started from the final log.
+        if mode != "partial":
+            time.sleep(1.5)
         print("safehoused: rpc listening on " + str(path), flush=True)
         report = Path(os.environ["SAFEHOUSED_INSTALL_SOCKET_REPORT"])
         record = os.fsencode(path) + b"\0"
-        mode = os.environ.get("TEST_REPORT")
         if mode == "empty":
             record = b"\0"
         elif mode == "partial":

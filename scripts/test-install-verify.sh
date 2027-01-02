@@ -49,9 +49,9 @@ setup_case() {
 
 	# Stand-in daemon: prints the real boot lines, waits for the installer's
 	# SIGINT, then exits STANDIN_SHUTDOWN_RC — with the daemon's fatal-error
-	# shape on stderr when that is non-zero. USR1 ends it with exit 0 instead,
-	# the way the daemon would if its sync loop returned: no shutdown was
-	# requested.
+	# shape on stderr when that is non-zero. USR1, or STANDIN_EXIT_AFTER_BOOT
+	# as soon as it has booted, ends it with exit 0 instead, the way the daemon
+	# would if its sync loop returned: no shutdown was requested.
 	cat >"$dir/standin-daemon" <<'PERL'
 #!/usr/bin/env perl
 use strict;
@@ -61,12 +61,14 @@ $| = 1;
 if (@ARGV && $ARGV[0] eq '--schema-version') { print "1\n"; exit 0; }
 
 my $shutdown_rc = $ENV{STANDIN_SHUTDOWN_RC} // 0;
+my $late_boot = $ENV{STANDIN_LATE_BOOT} // '';
 if (defined $ENV{STANDIN_PIDFILE}) {
 	open(my $fh, '>', $ENV{STANDIN_PIDFILE}) or die "stand-in: $ENV{STANDIN_PIDFILE}: $!\n";
 	print $fh "$$\n";
 	close($fh);
 }
 $SIG{INT} = sub {
+	report_boot() if $late_boot;
 	print "safehoused: shutdown requested\n";
 	if ($shutdown_rc) {
 		print STDERR "safehoused: fatal: stand-in room-key backup flush failed\n";
@@ -75,21 +77,28 @@ $SIG{INT} = sub {
 	}
 	exit $shutdown_rc;
 };
-$SIG{USR1} = sub {
+sub exit_unasked {
 	print "safehoused: room-key backup flushed; bye\n";
 	exit 0;
-};
+}
+$SIG{USR1} = \&exit_unasked;
 
-# The installer also waits for the bound socket's NUL-terminated report. It is
-# written before the boot lines, so it is already there when the installer's
-# startup probe finds the sync loop.
-open(my $report, '>', $ENV{SAFEHOUSED_INSTALL_SOCKET_REPORT})
-	or die "stand-in: socket report: $!\n";
-print $report "/run/standin/safehoused.sock\0";
-close($report);
+# Write the report before the boot lines so the startup probe can find both
+# together. The two late cases log the same lines and differ only in the NUL
+# that tells the installer the socket report is complete.
+sub report_boot {
+	open(my $report, '>', $ENV{SAFEHOUSED_INSTALL_SOCKET_REPORT})
+		or die "stand-in: socket report: $!\n";
+	print $report "/run/standin/safehoused.sock";
+	print $report "\0" unless $late_boot eq 'partial';
+	close($report) or die "stand-in: socket report: $!\n";
 
-print "safehoused: \@bot:example.org device STANDIN cross-signed; backup Enabled\n";
-print "safehoused: entering sync loop (sync v2); ctrl-c to stop\n";
+	print "safehoused: \@bot:example.org device STANDIN cross-signed; backup Enabled\n";
+	print "safehoused: entering sync loop (sync v2); ctrl-c to stop\n";
+	print "safehoused: rpc listening on /run/standin/safehoused.sock\n";
+}
+report_boot() unless $late_boot;
+exit_unasked() if $ENV{STANDIN_EXIT_AFTER_BOOT};
 # Bounded (120s), so a missed signal can never leave a stand-in running.
 sleep 120;
 print STDERR "stand-in: no SIGINT within 120s\n";
@@ -232,6 +241,53 @@ pass "the failure names the shutdown stage, the exit status, and the daemon's ow
 
 assert_not_installed
 pass "no service is registered and no handoff is printed after a failed shutdown"
+
+# --- the daemon writes its log and socket report after the last poll ---------
+run_late_boot() {
+	local name="late-$1" installer
+	setup_case "$name"
+	# Shorten only this copy's deadline. Writing from the SIGINT handler puts
+	# the output after the timeout and before wait returns, without a race.
+	installer="$T/$name/$CHECKOUT/scripts/install.sh"
+	sed 's/^boot_timeout=.*/boot_timeout=1/' "$INSTALL" >"$installer"
+	grep -qx 'boot_timeout=1' "$installer" || fail "could not shorten the boot deadline"
+	STANDIN_LATE_BOOT="$1" run_case "$name" 0
+	if [ "$RC" -eq 0 ] || grep -qF "boot verified" "$OUT"; then
+		fail "installer accepted a late $1 report$(transcript)"
+	fi
+	grep -qF "safehoused: rpc listening on" "$ERR" ||
+		fail "test setup: missing daemon output after timeout$(transcript)"
+	assert_not_installed
+}
+
+run_late_boot complete
+grep -qF "boot verification timed out after 1s" "$ERR" ||
+	fail "the failure does not report the boot timeout$(transcript)"
+if grep -qF "never reported its rpc socket" "$ERR"; then
+	fail "installer called a complete late socket report missing$(transcript)"
+fi
+pass "readiness reported during shutdown still fails as a boot timeout"
+
+run_late_boot partial
+grep -qF "never reported its rpc socket" "$ERR" ||
+	fail "installer accepted an unterminated late socket report as complete$(transcript)"
+pass "an unterminated late report still fails as a missing socket"
+
+# --- the daemon boots, then exits on its own between two installer polls ------
+setup_case exit-between-polls
+# The stand-in ends as soon as it has booted, long before the installer (which
+# polls once a second) looks again. The installer can judge it only by what it
+# left behind.
+STANDIN_EXIT_AFTER_BOOT=1 run_case exit-between-polls 0
+[ "$RC" -ne 0 ] ||
+	fail "installer exited 0 although the daemon exited without being asked to stop$(transcript)"
+grep -q "exited on its own with status 0 before it was asked to stop" "$ERR" ||
+	fail "the failure does not say that the daemon booted, then exited on its own$(transcript)"
+if grep -qF "safehoused: shutdown requested" "$ERR"; then
+	fail "test setup: the stand-in was still running when the installer asked it to stop$(transcript)"
+fi
+assert_not_installed
+pass "a daemon that boots and exits between two polls fails as an exit that was not requested"
 
 # --- the daemon boots, then exits cleanly before it is asked to stop ----------
 setup_case early-clean-exit
