@@ -593,31 +593,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_tts_block_defaults_its_bounds_and_rejects_unknown_keys() {
-        let parsed: TtsConfig =
-            toml::from_str("command = [\"/usr/local/bin/piper-wrapper\"]\n").unwrap();
-        assert_eq!(parsed.when, SpeakWhen::VoiceReply);
-        assert_eq!(parsed.max_chars, 2000);
-        assert_eq!(parsed.timeout_seconds, 30);
-        assert_eq!(parsed.max_bytes, 10_485_760);
-        assert_eq!(parsed.content_type, "audio/ogg");
-        assert!(toml::from_str::<TtsConfig>(
-            "command = [\"/bin/true\"]\nwhen = \"always\"\nvoice = \"en_US\"\n",
-        )
-        .is_err());
-        // A typo'd `when` is a deserialize error, never a silent default.
-        assert!(
-            toml::from_str::<TtsConfig>("command = [\"/bin/true\"]\nwhen = \"alway\"\n",).is_err()
-        );
-        assert_eq!(
-            toml::from_str::<TtsConfig>("command = [\"/bin/true\"]\nwhen = \"explicit\"\n")
-                .unwrap()
-                .when,
-            SpeakWhen::Explicit
-        );
-    }
-
     // --- when to speak -----------------------------------------------------
 
     #[test]

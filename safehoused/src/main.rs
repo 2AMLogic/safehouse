@@ -2601,6 +2601,25 @@ mod config_tests {
     }
 
     #[test]
+    fn tts_block_parses_a_policy_and_rejects_a_misspelled_one() {
+        let config: Config = toml::from_str(&config_toml(
+            "[tts]\n\
+             command = [\"/bin/true\"]\n\
+             when = \"explicit\"\n",
+        ))
+        .unwrap();
+        let tts = config.tts.expect("tts block present");
+        assert_eq!(tts.when, tts::SpeakWhen::Explicit);
+        // A typo'd `when` is a deserialize error, never a silent default.
+        assert!(toml::from_str::<Config>(&config_toml(
+            "[tts]\n\
+             command = [\"/bin/true\"]\n\
+             when = \"alway\"\n",
+        ))
+        .is_err());
+    }
+
+    #[test]
     fn unknown_config_key_is_rejected() {
         // `deny_unknown_fields` still holds with the new optional field present.
         assert!(toml::from_str::<Config>(&config_toml("bogus_key = true\n")).is_err());
