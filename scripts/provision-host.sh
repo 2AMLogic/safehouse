@@ -79,15 +79,6 @@ fi
 step() { printf '%s==>%s %s\n' "$C_BLUE$C_BOLD" "$C_RESET" "$*"; }
 ok() { printf '%s ok %s %s\n' "$C_GREEN" "$C_RESET" "$*"; }
 warn() { printf '%swarn%s %s\n' "$C_YELLOW" "$C_RESET" "$*" >&2; }
-die() {
-	printf 'fail: %s\n' "$*" >&2
-	exit 1
-}
-
-usage() {
-	awk 'NR > 1 { if (!/^#/) exit; sub(/^# ?/, ""); print }' "$0"
-	exit 0
-}
 
 # The checkout is the one this script's own path leads to on the filesystem
 # (#764): a logical cd cancels `link/..` before following the link and so
