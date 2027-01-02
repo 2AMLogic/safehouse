@@ -433,12 +433,17 @@ pub fn render_parts(
     };
     let (from, to) = (display(from), display(to.unwrap_or("*")));
     let mut plain = format!("{from} → {to}");
-    let mut html = format!("<b>{} → {}</b>", html_escape(&from), html_escape(&to));
+    let mut html = String::with_capacity(plain.len() + "<b></b>".len());
+    html.push_str("<b>");
+    push_html_escaped(&from, &mut html);
+    html.push_str(" → ");
+    push_html_escaped(&to, &mut html);
+    html.push_str("</b>");
     if kind != "chat" {
         plain.push_str(" · ");
         plain.push_str(kind);
         html.push_str(" · <i>");
-        html.push_str(&html_escape(kind));
+        push_html_escaped(kind, &mut html);
         html.push_str("</i>");
     }
     let Some(body) = body else {
@@ -1245,10 +1250,20 @@ pub fn unknown_persona_ack(to: &str, token: &str, personas: &[String]) -> Envelo
     )
 }
 
-fn html_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
+/// Appends `s` to `html` as the content of a text node. Quotes stay literal,
+/// so this must not be used for an attribute value.
+fn push_html_escaped(s: &str, html: &mut String) {
+    let mut rest = s;
+    while let Some(at) = rest.find(['&', '<', '>']) {
+        html.push_str(&rest[..at]);
+        html.push_str(match rest.as_bytes()[at] {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            _ => "&gt;",
+        });
+        rest = &rest[at + 1..];
+    }
+    html.push_str(rest);
 }
 
 #[cfg(test)]
@@ -3623,6 +3638,19 @@ mod tests {
         let (plain, html) = render_parts("writer_agent", Some("@a<b:x"), "chat", None);
         assert_eq!(plain, "writer-agent → @a<b:x");
         assert_eq!(html, "<b>writer-agent → @a&lt;b:x</b>");
+    }
+
+    #[test]
+    fn render_parts_escapes_every_header_field_exactly_once() {
+        // Adjacent specials, one at each end, an existing entity, literal
+        // quotes, and multi-byte text on both sides of a special.
+        let (plain, html) = render_parts("@<&&>é&→:x", Some("@\"a\"&amp;'b'<>"), "<<&>>", None);
+        assert_eq!(plain, "@<&&>é&→:x → @\"a\"&amp;'b'<> · <<&>>");
+        assert_eq!(
+            html,
+            "<b>@&lt;&amp;&amp;&gt;é&amp;→:x → @\"a\"&amp;amp;'b'&lt;&gt;</b> \
+             · <i>&lt;&lt;&amp;&gt;&gt;</i>"
+        );
     }
 
     #[test]
