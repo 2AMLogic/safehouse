@@ -3112,11 +3112,6 @@ mod tests {
         })
     }
 
-    #[test]
-    fn completion_is_a_known_type() {
-        assert!(KNOWN_TYPES.contains(&"completion"));
-    }
-
     /// A `completion` envelope with valid `meta` round-trips through
     /// parse → serialize unchanged (§4a).
     #[test]
@@ -3385,11 +3380,6 @@ mod tests {
             }
             other => panic!("expected Envelope, got {other:?}"),
         }
-    }
-
-    #[test]
-    fn digest_is_a_known_type() {
-        assert!(KNOWN_TYPES.contains(&"digest"));
     }
 
     /// #95: `digest` arrives intact — it is a first-class type now, not
