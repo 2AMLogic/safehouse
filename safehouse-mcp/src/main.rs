@@ -601,7 +601,7 @@ fn build_cli_op(sub: &str, fields: Result<Fields>) -> Result<Option<CliCommand>>
         }
         "send-image" => {
             let args = apply_flags(json!({}), &[])?;
-            send_image::build_op(&args)?
+            send_image::build_op(args)?
         }
         // `check` inverts the MCP tool's default: run bare, this is always a
         // stateless peek (no cursor advance). Advancing the persona's mailbox
@@ -824,7 +824,7 @@ fn handle_tool_call(mut msg: Value, temp_dir: &Path) -> Result<Response> {
                 "speak",
             ],
         ),
-        "safehouse_send_image" => match send_image::build_op(&args) {
+        "safehouse_send_image" => match send_image::build_op(args) {
             Ok(op) => op,
             Err(err) => return Ok(tool_error(err)),
         },

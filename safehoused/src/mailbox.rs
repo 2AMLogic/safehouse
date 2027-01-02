@@ -4224,7 +4224,7 @@ mod tests {
                 "x_trace": {"parent": {"id": 7}, "tags": ["a", "b"]},
             }
         });
-        let crate::envelope::Inbound::Envelope(env, _) =
+        let crate::envelope::Inbound::Envelope { env, .. } =
             crate::envelope::from_event_json(&content, "@safehoused-hostb:x", &[], None)
         else {
             panic!("expected Envelope");

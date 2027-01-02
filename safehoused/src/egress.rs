@@ -1350,7 +1350,7 @@ mod tests {
                 &["builder_agent".to_owned()],
                 None,
             ) {
-                crate::envelope::Inbound::Envelope(e, _) => e,
+                crate::envelope::Inbound::Envelope { env, .. } => env,
                 other => panic!("expected Envelope, got {other:?}"),
             };
             let queued = egress
