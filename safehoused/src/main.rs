@@ -46,13 +46,13 @@ use matrix_sdk::{
             room::{
                 encrypted::OriginalSyncRoomEncryptedEvent,
                 member::{OriginalSyncRoomMemberEvent, StrippedRoomMemberEvent},
-                message::{MessageType, OriginalSyncRoomMessageEvent, RoomMessageEventContent},
+                message::MessageType,
                 redaction::OriginalSyncRoomRedactionEvent,
             },
             AnySyncTimelineEvent,
         },
         serde::Raw,
-        RoomId, UserId,
+        OwnedEventId, OwnedUserId, RoomId, UserId,
     },
     Client, Error as MatrixError, Room, RoomState,
 };
@@ -845,8 +845,8 @@ struct Turn {
 }
 
 /// Dispatch the same original (non-state, unredacted) event shapes for sync
-/// and recovered history alike. Messages are passed as raw events so an edit
-/// with unusable replacement content can still use its fallback body.
+/// and recovered history alike. Messages stay raw so malformed optional
+/// fields don't prevent delivery of a usable body.
 async fn route_timeline_event(
     client: &Client,
     room: &Room,
@@ -1145,9 +1145,8 @@ async fn replay_room_history(
     from: Option<String>,
     batch: &std::collections::HashSet<String>,
 ) {
-    match collect_recent_events(room, THREAD_REPLAY_MAX_EVENTS, from).await {
-        Ok(mut events) => {
-            events.truncate(history_before_catch_up(&events, batch));
+    match collect_recent_events(room, THREAD_REPLAY_MAX_EVENTS, from, batch).await {
+        Ok(events) => {
             if !events.is_empty() {
                 // Recover saved routing evidence for events in this replay,
                 // including original recipients that history cannot establish.
@@ -1179,56 +1178,63 @@ async fn replay_room_history(
     }
 }
 
-/// How many of `events` — a room's history, oldest first — precede the
-/// warm-start catch-up batch (#302), whose event ids are `batch`: everything
-/// before the first of them.
-///
-/// The history is read after the first sync, so it already contains the batch.
-/// Replaying those events here would show each one, when it is routed moments
-/// later, the thread state left by the events *after* it: an un-tokened §5.2
-/// reply sent before a thread was handed to another persona would follow the
-/// hand-over. Anything newer than the batch is dropped with it — the live
-/// sync loop delivers and observes those in order.
-fn history_before_catch_up(events: &[Value], batch: &std::collections::HashSet<String>) -> usize {
-    events
-        .iter()
-        .position(|event| {
-            event
-                .get("event_id")
-                .and_then(Value::as_str)
-                .is_some_and(|id| batch.contains(id))
-        })
-        .unwrap_or(events.len())
-}
-
-/// Walk `room` backward from `from` (the live edge when absent), collecting up to `max` decrypted
-/// events as parsed JSON in **chronological** (oldest-first) order — the same
+/// Walk `room` backward from `from` (the live edge when absent) over up to
+/// `max` decrypted events, and return the ones older than every event named in
+/// `batch` as parsed JSON in **chronological** (oldest-first) order — the same
 /// order the live sync path observes them, which [`rpc::ThreadState::observe`]
 /// depends on (it records the *first* root seen for a `task_id` and the
 /// *latest* agent addressed in a thread). Uses the same backward pagination as
 /// the `read` RPC op, continuing via the returned `end` token until `max` is
 /// reached or history is exhausted.
+///
+/// `batch` is the IDs of the events still to be routed: the warm-start
+/// catch-up batch (#302) and what waits in the room's queue (#442). The
+/// history is read after the first sync, so it already contains them.
+/// Replaying those events here would show each one, when it is routed moments
+/// later, the thread state left by the events *after* it: an un-tokened §5.2
+/// reply sent before a thread was handed to another persona would follow the
+/// hand-over. Anything newer than the batch is dropped with it — the live
+/// sync loop delivers and observes those in order.
+///
+/// The cutoff is applied as each page arrives (#724). The walk is newest
+/// first, so everything held when an event of `batch` turns up is newer than
+/// it and is released there, rather than kept until the last page is in.
 async fn collect_recent_events(
     room: &Room,
     max: usize,
     mut from: Option<String>,
+    batch: &std::collections::HashSet<String>,
 ) -> Result<Vec<Value>> {
     let mut newest_first: Vec<Value> = Vec::new();
-    while newest_first.len() < max {
+    // Every parsed event counts toward `max`, kept or not. Counting only what
+    // is kept would reach further back each time the cutoff drops something,
+    // to history older than the window, and could restore a stale route.
+    let mut seen = 0;
+    while seen < max {
         let mut options = MessagesOptions::backward();
         options.from = from.clone();
-        let remaining = max - newest_first.len();
+        let remaining = max - seen;
         options.limit = (remaining.min(100) as u32).into();
-        let batch = room.messages(options).await?;
-        if batch.chunk.is_empty() {
+        let page = room.messages(options).await?;
+        if page.chunk.is_empty() {
             break;
         }
-        for event in &batch.chunk {
-            if let Ok(parsed) = serde_json::from_str::<Value>(event.raw().json().get()) {
+        for event in page.chunk {
+            let Ok(parsed) = serde_json::from_str::<Value>(event.raw().json().get()) else {
+                continue;
+            };
+            seen += 1;
+            let in_batch = parsed
+                .get("event_id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| batch.contains(id));
+            if in_batch {
+                newest_first.clear();
+            } else {
                 newest_first.push(parsed);
             }
         }
-        match batch.end {
+        match page.end {
             Some(token) => from = Some(token),
             None => break, // reached the start of accessible history
         }
@@ -1667,22 +1673,22 @@ async fn on_message(
     contexts: &HandlerContexts,
     turn: Turn,
 ) -> Result<()> {
-    let mut content: Value = raw
-        .get_field("content")?
-        .context("missing message content")?;
-    let json = raw.json().get();
-    let event = match serde_json::from_str::<OriginalSyncRoomMessageEvent>(json) {
-        // Ruma requires a typed replacement payload before it can deserialize
-        // an edit. Validate the event using its outer fallback message as that
-        // payload. Delivery below still sees the actual wire content, including
-        // the original relation and whatever replacement the sender supplied.
-        Err(_) if envelope::correction_target(&content).is_some() => {
-            let mut fallback: Value = serde_json::from_str(json)?;
-            fallback["content"]["m.new_content"] = content.clone();
-            serde_json::from_value(fallback)?
+    // Validate identity and the required message fields. Like `read`, interpret
+    // optional content (mentions, relations, media) only where it's used.
+    #[derive(Deserialize)]
+    struct Message {
+        event_id: OwnedEventId,
+        sender: OwnedUserId,
+        content: Value,
+    }
+    let event: Message = serde_json::from_str(raw.json().get())?;
+    let event_id = event.event_id.as_str();
+    let mut content = event.content;
+    for field in ["msgtype", "body"] {
+        if !content[field].is_string() {
+            bail!("message content requires a string `{field}`");
         }
-        result => result?,
-    };
+    }
     let registry = &contexts.registry;
     // #85: any room event is evidence of life — narration chatter, not only
     // completions, is the sensitive liveness signal (it's far more frequent),
@@ -1730,7 +1736,7 @@ async fn on_message(
     let transcript_to_post = transcribe_audio_body(
         contexts.transcriber.as_ref(),
         client,
-        &event,
+        event_id,
         room.room_id().as_str(),
         &mut content,
         turn.ready,
@@ -1744,10 +1750,7 @@ async fn on_message(
             event.sender,
             // The (possibly transcribed) body, so the mirror log shows what
             // the agents were given rather than a file name.
-            content
-                .get("body")
-                .and_then(Value::as_str)
-                .unwrap_or_else(|| event.content.body())
+            content["body"].as_str().unwrap_or_default()
         );
     }
 
@@ -1757,9 +1760,8 @@ async fn on_message(
     // for human-message synthesis below, ignored for events that already
     // carry an envelope. §5.4: an edit is routed by what it replaces
     // instead, to wherever that event went (`ThreadState::route_for`).
-    let event_id = event.event_id.to_string();
     let relation_root = envelope::thread_root_from_content(&content);
-    let thread_root = relation_root.as_deref().unwrap_or(&event_id);
+    let thread_root = relation_root.as_deref().unwrap_or(event_id);
     let thread_agent = registry.threads.lock().await.route_for(
         room.room_id().as_str(),
         thread_root,
@@ -1781,10 +1783,9 @@ async fn on_message(
         } => (env, unknown_persona),
         envelope::Inbound::UnsupportedVersion(v) => {
             eprintln!(
-                "safehoused: ignoring unsupported envelope version {v} from {} in {} (event {})",
+                "safehoused: ignoring unsupported envelope version {v} from {} in {} (event {event_id})",
                 event.sender,
-                room.room_id(),
-                event.event_id
+                room.room_id()
             );
             if registry
                 .mark_unsupported_surfaced(event.sender.as_str(), v)
@@ -1801,7 +1802,7 @@ async fn on_message(
     // (e.g. this daemon's own subsequent `send`) already sees it.
     let addressed_thread = {
         let mut threads = registry.threads.lock().await;
-        let addressed = threads.observe(room.room_id().as_str(), thread_root, &event_id, &env);
+        let addressed = threads.observe(room.room_id().as_str(), thread_root, event_id, &env);
         if !own_event {
             threads.observe_inbound_media(
                 room.room_id().as_str(),
@@ -1820,7 +1821,7 @@ async fn on_message(
     if addressed_thread {
         if let Err(err) = registry
             .mailbox
-            .record_thread_target(room.room_id().as_str(), thread_root, &env.to, &event_id)
+            .record_thread_target(room.room_id().as_str(), thread_root, &env.to, event_id)
             .await
         {
             eprintln!(
@@ -1840,7 +1841,7 @@ async fn on_message(
                 room.room_id().as_str(),
                 room.name(),
                 event.sender.as_str(),
-                event.event_id.as_str(),
+                event_id,
                 &env,
             )
         },
@@ -1875,7 +1876,7 @@ async fn on_message(
         .deliver_with_matrix(
             &registry.mailbox_recipients(own_event, &env),
             room.room_id().as_str(),
-            event.event_id.as_str(),
+            event_id,
             event.sender.as_str(),
             &env,
             matrix,
@@ -1883,8 +1884,7 @@ async fn on_message(
         .await
     {
         eprintln!(
-            "safehoused: mailbox delivery failed for event {} in {}: {err:#}",
-            event.event_id,
+            "safehoused: mailbox delivery failed for event {event_id} in {}: {err:#}",
             room.room_id()
         );
     }
@@ -1920,10 +1920,9 @@ async fn on_message(
                     "safehoused: egress retract (edit of {target}) in {room_id} failed: {err:#}"
                 );
             }
-        } else if let Err(err) = egress.consider(&room_id, &event_id, &env).await {
+        } else if let Err(err) = egress.consider(&room_id, event_id, &env).await {
             eprintln!(
-                "safehoused: egress consider for event {} in {room_id} failed: {err:#}",
-                event.event_id
+                "safehoused: egress consider for event {event_id} in {room_id} failed: {err:#}"
             );
         }
     }
@@ -1956,7 +1955,7 @@ async fn on_message(
             room,
             event.sender.as_str(),
             thread_root,
-            &event_id,
+            event_id,
             &transcript,
         )
         .await;
@@ -2011,10 +2010,8 @@ async fn post_transcript_notice(
 /// succeeded *and* `post_transcript` is on, i.e. exactly when the caller
 /// should echo it back into the room.
 ///
-/// A no-op in three cases, each of which leaves `content` untouched and the
-/// daemon's behavior identical to before this feature: transcription is not
-/// configured; the event is not `m.audio`; or the typed msgtype disagrees with
-/// the raw JSON (nothing to download from).
+/// Leaves `content` untouched when transcription is off or the message isn't
+/// `m.audio`.
 ///
 /// Never returns an error: a failure rewrites `body` to the file name plus a
 /// visible "transcription failed" note (see
@@ -2033,7 +2030,7 @@ async fn post_transcript_notice(
 async fn transcribe_audio_body(
     voice: Option<&Arc<VoiceNotes>>,
     client: &Client,
-    event: &OriginalSyncRoomMessageEvent,
+    event_id: &str,
     room_id: &str,
     content: &mut Value,
     ready: Option<Transcription>,
@@ -2041,10 +2038,6 @@ async fn transcribe_audio_body(
     let voice = voice?;
     let transcriber = voice.transcriber();
     let note = transcribe::audio_note_from_content(content)?;
-    let MessageType::Audio(_) = &event.content.msgtype else {
-        return None;
-    };
-    let event_id = event.event_id.as_str();
     if let Some(body) = voice.stored(event_id).await {
         transcribe::apply_body(content, &body);
         return None;
@@ -2069,15 +2062,14 @@ async fn transcribe_audio_body(
     match outcome {
         Transcription::Transcribed { transcript, .. } => {
             println!(
-                "safehoused: transcribed {} ({} in {room_id})",
-                event.event_id, note.filename
+                "safehoused: transcribed {event_id} ({} in {room_id})",
+                note.filename
             );
             transcriber.post_transcript().then_some(transcript)
         }
         Transcription::Fallback { reason, kind, .. } => {
             eprintln!(
-                "safehoused: {} in {room_id} not transcribed ({}): {reason}{}",
-                event.event_id,
+                "safehoused: {event_id} in {room_id} not transcribed ({}): {reason}{}",
                 note.filename,
                 if kind.is_final() {
                     ""
@@ -2097,9 +2089,11 @@ async fn transcribe_audio_body(
 /// voice-note audio on disk for a one-shot read. The transcript is the
 /// artifact worth keeping; the plaintext audio is not.
 async fn fetch_audio(client: Client, content: Value) -> std::result::Result<Vec<u8>, String> {
-    let content: RoomMessageEventContent = serde_json::from_value(content)
+    // Only the media needs a typed parse. Mentions and relations don't
+    // affect the download, even on an edited note.
+    let msgtype: MessageType = serde_json::from_value(content)
         .map_err(|err| format!("the event content is not a message: {err}"))?;
-    let MessageType::Audio(audio) = &content.msgtype else {
+    let MessageType::Audio(audio) = &msgtype else {
         return Err("the event is not m.audio".to_owned());
     };
     client
@@ -3209,8 +3203,8 @@ mod config_tests {
 /// Boot-time thread-state replay (§2/§5.2). These exercise
 /// [`replay_thread_events`] directly — the pure per-event replay logic — which
 /// is what makes the fix testable without a live homeserver (the paginating
-/// [`collect_recent_events`] wrapper does the network I/O and is covered in
-/// production, not here).
+/// [`collect_recent_events`] wrapper does the network I/O and is covered
+/// against the test homeserver in `catch_up_tests`).
 #[cfg(test)]
 mod replay_tests {
     use std::collections::HashMap;
@@ -3507,27 +3501,6 @@ mod replay_tests {
             Some("$root"),
             "the first root seen for a task_id must never be overwritten"
         );
-    }
-
-    /// #302: the replay stops at the first event of the warm-start catch-up
-    /// batch, wherever the rest of that batch — or anything newer — sits.
-    #[test]
-    fn replay_stops_where_the_catch_up_batch_begins() {
-        let history = vec![
-            agent_event("$a", None, "research_agent", None),
-            agent_event("$b", None, "research_agent", None),
-            agent_event("$c", None, "research_agent", None),
-            agent_event("$d", None, "research_agent", None),
-        ];
-        let batch = |ids: &[&str]| ids.iter().map(|id| (*id).to_owned()).collect();
-
-        assert_eq!(history_before_catch_up(&history, &batch(&["$c"])), 2);
-        // `$d` arrived after the first sync: it is the live loop's to observe.
-        assert_eq!(history_before_catch_up(&history, &batch(&["$c", "$b"])), 1);
-        assert_eq!(history_before_catch_up(&history, &batch(&["$a"])), 0);
-        // No batch in this room (or none of it within the replay window).
-        assert_eq!(history_before_catch_up(&history, &batch(&[])), 4);
-        assert_eq!(history_before_catch_up(&history, &batch(&["$z"])), 4);
     }
 
     /// Replay runs room by room, and a task root replayed from one room must
@@ -4444,41 +4417,30 @@ mod sync_retry_tests {
 #[cfg(test)]
 mod live_transcript_tests {
     use super::*;
-    use crate::test_support::{live_voice_notes, offline_client};
+    use crate::test_support::{live_voice_notes, model_runs, offline_client, Scratch};
 
-    fn audio_event() -> (OriginalSyncRoomMessageEvent, Value) {
-        audio_event_lasting(41_500)
-    }
+    const VOICE_ID: &str = "$voice:example.org";
 
-    fn audio_event_lasting(duration_ms: u64) -> (OriginalSyncRoomMessageEvent, Value) {
-        let content = json!({
+    fn audio_content(duration_ms: u64) -> Value {
+        json!({
             "msgtype": "m.audio",
             "body": "voice-message-recording.ogg",
             "url": "mxc://example.org/abc",
             "info": { "duration": duration_ms },
-        });
-        let event = serde_json::from_value(json!({
-            "type": "m.room.message",
-            "event_id": "$voice:example.org",
-            "sender": "@alice:example.org",
-            "origin_server_ts": 1,
-            "content": content,
-        }))
-        .unwrap();
-        (event, content)
+        })
     }
 
     #[tokio::test]
     async fn a_transient_live_failure_is_delivered_but_not_stored() {
         let client = offline_client().await;
         let voice = live_voice_notes(&client, None);
-        let (event, mut content) = audio_event();
+        let mut content = audio_content(41_500);
         // The offline client cannot download the media: a failure note, but a
         // passing one, so a later `read` may still backfill the transcript.
         let posted = transcribe_audio_body(
             Some(&voice),
             &client,
-            &event,
+            VOICE_ID,
             "!r:example.org",
             &mut content,
             None,
@@ -4488,7 +4450,7 @@ mod live_transcript_tests {
         let body = content["body"].as_str().unwrap().to_owned();
         assert!(body.contains("voice-message-recording.ogg"), "{body}");
         assert!(body.contains("transcription failed"), "{body}");
-        assert_eq!(voice.stored("$voice:example.org").await, None);
+        assert_eq!(voice.stored(VOICE_ID).await, None);
     }
 
     #[tokio::test]
@@ -4499,12 +4461,12 @@ mod live_transcript_tests {
         let voice = live_voice_notes(&client, None);
         // Twenty minutes, over the 600s cap with no placeholder to trim with:
         // no retry can change that.
-        let (event, mut content) = audio_event_lasting(20 * 60 * 1000);
+        let mut content = audio_content(20 * 60 * 1000);
         let note = transcribe::audio_note_from_content(&content).unwrap();
         let mut live = Box::pin(transcribe_audio_body(
             Some(&voice),
             &client,
-            &event,
+            VOICE_ID,
             "!r:example.org",
             &mut content,
             None,
@@ -4514,7 +4476,7 @@ mod live_transcript_tests {
         assert!(live.as_mut().now_or_never().is_none());
         let mut backfill = Box::pin(voice.transcriber().transcribe_backfill(
             &note,
-            async { voice.stored(event.event_id.as_str()).await.is_none() },
+            async { voice.stored(VOICE_ID).await.is_none() },
             || async { panic!("downloaded an overlong note") },
         ));
         assert!(
@@ -4525,6 +4487,39 @@ mod live_transcript_tests {
         assert_eq!(backfill.await, None);
         let body = content["body"].as_str().unwrap().to_owned();
         assert!(body.contains("max_seconds"), "{body}");
+        assert_eq!(voice.stored(VOICE_ID).await.as_deref(), Some(body.as_str()));
+    }
+
+    /// #707: 250 ms over the cap is over the cap. Rounded to the second it
+    /// read 10:00, and the whole note was downloaded and transcribed.
+    #[tokio::test]
+    async fn a_note_milliseconds_over_the_cap_is_skipped_with_no_download_or_post() {
+        let scratch = Scratch::new("safehoused-live-over-cap");
+        let runs = scratch.join("runs");
+        let client = offline_client().await;
+        // `post_transcript` is on, and the command has no placeholder.
+        let voice = live_voice_notes(&client, Some(&runs));
+        let (event, mut content) = audio_event_lasting(600_250);
+        let posted = transcribe_audio_body(
+            Some(&voice),
+            &client,
+            &event,
+            "!r:example.org",
+            &mut content,
+            None,
+        )
+        .await;
+        assert!(posted.is_none(), "nothing is posted to the room");
+        assert_eq!(model_runs(&runs), 0);
+        // The offline client cannot download: had the daemon tried, the
+        // reason would be that failure, and it would not be stored.
+        let body = content["body"].as_str().unwrap().to_owned();
+        assert_eq!(
+            body,
+            "🎙 (audio, 10:00 — not transcribed: 10:00.250 is longer than the 10:00 \
+             transcribe.max_seconds cap, and transcribe.command has no \
+             {max_seconds}/{max_millis} placeholder to trim with) voice-message-recording.ogg"
+        );
         assert_eq!(
             voice.stored("$voice:example.org").await.as_deref(),
             Some(body.as_str())
@@ -4539,18 +4534,18 @@ mod live_transcript_tests {
         let voice = live_voice_notes(&client, Some(&runs));
         voice
             .persist(
-                "$voice:example.org",
+                VOICE_ID,
                 &Transcription::Transcribed {
                     body: "🎙 (voice note, 0:42) already done".into(),
                     transcript: "already done".into(),
                 },
             )
             .await;
-        let (event, mut content) = audio_event();
+        let mut content = audio_content(41_500);
         let posted = transcribe_audio_body(
             Some(&voice),
             &client,
-            &event,
+            VOICE_ID,
             "!r:example.org",
             &mut content,
             None,
@@ -6597,6 +6592,122 @@ mod catch_up_tests {
         );
         drop(daemon);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A daemon on a room whose whole history is `ids`, oldest first, served
+    /// two events to a `/messages` page.
+    async fn daemon_with_history(name: &str, ids: &[&str]) -> (Homeserver, PathBuf, Daemon) {
+        let hs = Homeserver::start().await;
+        hs.log.lock().unwrap().history_page_size = Some(2);
+        let dir = test_support::tempdir(name);
+        for id in ids {
+            hs.post(human(id, None, "history"));
+        }
+        let daemon = Daemon::start(&hs, &dir).await;
+        (hs, dir, daemon)
+    }
+
+    impl Daemon {
+        /// What the thread replay keeps of [`ROOM`]'s newest `max` events
+        /// while `pending` are still to be routed: their IDs, oldest first.
+        async fn replayed(&self, max: usize, pending: &[&str]) -> Vec<String> {
+            let room = self
+                .client
+                .get_room(&RoomId::parse(ROOM).expect("room id"))
+                .expect("the room");
+            let pending = pending.iter().map(|id| (*id).to_owned()).collect();
+            collect_recent_events(&room, max, None, &pending)
+                .await
+                .expect("room history")
+                .iter()
+                .map(|event| event["event_id"].as_str().expect("event id").to_owned())
+                .collect()
+        }
+    }
+
+    /// #302: the replay stops at the first event of the warm-start catch-up
+    /// batch, wherever the rest of that batch — or anything newer — sits.
+    ///
+    /// #724: that is decided as each page of history arrives, not once all of
+    /// it is held. The pages here are `$d $c` and `$b $a`, so a batch can
+    /// begin on one and end on the other.
+    #[tokio::test]
+    async fn replay_stops_where_the_catch_up_batch_begins() {
+        let (_hs, dir, daemon) =
+            daemon_with_history("safehoused-replay-cutoff", &["$a", "$b", "$c", "$d"]).await;
+        let replayed = |pending| daemon.replayed(THREAD_REPLAY_MAX_EVENTS, pending);
+
+        assert_eq!(replayed(&["$c"]).await, ["$a", "$b"]);
+        // `$d` arrived after the first sync: it is the live loop's to observe.
+        assert_eq!(replayed(&["$c", "$b"]).await, ["$a"]);
+        assert!(replayed(&["$a"]).await.is_empty());
+        // No batch in this room (or none of it within the replay window).
+        assert_eq!(replayed(&[]).await, ["$a", "$b", "$c", "$d"]);
+        assert_eq!(replayed(&["$z"]).await, ["$a", "$b", "$c", "$d"]);
+        // `$c` is newer than the batch's first event though not part of it.
+        assert_eq!(replayed(&["$d", "$b"]).await, ["$a"]);
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// #724: an event the cutoff drops still counts toward the replay window.
+    /// Counting only what is kept would page further back to make up the
+    /// number, and rebuild thread state from history older than the window.
+    #[tokio::test]
+    async fn replay_window_counts_the_events_the_cutoff_drops() {
+        let (hs, dir, daemon) = daemon_with_history(
+            "safehoused-replay-window",
+            &["$a", "$b", "$c", "$d", "$e", "$f"],
+        )
+        .await;
+        let requests = || std::mem::take(&mut hs.log.lock().unwrap().history_requests);
+        requests();
+
+        // The window is the newest four, and takes two pages to read.
+        assert_eq!(daemon.replayed(4, &[]).await, ["$c", "$d", "$e", "$f"]);
+        assert_eq!(requests(), 2);
+        for (pending, kept) in [
+            (&["$f"][..], &["$c", "$d", "$e"][..]),
+            (&["$f", "$d"], &["$c"]),
+            // The window's oldest event: nothing in it precedes the batch.
+            (&["$c"], &[]),
+            // Outside the window, so never read.
+            (&["$b"], &["$c", "$d", "$e", "$f"]),
+        ] {
+            assert_eq!(daemon.replayed(4, pending).await, kept, "{pending:?}");
+            assert_eq!(requests(), 2, "{pending:?}");
+        }
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// #724: trimming page by page keeps what truncating the whole history at
+    /// its first pending event kept, whichever events are pending and
+    /// wherever the pages break.
+    #[tokio::test]
+    async fn replay_cutoff_does_not_depend_on_where_the_pages_break() {
+        let ids = ["$a", "$b", "$c", "$d", "$e", "$f"];
+        let (hs, dir, daemon) = daemon_with_history("safehoused-replay-pages", &ids).await;
+        for page_size in [1, 2, 3, 6] {
+            hs.log.lock().unwrap().history_page_size = Some(page_size);
+            for set in 0..1 << ids.len() {
+                let pending: Vec<_> = (0..ids.len())
+                    .filter(|i| set >> i & 1 == 1)
+                    .map(|i| ids[i])
+                    .collect();
+                let kept: Vec<_> = ids
+                    .into_iter()
+                    .take_while(|id| !pending.contains(id))
+                    .collect();
+                assert_eq!(
+                    daemon.replayed(THREAD_REPLAY_MAX_EVENTS, &pending).await,
+                    kept,
+                    "pending {pending:?}, {page_size} to a page"
+                );
+            }
+        }
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
