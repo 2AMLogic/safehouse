@@ -786,7 +786,9 @@ fn unix_now() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{public_completion_meta, refused, Scratch};
+    use crate::test_support::{
+        file_egress_config as config, public_completion_meta, refused, Scratch,
+    };
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt, BufReader},
         net::TcpListener,
@@ -797,17 +799,6 @@ mod tests {
         Envelope {
             meta,
             ..crate::test_support::envelope("writer_agent", "*", kind, "done")
-        }
-    }
-
-    fn config(rooms: &[&str], deny: &[&str], delay_seconds: u64, sink: PathBuf) -> EgressConfig {
-        EgressConfig {
-            rooms: rooms.iter().map(|s| (*s).to_owned()).collect(),
-            deny_patterns: deny.iter().map(|s| (*s).to_owned()).collect(),
-            delay_seconds,
-            sink_path: Some(sink),
-            sink_url: None,
-            sink_url_file: None,
         }
     }
 

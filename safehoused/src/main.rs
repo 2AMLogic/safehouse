@@ -3862,7 +3862,7 @@ mod redaction_tests {
     use super::*;
     use crate::envelope::Envelope;
     use crate::mailbox::Mailbox;
-    use crate::test_support::Scratch;
+    use crate::test_support::{file_egress_config, Scratch};
 
     fn test_registry(personas: &[&str]) -> Arc<Registry> {
         Registry::new(
@@ -3894,17 +3894,6 @@ mod redaction_tests {
             "content": { "reason": "withdrawn" },
         })
         .to_string()
-    }
-
-    fn egress_config(rooms: &[&str], sink: PathBuf) -> EgressConfig {
-        EgressConfig {
-            rooms: rooms.iter().map(|s| (*s).to_owned()).collect(),
-            deny_patterns: vec!["secret".to_owned()],
-            delay_seconds: 0,
-            sink_path: Some(sink),
-            sink_url: None,
-            sink_url_file: None,
-        }
     }
 
     /// A feed-eligible `completion` envelope (public visibility), so tests can
@@ -4037,7 +4026,7 @@ mod redaction_tests {
         let dir = Scratch::new("safehoused-redaction-test");
         let room = "!egressroom:x";
         let egress = Egress::open(
-            egress_config(&[room], dir.join("sink.jsonl")),
+            file_egress_config(&[room], &["secret"], 0, dir.join("sink.jsonl")),
             &dir.join("egress.sqlite3"),
         )
         .unwrap();
@@ -4074,7 +4063,7 @@ mod redaction_tests {
     async fn egress_room_notifies_mailbox_and_retracts_independently() {
         let dir = Scratch::new("safehoused-redaction-test");
         let egress = Egress::open(
-            egress_config(&["!egressroom:x"], dir.join("sink.jsonl")),
+            file_egress_config(&["!egressroom:x"], &["secret"], 0, dir.join("sink.jsonl")),
             &dir.join("egress.sqlite3"),
         )
         .unwrap();
@@ -4116,7 +4105,7 @@ mod redaction_tests {
         // (retract is keyed by (room, event)).
         let dir = Scratch::new("safehoused-redaction-test");
         let egress = Egress::open(
-            egress_config(&["!egressroom:x"], dir.join("sink.jsonl")),
+            file_egress_config(&["!egressroom:x"], &["secret"], 0, dir.join("sink.jsonl")),
             &dir.join("egress.sqlite3"),
         )
         .unwrap();
@@ -4155,10 +4144,18 @@ mod redaction_tests {
         // listed. The redaction has to reach it all the same.
         let dir = Scratch::new("safehoused-redaction-test");
         let (db, sink) = (dir.join("egress.sqlite3"), dir.join("sink.jsonl"));
-        let egress = Egress::open(egress_config(&["!egressroom:x"], sink.clone()), &db).unwrap();
+        let egress = Egress::open(
+            file_egress_config(&["!egressroom:x"], &["secret"], 0, sink.clone()),
+            &db,
+        )
+        .unwrap();
         queued_egress(egress.as_ref(), "$target1").await;
         drop(egress);
-        let egress = Egress::open(egress_config(&["!otherroom:x"], sink.clone()), &db).unwrap();
+        let egress = Egress::open(
+            file_egress_config(&["!otherroom:x"], &["secret"], 0, sink.clone()),
+            &db,
+        )
+        .unwrap();
 
         let registry = test_registry(&["writer_agent"]);
         on_redaction(
@@ -4188,7 +4185,7 @@ mod redaction_tests {
         let mailbox = Mailbox::open(&dir.join("mailbox.sqlite3")).unwrap();
         let registry = Registry::new(vec!["writer_agent".to_owned()], mailbox);
         let egress = Egress::open(
-            egress_config(&["!egressroom:x"], dir.join("sink.jsonl")),
+            file_egress_config(&["!egressroom:x"], &["secret"], 0, dir.join("sink.jsonl")),
             &dir.join("egress.sqlite3"),
         )
         .unwrap();
