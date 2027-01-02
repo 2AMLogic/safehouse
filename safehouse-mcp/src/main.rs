@@ -211,33 +211,40 @@ fn serve_stdio(input: impl BufRead, output: &mut impl Write, temp_dir: &Path) ->
         if line.trim().is_empty() {
             continue;
         }
-        let msg: Value = match serde_json::from_str(&line) {
+        let mut msg: Value = match serde_json::from_str(&line) {
             Ok(v) => v,
             Err(_) => continue,
         };
         // `msg` owns everything it needs, and a tool call can wait on the daemon
         // for a long time: do not hold the raw frame beside it (#822).
         drop(line);
-        let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
         // Only a missing id denotes a notification. Echo an explicit null.
-        let Some(id) = msg.get("id") else { continue };
+        let Some(id) = msg.get_mut("id").map(Value::take) else {
+            continue;
+        };
+        let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
         let image_call = method == "tools/call"
             && matches!(
                 msg["params"]["name"].as_str(),
                 Some("safehouse_send_image" | "safehouse_fetch_media")
             );
-        // Built here because `tools/call` takes the frame.
-        let mut reply = json!({"jsonrpc": "2.0", "id": id});
+        // Echoed values are moved in: json! would copy them.
+        let mut reply = json!({"jsonrpc": "2.0"});
+        reply["id"] = id;
         let result = match method {
-            "initialize" => Ok(Response::plain(json!({
-                "protocolVersion": msg
-                    .pointer("/params/protocolVersion")
-                    .cloned()
-                    .unwrap_or_else(|| json!("2025-06-18")),
-                "capabilities": {"tools": {}},
-                "serverInfo": {"name": "safehouse-mcp", "version": env!("CARGO_PKG_VERSION")},
-            }))),
+            "initialize" => {
+                let mut result = json!({
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "safehouse-mcp", "version": env!("CARGO_PKG_VERSION")},
+                });
+                // The default is only for an absent version. Echo an explicit null.
+                result["protocolVersion"] = msg
+                    .pointer_mut("/params/protocolVersion")
+                    .map(Value::take)
+                    .unwrap_or_else(|| json!("2025-06-18"));
+                Ok(Response::plain(result))
+            }
             "ping" => Ok(Response::plain(json!({}))),
             "tools/list" => {
                 // Moved in like the reply below: json! would copy every definition.
@@ -2822,6 +2829,45 @@ mod tests {
                 json!({"jsonrpc": "2.0", "id": null, "result": {}}),
             ]
         );
+    }
+
+    /// The client's version comes back as it was sent, an explicit null
+    /// included. Only a request without one gets the default.
+    #[test]
+    fn initialize_echoes_the_supplied_protocol_version() {
+        let default = json!("2025-06-18");
+        for (params, version) in [
+            (
+                Some(json!({"protocolVersion": "2024-11-05", "capabilities": {}})),
+                json!("2024-11-05"),
+            ),
+            (Some(json!({"protocolVersion": null})), Value::Null),
+            (
+                Some(json!({"protocolVersion": {"draft": [1, 2]}})),
+                json!({"draft": [1, 2]}),
+            ),
+            (Some(json!({"capabilities": {}})), default.clone()),
+            (None, default),
+        ] {
+            let mut frame = json!({"jsonrpc": "2.0", "id": "init", "method": "initialize"});
+            if let Some(params) = params {
+                frame["params"] = params;
+            }
+            let frame = frame.to_string();
+            let mut out = Vec::new();
+            serve_stdio(frame.as_bytes(), &mut out, &env::temp_dir()).unwrap();
+
+            let reply: Value = serde_json::from_slice(&out).unwrap();
+            assert_eq!(
+                reply,
+                json!({"jsonrpc": "2.0", "id": "init", "result": {
+                    "protocolVersion": version,
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "safehouse-mcp", "version": env!("CARGO_PKG_VERSION")},
+                }}),
+                "{frame}"
+            );
+        }
     }
 
     /// #685: a double-encoded peek must never become a consuming default check.
