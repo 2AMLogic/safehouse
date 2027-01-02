@@ -182,6 +182,17 @@ fn is_ephemeral_body(body: &str) -> bool {
     )
 }
 
+const READ_CURSOR_SQL: &str = "SELECT seq FROM cursors WHERE persona = ?1";
+
+/// The last sequence read by `persona`, or zero if it has no cursor yet.
+fn read_cursor(conn: &Connection, persona: &str) -> rusqlite::Result<i64> {
+    let mut stmt = conn.prepare_cached(READ_CURSOR_SQL)?;
+    Ok(stmt
+        .query_row([persona], |row| row.get(0))
+        .optional()?
+        .unwrap_or(0))
+}
+
 /// Bound `persona`'s mailbox (#60) and commit `tx`, the transaction that has
 /// just filed a row for it — one commit for a delivery and its cleanup, not
 /// a second one to drop mail the persona has read (#538):
@@ -212,15 +223,7 @@ fn is_ephemeral_body(body: &str) -> bool {
 /// from a static row count — once the commit has gone through, and not
 /// before.
 fn gc_persona(tx: Transaction<'_>, persona: &str, cap: i64) -> Result<()> {
-    let cursor: i64 = tx
-        .query_row(
-            "SELECT seq FROM cursors WHERE persona = ?1",
-            params![persona],
-            |row| row.get(0),
-        )
-        .optional()
-        .context("reading mailbox cursor for gc")?
-        .unwrap_or(0);
+    let cursor = read_cursor(&tx, persona).context("reading mailbox cursor for gc")?;
 
     let consumed_dropped = tx
         .execute(
@@ -345,6 +348,19 @@ fn store_identity(conn: &Connection) -> Result<String> {
     .context("reading mailbox store identity")
 }
 
+/// #561: the text in `column` of a saved thread target, read where SQLite
+/// holds it instead of copied out. Valid until the statement moves to its
+/// next row. Anything but text is an error, as it is for an owned `String`.
+fn thread_target_text<'row>(row: &'row rusqlite::Row<'_>, column: usize) -> Result<&'row str> {
+    let value = row.get_ref(column).context("reading thread target row")?;
+    value.as_str().with_context(|| {
+        format!(
+            "reading thread target column {column} ({})",
+            value.data_type()
+        )
+    })
+}
+
 /// One delivered-and-stored envelope, as returned by [`Mailbox::check`].
 ///
 /// Its `Serialize` form **is** an entry of the `check` reply's `messages`
@@ -445,6 +461,9 @@ impl std::ops::Index<usize> for MailboxCheckResult {
 
 pub struct Mailbox {
     conn: Mutex<Connection>,
+    /// See [`Mailbox::deferred_targets_reads`].
+    #[cfg(test)]
+    deferred_targets_reads: std::sync::atomic::AtomicUsize,
 }
 
 /// The fields shared by every recipient of one event, ready for SQLite.
@@ -468,18 +487,12 @@ struct MailboxRow<'a> {
 /// never consults [`is_ephemeral_body`], so the #60 ephemeral filter cannot
 /// discard it.
 fn redaction_envelope(sender: &str, room_id: &str, redacts: &str) -> Envelope {
-    Envelope {
-        v: crate::envelope::SUPPORTED_VERSION,
-        from: crate::envelope::DAEMON_PERSONA.to_owned(),
-        to: "*".to_owned(),
-        kind: "chat".to_owned(),
-        task_id: None,
-        body: format!("redaction: {sender} redacted {redacts} in {room_id}"),
-        wake: None,
-        meta: None,
-        in_reply_to: None,
-        extra: serde_json::Map::new(),
-    }
+    Envelope::new(
+        crate::envelope::DAEMON_PERSONA,
+        "*",
+        "chat",
+        format!("redaction: {sender} redacted {redacts} in {room_id}"),
+    )
 }
 
 /// Cap on the thread targets kept per room (#302). The boot thread replay
@@ -650,7 +663,8 @@ impl Mailbox {
         .context("creating mailbox schema")?;
         // #571: `deferred`'s unique key orders a room by event ID, so it can
         // find neither the room's oldest event nor the events that target
-        // another, and both are asked for every event routed from the queue.
+        // another. The first is asked for every event routed from the queue,
+        // the second for those the feed or a transcript notice needs (#738).
         // `idx_deferred_room_seq` and `idx_deferred_target` answer them; the
         // second holds only the redactions and edits. `IF NOT EXISTS` is the
         // whole upgrade: a queue written before them is indexed when its
@@ -688,6 +702,8 @@ impl Mailbox {
         .context("creating mailbox redaction idempotency index")?;
         Ok(Self {
             conn: Mutex::new(conn),
+            #[cfg(test)]
+            deferred_targets_reads: Default::default(),
         })
     }
 
@@ -923,9 +939,13 @@ impl Mailbox {
     }
 
     /// Whether an event queued in `room_id` redacts or edits `event_id`.
-    /// Asked for every event routed from the queue, and usually answered
-    /// with no: an event with no target is not in the index this reads.
+    /// Asked of an event routed from the queue when the feed or a transcript
+    /// notice needs to know (#738), and usually answered with no: an event
+    /// with no target is not in the index this reads.
     pub async fn deferred_targets(&self, room_id: &str, event_id: &str) -> Result<bool> {
+        #[cfg(test)]
+        self.deferred_targets_reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let conn = self.conn.lock().await;
         let mut stmt = conn
             .prepare_cached(DEFERRED_TARGETS_SQL)
@@ -1066,35 +1086,51 @@ impl Mailbox {
     /// For replayed events without a saved target, recover only the original
     /// recipient from a retained delivery. Read the envelope's `to` so a
     /// broadcast stays a broadcast regardless of which mailbox still holds it.
+    ///
+    /// #561: only the targets set by `replay_ids` are returned. A room keeps
+    /// up to [`MAX_THREAD_TARGETS_PER_ROOM`] of them and most lookups ask
+    /// about one event, so a saved row is read in place and copied only when
+    /// it was asked for. With no ids every saved target of the room is
+    /// returned; [`crate::rpc::Registry::recorded_thread_targets`] never
+    /// asks that.
     pub async fn thread_targets(
         &self,
         room_id: &str,
-        replay_ids: &[&str],
+        mut replay_ids: Vec<&str>,
     ) -> Result<std::collections::HashMap<String, ThreadTarget>> {
+        // Ordered for the search below, before the store is held.
+        replay_ids.sort_unstable();
+        replay_ids.dedup();
         let conn = self.conn.lock().await;
         let mut stmt = conn
             .prepare("SELECT event_id, thread_root, persona FROM thread_targets WHERE room_id = ?1")
             .context("preparing thread target query")?;
-        let rows = stmt
-            .query_map(params![room_id], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    ThreadTarget {
-                        addressed_root: Some(row.get(1)?),
-                        persona: row.get(2)?,
-                    },
-                ))
-            })
+        let mut rows = stmt
+            .query(params![room_id])
             .context("reading thread targets")?;
-        let mut targets = rows
-            .collect::<rusqlite::Result<std::collections::HashMap<_, _>>>()
-            .context("reading thread target row")?;
+        let mut targets = std::collections::HashMap::new();
+        while let Some(row) = rows.next().context("reading thread target row")? {
+            // Every row is checked, asked for or not: a row that cannot be
+            // read fails the lookup instead of quietly dropping out of it.
+            let event_id = thread_target_text(row, 0)?;
+            let thread_root = thread_target_text(row, 1)?;
+            let persona = thread_target_text(row, 2)?;
+            if replay_ids.is_empty() || replay_ids.binary_search(&event_id).is_ok() {
+                targets.insert(
+                    event_id.to_owned(),
+                    ThreadTarget {
+                        addressed_root: Some(thread_root.to_owned()),
+                        persona: persona.to_owned(),
+                    },
+                );
+            }
+        }
         let mut delivery = conn.prepare(
             "SELECT json_extract(envelope, '$.to') FROM messages \
              WHERE room_id = ?1 AND event_id = ?2 AND redacts IS NULL \
              ORDER BY seq LIMIT 1",
         )?;
-        for &id in replay_ids {
+        for &id in &replay_ids {
             if targets.contains_key(id) {
                 continue;
             }
@@ -1205,15 +1241,7 @@ impl Mailbox {
         max_bytes: usize,
     ) -> Result<MailboxCheckResult> {
         let conn = self.conn.lock().await;
-        let cursor: i64 = conn
-            .query_row(
-                "SELECT seq FROM cursors WHERE persona = ?1",
-                params![persona],
-                |row| row.get(0),
-            )
-            .optional()
-            .context("reading mailbox cursor")?
-            .unwrap_or(0);
+        let cursor = read_cursor(&conn, persona).context("reading mailbox cursor")?;
         // #321: read before anything is acknowledged, so the value reported
         // is the one this call is clearing (when it clears it at all). No
         // row means nothing has been evicted — or the last advancing check
@@ -1425,6 +1453,16 @@ impl Mailbox {
             .prepare_cached(DEFERRED_EXCEEDS_SQL)
             .expect("queued events check");
         stmt.get_status(rusqlite::StatementStatus::Run)
+    }
+
+    /// How many times [`Self::deferred_targets`] has locked this mailbox to
+    /// ask the database since it was opened — tests only (#738). Counted
+    /// here, not by SQLite as for [`Self::deferred_exceeds_runs`], so a run
+    /// repeated after a schema change is not counted twice.
+    #[cfg(test)]
+    pub(crate) fn deferred_targets_reads(&self) -> usize {
+        self.deferred_targets_reads
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Overwrite one stored row's `matrix` blob verbatim — tests only.
@@ -2806,6 +2844,57 @@ mod tests {
         mailbox.conn.lock().await.execute_batch(sql).unwrap();
     }
 
+    #[tokio::test]
+    async fn cleanup_and_checks_share_one_cached_cursor_query() {
+        let mailbox = with_read_mail(Mailbox::open_in_memory().unwrap()).await;
+        deliver_event(&mailbox, "$mail").await.unwrap();
+        assert_eq!(events_in(&mailbox, "messages").await, ["$mail"]);
+        let peek = mailbox.check("writer_agent", false, None).await.unwrap();
+        assert_eq!(peek.len(), 1);
+        assert_eq!(peek[0].event_id, "$mail");
+
+        // Both cleanups, the consuming check and the peek ran the same statement.
+        let conn = mailbox.conn.lock().await;
+        let stmt = conn.prepare_cached(READ_CURSOR_SQL).unwrap();
+        assert_eq!(stmt.get_status(rusqlite::StatementStatus::Run), 4);
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_cursor_fails_checks_and_cleanup_but_keeps_deliveries() {
+        let mailbox = with_read_mail(Mailbox::open_in_memory().unwrap()).await;
+        run_sql(&mailbox, "UPDATE cursors SET seq = CAST(seq AS BLOB)").await;
+
+        for err in [
+            deliver_event(&mailbox, "$mail").await.unwrap_err(),
+            deliver_one_redaction(&mailbox, "writer_agent", "$gone", "$mail")
+                .await
+                .unwrap_err(),
+        ] {
+            assert!(
+                format!("{err:#}").contains("reading mailbox cursor for gc"),
+                "{err:#}"
+            );
+        }
+        for advance in [false, true] {
+            let err = mailbox
+                .check("writer_agent", advance, None)
+                .await
+                .unwrap_err();
+            assert_eq!(err.to_string(), "reading mailbox cursor");
+        }
+        for table in ["messages", "filed"] {
+            assert_eq!(
+                events_in(&mailbox, table).await,
+                ["$read", "$mail", "$gone"]
+            );
+        }
+
+        run_sql(&mailbox, "UPDATE cursors SET seq = CAST(seq AS INTEGER)").await;
+        let unread = mailbox.check("writer_agent", true, None).await.unwrap();
+        let ids: Vec<_> = unread.iter().map(|e| e.event_id.as_str()).collect();
+        assert_eq!(ids, ["$mail", "$gone"]);
+    }
+
     /// #538: mail the persona has read is dropped by the transaction that
     /// files its new row, not by a second one after it.
     #[tokio::test]
@@ -3215,7 +3304,7 @@ mod tests {
             addressed_root: Some(root.to_owned()),
         };
         assert_eq!(
-            reopened.thread_targets("!room:x", &[]).await.unwrap(),
+            reopened.thread_targets("!room:x", vec![]).await.unwrap(),
             std::collections::HashMap::from([
                 ("$reply".to_owned(), target("$root", "writer_agent")),
                 ("$other".to_owned(), target("$other", "reviewer_agent")),
@@ -3223,7 +3312,10 @@ mod tests {
             "`$root`'s own row was replaced when `$reply` re-addressed the thread"
         );
         assert_eq!(
-            reopened.thread_targets("!elsewhere:x", &[]).await.unwrap(),
+            reopened
+                .thread_targets("!elsewhere:x", vec![])
+                .await
+                .unwrap(),
             std::collections::HashMap::from([(
                 "$root".to_owned(),
                 target("$root", "reviewer_agent")
@@ -3262,7 +3354,7 @@ mod tests {
             .await
             .unwrap();
         let routes = mailbox
-            .thread_targets("!room:x", &["$event", "$reply"])
+            .thread_targets("!room:x", vec!["$event", "$reply"])
             .await
             .unwrap();
         assert_eq!(routes["$event"].persona, "*");
@@ -3270,7 +3362,7 @@ mod tests {
         assert_eq!(routes["$reply"].persona, "writer_agent");
         assert_eq!(routes["$reply"].addressed_root, None);
         assert!(mailbox
-            .thread_targets("!other:x", &["$event", "$reply"])
+            .thread_targets("!other:x", vec!["$event", "$reply"])
             .await
             .unwrap()
             .is_empty());
@@ -3278,6 +3370,168 @@ mod tests {
         let mail = mailbox.check("writer_agent", false, None).await.unwrap();
         assert_eq!(mail[1].event_id, "$reply");
         assert_eq!(mail[1].matrix.as_ref(), Some(&matrix));
+    }
+
+    /// #561: a lookup returns the routes of the events it names and none of
+    /// the room's others, however the ids are ordered or repeated. A saved
+    /// target still comes before a retained delivery, a retained delivery
+    /// still answers for an event with no saved target, and an event with
+    /// neither is left out.
+    #[tokio::test]
+    async fn thread_targets_return_only_the_events_asked_for() {
+        let mailbox = Mailbox::open_in_memory().unwrap();
+        for (room, root, persona, event) in [
+            ("!room:x", "$root", "writer_agent", "$saved"),
+            ("!room:x", "$first", "reviewer_agent", "$a"),
+            ("!room:x", "$second", "reviewer_agent", "$b"),
+            ("!room:x", "$third", "reviewer_agent", "$c"),
+            ("!room:x", "$quiet", "editor_agent", "$unasked"),
+            ("!elsewhere:x", "$root", "editor_agent", "$saved"),
+        ] {
+            mailbox
+                .record_thread_target(room, root, persona, event)
+                .await
+                .unwrap();
+        }
+        // `$saved` is also still on file as mail; only `$broadcast` relies on it.
+        for (event, to) in [("$saved", "writer_agent"), ("$broadcast", "*")] {
+            mailbox
+                .deliver(
+                    "writer_agent",
+                    "!room:x",
+                    event,
+                    "@human:x",
+                    &env("@human:x", to, "hello"),
+                )
+                .await
+                .unwrap();
+        }
+        let saved = |root: &str, persona: &str| ThreadTarget {
+            persona: persona.to_owned(),
+            addressed_root: Some(root.to_owned()),
+        };
+
+        // One saved id twice, a retained broadcast and an id never seen.
+        assert_eq!(
+            mailbox
+                .thread_targets(
+                    "!room:x",
+                    vec!["$saved", "$broadcast", "$saved", "$missing"]
+                )
+                .await
+                .unwrap(),
+            std::collections::HashMap::from([
+                ("$saved".to_owned(), saved("$root", "writer_agent")),
+                (
+                    "$broadcast".to_owned(),
+                    ThreadTarget {
+                        persona: "*".to_owned(),
+                        addressed_root: None,
+                    }
+                ),
+            ]),
+            "exactly the two events on record, the saved target ahead of the delivery"
+        );
+        // Ids arrive in room order, which is not the order they sort in.
+        assert_eq!(
+            mailbox
+                .thread_targets("!room:x", vec!["$saved", "$c", "$b", "$a"])
+                .await
+                .unwrap(),
+            std::collections::HashMap::from([
+                ("$saved".to_owned(), saved("$root", "writer_agent")),
+                ("$a".to_owned(), saved("$first", "reviewer_agent")),
+                ("$b".to_owned(), saved("$second", "reviewer_agent")),
+                ("$c".to_owned(), saved("$third", "reviewer_agent")),
+            ])
+        );
+        assert_eq!(
+            mailbox
+                .thread_targets("!elsewhere:x", vec!["$saved", "$a", "$broadcast"])
+                .await
+                .unwrap(),
+            std::collections::HashMap::from([(
+                "$saved".to_owned(),
+                saved("$root", "editor_agent")
+            )]),
+            "another room's saved targets and deliveries stay out of the answer"
+        );
+    }
+
+    /// #561: saved targets are read in place, and one nobody asked about is
+    /// still read in full. A row that is not text fails the lookup, as it did
+    /// when every row was copied out, instead of dropping out of it unseen.
+    #[tokio::test]
+    async fn a_thread_target_that_is_not_text_fails_a_lookup_for_another_event() {
+        let mailbox = Mailbox::open_in_memory().unwrap();
+        mailbox
+            .record_thread_target("!room:x", "$root", "writer_agent", "$saved")
+            .await
+            .unwrap();
+        for (room, event_id, thread_root, persona) in [
+            ("!event:x", "x'ff'", "'$root'", "'writer_agent'"),
+            ("!root:x", "'$event'", "x'ff'", "'writer_agent'"),
+            ("!persona:x", "'$event'", "'$root'", "x'ff'"),
+        ] {
+            mailbox
+                .conn
+                .lock()
+                .await
+                .execute(
+                    &format!(
+                        "INSERT INTO thread_targets (room_id, event_id, thread_root, persona) \
+                         VALUES (?1, {event_id}, {thread_root}, {persona})"
+                    ),
+                    [room],
+                )
+                .unwrap();
+            let err = mailbox
+                .thread_targets(room, vec!["$saved"])
+                .await
+                .unwrap_err();
+            assert!(
+                format!("{err:#}").contains("reading thread target column"),
+                "{room}: {err:#}"
+            );
+        }
+        assert_eq!(
+            mailbox
+                .thread_targets("!room:x", vec!["$saved"])
+                .await
+                .unwrap()
+                .len(),
+            1,
+            "a room without such a row is unaffected"
+        );
+    }
+
+    /// #561: what a lookup asks of the allocator follows the events it names,
+    /// not how many targets the room has saved. With the room at its cap, a
+    /// saved target costs its key, its root, its persona and the map's table,
+    /// and an event the store never saw costs nothing. Each used to copy out
+    /// every row of the room: three strings apiece, 1,500 in all.
+    #[tokio::test]
+    async fn a_lookup_copies_only_the_thread_targets_asked_for() {
+        let mailbox = Mailbox::open_in_memory().unwrap();
+        for i in 0..MAX_THREAD_TARGETS_PER_ROOM {
+            let id = format!("$root{i}");
+            mailbox
+                .record_thread_target("!room:x", &id, "writer_agent", &id)
+                .await
+                .unwrap();
+        }
+        for (event_id, found, allowed) in [("$root7", 1, 4), ("$missing", 0, 0)] {
+            let replay_ids = vec![event_id];
+            let before = crate::test_support::allocations();
+            let routes = mailbox.thread_targets("!room:x", replay_ids).await.unwrap();
+            let allocations = crate::test_support::allocations() - before;
+            assert_eq!(routes.len(), found, "{event_id}");
+            assert!(
+                allocations <= allowed,
+                "{allocations} allocations looking up {event_id} among {} saved targets",
+                MAX_THREAD_TARGETS_PER_ROOM
+            );
+        }
     }
 
     #[tokio::test]
@@ -3295,13 +3549,13 @@ mod tests {
             .record_thread_target("!elsewhere:x", "$root0", "writer_agent", "$root0")
             .await
             .unwrap();
-        let kept = mailbox.thread_targets("!room:x", &[]).await.unwrap();
+        let kept = mailbox.thread_targets("!room:x", vec![]).await.unwrap();
         assert_eq!(kept.len(), cap);
         assert!(!kept.contains_key("$root2"), "the oldest rows are dropped");
         assert!(kept.contains_key("$root3"));
         assert_eq!(
             mailbox
-                .thread_targets("!elsewhere:x", &[])
+                .thread_targets("!elsewhere:x", vec![])
                 .await
                 .unwrap()
                 .len(),
@@ -3332,7 +3586,7 @@ mod tests {
                 .unwrap();
         }
 
-        let kept = mailbox.thread_targets("!room:x", &[]).await.unwrap();
+        let kept = mailbox.thread_targets("!room:x", vec![]).await.unwrap();
         assert_eq!(kept.len(), cap);
         assert_eq!(
             kept.get("$reply"),
@@ -3350,7 +3604,10 @@ mod tests {
         assert!(kept.contains_key(&root(2)));
         assert!(kept.contains_key("$new"));
 
-        let elsewhere = mailbox.thread_targets("!elsewhere:x", &[]).await.unwrap();
+        let elsewhere = mailbox
+            .thread_targets("!elsewhere:x", vec![])
+            .await
+            .unwrap();
         let mut ids: Vec<_> = elsewhere.keys().map(String::as_str).collect();
         ids.sort_unstable();
         assert_eq!(ids, ["$early", "$late"]);
@@ -3492,7 +3749,7 @@ mod tests {
         }
         {
             let reopened = Mailbox::open(&db_path).unwrap();
-            let kept = reopened.thread_targets("!b:x", &[]).await.unwrap();
+            let kept = reopened.thread_targets("!b:x", vec![]).await.unwrap();
             assert_eq!(kept.len(), cap, "a refresh at the cap drops nothing");
             reopened
                 .record_thread_target("!b:x", "$new", "writer_agent", "$new")
@@ -3507,7 +3764,7 @@ mod tests {
         capped.insert("$reply".to_owned(), target("reviewer_agent", root(0)));
         capped.insert("$new".to_owned(), target("writer_agent", "$new".to_owned()));
         for room in ROOMS {
-            let kept = reopened.thread_targets(room, &[]).await.unwrap();
+            let kept = reopened.thread_targets(room, vec![]).await.unwrap();
             // The events of the old store that no longer name a thread.
             let gone: Vec<_> = (0..cap)
                 .map(root)

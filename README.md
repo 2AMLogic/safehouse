@@ -360,6 +360,16 @@ export SAFEHOUSE_FLEET_ROOM='!fleet-room-id:example.com'
 scripts/provision-host.sh --host studio
 ```
 
+**A help flag is never a host or login name (issue #711).** `--host`, and `--user` on
+`scripts/deprovision-host.sh`, take the next word as their value. `-h` and `--help` are refused
+there: `--host --help` fails, naming both words, before anything is sent. It used to create or
+deactivate the account of a host called `--help`, and `--user retired-bot --host --help` deactivated
+`retired-bot`. Neither word can therefore be a host label or a bot login for these scripts, and an
+install whose `SAFEHOUSE_HOST_LABEL` (what `scripts/install.sh` passes as `--host`; default: the
+machine's short hostname) is one of them stops at the account step with the same error. Any other
+value is kept as given, leading dashes included, and after a complete option either word still
+prints that script's help.
+
 **The invite addresses the new account by its full Matrix ID, never by the homeserver URL (issue #510).** The
 provisioner reports the new account as `USER_ID=@<bot>:<server-name>`, taking the server name from
 the admin account's own ID as the login returned it, and the wrapper uses that one ID for the
@@ -430,7 +440,8 @@ client-side fix. Use `scripts/room-cutover.sh` to create a replacement through t
 socket. One `create_room` call requests encryption and invites the publishers and consumers you
 specify. The script prints the new room ID and per-host rollout commands (launchd or systemd and
 the egress allowlist). Run it with `--dry-run` first to preview the commands without touching the
-socket.
+socket. If it stops with `No confirmed room ID`, the room may exist all the same, because a lost
+reply does not undo the request. Check `safehouse-mcp list-rooms` before running it again.
 
 Before rollout, confirm that `safehouse-mcp list-rooms` shows `"encrypted": true` for the new room ID.
 See the [cutover runbook](docs/runbooks/room-cutover.md) for the re-enable order, the dead-room
@@ -673,6 +684,11 @@ except `null` for an optional room selector. Where the table allows `room` to be
 or passing `null` selects the sole joined room. The same applies to `space` on `add_to_space`.
 An omitted or `null` `parent` creates the room outside any Space.
 
+Use the documented JSON types even for optional fields. For example, send `"task_id": "629"`
+and `"wake": true`. A numeric task ID or a quoted boolean returns `ok: false` with an error naming
+the field, and the daemon sends nothing. JSON `null` works like omission for these fields.
+The `check` op rejects explicit `null` for both `peek` and `limit` to protect the unread cursor.
+
 After `hello`, each socket receives one push per eligible live event, even when several sockets
 share a persona. A subsequent successful `hello` updates the persona for that socket. A rejected
 `hello` leaves the previous persona in effect. Push lines carry an `event` field and omit `id`.
@@ -805,8 +821,9 @@ and appears inside the room-content fence in an MCP tool error.
 **Where the file goes.** Without `--output`, into a new directory of mode `0700` under the system
 temp directory (`$TMPDIR`, else `/tmp`), as `attachment.<ext>` with mode `0600`; the extension comes
 from the daemon's content type. With `--output <path>`, exactly there, mode `0600`; the directory
-must exist. The shim refuses an existing file before downloading and publishes the completed
-file only if the name is still free. A saved path
+must exist. The shim refuses a name that is already taken before downloading, and a symlink takes
+its name even when it dangles or loops. The completed file is published only if the name is still
+free. A saved path
 must be representable in UTF-8 to appear in a reply. Use a private temp directory or a sticky
 system temp directory such as `/tmp`. If a shared output directory cannot hold a staging file
 safely, `TMPDIR` must be on the output volume so the completed file can be published there.

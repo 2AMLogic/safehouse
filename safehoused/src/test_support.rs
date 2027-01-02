@@ -3,6 +3,8 @@
 //! in exactly one place instead of drifting between per-module copies (#105).
 
 use std::{
+    alloc::{GlobalAlloc, Layout, System},
+    cell::Cell,
     io::ErrorKind,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
@@ -15,7 +17,7 @@ use std::{
 
 use matrix_sdk::Client;
 use matrix_sdk_store_encryption::StoreCipher;
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
 use crate::{
@@ -23,6 +25,49 @@ use crate::{
     transcribe::{render_command, TranscribeConfig, Transcriber, DEFAULT_MAX_BYTES},
     transcripts::{BackfillJob, TranscriptStore, VoiceNotes},
 };
+
+/// Counts the calling thread's allocator requests, so a test can pin how
+/// many a piece of work makes without seeing the tests running beside it
+/// (#561). The same arrangement as `safehouse-mcp`'s guard tests.
+struct CountingAllocator;
+
+thread_local! {
+    static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+}
+
+#[global_allocator]
+static ALLOCATOR: CountingAllocator = CountingAllocator;
+
+// SAFETY: every request is forwarded unchanged to `System`; the counter
+// is a thread-local `Cell` with no destructor, so touching it allocates
+// nothing and is valid for the whole life of the thread.
+unsafe impl GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        ALLOCATIONS.set(ALLOCATIONS.get() + 1);
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        ALLOCATIONS.set(ALLOCATIONS.get() + 1);
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        ALLOCATIONS.set(ALLOCATIONS.get() + 1);
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+}
+
+/// How many requests the calling thread has made of the allocator so far.
+/// Read it before and after the work being measured, on a runtime that
+/// keeps that work on the test's own thread (`#[tokio::test]`'s default).
+pub(crate) fn allocations() -> usize {
+    ALLOCATIONS.get()
+}
 
 /// A unique scratch directory under the OS temp dir, cleaned up by the
 /// caller — or by a [`Scratch`], which does it on drop. Avoids pulling in a
@@ -219,31 +264,11 @@ pub(crate) async fn read_voice_notes(
     echo_voice_notes(offline_client().await, false, runs)
 }
 
-/// A test-fixture `Envelope` with the four fields every caller varies
-/// (`from`/`to`/`kind`/`body`) parameterized and the rest defaulted —
-/// `v: 1`, `task_id: None`, `wake: None`, `meta: None`. This is the shape
-/// shared by `egress.rs`, `envelope.rs`, `mailbox.rs`, and `rpc.rs`'s
-/// `#[cfg(test)]`-only `Envelope` builders, consolidated here (#140) so a
-/// future change to `Envelope`'s shape needs updating in one place instead
-/// of five.
-///
-/// Callers needing a non-default `task_id` or `meta` should use
-/// struct-update syntax against this constructor (e.g.
-/// `Envelope { meta, ..envelope(...) }`) rather than this function growing
-/// more parameters.
+/// Shared test fixture (#140) with the defaults from [`Envelope::new`].
+/// Override optional fields with struct update syntax, e.g.
+/// `Envelope { meta, ..envelope(...) }`.
 pub(crate) fn envelope(from: &str, to: &str, kind: &str, body: &str) -> Envelope {
-    Envelope {
-        v: 1,
-        from: from.to_owned(),
-        to: to.to_owned(),
-        kind: kind.to_owned(),
-        task_id: None,
-        body: body.to_owned(),
-        wake: None,
-        meta: None,
-        in_reply_to: None,
-        extra: Map::new(),
-    }
+    Envelope::new(from, to, kind, body)
 }
 
 /// A fixture `completion-v1` payload shared by `egress.rs`'s and `rpc.rs`'s

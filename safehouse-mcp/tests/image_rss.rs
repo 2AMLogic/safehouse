@@ -3,6 +3,8 @@
 #![cfg(all(target_os = "linux", target_env = "gnu"))]
 
 mod common;
+#[path = "common/media_fixture.rs"]
+mod media_fixture;
 #[path = "common/memory.rs"]
 mod memory;
 
@@ -15,9 +17,9 @@ use std::{
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use common::finish;
+use media_fixture::fresh_base;
 use memory::{measured_shim, rss_kib};
 use serde_json::{json, Value};
-use tempfile::tempdir;
 
 fn read_json(reader: &mut impl BufRead) -> Value {
     let mut line = String::new();
@@ -44,7 +46,7 @@ fn serve_image(listener: UnixListener, op: &str, image: Vec<u8>) {
 }
 
 fn measure(op: &'static str, sizes_mib: &[usize]) -> u64 {
-    let dir = tempdir().unwrap();
+    let dir = fresh_base();
     let socket = dir.path().join("daemon.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     let mut child = measured_shim(&socket, "10", &[])

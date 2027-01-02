@@ -64,9 +64,12 @@ jobs:
           # Keep --workspace to reuse the test binary built above.
           # -p safehoused would drop the rustix process feature enabled by safehouse-mcp.
           cargo test --locked --workspace --bin safehoused rpc::tests::installer_report_names_bound_socket_byte_for_byte -- --exact
-      - name: shellcheck (provisioning wrapper)
-        run: shellcheck scripts/provision-host.sh scripts/test-provision-host.sh
+      # -x lets each wrapper's check follow it into the parser it sources.
+      - name: shellcheck (provisioning and teardown wrappers)
+        run: shellcheck -x scripts/provision-host.sh scripts/deprovision-host.sh scripts/host-args.sh scripts/test-provision-host.sh
       # The real provisioner and shim, reused from the workspace build above.
+      # Also runs both wrappers against a recording cargo: a help flag in an
+      # option's value position must stop them before anything is sent (#711).
       - name: provision-host.sh invites the account the homeserver created
         run: scripts/test-provision-host.sh
 
@@ -92,7 +95,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: shellcheck
-        run: shellcheck scripts/room-cutover.sh
+        run: shellcheck scripts/room-cutover.sh scripts/test-room-cutover.sh
       - name: dry run with no arguments previews the marked sample values
         run: |
           out="$(scripts/room-cutover.sh --dry-run)"
@@ -231,6 +234,10 @@ jobs:
             echo "missing expected warning: --invite not given" >&2
             exit 1
           }
+      # Hermetic: a stub cargo answers as the safehouse-mcp shim, so no Rust
+      # toolchain and no daemon socket. A lost reply is not a failed create.
+      - name: rollout commands are printed only for a confirmed create_room reply
+        run: scripts/test-room-cutover.sh
 
   installer-verification:
     name: host installer boot verification (install.sh)
@@ -272,5 +279,15 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: shellcheck
         run: shellcheck scripts/test-install-binaries.sh
+      # The host triple is exported on purpose (#721): the script has to drop a
+      # caller's CARGO_BUILD_TARGET, or Cargo moves the workspace pair to
+      # target/<triple>/release and the target/release checks fail on a correct
+      # install. The script drops it before building, so the build is unchanged.
       - name: installer installs safehoused and safehouse-mcp, and replaces a stale pair on rerun
-        run: scripts/test-install-binaries.sh
+        run: |
+          host="$(rustc -vV | sed -n 's/^host: //p')"
+          [ -n "$host" ] || {
+            echo "could not read the host triple from rustc -vV" >&2
+            exit 1
+          }
+          CARGO_BUILD_TARGET="$host" scripts/test-install-binaries.sh
