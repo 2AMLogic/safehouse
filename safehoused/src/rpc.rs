@@ -7857,55 +7857,51 @@ mod tests {
         assert_eq!(redactions[0].body, json!({"reason": "done"}));
     }
 
-    /// Drive one `redact` that must be refused with `not_own_reaction`, and
-    /// check that no redaction went out.
-    async fn assert_redact_refused(event_id: &str) {
+    /// Every `redact` but one of the daemon's own reactions is refused with
+    /// `not_own_reaction`: the daemon's own state event and message, and
+    /// another sender's reaction and message. Each target is still fetched,
+    /// so the refusal is the own-reaction rule and not an earlier failure,
+    /// and no redaction goes out.
+    #[tokio::test]
+    async fn redact_of_anything_but_the_daemons_own_reaction_is_refused_and_sends_nothing() {
         let hs = FakeHomeserver::start().await;
         let (mut write, mut read) = spawn_live_conn(&hs).await;
-        send(
-            &mut write,
-            json!({"op": "redact", "room": FAKE_ROOM, "event_id": event_id}),
-        )
-        .await;
-        let reply = recv(&mut read).await;
-        assert_eq!(
-            reply,
-            json!({"ok": false, "id": null, "error": "not_own_reaction"}),
-            "{event_id}"
-        );
-        // The target was fetched, so the refusal is the own-reaction rule
-        // and not an earlier failure.
-        assert_eq!(
-            hs.requests_matching("GET", "/event/").len(),
-            1,
-            "{event_id}"
-        );
-        assert!(
-            hs.requests_matching("PUT", "/redact/").is_empty(),
-            "{event_id}"
-        );
-    }
-
-    #[tokio::test]
-    async fn redact_of_the_daemons_own_state_event_is_refused_and_sends_nothing() {
-        assert_redact_refused(FAKE_OWN_STATE).await;
-    }
-
-    #[tokio::test]
-    async fn redact_of_the_daemons_own_message_is_refused_and_sends_nothing() {
-        // Every persona shares the daemon's account (D4): an own message may
-        // be another persona's, so only reactions are redactable.
-        assert_redact_refused(FAKE_OWN_MESSAGE).await;
-    }
-
-    #[tokio::test]
-    async fn redact_of_another_senders_reaction_is_refused_and_sends_nothing() {
-        assert_redact_refused(FAKE_OTHER_REACTION).await;
-    }
-
-    #[tokio::test]
-    async fn redact_of_another_senders_message_is_refused_and_sends_nothing() {
-        assert_redact_refused(FAKE_OTHER_EVENT).await;
+        for event_id in [
+            FAKE_OWN_STATE,
+            // Every persona shares the daemon's account (D4): an own message
+            // may be another persona's, so only reactions are redactable.
+            FAKE_OWN_MESSAGE,
+            FAKE_OTHER_REACTION,
+            FAKE_OTHER_EVENT,
+        ] {
+            let fetches_before = hs.requests_matching("GET", "/event/").len();
+            let reply = call(
+                &mut write,
+                &mut read,
+                json!({"op": "redact", "room": FAKE_ROOM, "event_id": event_id}),
+            )
+            .await;
+            assert_eq!(
+                reply,
+                json!({"ok": false, "id": null, "error": "not_own_reaction"}),
+                "{event_id}"
+            );
+            let fetches = hs.requests_matching("GET", "/event/");
+            assert_eq!(fetches.len(), fetches_before + 1, "{event_id}: {fetches:?}");
+            assert!(
+                fetches
+                    .last()
+                    .unwrap()
+                    .path
+                    .ends_with(&format!("/event/{event_id}")),
+                "{event_id}: {:?}",
+                fetches.last()
+            );
+            assert!(
+                hs.requests_matching("PUT", "/redact/").is_empty(),
+                "{event_id}"
+            );
+        }
     }
 
     #[tokio::test]
