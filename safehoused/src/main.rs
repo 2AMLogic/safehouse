@@ -4204,16 +4204,20 @@ mod redaction_tests {
 
 #[cfg(test)]
 mod shutdown_tests {
-    use std::future::{pending, ready};
+    use std::{
+        future::{pending, ready},
+        path::Path,
+    };
 
     use super::*;
+    use crate::test_support::Scratch;
 
     async fn shutdown(
         sync: impl Future<Output = Result<()>>,
         rpc: impl Future<Output = Result<()>> + Send + 'static,
         flush: impl Future<Output = Result<()>>,
     ) -> Result<()> {
-        let dir = test_support::tempdir_in(std::path::Path::new("/tmp"), "sh-exit");
+        let dir = Scratch::new_in(Path::new("/tmp"), "sh-exit");
         let path = dir.join("sock");
         let listener = rpc::BoundListener::bind(&path).unwrap();
         let rpc = tokio::spawn(async move {
@@ -4229,7 +4233,6 @@ mod shutdown_tests {
             flush.await
         })
         .await;
-        fs::remove_dir_all(dir).unwrap();
         assert!(started, "skipped room-key backup");
         result
     }
