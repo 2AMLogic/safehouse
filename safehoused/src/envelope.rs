@@ -911,9 +911,8 @@ pub fn correction_target(content: &Value) -> Option<String> {
 /// content whole. It is still an edit, and its target is still returned.
 ///
 /// `m.new_content` itself stays in `content` as it was sent, and only those
-/// four values are copied out of it. The voice queue downloads an edited note
-/// from the corrected content, and the SDK does not read an `m.replace` as a
-/// message without its replacement.
+/// four values are copied out of it. An edited voice note keeps its outer
+/// message type and media source.
 pub fn apply_correction(content: &mut Value) -> Option<String> {
     let target = correction_target(content)?;
     if replacement(content, "body").is_some_and(Value::is_string) {
