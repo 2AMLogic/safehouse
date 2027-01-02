@@ -174,6 +174,15 @@ impl Response {
             after_delivery: AfterDelivery::None,
         }
     }
+
+    /// A daemon reply, with the token [`daemon_call`] returned for it. Only a
+    /// deferred `check` has one, acknowledged once the reply is delivered (#364).
+    fn with_ack(value: Value, token: Option<String>) -> Self {
+        Self {
+            value,
+            after_delivery: token.map_or(AfterDelivery::None, AfterDelivery::Acknowledge),
+        }
+    }
 }
 
 impl AfterDelivery {
@@ -754,10 +763,7 @@ fn run_cli_to(
     let response = if op_name == "fetch_media" {
         media::cli_reply(reply, output.as_deref(), temp_dir)?
     } else {
-        Response {
-            value: guard::annotate_reply(&op_name, reply),
-            after_delivery: token.map_or(AfterDelivery::None, AfterDelivery::Acknowledge),
-        }
+        Response::with_ack(guard::annotate_reply(&op_name, reply), token)
     };
     let text = serde_json::to_string_pretty(&response.value)?;
     let fence = guard::returns_room_content(&op_name).then(|| guard::fence_for(&text));
@@ -852,10 +858,7 @@ fn handle_tool_call(mut msg: Value, temp_dir: &Path) -> Result<Response> {
         .to_owned();
     match daemon_call(op) {
         Ok((reply, _)) if op_name == "fetch_media" => media::tool_result(reply, temp_dir),
-        Ok((reply, token)) => Ok(Response {
-            value: tool_result(&op_name, reply)?,
-            after_delivery: token.map_or(AfterDelivery::None, AfterDelivery::Acknowledge),
-        }),
+        Ok((reply, token)) => Ok(Response::with_ack(tool_result(&op_name, reply)?, token)),
         Err(err) => Ok(tool_error(err)),
     }
 }
