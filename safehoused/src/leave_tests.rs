@@ -152,15 +152,7 @@ impl Agent {
             socket.clone(),
             stop,
         ));
-        let stream = loop {
-            match tokio::net::UnixStream::connect(&socket).await {
-                Ok(stream) => break stream,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                    tokio::task::yield_now().await
-                }
-                Err(err) => panic!("connect: {err}"),
-            }
-        };
+        let stream = connect_when_bound(&socket).await;
         let mut agent = Agent {
             stream: BufReader::new(stream),
             server,

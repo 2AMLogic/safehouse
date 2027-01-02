@@ -19,6 +19,7 @@ use matrix_sdk_store_encryption::StoreCipher;
 use serde_json::{json, Value};
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt},
+    net::UnixStream,
     sync::mpsc,
 };
 
@@ -115,6 +116,20 @@ pub(crate) async fn offline_client() -> Client {
         .build()
         .await
         .expect("building a client does not require network access")
+}
+
+/// Connect to the RPC socket at `path` once a just-spawned `rpc::serve` has
+/// bound it (#1071). Only a missing socket is retried, yielding so the server
+/// task can run; any other error panics. There is no time limit here: a test
+/// that needs one wraps the call.
+pub(crate) async fn connect_when_bound(path: &Path) -> UnixStream {
+    loop {
+        match UnixStream::connect(path).await {
+            Ok(stream) => break stream,
+            Err(err) if err.kind() == ErrorKind::NotFound => tokio::task::yield_now().await,
+            Err(err) => panic!("connect: {err}"),
+        }
+    }
 }
 
 /// The test transcriber's argv (#587): it echoes the audio on stdin back as

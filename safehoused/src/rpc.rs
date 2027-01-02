@@ -2747,7 +2747,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::test_support::{model_runs, offline_client, Scratch};
+    use crate::test_support::{connect_when_bound, model_runs, offline_client, Scratch};
 
     #[tokio::test]
     async fn installer_report_names_bound_socket_byte_for_byte() {
@@ -2817,15 +2817,7 @@ mod tests {
         let start_rpc = |stop| tokio::spawn(serve(client, registry.clone(), path.clone(), stop));
         let (connected, peer) = tokio::sync::oneshot::channel();
         let sync = async {
-            let stream = loop {
-                match UnixStream::connect(&path).await {
-                    Ok(stream) => break stream,
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                        tokio::task::yield_now().await
-                    }
-                    Err(err) => panic!("connect: {err}"),
-                }
-            };
+            let stream = connect_when_bound(&path).await;
             let (read, mut write) = stream.into_split();
             let mut read = BufReader::new(read);
             send(
