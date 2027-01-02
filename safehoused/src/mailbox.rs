@@ -182,6 +182,17 @@ fn is_ephemeral_body(body: &str) -> bool {
     )
 }
 
+const READ_CURSOR_SQL: &str = "SELECT seq FROM cursors WHERE persona = ?1";
+
+/// The last sequence read by `persona`, or zero if it has no cursor yet.
+fn read_cursor(conn: &Connection, persona: &str) -> rusqlite::Result<i64> {
+    let mut stmt = conn.prepare_cached(READ_CURSOR_SQL)?;
+    Ok(stmt
+        .query_row([persona], |row| row.get(0))
+        .optional()?
+        .unwrap_or(0))
+}
+
 /// Bound `persona`'s mailbox (#60) and commit `tx`, the transaction that has
 /// just filed a row for it — one commit for a delivery and its cleanup, not
 /// a second one to drop mail the persona has read (#538):
@@ -212,15 +223,7 @@ fn is_ephemeral_body(body: &str) -> bool {
 /// from a static row count — once the commit has gone through, and not
 /// before.
 fn gc_persona(tx: Transaction<'_>, persona: &str, cap: i64) -> Result<()> {
-    let cursor: i64 = tx
-        .query_row(
-            "SELECT seq FROM cursors WHERE persona = ?1",
-            params![persona],
-            |row| row.get(0),
-        )
-        .optional()
-        .context("reading mailbox cursor for gc")?
-        .unwrap_or(0);
+    let cursor = read_cursor(&tx, persona).context("reading mailbox cursor for gc")?;
 
     let consumed_dropped = tx
         .execute(
@@ -1184,15 +1187,7 @@ impl Mailbox {
         max_bytes: usize,
     ) -> Result<MailboxCheckResult> {
         let conn = self.conn.lock().await;
-        let cursor: i64 = conn
-            .query_row(
-                "SELECT seq FROM cursors WHERE persona = ?1",
-                params![persona],
-                |row| row.get(0),
-            )
-            .optional()
-            .context("reading mailbox cursor")?
-            .unwrap_or(0);
+        let cursor = read_cursor(&conn, persona).context("reading mailbox cursor")?;
         // #321: read before anything is acknowledged, so the value reported
         // is the one this call is clearing (when it clears it at all). No
         // row means nothing has been evicted — or the last advancing check
@@ -2783,6 +2778,57 @@ mod tests {
     /// planted in an in-memory store.
     async fn run_sql(mailbox: &Mailbox, sql: &str) {
         mailbox.conn.lock().await.execute_batch(sql).unwrap();
+    }
+
+    #[tokio::test]
+    async fn cleanup_and_checks_share_one_cached_cursor_query() {
+        let mailbox = with_read_mail(Mailbox::open_in_memory().unwrap()).await;
+        deliver_event(&mailbox, "$mail").await.unwrap();
+        assert_eq!(events_in(&mailbox, "messages").await, ["$mail"]);
+        let peek = mailbox.check("writer_agent", false, None).await.unwrap();
+        assert_eq!(peek.len(), 1);
+        assert_eq!(peek[0].event_id, "$mail");
+
+        // Both cleanups, the consuming check and the peek ran the same statement.
+        let conn = mailbox.conn.lock().await;
+        let stmt = conn.prepare_cached(READ_CURSOR_SQL).unwrap();
+        assert_eq!(stmt.get_status(rusqlite::StatementStatus::Run), 4);
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_cursor_fails_checks_and_cleanup_but_keeps_deliveries() {
+        let mailbox = with_read_mail(Mailbox::open_in_memory().unwrap()).await;
+        run_sql(&mailbox, "UPDATE cursors SET seq = CAST(seq AS BLOB)").await;
+
+        for err in [
+            deliver_event(&mailbox, "$mail").await.unwrap_err(),
+            deliver_one_redaction(&mailbox, "writer_agent", "$gone", "$mail")
+                .await
+                .unwrap_err(),
+        ] {
+            assert!(
+                format!("{err:#}").contains("reading mailbox cursor for gc"),
+                "{err:#}"
+            );
+        }
+        for advance in [false, true] {
+            let err = mailbox
+                .check("writer_agent", advance, None)
+                .await
+                .unwrap_err();
+            assert_eq!(err.to_string(), "reading mailbox cursor");
+        }
+        for table in ["messages", "filed"] {
+            assert_eq!(
+                events_in(&mailbox, table).await,
+                ["$read", "$mail", "$gone"]
+            );
+        }
+
+        run_sql(&mailbox, "UPDATE cursors SET seq = CAST(seq AS INTEGER)").await;
+        let unread = mailbox.check("writer_agent", true, None).await.unwrap();
+        let ids: Vec<_> = unread.iter().map(|e| e.event_id.as_str()).collect();
+        assert_eq!(ids, ["$mail", "$gone"]);
     }
 
     /// #538: mail the persona has read is dropped by the transaction that
