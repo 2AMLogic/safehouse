@@ -1763,6 +1763,9 @@ pub(super) async fn read_messages(
         }
         messages.push(message);
     }
+    // A repeated event id may need the same transcript again. Once every
+    // row owns its body, free the map before the mailbox wait (#855).
+    drop(transcripts);
 
     // Batch cache misses so the mailbox scans the room's saved thread
     // targets once, keeping those of these events, before checking retained
@@ -10427,15 +10430,15 @@ mod tests {
         let mut ev = voice_event("$tv");
         ev["content"]["m.relates_to"] = json!({"rel_type": "m.thread", "event_id": "$root",
             "is_falling_back": true, "m.in_reply_to": {"event_id": "$prev"}});
-        let rows = read_messages(TEST_ROOM, vec![ev, voice_event("$plain")], "", &registry)
-            .await
-            .unwrap();
+        let page = vec![ev.clone(), voice_event("$plain"), ev];
+        let rows = read_messages(TEST_ROOM, page, "", &registry).await.unwrap();
         // #232 transcript and #224 thread_root on the same threaded row.
         assert_eq!(body_of(&rows[0]), "🎙 (voice note, 0:42) ship it");
         assert_eq!(rows[0]["thread_root"], "$root");
         assert!(rows[0].get("attachment").is_some(), "{}", rows[0]);
         // A main-timeline voice note has no thread_root key at all.
         assert!(rows[1].get("thread_root").is_none(), "{}", rows[1]);
+        assert_eq!(rows[2], rows[0], "same transcript on a repeated id");
     }
 
     #[tokio::test]
