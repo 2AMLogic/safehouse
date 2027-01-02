@@ -13,7 +13,8 @@ mod socket;
 pub(crate) use socket::BoundListener;
 
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet},
+    hash::RandomState,
     io::{self, Write as _},
     path::{Path, PathBuf},
     sync::Arc,
@@ -22,6 +23,7 @@ use std::{
 
 use anyhow::{Context, Result};
 use futures_util::StreamExt;
+use hashlink::LinkedHashMap;
 use matrix_sdk::{
     attachment::{AttachmentConfig, AttachmentInfo, BaseAudioInfo, BaseImageInfo},
     deserialized_responses::SyncOrStrippedState,
@@ -127,6 +129,7 @@ const ROUTING_UNRESOLVED: &str = "unresolved";
 
 use crate::{
     envelope::{self, Envelope},
+    json_line,
     mailbox::Mailbox,
     transcribe,
     transcripts::VoiceNotes,
@@ -250,36 +253,16 @@ pub struct ThreadState {
     recipients: HashMap<String, RoomRecipients>,
 }
 
-/// One room's share of [`ThreadState::recipients`]: at most
-/// [`RECIPIENTS_PER_ROOM`] events, oldest forgotten first. Per room, so a
-/// busy room cannot push a quiet one's entries out.
-#[derive(Default)]
-struct RoomRecipients {
-    /// event id -> the envelope `to` it resolved to when first observed.
-    to: HashMap<String, String>,
-    /// The same event ids, oldest first.
-    order: VecDeque<String>,
-}
-
-impl RoomRecipients {
-    /// Record `event_id`'s destination unless one is on record already. An
-    /// event is observed more than once (a send and its sync round trip, a
-    /// replayed event seen again live); what it resolved to the first time
-    /// is where it was delivered, and later thread activity must not move
-    /// it.
-    fn record(&mut self, event_id: &str, to: &str) {
-        if self.to.contains_key(event_id) {
-            return;
-        }
-        if self.order.len() >= RECIPIENTS_PER_ROOM {
-            if let Some(oldest) = self.order.pop_front() {
-                self.to.remove(&oldest);
-            }
-        }
-        self.to.insert(event_id.to_owned(), to.to_owned());
-        self.order.push_back(event_id.to_owned());
-    }
-}
+/// One room's share of [`ThreadState::recipients`]: event id -> the envelope
+/// `to` it resolved to when first observed. At most [`RECIPIENTS_PER_ROOM`]
+/// events, oldest forgotten first. Per room, so a busy room cannot push a
+/// quiet one's entries out.
+///
+/// Insertion-ordered, so each event id is stored once and the map's own
+/// front is the entry to forget (#581). Hashed with std's `RandomState`, as
+/// the `HashMap` this replaces was, rather than hashlink's default: event
+/// ids arrive from other servers.
+type RoomRecipients = LinkedHashMap<String, String, RandomState>;
 
 impl ThreadState {
     /// The thread root already recorded for `task_id` in `room_id`, if any.
@@ -316,16 +299,30 @@ impl ThreadState {
     /// said. `None` once the entry has aged out, or if this daemon never
     /// observed the event.
     pub fn recipient_of(&self, room_id: &str, event_id: &str) -> Option<String> {
-        self.recipients.get(room_id)?.to.get(event_id).cloned()
+        // A plain `get`: looking an event up must not refresh its place in
+        // the order it will be forgotten in.
+        self.recipients.get(room_id)?.get(event_id).cloned()
     }
 
     /// Preserve a known delivery for later edits without observing the
     /// event's thread, task or media state (e.g. for undecryptable history).
+    ///
+    /// Records `event_id`'s destination unless one is on record already. An
+    /// event is observed more than once (a send and its sync round trip, a
+    /// replayed event seen again live); what it resolved to the first time
+    /// is where it was delivered, and later thread activity must not move
+    /// it.
     pub fn record_recipient(&mut self, room_id: &str, event_id: &str, recipient: &str) {
-        self.recipients
-            .entry(room_id.to_owned())
-            .or_default()
-            .record(event_id, recipient);
+        let room = self.recipients.entry(room_id.to_owned()).or_default();
+        // Not `insert`: on a repeat that would replace the first destination
+        // and move the event to the back, past everything observed since.
+        if room.contains_key(event_id) {
+            return;
+        }
+        if room.len() >= RECIPIENTS_PER_ROOM {
+            room.pop_front();
+        }
+        room.insert(event_id.to_owned(), recipient.to_owned());
     }
 
     /// Where a human message that names no `@persona` goes, for
@@ -915,17 +912,6 @@ async fn serve_connections(
     }
 }
 
-/// One socket line for a push or a reply: the JSON, then the newline that
-/// frames it.
-///
-/// #505: it takes the value, not a reference, so the value is freed when the
-/// line exists — before the caller waits on a socket. A download reply holds
-/// the whole file as base64, and a client can stall that wait as long as it
-/// likes.
-fn json_line(value: Value) -> String {
-    format!("{value}\n")
-}
-
 async fn handle_conn(stream: UnixStream, client: Client, registry: Arc<Registry>) -> Result<()> {
     let (read_half, mut write_half) = stream.into_split();
     let mut lines = BufReader::new(read_half).lines();
@@ -1043,13 +1029,8 @@ async fn handle_op(
 ) -> Result<Value> {
     match req["op"].as_str().unwrap_or("") {
         "send" => {
-            let OutboundSend {
-                env,
-                degraded_from,
-                speak,
-            } = build_send_envelope(persona, &mut req)?;
-            // #572: `to`, `body`, `task_id` and `meta` now live in `env`.
-            // Only `room` and `thread_root` are read from `req` from here on.
+            let outbound = build_send_envelope(persona, &mut req)?;
+            let env = &outbound.env;
             let room = requested_room(client, &req, "room")?;
             // D6, before any root claim, so a refusal holds nothing. Covers
             // the voice reply too.
@@ -1075,7 +1056,7 @@ async fn handle_op(
             let (known_root, relates_to, should_speak, root_claim) = loop {
                 let in_flight = {
                     let threads = registry.threads.lock().await;
-                    let (root, relation) = resolve_send_thread(&threads, room_id, &req, &env);
+                    let (root, relation) = resolve_send_thread(&threads, room_id, &outbound);
                     // No root with a `task_id` means no explicit `thread_root`
                     // either: that would have been the root (#194).
                     let claim = match (&root, &env.task_id) {
@@ -1089,11 +1070,11 @@ async fn handle_op(
                             let should_speak = match registry.tts.get() {
                                 Some(synth) => tts::should_speak(
                                     synth.when(),
-                                    speak,
+                                    outbound.speak,
                                     env.kind == "chat",
                                     threads.inbound_was_voice(room_id, root.as_deref(), &env.to),
                                 ),
-                                None => speak == Some(true),
+                                None => outbound.speak == Some(true),
                             };
                             break (root, relation, should_speak, claim);
                         }
@@ -1104,7 +1085,7 @@ async fn handle_op(
                 in_flight.released().await;
             };
 
-            let content = envelope::to_event_content(&env, relates_to);
+            let content = envelope::to_event_content(env, relates_to);
             // A failure returns here and drops the claim with it, so a
             // waiting send can become the root instead.
             let response = room
@@ -1123,7 +1104,7 @@ async fn handle_op(
                     room.room_id().as_str(),
                     &root,
                     &event_id,
-                    &env,
+                    env,
                 );
             }
             // #299: the root is on record, so sends waiting on this one can
@@ -1135,7 +1116,7 @@ async fn handle_op(
                 &event_id,
                 room.room_id().as_str(),
                 &env.kind,
-                degraded_from.as_deref(),
+                outbound.degraded_from.as_deref(),
             );
             // #277: the text reply is in the room. Only now is speech
             // attempted, so nothing about it can lose or delay the text.
@@ -1145,7 +1126,7 @@ async fn handle_op(
                     &room,
                     known_root.as_deref(),
                     persona,
-                    &env,
+                    env,
                     &event_id,
                 )
                 .await
@@ -1374,7 +1355,8 @@ async fn handle_op(
                 .context("create_room requires `name`")?;
             // We use Spaces for `m.space.child`/`m.space.parent` links.
             // They carry no messages, so we leave them unencrypted (#27, D6).
-            let is_space = req.get("space").and_then(Value::as_bool).unwrap_or(false);
+            let is_space = optional(&req, "space", "a boolean", Value::as_bool)?.unwrap_or(false);
+            let invites = optional(&req, "invite", "an array", Value::as_array)?;
             // Optionally create the room already linked under an existing space,
             // resolved through the same id/name/alias path as everything else.
             let parent = if req["parent"].is_null() {
@@ -1410,7 +1392,7 @@ async fn handle_op(
                     .to_raw_any(),
                 );
             }
-            if let Some(invites) = req.get("invite").and_then(Value::as_array) {
+            if let Some(invites) = invites {
                 for user in invites {
                     let user = user
                         .as_str()
@@ -1482,9 +1464,9 @@ async fn handle_op(
             // hazard — it keeps being thread-replayed at boot and stays
             // addressable over RPC.
             let spec = required_room("leave", &req)?;
+            let reason = optional_str(&req, "reason")?;
             let room = resolve_room(client, Some(spec)).context("resolving `room`")?;
             let room_id = room.room_id().to_string();
-            let reason = req.get("reason").and_then(Value::as_str);
             println!(
                 "safehoused: leaving {room_id} on request from {persona}{}",
                 reason.map(|r| format!(" ({r})")).unwrap_or_default()
@@ -1565,12 +1547,10 @@ async fn handle_op(
             Ok(reply)
         }
         "read" => {
-            let room = requested_room(client, &req, "room")?;
-            let limit = req
-                .get("limit")
-                .and_then(Value::as_u64)
+            let limit = optional(&req, "limit", "a non-negative integer", Value::as_u64)?
                 .unwrap_or(20)
                 .min(100);
+            let room = requested_room(client, &req, "room")?;
             let mut options = MessagesOptions::backward();
             options.limit = (limit as u32).into();
             let batch = room.messages(options).await?;
@@ -1702,6 +1682,10 @@ pub(super) async fn read_messages(
         // into, before anything below looks at the body, exactly as live
         // delivery reads it.
         let replaces = envelope::apply_correction(&mut content);
+        let event_id = parsed.get("event_id").and_then(Value::as_str);
+        if let Some(body) = event_id.and_then(|id| transcripts.get(id)) {
+            transcribe::apply_body(&mut content, body);
+        }
         let mut message = json!({
             "event_id": parsed.get("event_id"),
             "sender": sender,
@@ -1713,12 +1697,6 @@ pub(super) async fn read_messages(
         // `fetch_media` when it needs them.
         if let Some(a) = envelope::attachment_from_content(&content) {
             obj.insert("attachment".into(), a);
-        }
-        let event_id = parsed.get("event_id").and_then(Value::as_str);
-        // #231: fold in the stored voice-note body after the attachment is
-        // described (from the original content) and before synthesis.
-        if let Some(body) = event_id.and_then(|id| transcripts.get(id)) {
-            transcribe::apply_body(&mut content, body);
         }
         // #224: a top-level `thread_root` is emitted only when the event
         // carries an `m.thread` relation with a string root id, so a thread
@@ -1816,11 +1794,10 @@ fn read_undecryptable(events: &[Value]) -> u64 {
 fn resolve_send_thread(
     threads: &ThreadState,
     room_id: &str,
-    req: &Value,
-    env: &Envelope,
+    outbound: &OutboundSend,
 ) -> (Option<String>, Option<Value>) {
-    let known_root = match (send_thread_root(req), &env.task_id) {
-        (Some(root), _) => Some(root),
+    let known_root = match (&outbound.thread_root, &outbound.env.task_id) {
+        (Some(root), _) => Some(root.clone()),
         (None, Some(task_id)) => threads.root_for_task(room_id, task_id),
         (None, None) => None,
     };
@@ -1828,15 +1805,6 @@ fn resolve_send_thread(
         .as_deref()
         .map(|root| envelope::thread_relation(root, threads.latest_in_thread(root)));
     (known_root, relates_to)
-}
-
-/// The explicit `thread_root` event id of a `send` request (#194), if any.
-/// Empty strings are treated as absent.
-fn send_thread_root(req: &Value) -> Option<String> {
-    req.get("thread_root")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
 }
 
 /// Synthesize and send the audio companion once Matrix accepts the text.
@@ -1919,29 +1887,49 @@ async fn send_voice_reply(
     Ok(response.event_id.to_string())
 }
 
+/// Treat omission and JSON null alike. Any other value must have the
+/// expected type. `check` rejects explicit nulls to protect its cursor.
+fn optional<'a, T>(
+    req: &'a Value,
+    field: &str,
+    kind: &str,
+    read: impl FnOnce(&'a Value) -> Option<T>,
+) -> Result<Option<T>> {
+    match req.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => read(value)
+            .map(Some)
+            .with_context(|| format!("`{field}` must be {kind}")),
+    }
+}
+
+fn optional_str<'a>(req: &'a Value, field: &str) -> Result<Option<&'a str>> {
+    optional(req, field, "a string", Value::as_str)
+}
+
 /// Build the outbound envelope for a `send` request. `persona` comes from the
 /// authenticated connection (§6 — the socket connection is the identity), not
 /// from `req`; the request is never even inspected for a `from` field, so a
 /// client cannot spoof it no matter what it sends.
 ///
-/// #572: `to`, `body`, `task_id` and `meta` are moved out of `req`, not
-/// copied, so the envelope reuses the buffers the request was parsed into.
-/// Each is left `null` behind it, whether or not the build succeeds. Nothing
-/// else in `req` changes: the caller still reads `room` and `thread_root`.
+/// #572: move the strings and `meta` out of `req` to reuse their buffers.
+/// The caller still resolves `room` from the request.
 fn build_send_envelope(persona: &str, req: &mut Value) -> Result<OutboundSend> {
-    // Taken before `type` is borrowed, which holds `req` to the end. A value
-    // that is not a string counts as absent, as it did when these were read
-    // in place.
-    let mut take_string = |key: &str| match req.get_mut(key)?.take() {
-        Value::String(s) => Some(s),
-        _ => None,
+    // Validate before taking the string so a wrong type cannot disappear.
+    let mut take_string = |key: &str| -> Result<Option<String>> {
+        optional_str(req, key)?;
+        Ok(match req.get_mut(key).map(Value::take) {
+            Some(Value::String(s)) => Some(s),
+            _ => None,
+        })
     };
-    let to = take_string("to").context("send requires `to`")?;
-    let body = take_string("body").context("send requires `body`")?;
-    let task_id = take_string("task_id");
+    let to = take_string("to")?.context("send requires `to`")?;
+    let body = take_string("body")?.context("send requires `body`")?;
+    let task_id = take_string("task_id")?;
+    let thread_root = take_string("thread_root")?.filter(|s| !s.is_empty());
     // Validated further down, in the order it always was.
     let meta = req.get_mut("meta").map(Value::take);
-    let requested = req.get("type").and_then(Value::as_str).unwrap_or("chat");
+    let requested = optional_str(req, "type")?.unwrap_or("chat");
     // §9 (#95): a type this build doesn't know is **degraded to `chat`, not
     // rejected** — on this path too, not just on ingest. New types are additive
     // and don't bump `v`, so the common cause is a caller that is simply newer
@@ -1962,16 +1950,9 @@ fn build_send_envelope(persona: &str, req: &mut Value) -> Result<OutboundSend> {
     }
     // Advisory only (D16) — the daemon never acts on this, it just carries it
     // through so a receiver's `check` output preserves the sender's hint.
-    let wake = req.get("wake").and_then(Value::as_bool);
-    // #277: per-send speech override. Absent or `null` follows `tts.when`;
-    // anything other than a boolean is a request error, never a silent
-    // "follow the policy" — a caller that meant to ask for speech and got it
-    // ignored would never know.
-    let speak = match req.get("speak") {
-        None | Some(Value::Null) => None,
-        Some(Value::Bool(explicit)) => Some(*explicit),
-        Some(other) => anyhow::bail!("`speak` must be a boolean, got {other}"),
-    };
+    let wake = optional(req, "wake", "a boolean", Value::as_bool)?;
+    // #277: absent or null follows `tts.when`.
+    let speak = optional(req, "speak", "a boolean", Value::as_bool)?;
     // §4a: agent-originated `completion` meta (#30). Unlike ingest — which
     // degrades an invalid completion to `chat` (D18) — an agent's *own* send is
     // rejected outright on bad meta rather than silently downgraded, so the
@@ -2011,6 +1992,7 @@ fn build_send_envelope(persona: &str, req: &mut Value) -> Result<OutboundSend> {
             extra: serde_json::Map::new(),
         },
         degraded_from,
+        thread_root,
         speak,
     })
 }
@@ -2101,7 +2083,7 @@ struct SendImage {
 
 /// The `filename` of an upload, if it names one: a name, never a path.
 fn parse_filename(req: &Value) -> Result<Option<String>> {
-    match req.get("filename").and_then(Value::as_str) {
+    match optional_str(req, "filename")? {
         Some(f) if !f.is_empty() && f.len() <= 255 && !f.contains(['/', '\\']) => {
             Ok(Some(f.to_string()))
         }
@@ -2110,27 +2092,26 @@ fn parse_filename(req: &Value) -> Result<Option<String>> {
     }
 }
 
-fn parse_caption(req: &Value) -> Option<String> {
-    req.get("caption")
-        .and_then(Value::as_str)
+fn parse_caption(req: &Value) -> Result<Option<String>> {
+    Ok(optional_str(req, "caption")?
         .filter(|c| !c.is_empty())
-        .map(str::to_string)
+        .map(str::to_owned))
 }
 
 /// The `to` of an upload, which only shapes the header over its caption. A
 /// non-string is refused, not ignored; and an @user can't carry a control
 /// character, which would forge a second header line in the plain body.
 fn parse_caption_to(req: &Value) -> Result<Option<String>> {
-    match req.get("to") {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(t))
+    match optional_str(req, "to")? {
+        None => Ok(None),
+        Some(t)
             if t == "*"
                 || envelope::valid_persona(t)
                 || (t.starts_with('@') && t.len() <= 255 && !t.chars().any(char::is_control)) =>
         {
-            Ok(Some(t.clone()))
+            Ok(Some(t.to_owned()))
         }
-        Some(t) => anyhow::bail!("to {t}: a persona, `*` or an @user:server"),
+        Some(t) => anyhow::bail!("to {t:?}: a persona, `*` or an @user:server"),
     }
 }
 
@@ -2171,20 +2152,16 @@ fn parse_send_image(req: &Value) -> Result<SendImage> {
     );
     let mime: mime::Mime = content_type.parse().context("content_type")?;
     let filename = parse_filename(req)?.unwrap_or_else(|| format!("image.{}", mime.subtype()));
-    let caption = parse_caption(req);
+    let caption = parse_caption(req)?;
     let to = parse_caption_to(req)?;
-    let dim = |k: &str| -> Result<Option<u32>> {
-        match req.get(k) {
-            None | Some(Value::Null) => Ok(None),
-            Some(v) => v
-                .as_u64()
+    let dim = |field: &str| {
+        optional(req, field, "a positive integer", |v| {
+            v.as_u64()
                 .and_then(|n| u32::try_from(n).ok())
                 .filter(|n| *n > 0)
-                .map(Some)
-                .with_context(|| format!("`{k}` must be a positive integer")),
-        }
+        })
     };
-    let reply_to = match req.get("reply_to").and_then(Value::as_str) {
+    let reply_to = match optional_str(req, "reply_to")? {
         Some(e) => Some(
             matrix_sdk::ruma::OwnedEventId::try_from(e)
                 .map_err(|_| anyhow::anyhow!("reply_to {e:?} is not an event id"))?,
@@ -2232,11 +2209,7 @@ fn parse_react(req: &Value) -> Result<ReactRequest> {
 
 fn parse_redact(req: &Value) -> Result<RedactRequest> {
     let event_id = parse_event_id("redact", req)?;
-    let reason = match req.get("reason") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(r)) => Some(r.clone()),
-        Some(_) => anyhow::bail!("redact `reason` must be a string"),
-    };
+    let reason = optional_str(req, "reason")?.map(str::to_owned);
     Ok(RedactRequest { event_id, reason })
 }
 
@@ -2281,26 +2254,17 @@ struct ReactionsRequest {
 
 fn parse_reactions(req: &Value) -> Result<ReactionsRequest> {
     let event_id = parse_event_id("reactions", req)?;
-    let key = match req.get("key") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(key)) => {
-            // The same rule `react` applies: a key no `react` could send is
-            // one no row can carry (`ReactionScan`), so refuse it up front.
-            validate_reaction_key(key)?;
-            Some(key.clone())
-        }
-        Some(_) => anyhow::bail!("reactions `key` must be a string"),
-    };
-    let limit = match req.get("limit") {
-        None | Some(Value::Null) => DEFAULT_REACTIONS_LIMIT,
-        Some(limit) => limit
-            .as_u64()
-            .context("reactions `limit` must be a non-negative integer")?
-            .min(MAX_REACTIONS_LIMIT),
-    };
+    let key = optional_str(req, "key")?;
+    if let Some(key) = key {
+        // Apply the same rule as `react` and `ReactionScan`.
+        validate_reaction_key(key)?;
+    }
+    let limit = optional(req, "limit", "a non-negative integer", Value::as_u64)?
+        .unwrap_or(DEFAULT_REACTIONS_LIMIT)
+        .min(MAX_REACTIONS_LIMIT);
     Ok(ReactionsRequest {
         event_id,
-        key,
+        key: key.map(str::to_owned),
         limit: limit as usize,
     })
 }
@@ -2484,11 +2448,12 @@ fn send_reply(event_id: &str, room_id: &str, kind: &str, degraded_from: Option<&
     reply
 }
 
-/// The result of building an outbound `send`: the envelope to put on the wire,
-/// plus the §9 skew signal the RPC reply owes the caller.
+/// A validated `send`, including options that stay outside the wire envelope.
 #[derive(Debug)]
 struct OutboundSend {
     env: Envelope,
+    /// #194: an explicit event id overrides the task's thread. Empty means absent.
+    thread_root: Option<String>,
     /// `Some(requested)` when the caller named a `type` this build does not
     /// know and it was degraded to `chat` (#95). Without this the reply is
     /// byte-identical to a fully honored send, so a typo'd or newer-than-daemon
@@ -2571,11 +2536,7 @@ fn room_matches(room: &Room, spec: &str) -> bool {
 /// Only omission and null may select the sole joined room. Treating a
 /// malformed selector as absent could send to the wrong audience (#629).
 fn requested_room(client: &Client, req: &Value, field: &str) -> Result<Room> {
-    match req.get(field) {
-        None | Some(Value::Null) => resolve_room(client, None),
-        Some(Value::String(spec)) => resolve_room(client, Some(spec)),
-        Some(_) => anyhow::bail!("`{field}` must be a string"),
-    }
+    resolve_room(client, optional_str(req, field)?)
 }
 
 /// Room by id, name, or alias, or the sole joined room when `spec` is omitted.
@@ -2747,6 +2708,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::test_support::{model_runs, offline_client};
 
     #[tokio::test]
     async fn installer_report_names_bound_socket_byte_for_byte() {
@@ -2765,16 +2727,6 @@ mod tests {
         );
         UnixStream::connect(&path).await.unwrap();
         std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    /// A `Client` that performs no network I/O: `homeserver_url` skips
-    /// server-name discovery, and `build()` does not log in or sync.
-    async fn offline_client() -> Client {
-        Client::builder()
-            .homeserver_url("http://127.0.0.1:1")
-            .build()
-            .await
-            .expect("building a client does not require network access")
     }
 
     /// Spawn `handle_conn` on one end of a socket pair, returning the other
@@ -3325,10 +3277,10 @@ mod tests {
     // ---- `invite` op request-parsing (issue #39) --------------------------
     //
     // `resolve_room` needs a live homeserver's joined rooms, which the
-    // offline test client never has (see `offline_client` above) — so these
-    // exercise the parts of the op that fail *before* room resolution
-    // (missing/malformed `user`) plus the room-resolution failure itself
-    // (unknown room), matching the issue's test plan.
+    // offline test client never has (see `test_support::offline_client`) —
+    // so these exercise the parts of the op that fail *before* room
+    // resolution (missing/malformed `user`) plus the room-resolution failure
+    // itself (unknown room), matching the issue's test plan.
 
     #[tokio::test]
     async fn invite_requires_user_field() {
@@ -4069,11 +4021,10 @@ mod tests {
         );
     }
 
-    /// #572: the build moves `to`, `body`, `task_id` and `meta` out of the
-    /// request. `handle_op` goes on to route by the request's `room` and
-    /// `thread_root`, so those have to come through as they were sent.
+    /// #572, #646: the build moves the explicit thread root alongside the
+    /// envelope and leaves the room selector for `handle_op`.
     #[test]
-    fn build_send_envelope_leaves_the_routing_fields_in_the_request() {
+    fn build_send_envelope_preserves_routing_without_copying_strings() {
         let mut req = json!({
             "op": "send",
             "room": "fleet-lounge",
@@ -4084,7 +4035,9 @@ mod tests {
         });
         let to_buffer = req["to"].as_str().unwrap().as_ptr();
         let task_buffer = req["task_id"].as_str().unwrap().as_ptr();
-        let env = build_send_envelope("writer_agent", &mut req).unwrap().env;
+        let root_buffer = req["thread_root"].as_str().unwrap().as_ptr();
+        let outbound = build_send_envelope("writer_agent", &mut req).unwrap();
+        let env = &outbound.env;
         assert_eq!(env.to, "research_agent");
         assert_eq!(env.to.as_ptr(), to_buffer, "`to` was copied");
         assert_eq!(env.task_id.as_deref(), Some("source_check_1"));
@@ -4096,9 +4049,10 @@ mod tests {
 
         assert_eq!(req["op"], "send");
         assert_eq!(req["room"], "fleet-lounge");
-        assert_eq!(send_thread_root(&req).as_deref(), Some("$humanroot"));
+        assert_eq!(outbound.thread_root.as_deref(), Some("$humanroot"));
+        assert_eq!(outbound.thread_root.as_ref().unwrap().as_ptr(), root_buffer);
         let threads = ThreadState::default();
-        let (root, relates) = resolve_send_thread(&threads, TEST_ROOM, &req, &env);
+        let (root, relates) = resolve_send_thread(&threads, TEST_ROOM, &outbound);
         assert_eq!(root.as_deref(), Some("$humanroot"));
         assert_eq!(relates.unwrap()["event_id"], "$humanroot");
     }
@@ -4423,15 +4377,17 @@ mod tests {
     #[test]
     fn send_task_id_threads_only_under_a_root_in_the_same_room() {
         let mut threads = ThreadState::default();
-        let mut req = json!({"to": "research_agent", "body": "hi", "task_id": "t"});
-        let env = build_send_envelope("writer_agent", &mut req).unwrap().env;
-        threads.observe(TEST_ROOM, "$rootA", "$rootA", &env);
+        let mut req =
+            json!({"to": "research_agent", "body": "hi", "task_id": "t", "thread_root": ""});
+        let outbound = build_send_envelope("writer_agent", &mut req).unwrap();
+        assert!(outbound.thread_root.is_none());
+        threads.observe(TEST_ROOM, "$rootA", "$rootA", &outbound.env);
 
-        let (root, relates) = resolve_send_thread(&threads, TEST_ROOM, &req, &env);
+        let (root, relates) = resolve_send_thread(&threads, TEST_ROOM, &outbound);
         assert_eq!(root.as_deref(), Some("$rootA"));
         assert_eq!(relates.unwrap()["event_id"], "$rootA");
 
-        let (root, relates) = resolve_send_thread(&threads, OTHER_ROOM, &req, &env);
+        let (root, relates) = resolve_send_thread(&threads, OTHER_ROOM, &outbound);
         assert!(root.is_none() && relates.is_none(), "no cross-room thread");
     }
 
@@ -4636,6 +4592,47 @@ mod tests {
         assert!(threads.recipient_of(OTHER_ROOM, "$quiet").is_some());
     }
 
+    #[test]
+    fn thread_state_forgets_recipients_in_the_order_they_were_first_seen() {
+        let mut threads = ThreadState::default();
+        let research = thread_env("research_agent", None);
+        // The oldest event in the busy room is a broadcast, and a quiet room
+        // holds an event of the same id.
+        threads.observe(TEST_ROOM, "$0", "$0", &thread_env("*", None));
+        threads.observe(OTHER_ROOM, "$0", "$0", &research);
+        for n in 1..RECIPIENTS_PER_ROOM {
+            let id = format!("${n}");
+            threads.observe(TEST_ROOM, &id, &id, &research);
+        }
+
+        // At the bound, with nothing forgotten yet: the oldest is replayed
+        // resolving to someone else, and the next-oldest is looked up. The
+        // replay changes nothing, and neither one is any newer for it.
+        threads.observe(TEST_ROOM, "$0", "$0", &thread_env("writer_agent", None));
+        assert_eq!(threads.recipient_of(TEST_ROOM, "$0").as_deref(), Some("*"));
+        assert_eq!(
+            threads.recipient_of(TEST_ROOM, "$1").as_deref(),
+            Some("research_agent")
+        );
+
+        // So the next two events forget those two, oldest first.
+        threads.observe(TEST_ROOM, "$new-a", "$new-a", &research);
+        assert!(threads.recipient_of(TEST_ROOM, "$0").is_none());
+        assert!(threads.recipient_of(TEST_ROOM, "$1").is_some());
+        threads.observe(TEST_ROOM, "$new-b", "$new-b", &research);
+        assert!(threads.recipient_of(TEST_ROOM, "$1").is_none());
+        assert!(threads.recipient_of(TEST_ROOM, "$2").is_some());
+        assert!(threads.recipient_of(TEST_ROOM, "$new-a").is_some());
+        assert!(threads.recipient_of(TEST_ROOM, "$new-b").is_some());
+
+        // The quiet room's event of the same id was never the busy room's to
+        // forget.
+        assert_eq!(
+            threads.recipient_of(OTHER_ROOM, "$0").as_deref(),
+            Some("research_agent")
+        );
+    }
+
     #[tokio::test]
     async fn mailbox_deliver_broadcast_skips_only_the_authoring_persona_on_own_events() {
         let registry = Registry::new(
@@ -4697,16 +4694,17 @@ mod tests {
     fn send_thread_root_threads_independent_of_task_id() {
         let threads = ThreadState::default();
         let mut req = json!({"to": "*", "body": "hi", "thread_root": "$humanroot"});
-        let env = build_send_envelope("writer_agent", &mut req).unwrap().env;
-        assert!(env.task_id.is_none());
-        let (root, relates) = resolve_send_thread(&threads, TEST_ROOM, &req, &env);
+        let outbound = build_send_envelope("writer_agent", &mut req).unwrap();
+        assert!(outbound.env.task_id.is_none());
+        let (root, relates) = resolve_send_thread(&threads, TEST_ROOM, &outbound);
         assert_eq!(root.as_deref(), Some("$humanroot"));
         let relates = relates.unwrap();
         assert_eq!(relates["rel_type"], "m.thread");
         assert_eq!(relates["event_id"], "$humanroot");
         // No thread_root and no task_id: no relation.
-        let req = json!({"to": "*", "body": "hi"});
-        let (root, relates) = resolve_send_thread(&threads, TEST_ROOM, &req, &env);
+        let mut req = json!({"to": "*", "body": "hi"});
+        let outbound = build_send_envelope("writer_agent", &mut req).unwrap();
+        let (root, relates) = resolve_send_thread(&threads, TEST_ROOM, &outbound);
         assert!(root.is_none() && relates.is_none());
     }
 
@@ -5863,6 +5861,68 @@ mod tests {
             .unwrap();
         assert_eq!(reply.evicted_unread, 2);
         assert_eq!(pending().await, 0);
+    }
+
+    /// #601: a consuming `check` that fails replies `ok: false` and has
+    /// marked nothing read. A client shows no mail for that reply, so a
+    /// cursor that had already moved would cost it the page, and the count
+    /// of what the retention cap dropped along with it.
+    #[tokio::test]
+    async fn a_failed_consuming_check_leaves_its_mail_for_the_next_check() {
+        let dir = crate::test_support::Scratch::new("sh-rpc-store-id");
+        let db_path = dir.join("mailbox.sqlite3");
+        let registry = Registry::new(
+            vec!["writer_agent".to_owned()],
+            Mailbox::open(&db_path).unwrap(),
+        );
+        let (server, client_side) = UnixStream::pair().expect("socketpair");
+        let client = offline_client().await;
+        let conn_registry = registry.clone();
+        tokio::spawn(async move {
+            let _ = handle_conn(server, client, conn_registry).await;
+        });
+        let (read_half, mut write) = client_side.into_split();
+        let mut read = BufReader::new(read_half);
+        let hello = json!({"op": "hello", "persona": "writer_agent"});
+        call(&mut write, &mut read, hello).await;
+        for i in 0..5 {
+            deliver(&registry, "writer_agent", &format!("$e{i}")).await;
+        }
+        let gc = registry.mailbox.gc_with_cap("writer_agent", 3);
+        gc.await.unwrap();
+
+        // A reply with mail carries a token built from the store id. Make
+        // the id unreadable, as it is in a damaged store, from outside the
+        // daemon's own connection.
+        let store = rusqlite::Connection::open(&db_path).unwrap();
+        let id: String = store
+            .query_row("SELECT value FROM store_identity", [], |row| row.get(0))
+            .unwrap();
+        store
+            .execute("UPDATE store_identity SET value = x'00'", [])
+            .unwrap();
+        // Three unread rows, one to a page: a cursor that moved with each
+        // failure would leave the fourth check an empty mailbox to report.
+        for attempt in 1..=4 {
+            let check = json!({"op": "check", "limit": 1});
+            let reply = call(&mut write, &mut read, check).await;
+            assert_eq!(reply["ok"], false, "attempt {attempt}: {reply}");
+            assert!(
+                reply["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("reading mailbox store identity"),
+                "attempt {attempt}: {reply}"
+            );
+        }
+        store
+            .execute("UPDATE store_identity SET value = ?1", [id])
+            .unwrap();
+
+        let reply = call(&mut write, &mut read, json!({"op": "check"})).await;
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(event_ids(&reply), ["$e2", "$e3", "$e4"]);
+        assert_eq!(reply["evicted_unread"], 2, "{reply}");
     }
 
     #[test]
@@ -7487,7 +7547,7 @@ mod tests {
         (write, read)
     }
 
-    /// #629: a malformed destination must fail before any room lookup on
+    /// #629, #646: malformed fields must fail before any room lookup on
     /// the homeserver, attachment upload, or Space change.
     fn assert_no_room_requests(hs: &FakeHomeserver) {
         for req in hs.requests.lock().unwrap().iter() {
@@ -7846,6 +7906,35 @@ mod tests {
         let pages = hs.requests_matching("GET", "/relations/");
         assert_eq!(pages.len(), 2, "{pages:?}");
         assert!(pages[1].query.split('&').any(|kv| kv == "from=page2"));
+    }
+
+    #[tokio::test]
+    async fn read_applies_the_limit_to_the_selected_room() {
+        let hs = FakeHomeserver::serving(&[FAKE_ROOM, FAKE_OTHER_ROOM], None, None, None).await;
+        let (mut write, mut read) = spawn_live_conn(&hs).await;
+        for (room, limit, expected) in [
+            (FAKE_ROOM, Value::Null, "limit=20"),
+            (FAKE_OTHER_ROOM, json!(5), "limit=5"),
+            (FAKE_ROOM, json!(101), "limit=100"),
+        ] {
+            let reply = ask(
+                &mut write,
+                &mut read,
+                json!({"op": "read", "room": room, "limit": limit}),
+            )
+            .await;
+            assert_eq!(reply["ok"], true, "{reply}");
+            let requests = hs.requests_matching("GET", "/messages");
+            let request = requests.last().unwrap();
+            assert!(
+                request.path.ends_with(&format!("/rooms/{room}/messages")),
+                "{request:?}"
+            );
+            assert!(
+                request.query.split('&').any(|kv| kv == expected),
+                "{request:?}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -9040,6 +9129,123 @@ mod tests {
         assert!(!hs.requests_matching("PUT", "/send/m.reaction/")[0].encrypted);
     }
 
+    /// #646: each request would succeed if the daemon ignored the bad field.
+    #[tokio::test]
+    async fn wrong_optional_types_fail_before_sending_uploading_or_reading() {
+        let hs = FakeHomeserver::start().await;
+        let (mut write, mut read) = spawn_live_conn(&hs).await;
+        let text = json!({"op": "send", "to": "*", "body": "hi"});
+        let image =
+            json!({"op": "send_image", "image_base64": png_b64(), "content_type": "image/png"});
+        let file = json!({"op": "send_file", "file_base64": b64(b"x")});
+        for (base, field, bad) in [
+            (&text, "task_id", json!(629)),
+            (&text, "thread_root", json!({})),
+            (&text, "type", json!(["task"])),
+            (&text, "wake", json!("true")),
+            (&image, "caption", json!(1)),
+            (&image, "filename", json!([])),
+            (&image, "reply_to", json!({})),
+            (&file, "filename", json!(1)),
+            (&file, "caption", json!([])),
+            (&json!({"op": "read"}), "limit", json!("5")),
+        ] {
+            let mut req = base.clone();
+            req[field] = bad;
+            let reply = ask(&mut write, &mut read, req).await;
+            assert!(
+                refusal(&reply).starts_with(&format!("`{field}` must be ")),
+                "{base} {field}: {reply}"
+            );
+        }
+        assert_no_room_requests(&hs);
+    }
+
+    #[tokio::test]
+    async fn wrong_optional_types_fail_before_creating_or_leaving_rooms() {
+        let hs = FakeHomeserver::with_space(FakeSpaceState::new()).await;
+        let (mut write, mut read) = spawn_live_conn(&hs).await;
+        for (field, req) in [
+            (
+                "invite",
+                json!({"op": "create_room", "name": "ops", "invite": "@alice:example.org"}),
+            ),
+            (
+                "space",
+                json!({"op": "create_room", "name": "ops", "space": "true"}),
+            ),
+            (
+                "reason",
+                json!({"op": "leave", "room": FAKE_SPACE, "reason": {}}),
+            ),
+        ] {
+            let reply = ask(&mut write, &mut read, req).await;
+            assert!(
+                refusal(&reply).starts_with(&format!("`{field}` must be ")),
+                "{field}: {reply}"
+            );
+        }
+        assert_no_room_requests(&hs);
+    }
+
+    #[tokio::test]
+    async fn send_accepts_null_and_valid_optional_fields() {
+        let hs = FakeHomeserver::start().await;
+        let (mut write, mut read) = spawn_live_conn(&hs).await;
+        let reply = ask(
+            &mut write,
+            &mut read,
+            json!({"op": "send", "to": "*", "body": "hi", "type": null,
+                   "task_id": null, "thread_root": null, "wake": null, "speak": null}),
+        )
+        .await;
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(reply["type"], "chat");
+        assert!(reply.get("degraded_from").is_none());
+
+        let reply = ask(
+            &mut write,
+            &mut read,
+            json!({"op": "send", "to": "*", "body": "next", "type": "task",
+                   "task_id": "629", "thread_root": "$root", "wake": true, "speak": false}),
+        )
+        .await;
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(reply["type"], "task");
+        let sent = hs.requests_matching("PUT", "/send/m.room.message/");
+        assert_eq!(sent.len(), 2);
+        let first = &sent[0].body;
+        assert!(first.get("m.relates_to").is_none());
+        assert!(first[envelope::ENVELOPE_KEY].get("task_id").is_none());
+        assert!(first[envelope::ENVELOPE_KEY].get("wake").is_none());
+        let next = &sent[1].body;
+        assert_eq!(next["m.relates_to"]["event_id"], "$root");
+        assert_eq!(next[envelope::ENVELOPE_KEY]["task_id"], "629");
+        assert_eq!(next[envelope::ENVELOPE_KEY]["wake"], true);
+    }
+
+    #[tokio::test]
+    async fn create_room_accepts_null_and_valid_optional_fields() {
+        for (space, invite, kind) in [
+            (Value::Null, Value::Null, "room"),
+            (json!(true), json!(["@alice:example.org"]), "space"),
+        ] {
+            let hs = FakeHomeserver::with_space(FakeSpaceState::new()).await;
+            let (mut write, mut read) = spawn_live_conn(&hs).await;
+            let reply = ask(
+                &mut write,
+                &mut read,
+                json!({"op": "create_room", "name": "ops", "space": space, "invite": invite}),
+            )
+            .await;
+            assert_eq!(reply["ok"], true, "{reply}");
+            assert_eq!(reply["type"], kind);
+            let creates = hs.requests_matching("POST", "/createRoom");
+            assert_eq!(creates.len(), 1);
+            assert_eq!(creates[0].body["invite"], invite);
+        }
+    }
+
     /// #572: `send` moves `to`, `body`, `task_id` and `meta` out of the parsed
     /// request instead of copying them. This reads back what the homeserver
     /// was sent: the envelope is whole, down to the `meta` fields validation
@@ -9639,8 +9845,7 @@ mod tests {
         // The loop-back half: a voice reply reaching `read` (this daemon's
         // own after a restart, or a peer's) must not be handed to the
         // transcriber as if a human had spoken it.
-        let dir = crate::test_support::tempdir("safehoused-read-tts");
-        let (registry, _voice, mut rx) = voice_registry(&dir.join("runs"), 2).await;
+        let (registry, _voice, mut rx) = voice_registry(None).await;
         let mut reply = voice_event("$reply");
         reply["content"][tts::TTS_KEY] =
             json!({"v": 1, "from": "writer_agent", "source_event_id": "$text"});
@@ -9669,37 +9874,22 @@ mod tests {
             .unwrap();
         assert_eq!(rows[0]["routing"], "unresolved");
         assert_eq!(rx.try_recv().unwrap().event_id, "$human");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // --- #231: voice-note transcripts in `read` ----------------------------
 
     /// A registry whose `read` sees a transcript store and a transcriber that
-    /// logs each model run to `runs` (one line per run) and echoes stdin.
+    /// echoes stdin, queueing at most two notes per read
+    /// (`test_support::read_voice_notes`). Given `runs`, the transcriber logs
+    /// each model run there, one line per run, for `model_runs` to count.
     async fn voice_registry(
-        runs: &std::path::Path,
-        backfill_per_read: usize,
+        runs: Option<&std::path::Path>,
     ) -> (
         Arc<Registry>,
         Arc<VoiceNotes>,
         tokio::sync::mpsc::Receiver<crate::transcripts::BackfillJob>,
     ) {
-        let script = format!("echo run >>{}; cat", runs.display());
-        let transcriber =
-            crate::transcribe::Transcriber::open(crate::transcribe::TranscribeConfig {
-                command: vec!["/bin/sh".into(), "-c".into(), script],
-                max_seconds: 600,
-                timeout_seconds: 10,
-                max_bytes: crate::transcribe::DEFAULT_MAX_BYTES,
-                post_transcript: false,
-                backfill_per_read,
-            })
-            .unwrap();
-        let store = crate::transcripts::TranscriptStore::with_cipher(
-            offline_client().await,
-            matrix_sdk_store_encryption::StoreCipher::new().unwrap(),
-        );
-        let (voice, rx) = VoiceNotes::new(transcriber, store);
+        let (voice, rx) = crate::test_support::read_voice_notes(runs).await;
         let registry = Registry::new(vec!["writer".into()], Mailbox::open_in_memory().unwrap());
         registry.set_voice_notes(voice.clone());
         (registry, voice, rx)
@@ -9734,16 +9924,9 @@ mod tests {
             .expect("row has an envelope body")
     }
 
-    fn model_runs(runs: &std::path::Path) -> usize {
-        std::fs::read_to_string(runs)
-            .map(|s| s.lines().count())
-            .unwrap_or(0)
-    }
-
     #[tokio::test]
     async fn read_returns_the_live_transcript_for_an_audio_row() {
-        let dir = crate::test_support::tempdir("safehoused-read-voice");
-        let (registry, voice, mut rx) = voice_registry(&dir.join("runs"), 2).await;
+        let (registry, voice, mut rx) = voice_registry(None).await;
         // What `on_message` stores after a live transcription.
         voice
             .persist(
@@ -9764,15 +9947,13 @@ mod tests {
         .unwrap();
         assert_eq!(body_of(&rows[0]), "🎙 (voice note, 0:42) ship it");
         // The attachment is still described from the original event.
-        assert!(rows[0].get("attachment").is_some(), "{}", rows[0]);
+        assert_eq!(rows[0]["attachment"]["name"], "voice-message-recording.ogg");
         assert!(rx.try_recv().is_err(), "a stored note is not queued");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
     async fn read_threaded_voice_note_gets_transcript_and_thread_root() {
-        let dir = crate::test_support::tempdir("safehoused-read-voice-thread");
-        let (registry, voice, _rx) = voice_registry(&dir.join("runs"), 2).await;
+        let (registry, voice, _rx) = voice_registry(None).await;
         voice
             .persist(
                 "$tv",
@@ -9794,13 +9975,11 @@ mod tests {
         assert!(rows[0].get("attachment").is_some(), "{}", rows[0]);
         // A main-timeline voice note has no thread_root key at all.
         assert!(rows[1].get("thread_root").is_none(), "{}", rows[1]);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
     async fn read_returns_the_stored_final_failure_note() {
-        let dir = crate::test_support::tempdir("safehoused-read-voice");
-        let (registry, voice, _rx) = voice_registry(&dir.join("runs"), 2).await;
+        let (registry, voice, _rx) = voice_registry(None).await;
         let body = "🎙 (voice note, 0:42 — transcription failed: x) voice-message-recording.ogg";
         voice
             .persist(
@@ -9816,14 +9995,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(body_of(&rows[0]), body);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
     async fn read_backfills_old_notes_bounded_then_never_again() {
         let dir = crate::test_support::tempdir("safehoused-read-voice");
         let runs = dir.join("runs");
-        let (registry, voice, mut rx) = voice_registry(&runs, 2).await;
+        let (registry, voice, mut rx) = voice_registry(Some(&runs)).await;
         let events: Vec<Value> = (0..5).map(|i| voice_event(&format!("$old{i}"))).collect();
 
         // First read: every row keeps its file name, and only the two newest
@@ -9904,8 +10082,7 @@ mod tests {
 
     #[tokio::test]
     async fn read_leaves_non_audio_rows_unchanged() {
-        let dir = crate::test_support::tempdir("safehoused-read-voice");
-        let (registry, _voice, mut rx) = voice_registry(&dir.join("runs"), 2).await;
+        let (registry, _voice, mut rx) = voice_registry(None).await;
         let text = message_event("$t", json!({ "msgtype": "m.text", "body": "hello" }));
         let with_voice = read_messages(TEST_ROOM, vec![text.clone()], "", &registry)
             .await
@@ -9917,7 +10094,6 @@ mod tests {
         assert_eq!(with_voice, without_voice);
         assert_eq!(body_of(&with_voice[0]), "hello");
         assert!(rx.try_recv().is_err());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
