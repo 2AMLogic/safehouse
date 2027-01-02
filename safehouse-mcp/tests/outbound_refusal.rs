@@ -4,6 +4,8 @@
 //! outgoing text; this pins that none of the four routes around it.
 
 mod common;
+#[path = "common/exchange.rs"]
+mod exchange;
 
 use std::{
     fs,
@@ -37,25 +39,9 @@ fn cli(socket: &Path, args: &[&str]) -> String {
 /// The refusal as the MCP server reports it: one `tools/call` answered as an
 /// error, after which the server still answers a ping.
 fn tool(socket: &Path, name: &str, arguments: Value) -> String {
-    let mut child = shim(socket, "3", &[]).spawn().unwrap();
-    let call = json!({
-        "jsonrpc": "2.0", "id": 7, "method": "tools/call",
-        "params": {"name": name, "arguments": arguments}
-    });
-    let ping = json!({"jsonrpc": "2.0", "id": 8, "method": "ping"});
-    writeln!(child.stdin.take().unwrap(), "{call}\n{ping}").unwrap();
-    let output = finish(child);
-    assert!(output.status.success(), "{output:?}");
-    let replies: Vec<Value> = serde_json::Deserializer::from_slice(&output.stdout)
-        .into_iter()
-        .collect::<Result<_, _>>()
-        .unwrap();
-    assert_eq!(replies.len(), 2, "{replies:?}");
-    assert_eq!(replies[0]["id"], 7, "{replies:?}");
-    assert_eq!(replies[1], json!({"jsonrpc": "2.0", "id": 8, "result": {}}));
-    let result = &replies[0]["result"];
-    assert!(result["isError"].as_bool().unwrap(), "{replies:?}");
-    result["content"][0]["text"].as_str().unwrap().into()
+    let (ok, text) = exchange::tool(socket, "3", name, arguments);
+    assert!(!ok, "the call succeeded: {text}");
+    text
 }
 
 #[test]

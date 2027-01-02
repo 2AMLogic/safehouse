@@ -456,7 +456,10 @@ impl VoiceNotes {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::{
+        path::Path,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
 
     use futures_util::FutureExt;
     use serde_json::json;
@@ -541,14 +544,35 @@ mod tests {
             .is_none());
     }
 
+    /// Each open gets a client of its own on one SQLite directory, as a daemon
+    /// restart does, so the key can only come back from disk.
     #[tokio::test]
     async fn the_store_key_survives_a_reopen_under_the_same_passphrase() {
-        let client = offline_client().await;
-        let first = TranscriptStore::open(client.clone(), "pass").await.unwrap();
+        async fn client(dir: &Path) -> Client {
+            Client::builder()
+                .homeserver_url("http://127.0.0.1:1")
+                .sqlite_store(dir, None)
+                .build()
+                .await
+                .expect("client")
+        }
+        let dir = Scratch::new("safehoused-transcripts-reopen");
+
+        let first = TranscriptStore::open(client(dir.path()).await, "pass")
+            .await
+            .unwrap();
         first.put("$a", "hello").await.unwrap();
-        let second = TranscriptStore::open(client.clone(), "pass").await.unwrap();
+        drop(first);
+
+        let second = TranscriptStore::open(client(dir.path()).await, "pass")
+            .await
+            .unwrap();
         assert_eq!(second.get("$a").await.unwrap().as_deref(), Some("hello"));
-        assert!(TranscriptStore::open(client, "wrong").await.is_err());
+        drop(second);
+
+        assert!(TranscriptStore::open(client(dir.path()).await, "wrong")
+            .await
+            .is_err());
     }
 
     #[tokio::test]
