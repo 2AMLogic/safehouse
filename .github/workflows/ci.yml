@@ -66,7 +66,14 @@ jobs:
           cargo test --locked --workspace --bin safehoused rpc::tests::installer_report_names_bound_socket_byte_for_byte -- --exact
       # -x lets each wrapper's check follow it into the parser it sources.
       - name: shellcheck (provisioning and teardown wrappers)
-        run: shellcheck -x scripts/provision-host.sh scripts/deprovision-host.sh scripts/host-args.sh scripts/test-provision-host.sh
+        run: |
+          shellcheck -x scripts/provision-host.sh scripts/deprovision-host.sh scripts/host-args.sh \
+            scripts/test-provision-host.sh scripts/test-deprovision-host.sh
+      # Exercise the suite's own checkout lookup before it runs the wrapper.
+      - name: deprovision-host.sh runs its Cargo call in the checkout
+        env:
+          CDPATH: .
+        run: scripts/test-deprovision-host.sh
       # The real provisioner and shim, reused from the workspace build above.
       # Also runs both wrappers against a recording cargo: a help flag in an
       # option's value position must stop them before anything is sent (#711).
@@ -143,7 +150,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: shellcheck
-        run: shellcheck scripts/test-install-binaries.sh
+        run: shellcheck scripts/install.sh scripts/test-install-binaries.sh
       # The host triple is exported on purpose (#721): the script has to drop a
       # caller's CARGO_BUILD_TARGET, or Cargo moves the workspace pair to
       # target/<triple>/release and the target/release checks fail on a correct

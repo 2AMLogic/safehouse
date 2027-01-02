@@ -10,8 +10,9 @@
 #     argument, a flag where a value belongs, a live run nobody confirmed.
 #
 # Hermetic: a stub `cargo` stands in for `cargo run -p safehouse-mcp`. It
-# records the frame it is handed and answers with the case's canned reply and
-# exit status, so nothing is compiled, no socket is opened and no room is made.
+# records the frame it is handed and the directory it ran in, and answers with
+# the case's canned reply and exit status, so nothing is compiled, no socket is
+# opened and no room is made.
 #
 #   scripts/test-room-cutover.sh
 #
@@ -19,7 +20,9 @@
 # messages that quote a command in literal backticks; none is meant to expand.
 # shellcheck disable=SC2016
 set -euo pipefail
-HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+unset CDPATH
+HERE=$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+ROOT=${HERE%/*}
 CUTOVER="$HERE/room-cutover.sh"
 T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
@@ -38,6 +41,7 @@ cat >"$T/bin/cargo" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
 printf '%s\n' "$*" >>"$STUB_DIR/calls"
+pwd -P >>"$STUB_DIR/cwd"
 cat >>"$STUB_DIR/frames"
 cat "$STUB_DIR/reply"
 exit "$STUB_STATUS"
@@ -115,6 +119,8 @@ one_request() {
 sent_once() {
 	[ "$(cat "$CASE/calls")" = "run --quiet -p safehouse-mcp" ] ||
 		fail "$1: expected one 'cargo run --quiet -p safehouse-mcp', got: $(cat "$CASE/calls")"
+	[ "$(cat "$CASE/cwd")" = "$ROOT" ] ||
+		fail "$1: the shim ran in $(cat "$CASE/cwd"), expected $ROOT"
 	one_request "${2-$ROOM}" "${3-$INVITE_JSON}" <"$CASE/frames" ||
 		fail "$1: expected exactly one create_room frame, the stub read: $(cat "$CASE/frames")"
 }
@@ -328,6 +334,7 @@ unconfirmed "cargo fails after a success reply" "$OK_REPLY" \
 # Every confirmed case above sent this same request for these same arguments.
 preview "a quoted room name and two invitees" "$ROOM" "$INVITE_JSON" '' \
 	--dry-run --room-name "$ROOM" --invite "$INVITE"
+PLAIN_PREVIEW="$CASE/stdout"
 
 # --invite "" is the runbook's scratch room (docs/runbooks/room-cutover.md):
 # zero invitees in the preview and zero in the request, never the samples an
@@ -350,7 +357,8 @@ NEEDS_INVITE='--invite is required (or pass --dry-run)'
 
 # Only an omitted option is replaced by a sample, and each replacement is
 # announced. The inherited INVITE_LIST is not a replacement either.
-preview "no arguments" "$SAMPLE_ROOM" "$SAMPLE_INVITE_JSON" "$NO_ROOM_NAME"$'\n'"$NO_INVITE" --dry-run
+SAMPLE_WARNINGS="$NO_ROOM_NAME"$'\n'"$NO_INVITE"
+preview "no arguments" "$SAMPLE_ROOM" "$SAMPLE_INVITE_JSON" "$SAMPLE_WARNINGS" --dry-run
 preview "no --invite" x "$SAMPLE_INVITE_JSON" "$NO_INVITE" --dry-run --room-name x
 preview "no --room-name" "$SAMPLE_ROOM" '[]' "$NO_ROOM_NAME" --dry-run --invite ''
 
@@ -403,5 +411,24 @@ nothing_sent "--dry-run"
 [ "$RC" -eq 0 ] || fail "--dry-run: expected exit 0, got $RC: $ERR"
 rollout "--dry-run" "$PLACEHOLDER_ID"
 pass "--dry-run previews the rollout and sends nothing"
+
+# A logical cd would cancel link/.. and run the shim in the caller's checkout
+# (#764). sent_once checks the physical directory recorded by the stub.
+mkdir -p "$T/caller/scripts"
+ln -s "$ROOT/docs" "$T/caller/link"
+cd "$T/caller"
+CUTOVER=link/../scripts/room-cutover.sh
+confirmed "run as $CUTOVER" "$OK_REPLY" "$ROOM_ID"
+
+# With a relative path, CDPATH=. used to add a line to the directory lookup.
+# Both previews must still print the same requests without calling the shim.
+cd "$ROOT"
+CUTOVER=scripts/room-cutover.sh
+export CDPATH=.
+confirmed "with CDPATH set" "$OK_REPLY" "$ROOM_ID"
+preview "no arguments with CDPATH set" "$SAMPLE_ROOM" "$SAMPLE_INVITE_JSON" "$SAMPLE_WARNINGS" --dry-run
+preview "explicit options with CDPATH set" "$ROOM" "$INVITE_JSON" '' \
+	--dry-run --room-name "$ROOM" --invite "$INVITE"
+cmp -s "$PLAIN_PREVIEW" "$CASE/stdout" || fail "CDPATH changed the preview"
 
 echo "all room-cutover tests passed ($CASES runs)"

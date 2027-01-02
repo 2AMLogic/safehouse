@@ -9,8 +9,9 @@
 # port, whose accounts live on a server name unlike the address it is reached
 # at, and a unix socket playing an onboarded host's daemon, which records what
 # the shim sends. The wrapper's `cargo run -p <package>` reaches a stub that
-# execs the binary built below, so nothing is compiled during a case, and each
-# case gets an empty environment, so no real socket or account can be reached.
+# execs the binary built below and records the directory it ran in, so nothing
+# is compiled during a case, and each case gets an empty environment, so no
+# real socket or account can be reached.
 #
 # The last section covers the command line provision-host.sh shares with
 # deprovision-host.sh (issue #711): a help flag is never an option's value. It
@@ -20,8 +21,9 @@
 #
 #   scripts/test-provision-host.sh
 set -euo pipefail
-HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-ROOT=$(cd "$HERE/.." && pwd)
+unset CDPATH
+HERE=$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+ROOT=${HERE%/*}
 WRAPPER="$HERE/provision-host.sh"
 TEARDOWN="$HERE/deprovision-host.sh"
 fail() { echo "FAIL: $*" >&2; exit 1; }
@@ -61,6 +63,7 @@ if [ $# -lt 5 ] || [ "$1 $2 $3 $5" != "run --quiet -p --" ]; then
 fi
 package=$4
 shift 5
+pwd -P >>"${STUB_CWD_LOG:?set it to the file recording where each call ran}"
 exec "${0%/*}/../built/$package" "$@"
 EOF
 chmod 0755 "$T/bin/cargo"
@@ -208,7 +211,8 @@ FLEET_ROOM='!fleet:example.test'
 # run_case NAME [VAR=value ...] — one wrapper run for host `t`, in an empty
 # environment plus the defaults below; a later VAR=value replaces a default.
 # The outcome lands in $CASE: stdout, stderr, status, socket (the requests the
-# stand-in daemon received) and, if the provisioner kept it, password.
+# stand-in daemon received), cwd (where each cargo call ran) and, if the
+# provisioner kept it, password.
 run_case() {
 	CASE="$T/$1"
 	mkdir -p "$CASE/tmp"
@@ -220,6 +224,7 @@ run_case() {
 		SAFEHOUSE_ADMIN_USERNAME=admin SAFEHOUSE_ADMIN_PASSWORD=admin-fixture \
 		SAFEHOUSE_ADMIN_ROOM="$ADMIN_ROOM" PROVISION_PASSWORD_FILE="$CASE/password" \
 		SAFEHOUSE_INVITE_SOCKET="$SHORT/$name.sock" SAFEHOUSE_FLEET_ROOM="$FLEET_ROOM" \
+		STUB_CWD_LOG="$CASE/cwd" \
 		"$@" \
 		"$PYTHON" "$T/run-case.py" "$CASE" bash "$WRAPPER" --host t ||
 		fail "$name: the fixture itself failed"
@@ -227,16 +232,26 @@ run_case() {
 
 show() { tail -n +1 "$CASE/stdout" "$CASE/stderr" "$CASE/socket" >&2; }
 
-# minted LABEL LOCALPART — the run succeeded and handed the caller the
-# localpart and the private password file, whose value reached neither stream.
+# minted LABEL LOCALPART [HANDOFF] — the run succeeded and handed the caller the
+# localpart and the private password file (the case's own unless HANDOFF names
+# it), whose value reached neither stream.
 minted() {
+	local handoff=${3:-$CASE/password}
 	[ "$(cat "$CASE/status")" = 0 ] || { show; fail "$1: the wrapper exited $(cat "$CASE/status")"; }
 	[ "$(grep -E '^(USERNAME|PASSWORD_FILE)=' "$CASE/stdout")" = "USERNAME=$2
-PASSWORD_FILE=$CASE/password" ] || { show; fail "$1: wrong machine-readable lines for the caller"; }
-	[ -s "$CASE/password" ] || fail "$1: no password was handed off"
-	[ "$(find "$CASE/password" -perm 0600)" = "$CASE/password" ] || fail "$1: the password file is not 0600"
-	if grep -qF -f "$CASE/password" "$CASE/stdout" "$CASE/stderr"; then
+PASSWORD_FILE=$handoff" ] || { show; fail "$1: wrong machine-readable lines for the caller"; }
+	[ -s "$handoff" ] || fail "$1: no password was handed off"
+	[ "$(find "$handoff" -perm 0600)" = "$handoff" ] || fail "$1: the password file is not 0600"
+	if grep -qF -f "$handoff" "$CASE/stdout" "$CASE/stderr"; then
 		fail "$1: the password reached a stream"
+	fi
+}
+
+# ran_in LABEL N — each of the stub's N calls ran in the checkout, ROOT.
+ran_in() {
+	if [ "$(wc -l <"$CASE/cwd")" -ne "$2" ] || [ "$(sort -u "$CASE/cwd")" != "$ROOT" ]; then
+		show
+		fail "$1: cargo ran in $(tr '\n' ' ' <"$CASE/cwd"), expected $ROOT for all $2 calls"
 	fi
 }
 
@@ -261,6 +276,7 @@ label="server name unlike the URL host"
 run_case plain
 minted "$label" safehoused-t
 invited "$label" '@safehoused-t:example.test'
+ran_in "$label" 2
 grep -qF "invited @safehoused-t:example.test to $FLEET_ROOM" "$CASE/stdout" ||
 	{ show; fail "$label: the wrapper did not report the invite"; }
 pass "$label: the account the homeserver created is the one invited"
@@ -354,7 +370,25 @@ if grep -q 'your-server' "$CASE/stdout" "$CASE/stderr"; then
 fi
 pass "$label: the manual command names the account in full"
 
-# --- 5. a help flag is never an option's value (issue #711) -------------------
+# --- 5. the checkout is the one the script's path leads to ---------------------
+# A logical cd would cancel `link/..` and find the caller's scripts directory
+# (#764). The shared parser and both cargo calls belong to the linked checkout.
+# A relative password file still belongs to the caller.
+mkdir -p "$T/caller/scripts" "$T/caller/spikes/provision-host" "$T/caller/handoff"
+: >"$T/caller/spikes/provision-host/Cargo.toml"
+ln -s "$ROOT/docs" "$T/caller/link"
+(
+	cd -P "$T/caller"
+	linked=link/../scripts/provision-host.sh
+	label="run as $linked"
+	WRAPPER="$linked" run_case linked PROVISION_PASSWORD_FILE=handoff/password
+	minted "$label" safehoused-t "$PWD/handoff/password"
+	invited "$label" '@safehoused-t:example.test'
+	ran_in "$label" 2
+	pass "$label: both cargo calls run in the linked checkout and the caller gets the handoff"
+)
+
+# --- 6. a help flag is never an option's value (issue #711) -------------------
 # `--host --help` used to mint or deactivate an account for a host called
 # "--help", and `--user retired-bot --host --help` deactivated retired-bot.
 # Both wrappers run here with dummy admin settings and a cargo that only
@@ -424,6 +458,17 @@ called "$label" 'deactivate host=studio user=retired-bot'
 args_case bash "$TEARDOWN" --host studio --user retired-bot
 called "deprovision-host.sh --host studio --user retired-bot" 'deactivate host=studio user=retired-bot'
 pass "$label: one deactivate call for retired-bot, in either order"
+
+# Both wrappers must still find host-args.sh through the link with CDPATH set.
+(
+	cd "$T/caller"
+	for script in provision-host.sh deprovision-host.sh; do
+		label="link/../scripts/$script --host --help with CDPATH set"
+		args_case CDPATH=. bash "link/../scripts/$script" --host --help
+		refused "$label" --host --help
+		pass "$label: refused before cargo"
+	done
+)
 
 for flag in --help -h; do
 	label="provision-host.sh --host $flag"
