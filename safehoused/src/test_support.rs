@@ -4,6 +4,8 @@
 //! per-module copies (#105).
 
 use std::{
+    alloc::{GlobalAlloc, Layout, System},
+    cell::Cell,
     io::ErrorKind,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
@@ -25,6 +27,49 @@ use crate::{
 // `tests/state_dir_lock.rs` can compile the same file (#745).
 mod scratch_dir;
 pub(crate) use scratch_dir::{tempdir, tempdir_in};
+
+/// Counts the calling thread's allocator requests, so a test can pin how
+/// many a piece of work makes without seeing the tests running beside it
+/// (#561). The same arrangement as `safehouse-mcp`'s guard tests.
+struct CountingAllocator;
+
+thread_local! {
+    static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+}
+
+#[global_allocator]
+static ALLOCATOR: CountingAllocator = CountingAllocator;
+
+// SAFETY: every request is forwarded unchanged to `System`; the counter
+// is a thread-local `Cell` with no destructor, so touching it allocates
+// nothing and is valid for the whole life of the thread.
+unsafe impl GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        ALLOCATIONS.set(ALLOCATIONS.get() + 1);
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        ALLOCATIONS.set(ALLOCATIONS.get() + 1);
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        ALLOCATIONS.set(ALLOCATIONS.get() + 1);
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+}
+
+/// How many requests the calling thread has made of the allocator so far.
+/// Read it before and after the work being measured, on a runtime that
+/// keeps that work on the test's own thread (`#[tokio::test]`'s default).
+pub(crate) fn allocations() -> usize {
+    ALLOCATIONS.get()
+}
 
 /// A scratch directory the test owns outright, removed with everything in it
 /// when the guard drops — on the unwind from a failed assertion too.
