@@ -10,10 +10,7 @@ use matrix_sdk::{
     ruma::{
         events::{
             room::{
-                message::{
-                    FileMessageEventContent, MessageType, SyncRoomMessageEvent,
-                    TextMessageEventContent,
-                },
+                message::{FileMessageEventContent, MessageType, SyncRoomMessageEvent},
                 MediaSource,
             },
             AnySyncMessageLikeEvent, AnySyncTimelineEvent,
@@ -26,7 +23,6 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use super::ensure_encrypted;
-use crate::envelope;
 
 /// Largest file `send_file` accepts and `fetch_file` returns, decoded;
 /// advertised as `max_file_bytes` by `hello` and `status`.
@@ -97,15 +93,16 @@ pub(super) async fn send_file(req: Value, persona: &str, client: &Client) -> Res
     ensure_encrypted("send_file", &room).await?;
     let sha256 = sha256_hex(&file.data);
     let size = file.data.len();
-    // D4: one Matrix account speaks for every persona, so the caption names
-    // the sender.
-    let (plain, html) =
-        envelope::render_parts(persona, file.to.as_deref(), "file", file.caption.as_deref());
     let config = AttachmentConfig::new()
         .info(AttachmentInfo::File(BaseFileInfo {
             size: UInt::new(size as u64),
         }))
-        .caption(Some(TextMessageEventContent::html(plain, html)));
+        .caption(Some(super::upload_caption(
+            persona,
+            file.to.as_deref(),
+            "file",
+            file.caption.as_deref(),
+        )));
     let mime: mime::Mime = FILE_MIME.parse().context("file mime type")?;
     let response = room
         .send_attachment(file.filename, &mime, file.data, config)
