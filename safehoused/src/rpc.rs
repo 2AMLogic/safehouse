@@ -1684,10 +1684,11 @@ async fn handle_op(
 /// #465: the events are the caller's own parsed copy, handed over. Each row
 /// is built from its event's `content` in place rather than from a copy of
 /// it. #582: every event given becomes a row. Nothing is filtered here, so a
-/// page goes through `read_page` first.
+/// page goes through `read_page` first. #819: each event is dropped once its
+/// row is built, so none is still held while the mailbox is asked.
 pub(super) async fn read_messages(
     room_id: &str,
-    mut events: Vec<Value>,
+    events: Vec<Value>,
     own: &str,
     registry: &Registry,
 ) -> Result<Vec<Value>> {
@@ -1704,13 +1705,13 @@ pub(super) async fn read_messages(
     };
     let mut messages = Vec::with_capacity(events.len());
     let mut missing_recipients = Vec::new();
-    for parsed in &mut events {
+    for mut parsed in events {
         let mut content = parsed
             .get_mut("content")
             .map(Value::take)
             .unwrap_or_default();
         // The event is only read from here on.
-        let parsed: &Value = parsed;
+        let parsed = &parsed;
         let sender = parsed.get("sender").and_then(Value::as_str).unwrap_or("");
         // #308: a human's edit is read as the message it turns its target
         // into, before anything below looks at the body, exactly as live
@@ -1765,7 +1766,7 @@ pub(super) async fn read_messages(
                     if let Some(to) = source_id.and_then(|id| threads.recipient_of(room_id, id)) {
                         env.to = to;
                     } else if replaces.is_none() {
-                        missing_recipients.push((messages.len(), event_id));
+                        missing_recipients.push(messages.len());
                     }
                 }
                 obj.insert("envelope".into(), serde_json::to_value(env)?);
@@ -1779,13 +1780,16 @@ pub(super) async fn read_messages(
 
     // Batch cache misses so the mailbox scans the room's saved thread
     // targets once, keeping those of these events, before checking retained
-    // deliveries by event id.
-    let saved = registry
-        .recorded_thread_targets(room_id, missing_recipients.iter().filter_map(|(_, id)| *id))
-        .await;
-    for (index, event_id) in missing_recipients {
+    // deliveries by event id. The ids are read back from the rows (#819); a
+    // row whose id is absent or no string has nothing to look up.
+    let missing_ids = missing_recipients
+        .iter()
+        .filter_map(|&index| messages[index]["event_id"].as_str());
+    let saved = registry.recorded_thread_targets(room_id, missing_ids).await;
+    for index in missing_recipients {
         let row = &mut messages[index];
-        if let Some(target) = event_id.and_then(|id| saved.get(id)) {
+        let target = row["event_id"].as_str().and_then(|id| saved.get(id));
+        if let Some(target) = target {
             row["envelope"]["to"] = json!(target.persona);
         } else if row.get("thread_root").is_some() {
             // No record places this reply. A main-timeline row is already
@@ -5152,14 +5156,25 @@ mod tests {
             .unwrap();
         let early = human_message("$early", Some("$root"), "use the 2024 figures");
         let missing = human_message("$missing", Some("$root"), "what about 2023?");
-        let rows = read_messages(TEST_ROOM, vec![missing, early.clone()], "@bot:x", &registry)
+        // #819: a reply whose id is absent or no string gives the lookup no
+        // key. It is still unplaced, and must not shift its neighbours.
+        let mut no_id = human_message("$gone", Some("$root"), "and 2022?");
+        no_id.as_object_mut().unwrap().remove("event_id");
+        let mut odd_id = human_message("$gone", Some("$root"), "and 2021?");
+        odd_id["event_id"] = json!(7);
+        let page = vec![missing, no_id, odd_id, early.clone()];
+        let rows = read_messages(TEST_ROOM, page, "@bot:x", &registry)
             .await
             .unwrap();
-        assert_eq!(rows[0]["event_id"], "$missing");
-        assert_eq!(rows[0]["routing"], "unresolved");
-        assert_eq!(rows[1]["event_id"], "$early");
-        assert_eq!(rows[1]["envelope"]["to"], "research_agent");
-        assert!(rows[1].get("routing").is_none(), "{}", rows[1]);
+        assert_eq!(rows.len(), 4);
+        for (row, id) in rows.iter().zip([json!("$missing"), Value::Null, json!(7)]) {
+            assert_eq!(row.get("event_id"), Some(&id));
+            assert_eq!(row["envelope"]["to"], "*");
+            assert_eq!(row["routing"], "unresolved");
+        }
+        assert_eq!(rows[3]["event_id"], "$early");
+        assert_eq!(rows[3]["envelope"]["to"], "research_agent");
+        assert!(rows[3].get("routing").is_none(), "{}", rows[3]);
         assert!(
             registry
                 .threads

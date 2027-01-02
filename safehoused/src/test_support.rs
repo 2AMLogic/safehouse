@@ -3,6 +3,8 @@
 //! [`tempdir`] lives in exactly one place instead of drifting between
 //! per-module copies (#105).
 
+pub(crate) mod refused;
+
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::Cell,
@@ -262,6 +264,24 @@ pub(crate) fn element_edit(target: &str, new_body: &str) -> Value {
 mod tests {
     use super::*;
     use crate::transcribe::{self, Transcription};
+
+    #[test]
+    fn refused_endpoint_reserves_the_port_and_refuses_connections() {
+        use std::net::{TcpListener, TcpStream};
+
+        let (socket, url) = refused::endpoint();
+        let addr = socket.local_addr().unwrap();
+        assert!(addr.ip().is_loopback());
+        assert_eq!(url, format!("http://{addr}"));
+        assert_eq!(
+            TcpListener::bind(addr).unwrap_err().kind(),
+            ErrorKind::AddrInUse
+        );
+        assert_eq!(
+            TcpStream::connect(addr).unwrap_err().kind(),
+            ErrorKind::ConnectionRefused
+        );
+    }
 
     fn mode(path: &Path) -> u32 {
         std::fs::metadata(path).unwrap().permissions().mode() & 0o7777
