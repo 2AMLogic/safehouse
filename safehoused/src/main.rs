@@ -545,7 +545,12 @@ async fn run() -> Result<()> {
     let transcriber = config
         .transcribe
         .take()
-        .map(|cfg| Transcriber::open(cfg).context("initializing transcription"))
+        .map(|cfg| {
+            // For the startup log: `open` expands the command it describes.
+            let description = cfg.describe();
+            let transcriber = Transcriber::open(cfg).context("initializing transcription")?;
+            Ok::<_, anyhow::Error>((transcriber, description))
+        })
         .transpose()?;
     let synthesizer = config
         .tts
@@ -603,11 +608,9 @@ async fn run() -> Result<()> {
     // state store opened with `store_passphrase`) and the background worker
     // that transcribes old voice notes the `read` op queues, one at a time.
     let transcriber: TranscribeHandle = match transcriber {
-        Some(transcriber) => {
-            println!(
-                "safehoused: voice-note transcription enabled: {}",
-                transcriber.describe()
-            );
+        Some((transcriber, description)) => {
+            println!("safehoused: voice-note transcription enabled: {description}");
+            drop(description);
             let store = TranscriptStore::open(client.clone(), &secrets.store_passphrase)
                 .await
                 .context("opening the transcript store")?;
