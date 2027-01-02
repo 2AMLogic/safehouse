@@ -52,6 +52,10 @@ mod guard;
 mod media;
 mod send_image;
 
+#[cfg(test)]
+#[path = "../tests/common/media_fixture.rs"]
+mod media_fixture;
+
 use std::{
     env,
     io::{BufRead, BufReader, BufWriter, ErrorKind, IsTerminal, Write},
@@ -2724,6 +2728,7 @@ mod tests {
 
     // ---- opening an attachment (#366) ---------------------------------------
 
+    use crate::media_fixture::fresh_base;
     use base64::Engine as _;
     use std::os::unix::fs::PermissionsExt;
 
@@ -2786,7 +2791,7 @@ mod tests {
 
     #[test]
     fn fetch_media_output_is_the_shims_business_and_never_reaches_the_daemon() {
-        let scratch = tempfile::tempdir().unwrap();
+        let scratch = fresh_base();
         let output = scratch.path().join("new.png");
         let command = cli_command(
             "fetch-media",
@@ -2802,7 +2807,7 @@ mod tests {
     /// daemon never downloads an attachment that cannot be written.
     #[test]
     fn fetch_media_cli_refuses_to_overwrite_before_calling_the_daemon() {
-        let scratch = tempfile::tempdir().unwrap();
+        let scratch = fresh_base();
         let output = scratch.path().join("keep.png");
         std::fs::write(&output, b"original").unwrap();
 
@@ -2833,7 +2838,7 @@ mod tests {
     /// to download the whole attachment first. The link stays as it was.
     #[test]
     fn fetch_media_cli_refuses_an_output_link_that_leads_to_no_file() {
-        let scratch = tempfile::tempdir().unwrap();
+        let scratch = fresh_base();
         for link in links_to_no_file(scratch.path()) {
             let target = std::fs::read_link(&link).unwrap();
 
@@ -2860,7 +2865,7 @@ mod tests {
     /// neither value stays in the op. That holds whatever has taken the name.
     #[test]
     fn fetch_media_checks_only_the_last_output_and_sends_neither() {
-        let scratch = tempfile::tempdir().unwrap();
+        let scratch = fresh_base();
         let (file, free) = (
             scratch.path().join("keep.png"),
             scratch.path().join("new.png"),
@@ -2894,7 +2899,7 @@ mod tests {
     /// not asked for an attachment that has nowhere to go.
     #[test]
     fn fetch_media_cli_reports_an_output_it_cannot_check() {
-        let scratch = tempfile::tempdir().unwrap();
+        let scratch = fresh_base();
         let build = |output: &Path| {
             let flags = ["--event-id", "$e:x", "--output", output.to_str().unwrap()];
             cli_command("fetch-media", &flags)
@@ -3017,7 +3022,7 @@ mod tests {
 
     #[test]
     fn undelivered_fetch_media_removes_automatic_files() {
-        let scratch = tempfile::tempdir().unwrap();
+        let scratch = fresh_base();
         let frame = fetch_media_frame(1, json!({"event_id": "$shot:example.org"}));
         let pdf = media_reply("application/pdf", "report.pdf", b"%PDF-1.7");
         let long = media_reply(
@@ -3093,7 +3098,7 @@ mod tests {
                 media_reply("application/pdf", "../../report.pdf", pdf),
             ],
         );
-        let scratch = tempfile::tempdir().unwrap();
+        let scratch = fresh_base();
         let output = scratch.path().join("report.pdf");
 
         let command = cli_command(
@@ -3188,7 +3193,7 @@ mod tests {
                 &env.socket,
                 vec![json!({"ok": true, "ops": ["fetch_media"]}), reply],
             );
-            let scratch = tempfile::tempdir().unwrap();
+            let scratch = fresh_base();
             let output = scratch.path().join("out.bin");
             let command = cli_command(
                 "fetch-media",
