@@ -1012,6 +1012,7 @@ impl Drop for Running {
 
 #[cfg(test)]
 mod tests {
+    use futures_util::FutureExt as _;
     use serde_json::json;
 
     use super::*;
@@ -1707,18 +1708,20 @@ mod tests {
         let t = Transcriber::open(cfg(&["/bin/cat"])).unwrap();
         let note = voice_note(Some(1_000), None);
         let guard = LiveGuard::enter(&t.live);
-        let backfill = {
-            let t = t.clone();
-            let note = note.clone();
-            tokio::spawn(async move { t.transcribe_backfill(&note, || fetch_ok(b"old")).await })
-        };
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        let mut backfill = std::pin::pin!(t.transcribe_backfill(&note, || async {
+            assert_eq!(
+                *t.live.borrow(),
+                0,
+                "the backfill began its download beside a live note"
+            );
+            fetch_ok(b"old").await
+        }));
         assert!(
-            !backfill.is_finished(),
+            backfill.as_mut().now_or_never().is_none(),
             "the backfill ran beside a live note"
         );
         drop(guard);
-        let out = backfill.await.unwrap();
+        let out = backfill.await;
         assert!(matches!(out, Transcription::Transcribed { .. }), "{out:?}");
     }
 
