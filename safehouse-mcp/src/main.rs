@@ -52,9 +52,13 @@ mod guard;
 mod media;
 mod send_image;
 
+#[cfg(test)]
+#[path = "../tests/common/media_fixture.rs"]
+mod media_fixture;
+
 use std::{
     env,
-    io::{BufRead, BufReader, BufWriter, IsTerminal, Write},
+    io::{BufRead, BufReader, BufWriter, ErrorKind, IsTerminal, Write},
     path::{Path, PathBuf},
 };
 
@@ -639,13 +643,26 @@ fn build_cli_op(sub: &str, flags: Result<Flags<'_>>) -> Result<Option<CliCommand
             // Taken back out of the op: the path is the shim's, not the daemon's.
             if let Some(Value::String(path)) = op.as_object_mut().and_then(|op| op.remove("output"))
             {
-                // Refused here, before the daemon downloads anything. The
-                // write itself is create-new too (`media.rs`), so a file that
+                // Refused here, before the daemon downloads anything. It is
+                // the name that must be free, so the entry itself is looked
+                // at and a link is not followed (#657): one that dangles or
+                // loops leads to no file and still holds the name. The write
+                // itself is create-new too (`media.rs`), so an entry that
                 // appears in between is still left alone.
-                anyhow::ensure!(
-                    !Path::new(&path).exists(),
-                    "fetch-media: refusing to overwrite {path}, which already exists"
-                );
+                match std::fs::symlink_metadata(&path) {
+                    Ok(_) => {
+                        bail!("fetch-media: refusing to overwrite {path}, which already exists")
+                    }
+                    // Free, or under a directory that is missing, which the
+                    // write reports.
+                    Err(err) if err.kind() == ErrorKind::NotFound => {}
+                    // Not known to be free. Said now, with the path, and
+                    // not after a download.
+                    Err(err) => {
+                        return Err(err)
+                            .with_context(|| format!("fetch-media: checking --output {path}"))
+                    }
+                }
                 output = Some(PathBuf::from(path));
             }
             op
@@ -1832,8 +1849,8 @@ mod tests {
     // ---- `status` needs no persona (#300) ---------------------------------
 
     /// `daemon_call` reads all three settings before spawning the connect
-    /// thread. An inherited timeout could prevent it from ever connecting,
-    /// leaving a fixture waiting in `accept` (#725).
+    /// thread. An invalid inherited timeout would fail the call before it
+    /// could reach either kind of fixture (#725).
     pub(super) mod daemon_env {
         use std::{cell::RefCell, env::VarError, ffi::OsString};
 
@@ -1862,8 +1879,9 @@ mod tests {
     /// Limit the number of file descriptors used by parallel socket tests.
     static SOCKET_LOCK: Mutex<()> = Mutex::new(());
 
-    /// Owns this thread's settings, the socket file and the worker that
-    /// [`SocketEnv::serve`] starts, even if a test assertion fails.
+    /// Owns this thread's settings, the socket file and the worker started by
+    /// [`SocketEnv::serve`] or [`SocketEnv::serve_once`]. Cleans up all three
+    /// on drop, even if a test assertion fails.
     struct SocketEnv {
         socket: PathBuf,
         worker: Option<JoinHandle<()>>,
@@ -1898,12 +1916,49 @@ mod tests {
             &mut self,
             mut reply: impl FnMut(&Value) -> Value + Send + 'static,
         ) -> Arc<Mutex<Vec<Value>>> {
+            self.listen(false, move |request| Some(reply(request)))
+        }
+
+        /// A one-shot stand-in for `safehoused`: it takes one connection and
+        /// answers the requests on it with `replies`, in order. The first
+        /// request past the script is logged and gets the end of the stream
+        /// for an answer, so a client that sends more than the daemon was
+        /// told to answer gets no reply and the test sees every request it
+        /// sent. A second connection is refused: an `ack` cannot get through.
+        ///
+        /// #759: the worker is this guard's, like the one [`SocketEnv::serve`]
+        /// starts, so a test that fails before it connects leaves no listener
+        /// and no thread behind. Drop the guard before reading the log. The
+        /// worker logs a request before it answers, so one that follows the
+        /// last reply may still be on its way in when the client returns, and
+        /// the drop waits for it.
+        fn serve_once(&mut self, replies: Vec<Value>) -> Arc<Mutex<Vec<Value>>> {
+            let mut replies = replies.into_iter();
+            self.listen(true, move |_| replies.next())
+        }
+
+        /// Binds the socket and starts the worker that both fixtures share.
+        /// A request is logged and then answered with what `reply` returns for
+        /// it, and `None` closes the connection instead. With `once` the first
+        /// connection is the only one, and a reply that cannot be written is
+        /// a panic, which the guard reports: the test was counting on it.
+        fn listen(
+            &mut self,
+            once: bool,
+            mut reply: impl FnMut(&Value) -> Option<Value> + Send + 'static,
+        ) -> Arc<Mutex<Vec<Value>>> {
             let listener = UnixListener::bind(&self.socket).expect("bind fixture socket");
             let requests = Arc::new(Mutex::new(Vec::new()));
             let seen = requests.clone();
             self.worker = Some(std::thread::spawn(move || {
-                for stream in listener.incoming() {
-                    let stream = stream.expect("accept fixture connection");
+                let mut listener = Some(listener);
+                while let Some(open) = &listener {
+                    let (stream, _) = open.accept().expect("accept fixture connection");
+                    if once {
+                        // Closed before the first reply, so that whoever has
+                        // a reply finds the next connection refused.
+                        listener = None;
+                    }
                     let mut reader = BufReader::new(&stream);
                     let mut frames = 0;
                     loop {
@@ -1917,8 +1972,11 @@ mod tests {
                             serde_json::from_str(&line).expect("fixture request is json");
                         let answer = reply(&request);
                         seen.lock().unwrap().push(request);
-                        if writeln!(&stream, "{answer}").is_err() {
-                            break;
+                        let Some(answer) = answer else { break };
+                        match writeln!(&stream, "{answer}") {
+                            Ok(()) => {}
+                            Err(err) if once => panic!("write fixture reply: {err}"),
+                            Err(_) => break,
                         }
                     }
                 }
@@ -1933,7 +1991,8 @@ mod tests {
             // before the path is unlinked: by a connection with no frame on
             // it, closed before the join so that the worker reads its end.
             // A refused connection means nothing is listening: the worker has
-            // ended by itself and can be joined. After any other failure it
+            // ended by itself, or is a one-shot that has taken its connection
+            // and ends with it, and can be joined. After any other failure it
             // is still in `accept`, and a join would never return.
             let stopped = self.worker.take().map(|worker| {
                 match UnixStream::connect(&self.socket).map(drop) {
@@ -1955,33 +2014,6 @@ mod tests {
                 Some(Ok(Ok(()))) | None => {}
             }
         }
-    }
-
-    /// A one-shot stand-in for `safehoused` on a temp socket: accepts one
-    /// connection, answers the first `replies.len()` requests with those
-    /// values in order, then closes — so a client that sends more than the
-    /// daemon was told to answer gets no reply and the test sees every
-    /// request it sent.
-    fn spawn_daemon_fixture(socket: &Path, replies: Vec<Value>) -> JoinHandle<Vec<Value>> {
-        let listener = UnixListener::bind(socket).expect("bind fixture socket");
-        std::thread::spawn(move || {
-            let (stream, _) = listener.accept().expect("accept fixture connection");
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let mut writer = stream;
-            let mut seen = Vec::new();
-            loop {
-                let mut line = String::new();
-                if reader.read_line(&mut line).unwrap_or(0) == 0 {
-                    break;
-                }
-                seen.push(serde_json::from_str(&line).expect("fixture request is json"));
-                match replies.get(seen.len() - 1) {
-                    Some(reply) => writeln!(writer, "{reply}").unwrap(),
-                    None => break,
-                }
-            }
-            seen
-        })
     }
 
     #[test]
@@ -2012,6 +2044,29 @@ mod tests {
         }
     }
 
+    /// #725: exercise cleanup and a real handshake with all three variables
+    /// set, without changing the environment of other tests in this process.
+    #[test]
+    fn socket_tests_ignore_inherited_daemon_settings() {
+        let child = std::process::Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::socket_settings_are_local_to_the_fixture_thread",
+                "tests::read_still_requires_an_accepted_handshake",
+            ])
+            .env("SAFEHOUSED_SOCKET", "/dev/null")
+            .env("SAFEHOUSE_PERSONA", "inherited")
+            .env(deadline::ENV_VAR, "invalid")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            child.status.success() && stdout.contains("2 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+    }
+
     /// #576: the worker ends with its guard, and with it the listener and the
     /// worker's hold on the log. That is so after a failed assertion too, and
     /// the same path can then be served again.
@@ -2037,6 +2092,102 @@ mod tests {
             assert_eq!(outcome.is_err(), fails);
             assert_eq!(Arc::strong_count(&kept.unwrap()), 1);
         }
+
+        // #759: a scripted worker that nothing connected to ends the same
+        // way. It is still waiting for its one connection when the guard goes.
+        for fails in [true, false] {
+            let mut kept = None;
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut env = SocketEnv::new("guard-once", Some("reader_agent"));
+                kept = Some(env.serve_once(vec![json!({"ok": true})]));
+                assert!(!fails, "a failed assertion");
+            }));
+
+            assert_eq!(outcome.is_err(), fails);
+            let requests = kept.unwrap();
+            assert_eq!(Arc::strong_count(&requests), 1);
+            assert!(requests.lock().unwrap().is_empty());
+        }
+    }
+
+    /// #759: a scripted socket answers its script in order, on the first
+    /// connection and on no other. The first request past the script is
+    /// logged and gets the end of the stream, not a reply.
+    #[test]
+    fn a_scripted_socket_answers_its_script_on_one_connection() {
+        let mut env = SocketEnv::new("scripted", None);
+        let requests = env.serve_once(vec![json!({"reply": 1}), json!({"reply": 2})]);
+        {
+            let stream = UnixStream::connect(&env.socket).unwrap();
+            let mut reader = BufReader::new(&stream);
+            let mut ask = |op: &str| {
+                writeln!(&stream, "{}", json!({"op": op})).unwrap();
+                let mut answer = String::new();
+                reader.read_line(&mut answer).unwrap();
+                answer
+            };
+
+            assert_eq!(ask("first"), "{\"reply\":1}\n");
+            // The `ack` after a delivered check is a second connection.
+            let second = UnixStream::connect(&env.socket).unwrap_err();
+            assert_eq!(second.kind(), std::io::ErrorKind::ConnectionRefused);
+            assert_eq!(ask("second"), "{\"reply\":2}\n");
+            assert_eq!(ask("third"), "", "a request past the script gets no reply");
+        }
+
+        drop(env);
+        assert_eq!(Arc::strong_count(&requests), 1);
+        let requests = requests.lock().unwrap();
+        let ops: Vec<&Value> = requests.iter().map(|r| &r["op"]).collect();
+        assert_eq!(ops, ["first", "second", "third"]);
+    }
+
+    /// #759: the log is whole once the guard has dropped, and may not be
+    /// before. A client that has its reply can send once more as it leaves,
+    /// and the worker logs that request whenever it gets to it.
+    #[test]
+    fn a_scripted_sockets_log_is_whole_once_its_guard_has_dropped() {
+        let mut env = SocketEnv::new("scripted-late", None);
+        let requests = env.serve_once(vec![json!({"ok": true})]);
+        {
+            let stream = UnixStream::connect(&env.socket).unwrap();
+            writeln!(&stream, "{}", json!({"op": "asked"})).unwrap();
+            let mut answer = String::new();
+            BufReader::new(&stream).read_line(&mut answer).unwrap();
+            assert_eq!(answer, "{\"ok\":true}\n");
+
+            // Held, the log cannot take the request that is now sent: this is
+            // what a test that reads the log first can see.
+            let log = requests.lock().unwrap();
+            writeln!(&stream, "{}", json!({"op": "unasked"})).unwrap();
+            assert_eq!(log.len(), 1);
+        }
+
+        drop(env);
+        let requests = requests.lock().unwrap();
+        let ops: Vec<&Value> = requests.iter().map(|r| &r["op"]).collect();
+        assert_eq!(ops, ["asked", "unasked"]);
+    }
+
+    /// #759: a scripted reply that cannot be written fails the test that
+    /// scripted it, through the guard. The request is in the log all the same.
+    #[test]
+    fn a_scripted_reply_that_cannot_be_written_is_reported() {
+        let mut env = SocketEnv::new("scripted-unwritten", None);
+        let requests = env.serve_once(vec![json!({"ok": true})]);
+        {
+            // The worker logs a request before it answers. Holding the log
+            // keeps the reply back until the client has gone.
+            let _log = requests.lock().unwrap();
+            let stream = UnixStream::connect(&env.socket).unwrap();
+            writeln!(&stream, "{}", json!({"op": "asked"})).unwrap();
+        }
+
+        let unwritten = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(env)))
+            .expect_err("the guard reports the reply that was not written");
+        let unwritten = unwritten.downcast_ref::<String>().unwrap();
+        assert!(unwritten.contains("write fixture reply"), "{unwritten}");
+        assert_eq!(*requests.lock().unwrap(), [json!({"op": "asked"})]);
     }
 
     /// #576: a fixture that panicked fails the test that used it, unless that
@@ -2078,17 +2229,15 @@ mod tests {
     /// in front of that.
     #[test]
     fn status_is_the_only_request_and_needs_no_persona() {
-        let env = SocketEnv::new("status-no-persona", None);
-        let daemon = spawn_daemon_fixture(
-            &env.socket,
-            vec![
-                json!({"ok": true, "id": 1, "connected": true, "last_sync_completed_secs_ago": 2}),
-            ],
-        );
+        let mut env = SocketEnv::new("status-no-persona", None);
+        let requests = env.serve_once(vec![
+            json!({"ok": true, "id": 1, "connected": true, "last_sync_completed_secs_ago": 2}),
+        ]);
 
         let (reply, _) = daemon_call(json!({"op": "status"})).expect("status needs no persona");
 
-        let seen = daemon.join().unwrap();
+        drop(env);
+        let seen = requests.lock().unwrap();
         assert_eq!(
             seen.len(),
             1,
@@ -2104,16 +2253,16 @@ mod tests {
     /// a `hello` the daemon would reject.
     #[test]
     fn status_skips_the_handshake_even_with_a_stale_persona() {
-        let env = SocketEnv::new("status-stale-persona", Some("no-longer-allowlisted"));
-        let daemon = spawn_daemon_fixture(
-            &env.socket,
-            vec![json!({"ok": true, "id": 1, "connected": false, "retry_attempt": 3})],
-        );
+        let mut env = SocketEnv::new("status-stale-persona", Some("no-longer-allowlisted"));
+        let requests = env.serve_once(vec![
+            json!({"ok": true, "id": 1, "connected": false, "retry_attempt": 3}),
+        ]);
 
         let (reply, _) =
             daemon_call(json!({"op": "status"})).expect("a stale persona must not block status");
 
-        let seen = daemon.join().unwrap();
+        drop(env);
+        let seen = requests.lock().unwrap();
         assert_eq!(
             seen.len(),
             1,
@@ -2145,17 +2294,17 @@ mod tests {
     /// handshake — and a daemon that rejects the `hello` never sees the op.
     #[test]
     fn read_still_requires_an_accepted_handshake() {
-        let env = SocketEnv::new("read-rejected-hello", Some("stale"));
-        let daemon = spawn_daemon_fixture(
-            &env.socket,
-            vec![json!({"ok": false, "id": 0, "error": "persona \"stale\" not in allowlist"})],
-        );
+        let mut env = SocketEnv::new("read-rejected-hello", Some("stale"));
+        let requests = env.serve_once(vec![
+            json!({"ok": false, "id": 0, "error": "persona \"stale\" not in allowlist"}),
+        ]);
 
         let err = daemon_call(json!({"op": "read", "room": "fleet-ops"}))
             .unwrap_err()
             .to_string();
 
-        let seen = daemon.join().unwrap();
+        drop(env);
+        let seen = requests.lock().unwrap();
         assert!(err.contains("daemon rejected persona"), "{err}");
         assert_eq!(
             seen.len(),
@@ -2697,21 +2846,21 @@ mod tests {
     /// The reply is already out, so a failed `ack` is not a failed check.
     #[test]
     fn a_failed_acknowledgement_does_not_fail_the_delivered_check() {
-        let env = SocketEnv::new("ack-fails", Some("writer_agent"));
-        let daemon = spawn_daemon_fixture(
-            &env.socket,
-            vec![
-                json!({"ok": true, "ops": ["check", "ack"]}),
-                json!({"ok": true, "messages": ["$a"], "ack_token": "t"}),
-            ],
-        );
+        let mut env = SocketEnv::new("ack-fails", Some("writer_agent"));
+        let requests = env.serve_once(vec![
+            json!({"ok": true, "ops": ["check", "ack"]}),
+            json!({"ok": true, "messages": ["$a"], "ack_token": "t"}),
+        ]);
         let mut out = Vec::new();
 
         // The fixture serves one connection, so the `ack` cannot get through.
         assert!(cli_check(&["--consume"], &mut out).unwrap());
 
         assert!(String::from_utf8(out).unwrap().contains("$a"));
-        assert_eq!(daemon.join().unwrap()[1]["peek"], true);
+        drop(env);
+        let seen = requests.lock().unwrap();
+        assert_eq!(seen.len(), 2, "the ack must not get through: {seen:?}");
+        assert_eq!(seen[1]["peek"], true);
     }
 
     #[test]
@@ -2766,6 +2915,7 @@ mod tests {
 
     // ---- opening an attachment (#366) ---------------------------------------
 
+    use crate::media_fixture::fresh_base;
     use base64::Engine as _;
     use std::os::unix::fs::PermissionsExt;
 
@@ -2828,7 +2978,7 @@ mod tests {
 
     #[test]
     fn fetch_media_output_is_the_shims_business_and_never_reaches_the_daemon() {
-        let scratch = tempfile::tempdir().unwrap();
+        let scratch = fresh_base();
         let output = scratch.path().join("new.png");
         let command = cli_command(
             "fetch-media",
@@ -2844,7 +2994,7 @@ mod tests {
     /// daemon never downloads an attachment that cannot be written.
     #[test]
     fn fetch_media_cli_refuses_to_overwrite_before_calling_the_daemon() {
-        let scratch = tempfile::tempdir().unwrap();
+        let scratch = fresh_base();
         let output = scratch.path().join("keep.png");
         std::fs::write(&output, b"original").unwrap();
 
@@ -2859,29 +3009,119 @@ mod tests {
         assert_eq!(std::fs::read(&output).unwrap(), b"original");
     }
 
+    /// Two links that lead to no file: one dangles and one names itself. Each
+    /// still holds its name, which only a look at the entry itself shows.
+    fn links_to_no_file(dir: &Path) -> [PathBuf; 2] {
+        [("dangling.png", "missing.png"), ("loop.png", "loop.png")].map(|(name, target)| {
+            let link = dir.join(name);
+            std::os::unix::fs::symlink(target, &link).unwrap();
+            assert!(!link.exists(), "{name} leads to a file");
+            link
+        })
+    }
+
+    /// #657: the name is what must be free, so a link that leads to no file
+    /// is refused as a file is, before the socket is opened. The daemon used
+    /// to download the whole attachment first. The link stays as it was.
+    #[test]
+    fn fetch_media_cli_refuses_an_output_link_that_leads_to_no_file() {
+        let scratch = fresh_base();
+        for link in links_to_no_file(scratch.path()) {
+            let target = std::fs::read_link(&link).unwrap();
+
+            let err = cli_command(
+                "fetch-media",
+                &["--event-id", "$x:e", "--output", link.to_str().unwrap()],
+            )
+            .unwrap_err()
+            .to_string();
+
+            assert_eq!(
+                err,
+                format!(
+                    "fetch-media: refusing to overwrite {}, which already exists",
+                    link.display()
+                )
+            );
+            assert_eq!(std::fs::read_link(&link).unwrap(), target);
+        }
+        assert_eq!(entries(scratch.path()), ["dangling.png", "loop.png"]);
+    }
+
     /// A repeated `--output` keeps its last value, the only one checked, and
-    /// neither value stays in the op.
+    /// neither value stays in the op. That holds whatever has taken the name.
     #[test]
     fn fetch_media_checks_only_the_last_output_and_sends_neither() {
-        let scratch = tempfile::tempdir().unwrap();
-        let (taken, free) = (
+        let scratch = fresh_base();
+        let (file, free) = (
             scratch.path().join("keep.png"),
             scratch.path().join("new.png"),
         );
-        std::fs::write(&taken, b"original").unwrap();
+        std::fs::write(&file, b"original").unwrap();
+        let [dangling, looping] = links_to_no_file(scratch.path());
         let build = |first: &Path, last: &Path| {
             let (first, last) = (first.to_str().unwrap(), last.to_str().unwrap());
             let flags = ["--event-id", "$e:x", "--output", first, "--output", last];
             cli_command("fetch-media", &flags)
         };
 
-        let command = build(&taken, &free).unwrap().unwrap();
-        assert_eq!(command.op, json!({"op": "fetch_media", "event_id": "$e:x"}));
-        assert_eq!(command.output.as_deref(), Some(free.as_path()));
+        for taken in [&file, &dangling, &looping] {
+            let command = build(taken, &free).unwrap().unwrap();
+            assert_eq!(command.op, json!({"op": "fetch_media", "event_id": "$e:x"}));
+            assert_eq!(command.output.as_deref(), Some(free.as_path()));
 
-        let err = build(&free, &taken).unwrap_err().to_string();
-        assert!(err.contains("refusing to overwrite"), "{err}");
-        assert_eq!(std::fs::read(&taken).unwrap(), b"original");
+            let err = build(&free, taken).unwrap_err().to_string();
+            assert!(err.contains("refusing to overwrite"), "{taken:?}: {err}");
+        }
+        assert_eq!(std::fs::read(&file).unwrap(), b"original");
+        assert_eq!(
+            entries(scratch.path()),
+            ["dangling.png", "keep.png", "loop.png"]
+        );
+    }
+
+    /// Only a name found to be absent counts as free. Under a directory that
+    /// is missing it is passed on, and the write reports it as before. Any
+    /// other failure to look is reported here with the path, so the daemon is
+    /// not asked for an attachment that has nowhere to go.
+    #[test]
+    fn fetch_media_cli_reports_an_output_it_cannot_check() {
+        let scratch = fresh_base();
+        let build = |output: &Path| {
+            let flags = ["--event-id", "$e:x", "--output", output.to_str().unwrap()];
+            cli_command("fetch-media", &flags)
+        };
+        let unchecked = |output: &Path| {
+            let err = build(output).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!("fetch-media: checking --output {}", output.display())
+            );
+            let cause = err.root_cause().downcast_ref::<std::io::Error>();
+            cause.expect("the error from the file system").kind()
+        };
+
+        let orphan = scratch.path().join("missing").join("new.png");
+        assert_eq!(build(&orphan).unwrap().unwrap().output, Some(orphan));
+
+        let file = scratch.path().join("keep.png");
+        std::fs::write(&file, b"original").unwrap();
+        assert_eq!(
+            unchecked(&file.join("new.png")),
+            std::io::ErrorKind::NotADirectory
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), b"original");
+
+        // Root may search any directory, so there is nothing to refuse.
+        if !rustix::process::geteuid().is_root() {
+            let locked = scratch.path().join("locked");
+            std::fs::create_dir(&locked).unwrap();
+            let mode = |mode| std::fs::set_permissions(&locked, PermissionsExt::from_mode(mode));
+            mode(0o000).unwrap();
+            let kind = unchecked(&locked.join("new.png"));
+            mode(0o700).unwrap();
+            assert_eq!(kind, std::io::ErrorKind::PermissionDenied);
+        }
     }
 
     /// #366, against a stub daemon: the tool asks for that `event_id` (and
@@ -2889,19 +3129,17 @@ mod tests {
     /// untrusted room content and never as the base64 the daemon sent.
     #[test]
     fn fetch_media_tool_returns_an_image_as_image_content() {
-        let env = SocketEnv::new("fetch-image", Some("reader_agent"));
+        let mut env = SocketEnv::new("fetch-image", Some("reader_agent"));
         let png = b"\x89PNG\r\n\x1a\n\x00\x01".as_slice();
-        let daemon = spawn_daemon_fixture(
-            &env.socket,
-            vec![
-                json!({"ok": true, "ops": ["fetch_media"]}),
-                media_reply("image/png", "../../shot.png", png),
-            ],
-        );
+        let requests = env.serve_once(vec![
+            json!({"ok": true, "ops": ["fetch_media"]}),
+            media_reply("image/png", "../../shot.png", png),
+        ]);
 
         let result = fetch_media_call(json!({"event_id": "$shot:example.org", "room": "ops"}));
 
-        let seen = daemon.join().unwrap();
+        drop(env);
+        let seen = requests.lock().unwrap();
         assert_eq!(seen[1]["op"], json!("fetch_media"));
         assert_eq!(seen[1]["event_id"], json!("$shot:example.org"));
         assert_eq!(seen[1]["room"], json!("ops"));
@@ -2928,14 +3166,11 @@ mod tests {
 
     #[test]
     fn fetch_media_rejects_non_string_rooms_before_contacting_the_daemon() {
-        let env = SocketEnv::new("fetch-room", Some("reader_agent"));
-        let daemon = spawn_daemon_fixture(
-            &env.socket,
-            vec![
-                json!({"ok": true, "ops": ["fetch_media"]}),
-                media_reply("text/plain", "notes.txt", b"notes"),
-            ],
-        );
+        let mut env = SocketEnv::new("fetch-room", Some("reader_agent"));
+        let requests = env.serve_once(vec![
+            json!({"ok": true, "ops": ["fetch_media"]}),
+            media_reply("text/plain", "notes.txt", b"notes"),
+        ]);
         let invalid = [json!(42), Value::Null, json!(false), json!([]), json!({})];
         let mut frames = Vec::new();
         for (id, room) in invalid.iter().enumerate() {
@@ -2948,7 +3183,8 @@ mod tests {
         let mut out = Vec::new();
         serve_stdio(frames.join("\n").as_bytes(), &mut out, &env::temp_dir()).unwrap();
 
-        let seen = daemon.join().unwrap();
+        drop(env);
+        let seen = requests.lock().unwrap();
         assert_eq!(seen.len(), 2);
         assert_eq!(seen[1]["event_id"], "$good:x");
         assert!(seen[1].get("room").is_none());
@@ -2969,7 +3205,7 @@ mod tests {
 
     #[test]
     fn undelivered_fetch_media_removes_automatic_files() {
-        let scratch = tempfile::tempdir().unwrap();
+        let scratch = fresh_base();
         let frame = fetch_media_frame(1, json!({"event_id": "$shot:example.org"}));
         let pdf = media_reply("application/pdf", "report.pdf", b"%PDF-1.7");
         let long = media_reply(
@@ -2979,11 +3215,11 @@ mod tests {
         );
         for accepts_writes in [false, true] {
             for (cli, reply) in [(false, &pdf), (false, &long), (true, &pdf)] {
-                let env = SocketEnv::new("fetch-undelivered", Some("reader_agent"));
-                let daemon = spawn_daemon_fixture(
-                    &env.socket,
-                    vec![json!({"ok": true, "ops": ["fetch_media"]}), reply.clone()],
-                );
+                let mut env = SocketEnv::new("fetch-undelivered", Some("reader_agent"));
+                let requests = env.serve_once(vec![
+                    json!({"ok": true, "ops": ["fetch_media"]}),
+                    reply.clone(),
+                ]);
                 let mut closed = Closed { accepts_writes };
                 let err = if cli {
                     let command = cli_command("fetch-media", &["--event-id", "$shot:example.org"])
@@ -2993,7 +3229,8 @@ mod tests {
                 } else {
                     serve_stdio(frame.as_bytes(), &mut closed, scratch.path()).unwrap_err()
                 };
-                assert_eq!(daemon.join().unwrap().len(), 2);
+                drop(env);
+                assert_eq!(requests.lock().unwrap().len(), 2);
                 assert_eq!(
                     err.downcast_ref::<std::io::Error>().unwrap().kind(),
                     std::io::ErrorKind::BrokenPipe
@@ -3005,18 +3242,16 @@ mod tests {
 
     #[test]
     fn fetch_media_tool_returns_text_inside_the_fence() {
-        let env = SocketEnv::new("fetch-text", Some("reader_agent"));
-        let daemon = spawn_daemon_fixture(
-            &env.socket,
-            vec![
-                json!({"ok": true, "ops": ["fetch_media"]}),
-                media_reply("text/plain", "notes.txt", b"line one\nline two\n"),
-            ],
-        );
+        let mut env = SocketEnv::new("fetch-text", Some("reader_agent"));
+        let requests = env.serve_once(vec![
+            json!({"ok": true, "ops": ["fetch_media"]}),
+            media_reply("text/plain", "notes.txt", b"line one\nline two\n"),
+        ]);
 
         let result = fetch_media_call(json!({"event_id": "$n:example.org"}));
 
-        let seen = daemon.join().unwrap();
+        drop(env);
+        let seen = requests.lock().unwrap();
         assert_eq!(seen[1]["event_id"], json!("$n:example.org"));
         assert!(seen[1].get("room").is_none(), "{seen:?}");
         assert_eq!(result["isError"], json!(false));
@@ -3036,16 +3271,13 @@ mod tests {
     /// printed is the metadata and the path.
     #[test]
     fn fetch_media_cli_saves_the_bytes_and_prints_only_the_path() {
-        let env = SocketEnv::new("fetch-cli", Some("reader_agent"));
+        let mut env = SocketEnv::new("fetch-cli", Some("reader_agent"));
         let pdf = b"%PDF-1.7 stub".as_slice();
-        let daemon = spawn_daemon_fixture(
-            &env.socket,
-            vec![
-                json!({"ok": true, "ops": ["fetch_media"]}),
-                media_reply("application/pdf", "../../report.pdf", pdf),
-            ],
-        );
-        let scratch = tempfile::tempdir().unwrap();
+        let requests = env.serve_once(vec![
+            json!({"ok": true, "ops": ["fetch_media"]}),
+            media_reply("application/pdf", "../../report.pdf", pdf),
+        ]);
+        let scratch = fresh_base();
         let output = scratch.path().join("report.pdf");
 
         let command = cli_command(
@@ -3062,7 +3294,8 @@ mod tests {
         let mut out = Vec::new();
         assert!(run_cli_to("fetch-media", command, &mut out, scratch.path()).unwrap());
 
-        let seen = daemon.join().unwrap();
+        drop(env);
+        let seen = requests.lock().unwrap();
         assert_eq!(seen[1]["op"], json!("fetch_media"));
         assert!(seen[1].get("output").is_none(), "{seen:?}");
         let out = String::from_utf8(out).unwrap();
@@ -3112,15 +3345,17 @@ mod tests {
 
             // As a tool result: an error the client shows as the tool's own.
             // Each fixture owns the socket lock until dropped, so the two
-            // halves use separate sockets.
+            // halves use separate sockets. Each must have had the handshake
+            // and the request, or the error came from somewhere else.
             let result = {
-                let env = SocketEnv::new(&format!("{tag}-tool"), Some("reader_agent"));
-                let daemon = spawn_daemon_fixture(
-                    &env.socket,
-                    vec![json!({"ok": true, "ops": ["fetch_media"]}), reply.clone()],
-                );
+                let mut env = SocketEnv::new(&format!("{tag}-tool"), Some("reader_agent"));
+                let requests = env.serve_once(vec![
+                    json!({"ok": true, "ops": ["fetch_media"]}),
+                    reply.clone(),
+                ]);
                 let result = fetch_media_call(json!({"event_id": "$x:example.org"}));
-                daemon.join().unwrap();
+                drop(env);
+                assert_eq!(requests.lock().unwrap().len(), 2, "{expected}");
                 result
             };
             assert_eq!(result["isError"], json!(true), "{expected}: {result}");
@@ -3135,12 +3370,9 @@ mod tests {
 
             // Through the CLI: the daemon's own error prints as `ok: false`
             // and exits non-zero; the rest are errors. No file either way.
-            let env = SocketEnv::new(&format!("{tag}-cli"), Some("reader_agent"));
-            let daemon = spawn_daemon_fixture(
-                &env.socket,
-                vec![json!({"ok": true, "ops": ["fetch_media"]}), reply],
-            );
-            let scratch = tempfile::tempdir().unwrap();
+            let mut env = SocketEnv::new(&format!("{tag}-cli"), Some("reader_agent"));
+            let requests = env.serve_once(vec![json!({"ok": true, "ops": ["fetch_media"]}), reply]);
+            let scratch = fresh_base();
             let output = scratch.path().join("out.bin");
             let command = cli_command(
                 "fetch-media",
@@ -3155,7 +3387,8 @@ mod tests {
             .unwrap();
             let mut out = Vec::new();
             let outcome = run_cli_to("fetch-media", command, &mut out, scratch.path());
-            daemon.join().unwrap();
+            drop(env);
+            assert_eq!(requests.lock().unwrap().len(), 2, "{expected}");
             if daemon_error {
                 assert!(!outcome.unwrap(), "{expected}");
                 let printed: Value = serde_json::from_slice(&out).unwrap();
@@ -3225,24 +3458,22 @@ mod tests {
     /// with a payload large enough to cross socket read boundaries.
     #[test]
     fn fetch_media_round_trips_through_the_stdio_server() {
-        let env = SocketEnv::new("fetch-stdio", Some("reader_agent"));
+        let mut env = SocketEnv::new("fetch-stdio", Some("reader_agent"));
         let png: Vec<u8> = std::iter::once(0x89)
             .chain(b"PNG\r\n\x1a\n".iter().copied())
             .chain((0..70_000u32).map(|i| (i % 251) as u8))
             .collect();
-        let daemon = spawn_daemon_fixture(
-            &env.socket,
-            vec![
-                json!({"ok": true, "ops": ["fetch_media"]}),
-                media_reply("image/png", "shot.png", &png),
-            ],
-        );
+        let requests = env.serve_once(vec![
+            json!({"ok": true, "ops": ["fetch_media"]}),
+            media_reply("image/png", "shot.png", &png),
+        ]);
 
         let frame = fetch_media_frame(7, json!({"event_id": "$shot:example.org"}));
         let mut out = Vec::new();
         serve_stdio(frame.as_bytes(), &mut out, &env::temp_dir()).unwrap();
 
-        let seen = daemon.join().unwrap();
+        drop(env);
+        let seen = requests.lock().unwrap();
         assert_eq!(seen.len(), 2, "{seen:?}");
         assert_eq!(seen[1]["op"], json!("fetch_media"));
         let line = String::from_utf8(out).unwrap();

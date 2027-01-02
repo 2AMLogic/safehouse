@@ -217,8 +217,8 @@ pub const RECIPIENTS_PER_ROOM: usize = 1000;
 /// the source of truth; this is a local index over it, not a second copy).
 #[derive(Default)]
 pub struct ThreadState {
-    /// `(room_id, task_id)` -> the event id of that task's thread root in
-    /// that room (§2). Recorded the first time a `task_id` is seen *in that
+    /// `room_id` -> (`task_id` -> the event id of that task's thread root in
+    /// that room, §2). Recorded the first time a `task_id` is seen *in that
     /// room*; never overwritten, so every message sharing a `task_id` in a
     /// room threads under the same root.
     ///
@@ -226,7 +226,12 @@ pub struct ThreadState {
     /// `task_id` used in two rooms is two threads, and a send must never carry
     /// an `m.thread` relation to an event that doesn't exist in its own room
     /// (clients render that as an orphaned or top-level message).
-    task_roots: HashMap<(String, String), String>,
+    ///
+    /// Nested (#726) rather than keyed on a `(room_id, task_id)` tuple, so the
+    /// room id is stored once per room however many tasks share it, and a
+    /// lookup hashes the borrowed `&str`s instead of building two strings to
+    /// search.
+    task_roots: HashMap<String, HashMap<String, String>>,
     /// thread root event id -> the most recent reply observed in that
     /// thread, for the `m.in_reply_to` rich-reply fallback (§2). A thread
     /// nobody has replied to has no entry: its root is its own fallback
@@ -268,9 +273,9 @@ impl ThreadState {
     /// The thread root already recorded for `task_id` in `room_id`, if any.
     /// A root seen for the same `task_id` in another room is never returned.
     pub fn root_for_task(&self, room_id: &str, task_id: &str) -> Option<String> {
-        self.task_roots
-            .get(&(room_id.to_owned(), task_id.to_owned()))
-            .cloned()
+        // Owned, so the caller can release the thread-state lock before
+        // using the root.
+        self.task_roots.get(room_id)?.get(task_id).cloned()
     }
 
     /// The most recent event id observed in the thread rooted at
@@ -433,7 +438,9 @@ impl ThreadState {
         }
         if let Some(task_id) = &env.task_id {
             self.task_roots
-                .entry((room_id.to_owned(), task_id.clone()))
+                .entry(room_id.to_owned())
+                .or_default()
+                .entry(task_id.clone())
                 .or_insert_with(|| thread_root.to_owned());
         }
         // Only a persona-shaped `to` (never "*", never a Matrix user id) is
@@ -812,18 +819,20 @@ impl Registry {
         }
     }
 
-    /// Best-effort recovery of saved routes for a page of room history.
+    /// Best-effort recovery of saved routes for a page of room history:
+    /// those of `replay_ids` and no others (#561).
     pub async fn recorded_thread_targets<'a>(
         &self,
         room_id: &str,
         replay_ids: impl Iterator<Item = &'a str>,
     ) -> HashMap<String, crate::mailbox::ThreadTarget> {
         let replay_ids: Vec<_> = replay_ids.collect();
+        // Not passed on: to the mailbox, no ids means the whole room.
         if replay_ids.is_empty() {
             return HashMap::new();
         }
         self.mailbox
-            .thread_targets(room_id, &replay_ids)
+            .thread_targets(room_id, replay_ids)
             .await
             .unwrap_or_else(|err| {
                 eprintln!("safehoused: reading the recorded routes of {room_id} failed: {err:#}");
@@ -1029,13 +1038,8 @@ async fn handle_op(
 ) -> Result<Value> {
     match req["op"].as_str().unwrap_or("") {
         "send" => {
-            let OutboundSend {
-                env,
-                degraded_from,
-                speak,
-            } = build_send_envelope(persona, &mut req)?;
-            // #572: `to`, `body`, `task_id` and `meta` now live in `env`.
-            // Only `room` and `thread_root` are read from `req` from here on.
+            let outbound = build_send_envelope(persona, &mut req)?;
+            let env = &outbound.env;
             let room = requested_room(client, &req, "room")?;
             // D6, before any root claim, so a refusal holds nothing. Covers
             // the voice reply too.
@@ -1061,7 +1065,7 @@ async fn handle_op(
             let (known_root, relates_to, should_speak, root_claim) = loop {
                 let in_flight = {
                     let threads = registry.threads.lock().await;
-                    let (root, relation) = resolve_send_thread(&threads, room_id, &req, &env);
+                    let (root, relation) = resolve_send_thread(&threads, room_id, &outbound);
                     // No root with a `task_id` means no explicit `thread_root`
                     // either: that would have been the root (#194).
                     let claim = match (&root, &env.task_id) {
@@ -1075,11 +1079,11 @@ async fn handle_op(
                             let should_speak = match registry.tts.get() {
                                 Some(synth) => tts::should_speak(
                                     synth.when(),
-                                    speak,
+                                    outbound.speak,
                                     env.kind == "chat",
                                     threads.inbound_was_voice(room_id, root.as_deref(), &env.to),
                                 ),
-                                None => speak == Some(true),
+                                None => outbound.speak == Some(true),
                             };
                             break (root, relation, should_speak, claim);
                         }
@@ -1090,7 +1094,7 @@ async fn handle_op(
                 in_flight.released().await;
             };
 
-            let content = envelope::to_event_content(&env, relates_to);
+            let content = envelope::to_event_content(env, relates_to);
             // A failure returns here and drops the claim with it, so a
             // waiting send can become the root instead.
             let response = room
@@ -1104,13 +1108,12 @@ async fn handle_op(
             // closes the race where two rapid sends for a brand-new
             // `task_id` would each miss the other's root (§2).
             if env.task_id.is_some() {
-                let root = known_root.clone().unwrap_or_else(|| event_id.clone());
-                registry.threads.lock().await.observe(
-                    room.room_id().as_str(),
-                    &root,
-                    &event_id,
-                    &env,
-                );
+                let root = known_root.as_deref().unwrap_or(&event_id);
+                registry
+                    .threads
+                    .lock()
+                    .await
+                    .observe(room_id, root, &event_id, env);
             }
             // #299: the root is on record, so sends waiting on this one can
             // find it. Released before any speech below, which can take a
@@ -1119,9 +1122,9 @@ async fn handle_op(
 
             let mut reply = send_reply(
                 &event_id,
-                room.room_id().as_str(),
+                room_id,
                 &env.kind,
-                degraded_from.as_deref(),
+                outbound.degraded_from.as_deref(),
             );
             // #277: the text reply is in the room. Only now is speech
             // attempted, so nothing about it can lose or delay the text.
@@ -1131,7 +1134,7 @@ async fn handle_op(
                     &room,
                     known_root.as_deref(),
                     persona,
-                    &env,
+                    env,
                     &event_id,
                 )
                 .await
@@ -1360,7 +1363,8 @@ async fn handle_op(
                 .context("create_room requires `name`")?;
             // We use Spaces for `m.space.child`/`m.space.parent` links.
             // They carry no messages, so we leave them unencrypted (#27, D6).
-            let is_space = req.get("space").and_then(Value::as_bool).unwrap_or(false);
+            let is_space = optional(&req, "space", "a boolean", Value::as_bool)?.unwrap_or(false);
+            let invites = optional(&req, "invite", "an array", Value::as_array)?;
             // Optionally create the room already linked under an existing space,
             // resolved through the same id/name/alias path as everything else.
             let parent = if req["parent"].is_null() {
@@ -1396,7 +1400,7 @@ async fn handle_op(
                     .to_raw_any(),
                 );
             }
-            if let Some(invites) = req.get("invite").and_then(Value::as_array) {
+            if let Some(invites) = invites {
                 for user in invites {
                     let user = user
                         .as_str()
@@ -1468,9 +1472,9 @@ async fn handle_op(
             // hazard — it keeps being thread-replayed at boot and stays
             // addressable over RPC.
             let spec = required_room("leave", &req)?;
+            let reason = optional_str(&req, "reason")?;
             let room = resolve_room(client, Some(spec)).context("resolving `room`")?;
             let room_id = room.room_id().to_string();
-            let reason = req.get("reason").and_then(Value::as_str);
             println!(
                 "safehoused: leaving {room_id} on request from {persona}{}",
                 reason.map(|r| format!(" ({r})")).unwrap_or_default()
@@ -1551,28 +1555,28 @@ async fn handle_op(
             Ok(reply)
         }
         "read" => {
-            let room = requested_room(client, &req, "room")?;
-            let limit = req
-                .get("limit")
-                .and_then(Value::as_u64)
+            let limit = optional(&req, "limit", "a non-negative integer", Value::as_u64)?
                 .unwrap_or(20)
                 .min(100);
+            let room = requested_room(client, &req, "room")?;
             let mut options = MessagesOptions::backward();
             options.limit = (limit as u32).into();
-            let batch = room.messages(options).await?;
+            // #582: only the page's events are wanted, and they are owned
+            // here, so each one can be let go as it is read.
+            let chunk = room.messages(options).await?.chunk;
             let own = client.user_id().map(|u| u.to_string()).unwrap_or_default();
-            // `chunk` is newest first; rows are returned oldest first.
-            let events: Vec<Value> = batch
-                .chunk
-                .iter()
+            // `chunk` is newest first; rows are returned oldest first. #582:
+            // the SDK's event is dropped as soon as it is parsed, so the page
+            // is never held in both forms at once.
+            let page = chunk
+                .into_iter()
                 .rev()
-                .filter_map(|event| serde_json::from_str::<Value>(event.raw().json().get()).ok())
-                .collect();
+                .filter_map(|event| serde_json::from_str::<Value>(event.raw().json().get()).ok());
             // #252: events that stayed encrypted produce no row; say how
             // many, so a caller that counts rows can tell "nothing was
-            // said" from "something was said I can't see". Counted on the
-            // whole page, before `read_messages` keeps only the messages.
-            let undecryptable = read_undecryptable(&events);
+            // said" from "something was said I can't see". Counted as the
+            // page is read, since only its messages are kept.
+            let (events, undecryptable) = read_page(page);
             let messages = read_messages(room.room_id().as_str(), events, &own, registry).await?;
             let mut reply = json!({
                 "ok": true,
@@ -1644,8 +1648,9 @@ async fn handle_op(
     }
 }
 
-/// The `read` op's rows, from timeline events in chronological order. Split
-/// out of `handle_op` so it is testable without a joined room.
+/// The `read` op's rows, from a page's `m.room.message` events in
+/// chronological order, as `read_page` returns them. Split out of `handle_op`
+/// so it is testable without a joined room.
 ///
 /// #231: an `m.audio` row's envelope gets the body the live path delivered
 /// (the stored transcript, or the file name plus the failure note) instead of
@@ -1656,17 +1661,20 @@ async fn handle_op(
 /// went (#308), and where a reply without an `@persona` went when the daemon
 /// delivered it (#322), are on record per room.
 ///
-/// #465: the page is the caller's own parsed copy, handed over. Each row is
-/// built from its event's `content` in place rather than from a copy of it,
-/// so an event that is not an `m.room.message` is dropped here: anything the
-/// caller wants from the whole page (`read_undecryptable`) it reads first.
+/// #465: the events are the caller's own parsed copy, handed over. Each row
+/// is built from its event's `content` in place rather than from a copy of
+/// it. #582: every event given becomes a row. Nothing is filtered here, so a
+/// page goes through `read_page` first.
 pub(super) async fn read_messages(
     room_id: &str,
     mut events: Vec<Value>,
     own: &str,
     registry: &Registry,
 ) -> Result<Vec<Value>> {
-    events.retain(|event| event.get("type").and_then(Value::as_str) == Some("m.room.message"));
+    debug_assert!(
+        events.iter().all(|event| event["type"] == "m.room.message"),
+        "`read_messages` renders what `read_page` kept"
+    );
     // #414: the lookup borrows the page as it is, so a page with no audio on
     // it (most pages) is not copied body by body to find that out. It runs
     // before any content is taken below: a queued job copies what it needs.
@@ -1688,6 +1696,10 @@ pub(super) async fn read_messages(
         // into, before anything below looks at the body, exactly as live
         // delivery reads it.
         let replaces = envelope::apply_correction(&mut content);
+        let event_id = parsed.get("event_id").and_then(Value::as_str);
+        if let Some(body) = event_id.and_then(|id| transcripts.get(id)) {
+            transcribe::apply_body(&mut content, body);
+        }
         let mut message = json!({
             "event_id": parsed.get("event_id"),
             "sender": sender,
@@ -1699,12 +1711,6 @@ pub(super) async fn read_messages(
         // `fetch_media` when it needs them.
         if let Some(a) = envelope::attachment_from_content(&content) {
             obj.insert("attachment".into(), a);
-        }
-        let event_id = parsed.get("event_id").and_then(Value::as_str);
-        // #231: fold in the stored voice-note body after the attachment is
-        // described (from the original content) and before synthesis.
-        if let Some(body) = event_id.and_then(|id| transcripts.get(id)) {
-            transcribe::apply_body(&mut content, body);
         }
         // #224: a top-level `thread_root` is emitted only when the event
         // carries an `m.thread` relation with a string root id, so a thread
@@ -1751,8 +1757,9 @@ pub(super) async fn read_messages(
         messages.push(message);
     }
 
-    // Batch cache misses so the mailbox loads the room's saved thread
-    // targets once before checking retained deliveries by event id.
+    // Batch cache misses so the mailbox scans the room's saved thread
+    // targets once, keeping those of these events, before checking retained
+    // deliveries by event id.
     let saved = registry
         .recorded_thread_targets(room_id, missing_recipients.iter().filter_map(|(_, id)| *id))
         .await;
@@ -1769,29 +1776,47 @@ pub(super) async fn read_messages(
     Ok(messages)
 }
 
-/// How many of `read`'s timeline events stayed encrypted (#252). The
-/// SDK tries to decrypt every `m.room.encrypted` event in the batch; one it
-/// could not is still `m.room.encrypted`, matches no `m.room.message` filter,
-/// and would otherwise vanish from the reply without a trace. Two kinds are
-/// not counted, because neither could ever have been a row: a redacted event
+/// What `read` wants from a page of timeline events (#582): the
+/// `m.room.message` events, untouched and in the order given, and how many
+/// events stayed encrypted (#252). Each event is looked at once and, unless
+/// it is a message, dropped before the next is read, so a lazy `events` never
+/// has the whole page alive.
+///
+/// The SDK tries to decrypt every `m.room.encrypted` event in the batch; one
+/// it could not is still `m.room.encrypted`, is no `m.room.message`, and
+/// would otherwise vanish from the reply without a trace. Two kinds are not
+/// counted, because neither could ever have been a row: a redacted event
 /// (`unsigned.redacted_because`; deleted, not hidden) and a reaction, whose
 /// `m.annotation` relation an encrypted room keeps in the clear.
-fn read_undecryptable(events: &[Value]) -> u64 {
-    let counted = events.iter().filter(|event| {
-        let encrypted = event.get("type").and_then(Value::as_str) == Some("m.room.encrypted");
-        let redacted = event
-            .get("unsigned")
-            .and_then(|u| u.get("redacted_because"))
-            .is_some();
-        let annotation = event
-            .get("content")
-            .and_then(|c| c.get("m.relates_to"))
-            .and_then(|r| r.get("rel_type"))
-            .and_then(Value::as_str)
-            == Some("m.annotation");
-        encrypted && !redacted && !annotation
-    });
-    counted.count() as u64
+///
+/// Redaction is the marker's presence, whatever its value, and nothing else.
+/// `is_redacted` in `main.rs` also takes empty content for one, which here
+/// would leave a hidden message uncounted.
+fn read_page(events: impl IntoIterator<Item = Value>) -> (Vec<Value>, u64) {
+    let mut messages = Vec::new();
+    let mut undecryptable = 0;
+    for event in events {
+        match event.get("type").and_then(Value::as_str) {
+            Some("m.room.message") => messages.push(event),
+            Some("m.room.encrypted") => {
+                let unredacted = event
+                    .get("unsigned")
+                    .and_then(|u| u.get("redacted_because"))
+                    .is_none();
+                let annotation = event
+                    .get("content")
+                    .and_then(|c| c.get("m.relates_to"))
+                    .and_then(|r| r.get("rel_type"))
+                    .and_then(Value::as_str)
+                    == Some("m.annotation");
+                if unredacted && !annotation {
+                    undecryptable += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    (messages, undecryptable)
 }
 
 /// Resolve the thread a `send` to `room_id` belongs to: `(root,
@@ -1802,11 +1827,10 @@ fn read_undecryptable(events: &[Value]) -> u64 {
 fn resolve_send_thread(
     threads: &ThreadState,
     room_id: &str,
-    req: &Value,
-    env: &Envelope,
+    outbound: &OutboundSend,
 ) -> (Option<String>, Option<Value>) {
-    let known_root = match (send_thread_root(req), &env.task_id) {
-        (Some(root), _) => Some(root),
+    let known_root = match (&outbound.thread_root, &outbound.env.task_id) {
+        (Some(root), _) => Some(root.clone()),
         (None, Some(task_id)) => threads.root_for_task(room_id, task_id),
         (None, None) => None,
     };
@@ -1814,15 +1838,6 @@ fn resolve_send_thread(
         .as_deref()
         .map(|root| envelope::thread_relation(root, threads.latest_in_thread(root)));
     (known_root, relates_to)
-}
-
-/// The explicit `thread_root` event id of a `send` request (#194), if any.
-/// Empty strings are treated as absent.
-fn send_thread_root(req: &Value) -> Option<String> {
-    req.get("thread_root")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
 }
 
 /// Synthesize and send the audio companion once Matrix accepts the text.
@@ -1905,29 +1920,49 @@ async fn send_voice_reply(
     Ok(response.event_id.to_string())
 }
 
+/// Treat omission and JSON null alike. Any other value must have the
+/// expected type. `check` rejects explicit nulls to protect its cursor.
+fn optional<'a, T>(
+    req: &'a Value,
+    field: &str,
+    kind: &str,
+    read: impl FnOnce(&'a Value) -> Option<T>,
+) -> Result<Option<T>> {
+    match req.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => read(value)
+            .map(Some)
+            .with_context(|| format!("`{field}` must be {kind}")),
+    }
+}
+
+fn optional_str<'a>(req: &'a Value, field: &str) -> Result<Option<&'a str>> {
+    optional(req, field, "a string", Value::as_str)
+}
+
 /// Build the outbound envelope for a `send` request. `persona` comes from the
 /// authenticated connection (§6 — the socket connection is the identity), not
 /// from `req`; the request is never even inspected for a `from` field, so a
 /// client cannot spoof it no matter what it sends.
 ///
-/// #572: `to`, `body`, `task_id` and `meta` are moved out of `req`, not
-/// copied, so the envelope reuses the buffers the request was parsed into.
-/// Each is left `null` behind it, whether or not the build succeeds. Nothing
-/// else in `req` changes: the caller still reads `room` and `thread_root`.
+/// #572: move the strings and `meta` out of `req` to reuse their buffers.
+/// The caller still resolves `room` from the request.
 fn build_send_envelope(persona: &str, req: &mut Value) -> Result<OutboundSend> {
-    // Taken before `type` is borrowed, which holds `req` to the end. A value
-    // that is not a string counts as absent, as it did when these were read
-    // in place.
-    let mut take_string = |key: &str| match req.get_mut(key)?.take() {
-        Value::String(s) => Some(s),
-        _ => None,
+    // Validate before taking the string so a wrong type cannot disappear.
+    let mut take_string = |key: &str| -> Result<Option<String>> {
+        optional_str(req, key)?;
+        Ok(match req.get_mut(key).map(Value::take) {
+            Some(Value::String(s)) => Some(s),
+            _ => None,
+        })
     };
-    let to = take_string("to").context("send requires `to`")?;
-    let body = take_string("body").context("send requires `body`")?;
-    let task_id = take_string("task_id");
+    let to = take_string("to")?.context("send requires `to`")?;
+    let body = take_string("body")?.context("send requires `body`")?;
+    let task_id = take_string("task_id")?;
+    let thread_root = take_string("thread_root")?.filter(|s| !s.is_empty());
     // Validated further down, in the order it always was.
     let meta = req.get_mut("meta").map(Value::take);
-    let requested = req.get("type").and_then(Value::as_str).unwrap_or("chat");
+    let requested = optional_str(req, "type")?.unwrap_or("chat");
     // §9 (#95): a type this build doesn't know is **degraded to `chat`, not
     // rejected** — on this path too, not just on ingest. New types are additive
     // and don't bump `v`, so the common cause is a caller that is simply newer
@@ -1948,16 +1983,9 @@ fn build_send_envelope(persona: &str, req: &mut Value) -> Result<OutboundSend> {
     }
     // Advisory only (D16) — the daemon never acts on this, it just carries it
     // through so a receiver's `check` output preserves the sender's hint.
-    let wake = req.get("wake").and_then(Value::as_bool);
-    // #277: per-send speech override. Absent or `null` follows `tts.when`;
-    // anything other than a boolean is a request error, never a silent
-    // "follow the policy" — a caller that meant to ask for speech and got it
-    // ignored would never know.
-    let speak = match req.get("speak") {
-        None | Some(Value::Null) => None,
-        Some(Value::Bool(explicit)) => Some(*explicit),
-        Some(other) => anyhow::bail!("`speak` must be a boolean, got {other}"),
-    };
+    let wake = optional(req, "wake", "a boolean", Value::as_bool)?;
+    // #277: absent or null follows `tts.when`.
+    let speak = optional(req, "speak", "a boolean", Value::as_bool)?;
     // §4a: agent-originated `completion` meta (#30). Unlike ingest — which
     // degrades an invalid completion to `chat` (D18) — an agent's *own* send is
     // rejected outright on bad meta rather than silently downgraded, so the
@@ -1997,6 +2025,7 @@ fn build_send_envelope(persona: &str, req: &mut Value) -> Result<OutboundSend> {
             extra: serde_json::Map::new(),
         },
         degraded_from,
+        thread_root,
         speak,
     })
 }
@@ -2087,7 +2116,7 @@ struct SendImage {
 
 /// The `filename` of an upload, if it names one: a name, never a path.
 fn parse_filename(req: &Value) -> Result<Option<String>> {
-    match req.get("filename").and_then(Value::as_str) {
+    match optional_str(req, "filename")? {
         Some(f) if !f.is_empty() && f.len() <= 255 && !f.contains(['/', '\\']) => {
             Ok(Some(f.to_string()))
         }
@@ -2096,27 +2125,26 @@ fn parse_filename(req: &Value) -> Result<Option<String>> {
     }
 }
 
-fn parse_caption(req: &Value) -> Option<String> {
-    req.get("caption")
-        .and_then(Value::as_str)
+fn parse_caption(req: &Value) -> Result<Option<String>> {
+    Ok(optional_str(req, "caption")?
         .filter(|c| !c.is_empty())
-        .map(str::to_string)
+        .map(str::to_owned))
 }
 
 /// The `to` of an upload, which only shapes the header over its caption. A
 /// non-string is refused, not ignored; and an @user can't carry a control
 /// character, which would forge a second header line in the plain body.
 fn parse_caption_to(req: &Value) -> Result<Option<String>> {
-    match req.get("to") {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(t))
+    match optional_str(req, "to")? {
+        None => Ok(None),
+        Some(t)
             if t == "*"
                 || envelope::valid_persona(t)
                 || (t.starts_with('@') && t.len() <= 255 && !t.chars().any(char::is_control)) =>
         {
-            Ok(Some(t.clone()))
+            Ok(Some(t.to_owned()))
         }
-        Some(t) => anyhow::bail!("to {t}: a persona, `*` or an @user:server"),
+        Some(t) => anyhow::bail!("to {t:?}: a persona, `*` or an @user:server"),
     }
 }
 
@@ -2157,20 +2185,16 @@ fn parse_send_image(req: &Value) -> Result<SendImage> {
     );
     let mime: mime::Mime = content_type.parse().context("content_type")?;
     let filename = parse_filename(req)?.unwrap_or_else(|| format!("image.{}", mime.subtype()));
-    let caption = parse_caption(req);
+    let caption = parse_caption(req)?;
     let to = parse_caption_to(req)?;
-    let dim = |k: &str| -> Result<Option<u32>> {
-        match req.get(k) {
-            None | Some(Value::Null) => Ok(None),
-            Some(v) => v
-                .as_u64()
+    let dim = |field: &str| {
+        optional(req, field, "a positive integer", |v| {
+            v.as_u64()
                 .and_then(|n| u32::try_from(n).ok())
                 .filter(|n| *n > 0)
-                .map(Some)
-                .with_context(|| format!("`{k}` must be a positive integer")),
-        }
+        })
     };
-    let reply_to = match req.get("reply_to").and_then(Value::as_str) {
+    let reply_to = match optional_str(req, "reply_to")? {
         Some(e) => Some(
             matrix_sdk::ruma::OwnedEventId::try_from(e)
                 .map_err(|_| anyhow::anyhow!("reply_to {e:?} is not an event id"))?,
@@ -2218,11 +2242,7 @@ fn parse_react(req: &Value) -> Result<ReactRequest> {
 
 fn parse_redact(req: &Value) -> Result<RedactRequest> {
     let event_id = parse_event_id("redact", req)?;
-    let reason = match req.get("reason") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(r)) => Some(r.clone()),
-        Some(_) => anyhow::bail!("redact `reason` must be a string"),
-    };
+    let reason = optional_str(req, "reason")?.map(str::to_owned);
     Ok(RedactRequest { event_id, reason })
 }
 
@@ -2267,26 +2287,17 @@ struct ReactionsRequest {
 
 fn parse_reactions(req: &Value) -> Result<ReactionsRequest> {
     let event_id = parse_event_id("reactions", req)?;
-    let key = match req.get("key") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(key)) => {
-            // The same rule `react` applies: a key no `react` could send is
-            // one no row can carry (`ReactionScan`), so refuse it up front.
-            validate_reaction_key(key)?;
-            Some(key.clone())
-        }
-        Some(_) => anyhow::bail!("reactions `key` must be a string"),
-    };
-    let limit = match req.get("limit") {
-        None | Some(Value::Null) => DEFAULT_REACTIONS_LIMIT,
-        Some(limit) => limit
-            .as_u64()
-            .context("reactions `limit` must be a non-negative integer")?
-            .min(MAX_REACTIONS_LIMIT),
-    };
+    let key = optional_str(req, "key")?;
+    if let Some(key) = key {
+        // Apply the same rule as `react` and `ReactionScan`.
+        validate_reaction_key(key)?;
+    }
+    let limit = optional(req, "limit", "a non-negative integer", Value::as_u64)?
+        .unwrap_or(DEFAULT_REACTIONS_LIMIT)
+        .min(MAX_REACTIONS_LIMIT);
     Ok(ReactionsRequest {
         event_id,
-        key,
+        key: key.map(str::to_owned),
         limit: limit as usize,
     })
 }
@@ -2470,11 +2481,12 @@ fn send_reply(event_id: &str, room_id: &str, kind: &str, degraded_from: Option<&
     reply
 }
 
-/// The result of building an outbound `send`: the envelope to put on the wire,
-/// plus the §9 skew signal the RPC reply owes the caller.
+/// A validated `send`, including options that stay outside the wire envelope.
 #[derive(Debug)]
 struct OutboundSend {
     env: Envelope,
+    /// #194: an explicit event id overrides the task's thread. Empty means absent.
+    thread_root: Option<String>,
     /// `Some(requested)` when the caller named a `type` this build does not
     /// know and it was degraded to `chat` (#95). Without this the reply is
     /// byte-identical to a fully honored send, so a typo'd or newer-than-daemon
@@ -2557,11 +2569,7 @@ fn room_matches(room: &Room, spec: &str) -> bool {
 /// Only omission and null may select the sole joined room. Treating a
 /// malformed selector as absent could send to the wrong audience (#629).
 fn requested_room(client: &Client, req: &Value, field: &str) -> Result<Room> {
-    match req.get(field) {
-        None | Some(Value::Null) => resolve_room(client, None),
-        Some(Value::String(spec)) => resolve_room(client, Some(spec)),
-        Some(_) => anyhow::bail!("`{field}` must be a string"),
-    }
+    resolve_room(client, optional_str(req, field)?)
 }
 
 /// Room by id, name, or alias, or the sole joined room when `spec` is omitted.
@@ -4046,11 +4054,10 @@ mod tests {
         );
     }
 
-    /// #572: the build moves `to`, `body`, `task_id` and `meta` out of the
-    /// request. `handle_op` goes on to route by the request's `room` and
-    /// `thread_root`, so those have to come through as they were sent.
+    /// #572, #646: the build moves the explicit thread root alongside the
+    /// envelope and leaves the room selector for `handle_op`.
     #[test]
-    fn build_send_envelope_leaves_the_routing_fields_in_the_request() {
+    fn build_send_envelope_preserves_routing_without_copying_strings() {
         let mut req = json!({
             "op": "send",
             "room": "fleet-lounge",
@@ -4061,7 +4068,9 @@ mod tests {
         });
         let to_buffer = req["to"].as_str().unwrap().as_ptr();
         let task_buffer = req["task_id"].as_str().unwrap().as_ptr();
-        let env = build_send_envelope("writer_agent", &mut req).unwrap().env;
+        let root_buffer = req["thread_root"].as_str().unwrap().as_ptr();
+        let outbound = build_send_envelope("writer_agent", &mut req).unwrap();
+        let env = &outbound.env;
         assert_eq!(env.to, "research_agent");
         assert_eq!(env.to.as_ptr(), to_buffer, "`to` was copied");
         assert_eq!(env.task_id.as_deref(), Some("source_check_1"));
@@ -4073,9 +4082,10 @@ mod tests {
 
         assert_eq!(req["op"], "send");
         assert_eq!(req["room"], "fleet-lounge");
-        assert_eq!(send_thread_root(&req).as_deref(), Some("$humanroot"));
+        assert_eq!(outbound.thread_root.as_deref(), Some("$humanroot"));
+        assert_eq!(outbound.thread_root.as_ref().unwrap().as_ptr(), root_buffer);
         let threads = ThreadState::default();
-        let (root, relates) = resolve_send_thread(&threads, TEST_ROOM, &req, &env);
+        let (root, relates) = resolve_send_thread(&threads, TEST_ROOM, &outbound);
         assert_eq!(root.as_deref(), Some("$humanroot"));
         assert_eq!(relates.unwrap()["event_id"], "$humanroot");
     }
@@ -4371,6 +4381,10 @@ mod tests {
     /// A `task_id` is per room: the same id seen in two rooms gets two roots,
     /// each first-seen-wins within its own room, and a lookup in a third room
     /// finds neither.
+    ///
+    /// #726: the task index is also independent of the per-room recipient
+    /// cache (#581): enough later tasks to forget a root's recipient leave
+    /// its task root in place, in both rooms.
     #[test]
     fn thread_state_same_task_id_in_two_rooms_has_two_roots() {
         let mut threads = ThreadState::default();
@@ -4392,6 +4406,36 @@ mod tests {
             Some("$rootB")
         );
         assert!(threads.root_for_task("!third:x", "source_check").is_none());
+
+        // Enough further tasks in room A to forget `$rootA`'s recipient. Only
+        // room A's cache is affected, and the task index not at all.
+        for i in 0..RECIPIENTS_PER_ROOM {
+            let filler = thread_env("research_agent", Some(&format!("filler_{i}")));
+            let root = format!("$filler{i}");
+            threads.observe(TEST_ROOM, &root, &root, &filler);
+        }
+        assert!(threads.recipient_of(TEST_ROOM, "$rootA").is_none());
+        assert_eq!(
+            threads.recipient_of(OTHER_ROOM, "$rootB").as_deref(),
+            Some("research_agent")
+        );
+        assert_eq!(
+            threads.root_for_task(TEST_ROOM, "filler_0").as_deref(),
+            Some("$filler0")
+        );
+        assert!(threads.root_for_task(OTHER_ROOM, "filler_0").is_none());
+
+        // Seen again under a different root: first-seen still wins in both rooms.
+        threads.observe(TEST_ROOM, "$again", "$again", &env);
+        threads.observe(OTHER_ROOM, "$againB", "$againB", &env);
+        assert_eq!(
+            threads.root_for_task(TEST_ROOM, "source_check").as_deref(),
+            Some("$rootA")
+        );
+        assert_eq!(
+            threads.root_for_task(OTHER_ROOM, "source_check").as_deref(),
+            Some("$rootB")
+        );
     }
 
     /// The send path: a `task_id` known only in room A must not thread a send
@@ -4400,15 +4444,17 @@ mod tests {
     #[test]
     fn send_task_id_threads_only_under_a_root_in_the_same_room() {
         let mut threads = ThreadState::default();
-        let mut req = json!({"to": "research_agent", "body": "hi", "task_id": "t"});
-        let env = build_send_envelope("writer_agent", &mut req).unwrap().env;
-        threads.observe(TEST_ROOM, "$rootA", "$rootA", &env);
+        let mut req =
+            json!({"to": "research_agent", "body": "hi", "task_id": "t", "thread_root": ""});
+        let outbound = build_send_envelope("writer_agent", &mut req).unwrap();
+        assert!(outbound.thread_root.is_none());
+        threads.observe(TEST_ROOM, "$rootA", "$rootA", &outbound.env);
 
-        let (root, relates) = resolve_send_thread(&threads, TEST_ROOM, &req, &env);
+        let (root, relates) = resolve_send_thread(&threads, TEST_ROOM, &outbound);
         assert_eq!(root.as_deref(), Some("$rootA"));
         assert_eq!(relates.unwrap()["event_id"], "$rootA");
 
-        let (root, relates) = resolve_send_thread(&threads, OTHER_ROOM, &req, &env);
+        let (root, relates) = resolve_send_thread(&threads, OTHER_ROOM, &outbound);
         assert!(root.is_none() && relates.is_none(), "no cross-room thread");
     }
 
@@ -4715,22 +4761,25 @@ mod tests {
     fn send_thread_root_threads_independent_of_task_id() {
         let threads = ThreadState::default();
         let mut req = json!({"to": "*", "body": "hi", "thread_root": "$humanroot"});
-        let env = build_send_envelope("writer_agent", &mut req).unwrap().env;
-        assert!(env.task_id.is_none());
-        let (root, relates) = resolve_send_thread(&threads, TEST_ROOM, &req, &env);
+        let outbound = build_send_envelope("writer_agent", &mut req).unwrap();
+        assert!(outbound.env.task_id.is_none());
+        let (root, relates) = resolve_send_thread(&threads, TEST_ROOM, &outbound);
         assert_eq!(root.as_deref(), Some("$humanroot"));
         let relates = relates.unwrap();
         assert_eq!(relates["rel_type"], "m.thread");
         assert_eq!(relates["event_id"], "$humanroot");
         // No thread_root and no task_id: no relation.
-        let req = json!({"to": "*", "body": "hi"});
-        let (root, relates) = resolve_send_thread(&threads, TEST_ROOM, &req, &env);
+        let mut req = json!({"to": "*", "body": "hi"});
+        let outbound = build_send_envelope("writer_agent", &mut req).unwrap();
+        let (root, relates) = resolve_send_thread(&threads, TEST_ROOM, &outbound);
         assert!(root.is_none() && relates.is_none());
     }
 
     /// The single `read` row for one raw event, or `None` if it is skipped.
+    /// Through `read_page`, as `read` itself goes, which does the skipping.
     async fn read_row(registry: &Registry, ev: &Value, own: &str) -> Option<Value> {
-        read_messages(TEST_ROOM, vec![ev.clone()], own, registry)
+        let (events, _) = read_page([ev.clone()]);
+        read_messages(TEST_ROOM, events, own, registry)
             .await
             .unwrap()
             .into_iter()
@@ -5121,6 +5170,39 @@ mod tests {
         let r = read_row(&registry, &early, "@bot:x").await.unwrap();
         assert_eq!(r["envelope"]["to"], "*");
         assert_eq!(r["routing"], "unresolved");
+    }
+
+    /// #561: the saved routes handed back are those of the events named.
+    /// With no events there is nothing to recover: the mailbox is not asked,
+    /// because to it an empty list means every saved route of the room.
+    #[tokio::test]
+    async fn recorded_thread_targets_are_those_asked_for_and_none_for_no_events() {
+        let registry = Registry::new(vec![], Mailbox::open_in_memory().unwrap());
+        for (root, event_id) in [("$root", "$saved"), ("$quiet", "$unasked")] {
+            registry
+                .mailbox
+                .record_thread_target(TEST_ROOM, root, "writer_agent", event_id)
+                .await
+                .unwrap();
+        }
+        assert!(registry
+            .recorded_thread_targets(TEST_ROOM, std::iter::empty())
+            .await
+            .is_empty());
+        let recorded = registry
+            .recorded_thread_targets(TEST_ROOM, ["$missing", "$saved"].into_iter())
+            .await;
+        assert_eq!(recorded.keys().collect::<Vec<_>>(), ["$saved"]);
+        assert_eq!(
+            registry
+                .mailbox
+                .thread_targets(TEST_ROOM, vec![])
+                .await
+                .unwrap()
+                .len(),
+            2,
+            "both routes are on file for the room"
+        );
     }
 
     #[tokio::test]
@@ -5945,32 +6027,68 @@ mod tests {
         assert_eq!(reply["evicted_unread"], 2, "{reply}");
     }
 
+    /// #582: one pass gives `read` both answers. The rows are the page's
+    /// messages, whole and in the order they came; the count is of the
+    /// sealed events that could have been one.
     #[test]
-    fn read_undecryptable_counts_only_hidden_messages() {
+    fn read_page_keeps_every_message_and_counts_only_hidden_ones() {
         let sealed = |id: &str| {
             json!({"type": "m.room.encrypted", "event_id": id, "sender": "@a:example.org",
                    "content": {"algorithm": "m.megolm.v1.aes-sha2", "ciphertext": "x"}})
         };
+        let annotation = json!({"rel_type": "m.annotation", "event_id": "$root"});
         let mut sealed_reply = sealed("$reply");
         sealed_reply["content"]["m.relates_to"] =
             json!({"rel_type": "m.thread", "event_id": "$root"});
         let mut sealed_reaction = sealed("$reaction");
-        sealed_reaction["content"]["m.relates_to"] =
-            json!({"rel_type": "m.annotation", "event_id": "$root"});
+        sealed_reaction["content"]["m.relates_to"] = annotation.clone();
         let mut redacted = sealed("$gone");
         redacted["content"] = json!({});
         redacted["unsigned"] = json!({"redacted_because": {"type": "m.room.redaction"}});
-        let events = [
-            message_event("$plain", json!({"msgtype": "m.text", "body": "hi"})),
+        // The marker's presence is the redaction, a null one included: the
+        // content is all still there and the event is not counted.
+        let mut null_marker = sealed("$null-marker");
+        null_marker["unsigned"] = json!({"age": 5, "redacted_because": null});
+        // Empty content alone is not one. Still sealed, so still counted.
+        let mut emptied = sealed("$emptied");
+        emptied["content"] = json!({});
+        emptied["unsigned"] = json!({"age": 5});
+
+        // A message is a row whatever else is true of it.
+        let plain = message_event("$plain", json!({"msgtype": "m.text", "body": "hi"}));
+        let mut marked = message_event("$marked", json!({"msgtype": "m.text", "body": "kept"}));
+        marked["unsigned"] = json!({"redacted_because": null});
+        let bare = message_event("$bare", json!({}));
+        let related = message_event(
+            "$related",
+            json!({"msgtype": "m.text", "body": "+1", "m.relates_to": annotation}),
+        );
+
+        let events = vec![
+            plain.clone(),
             sealed("$hidden"),
             sealed_reply,
+            marked.clone(),
             sealed_reaction,
             redacted,
+            null_marker,
+            bare.clone(),
+            emptied,
             json!({"type": "m.room.member", "event_id": "$join", "state_key": "@a:example.org",
                    "content": {"membership": "join"}}),
+            json!({"type": "m.reaction", "event_id": "$plus", "content": {}}),
+            json!({"type": 7, "event_id": "$odd", "content": {}}),
+            json!({"event_id": "$untyped", "content": {}}),
+            related.clone(),
         ];
-        assert_eq!(read_undecryptable(&events), 2);
-        assert_eq!(read_undecryptable(&events[..1]), 0);
+        let (messages, undecryptable) = read_page(events.clone());
+        assert_eq!(messages, [plain.clone(), marked, bare, related]);
+        // `$hidden`, `$reply` and `$emptied`.
+        assert_eq!(undecryptable, 3);
+
+        let (messages, undecryptable) = read_page(events[..1].to_vec());
+        assert_eq!((messages, undecryptable), (vec![plain], 0));
+        assert_eq!(read_page(Vec::new()), (Vec::new(), 0));
     }
 
     // ---- check argument validation (#313) ----
@@ -7567,7 +7685,7 @@ mod tests {
         (write, read)
     }
 
-    /// #629: a malformed destination must fail before any room lookup on
+    /// #629, #646: malformed fields must fail before any room lookup on
     /// the homeserver, attachment upload, or Space change.
     fn assert_no_room_requests(hs: &FakeHomeserver) {
         for req in hs.requests.lock().unwrap().iter() {
@@ -7926,6 +8044,35 @@ mod tests {
         let pages = hs.requests_matching("GET", "/relations/");
         assert_eq!(pages.len(), 2, "{pages:?}");
         assert!(pages[1].query.split('&').any(|kv| kv == "from=page2"));
+    }
+
+    #[tokio::test]
+    async fn read_applies_the_limit_to_the_selected_room() {
+        let hs = FakeHomeserver::serving(&[FAKE_ROOM, FAKE_OTHER_ROOM], None, None, None).await;
+        let (mut write, mut read) = spawn_live_conn(&hs).await;
+        for (room, limit, expected) in [
+            (FAKE_ROOM, Value::Null, "limit=20"),
+            (FAKE_OTHER_ROOM, json!(5), "limit=5"),
+            (FAKE_ROOM, json!(101), "limit=100"),
+        ] {
+            let reply = ask(
+                &mut write,
+                &mut read,
+                json!({"op": "read", "room": room, "limit": limit}),
+            )
+            .await;
+            assert_eq!(reply["ok"], true, "{reply}");
+            let requests = hs.requests_matching("GET", "/messages");
+            let request = requests.last().unwrap();
+            assert!(
+                request.path.ends_with(&format!("/rooms/{room}/messages")),
+                "{request:?}"
+            );
+            assert!(
+                request.query.split('&').any(|kv| kv == expected),
+                "{request:?}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -9120,6 +9267,123 @@ mod tests {
         assert!(!hs.requests_matching("PUT", "/send/m.reaction/")[0].encrypted);
     }
 
+    /// #646: each request would succeed if the daemon ignored the bad field.
+    #[tokio::test]
+    async fn wrong_optional_types_fail_before_sending_uploading_or_reading() {
+        let hs = FakeHomeserver::start().await;
+        let (mut write, mut read) = spawn_live_conn(&hs).await;
+        let text = json!({"op": "send", "to": "*", "body": "hi"});
+        let image =
+            json!({"op": "send_image", "image_base64": png_b64(), "content_type": "image/png"});
+        let file = json!({"op": "send_file", "file_base64": b64(b"x")});
+        for (base, field, bad) in [
+            (&text, "task_id", json!(629)),
+            (&text, "thread_root", json!({})),
+            (&text, "type", json!(["task"])),
+            (&text, "wake", json!("true")),
+            (&image, "caption", json!(1)),
+            (&image, "filename", json!([])),
+            (&image, "reply_to", json!({})),
+            (&file, "filename", json!(1)),
+            (&file, "caption", json!([])),
+            (&json!({"op": "read"}), "limit", json!("5")),
+        ] {
+            let mut req = base.clone();
+            req[field] = bad;
+            let reply = ask(&mut write, &mut read, req).await;
+            assert!(
+                refusal(&reply).starts_with(&format!("`{field}` must be ")),
+                "{base} {field}: {reply}"
+            );
+        }
+        assert_no_room_requests(&hs);
+    }
+
+    #[tokio::test]
+    async fn wrong_optional_types_fail_before_creating_or_leaving_rooms() {
+        let hs = FakeHomeserver::with_space(FakeSpaceState::new()).await;
+        let (mut write, mut read) = spawn_live_conn(&hs).await;
+        for (field, req) in [
+            (
+                "invite",
+                json!({"op": "create_room", "name": "ops", "invite": "@alice:example.org"}),
+            ),
+            (
+                "space",
+                json!({"op": "create_room", "name": "ops", "space": "true"}),
+            ),
+            (
+                "reason",
+                json!({"op": "leave", "room": FAKE_SPACE, "reason": {}}),
+            ),
+        ] {
+            let reply = ask(&mut write, &mut read, req).await;
+            assert!(
+                refusal(&reply).starts_with(&format!("`{field}` must be ")),
+                "{field}: {reply}"
+            );
+        }
+        assert_no_room_requests(&hs);
+    }
+
+    #[tokio::test]
+    async fn send_accepts_null_and_valid_optional_fields() {
+        let hs = FakeHomeserver::start().await;
+        let (mut write, mut read) = spawn_live_conn(&hs).await;
+        let reply = ask(
+            &mut write,
+            &mut read,
+            json!({"op": "send", "to": "*", "body": "hi", "type": null,
+                   "task_id": null, "thread_root": null, "wake": null, "speak": null}),
+        )
+        .await;
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(reply["type"], "chat");
+        assert!(reply.get("degraded_from").is_none());
+
+        let reply = ask(
+            &mut write,
+            &mut read,
+            json!({"op": "send", "to": "*", "body": "next", "type": "task",
+                   "task_id": "629", "thread_root": "$root", "wake": true, "speak": false}),
+        )
+        .await;
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(reply["type"], "task");
+        let sent = hs.requests_matching("PUT", "/send/m.room.message/");
+        assert_eq!(sent.len(), 2);
+        let first = &sent[0].body;
+        assert!(first.get("m.relates_to").is_none());
+        assert!(first[envelope::ENVELOPE_KEY].get("task_id").is_none());
+        assert!(first[envelope::ENVELOPE_KEY].get("wake").is_none());
+        let next = &sent[1].body;
+        assert_eq!(next["m.relates_to"]["event_id"], "$root");
+        assert_eq!(next[envelope::ENVELOPE_KEY]["task_id"], "629");
+        assert_eq!(next[envelope::ENVELOPE_KEY]["wake"], true);
+    }
+
+    #[tokio::test]
+    async fn create_room_accepts_null_and_valid_optional_fields() {
+        for (space, invite, kind) in [
+            (Value::Null, Value::Null, "room"),
+            (json!(true), json!(["@alice:example.org"]), "space"),
+        ] {
+            let hs = FakeHomeserver::with_space(FakeSpaceState::new()).await;
+            let (mut write, mut read) = spawn_live_conn(&hs).await;
+            let reply = ask(
+                &mut write,
+                &mut read,
+                json!({"op": "create_room", "name": "ops", "space": space, "invite": invite}),
+            )
+            .await;
+            assert_eq!(reply["ok"], true, "{reply}");
+            assert_eq!(reply["type"], kind);
+            let creates = hs.requests_matching("POST", "/createRoom");
+            assert_eq!(creates.len(), 1);
+            assert_eq!(creates[0].body["invite"], invite);
+        }
+    }
+
     /// #572: `send` moves `to`, `body`, `task_id` and `meta` out of the parsed
     /// request instead of copying them. This reads back what the homeserver
     /// was sent: the envelope is whole, down to the `meta` fields validation
@@ -9821,7 +10085,7 @@ mod tests {
         .unwrap();
         assert_eq!(body_of(&rows[0]), "🎙 (voice note, 0:42) ship it");
         // The attachment is still described from the original event.
-        assert!(rows[0].get("attachment").is_some(), "{}", rows[0]);
+        assert_eq!(rows[0]["attachment"]["name"], "voice-message-recording.ogg");
         assert!(rx.try_recv().is_err(), "a stored note is not queued");
     }
 
@@ -10235,6 +10499,21 @@ mod tests {
             let first = first.accept("$first");
             assert_eq!(first.body.get("m.relates_to"), None);
             assert_eq!(writer.reply().await["event_id"], "$first");
+
+            // Before either root echoes back over sync, a follow-up for the
+            // same task must already resolve to the root accepted in its room.
+            for (room, root, event) in [
+                (FAKE_ROOM, "$first", "$reply"),
+                (FAKE_OTHER_ROOM, "$elsewhere", "$other-reply"),
+            ] {
+                writer.send(task_send(room, "follow-up")).await;
+                let sent = next_held(&mut sends).await.accept(event);
+                assert_eq!(
+                    sent.body["m.relates_to"],
+                    envelope::thread_relation(root, root)
+                );
+                assert_eq!(writer.reply().await["event_id"], event);
+            }
         })
         .await;
     }
