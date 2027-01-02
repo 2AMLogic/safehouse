@@ -85,6 +85,12 @@
 //!   says so. Silently transcribing an hour of audio because the config could
 //!   not express a limit is exactly the unbounded work the cap exists to
 //!   prevent.
+//!
+//! The cap is compared with the event's `info.duration` to the millisecond
+//! ([`Transcriber::plan`]): a note 250 ms over it is over it. Only what is
+//! shown is rounded to the second. Both placeholders stand for the configured
+//! cap whatever the note, so they are substituted once, at boot, and every
+//! run gets the same argv.
 
 use std::{
     future::Future,
@@ -162,7 +168,7 @@ pub struct TranscribeConfig {
     /// Duration cap. Audio longer than this is either trimmed by the command
     /// (when `command` carries a `{max_seconds}`/`{max_millis}` placeholder)
     /// or not transcribed at all — see the module docs. Never silently
-    /// partial.
+    /// partial. Exact: `info.duration` is compared in milliseconds.
     #[serde(default = "default_max_seconds")]
     pub max_seconds: u64,
     /// Wall-clock cap on the transcriber subprocess, and on the media
@@ -278,9 +284,16 @@ impl AudioNote {
 
     fn duration_secs(&self) -> Option<u64> {
         // Round to the nearest second for display; a 41_500 ms note reads
-        // "0:42", not "0:41".
-        self.duration_ms.map(|ms| (ms + 500) / 1000)
+        // "0:42", not "0:41". For display only: the duration cap is applied
+        // to the milliseconds ([`Transcriber::plan`]).
+        self.duration_ms.map(round_to_seconds)
     }
+}
+
+/// Milliseconds to the nearest second. `info.duration` is the sender's to
+/// choose, so this must hold for every `u64`: no `ms + 500`.
+fn round_to_seconds(ms: u64) -> u64 {
+    ms / 1000 + u64::from(ms % 1000 >= 500)
 }
 
 /// `Some` iff `content` is an `m.audio` message. Never looks at anything else:
@@ -308,50 +321,29 @@ pub fn audio_note_from_content(content: &Value) -> Option<AudioNote> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Plan {
     /// Download and transcribe. `truncate_to_seconds` is `Some` when the
-    /// duration cap applies and the configured command can honour it via a
-    /// placeholder — the body then says the transcript is partial.
+    /// note is over the duration cap and the configured command, handed the
+    /// cap through a placeholder, trims it — the body then says the
+    /// transcript is partial.
     Run { truncate_to_seconds: Option<u64> },
     /// Do not download at all; deliver the fallback body carrying this
     /// reason. Always a final outcome (an over-cap note stays over-cap).
     Skip(FailureKind, String),
 }
 
-/// Apply the pre-download caps. Unknown duration/size are *not* treated as
-/// over-cap: the sender simply omitted the field, and the post-download byte
-/// check still bounds the real work.
-pub fn plan(cfg: &TranscribeConfig, note: &AudioNote) -> Plan {
-    if let Some(size) = note.size_bytes {
-        if size > cfg.max_bytes {
-            return Plan::Skip(
-                FailureKind::OverSizeCap,
-                format!(
-                    "not transcribed: {size} bytes exceeds the {} byte transcribe.max_bytes cap",
-                    cfg.max_bytes
-                ),
-            );
-        }
-    }
-    if let Some(secs) = note.duration_secs() {
-        if secs > cfg.max_seconds {
-            if command_can_truncate(cfg) {
-                return Plan::Run {
-                    truncate_to_seconds: Some(cfg.max_seconds),
-                };
-            }
-            return Plan::Skip(
-                FailureKind::OverDurationCap,
-                format!(
-                    "not transcribed: {} is longer than the {} transcribe.max_seconds cap, and \
-                 transcribe.command has no {{max_seconds}}/{{max_millis}} placeholder to \
-                 trim with",
-                    format_duration(secs),
-                    format_duration(cfg.max_seconds)
-                ),
-            );
-        }
-    }
-    Plan::Run {
-        truncate_to_seconds: None,
+/// An over-cap note's duration as the skip reason shows it: to the second
+/// like everywhere else, unless that reads the same as the cap it is over (a
+/// note 1–499 ms past it). "10:00 is longer than the 10:00 cap" explains
+/// nothing, so then the milliseconds are shown: `10:00.250`.
+fn format_over_cap(duration_ms: u64, max_seconds: u64) -> String {
+    let rounded = round_to_seconds(duration_ms);
+    if rounded == max_seconds {
+        format!(
+            "{}.{:03}",
+            format_duration(duration_ms / 1000),
+            duration_ms % 1000
+        )
+    } else {
+        format_duration(rounded)
     }
 }
 
@@ -526,23 +518,20 @@ pub fn apply_body(content: &mut Value, body: &str) {
     map.remove("format");
 }
 
-/// Whether the configured command can itself honour the duration cap.
-fn command_can_truncate(cfg: &TranscribeConfig) -> bool {
-    cfg.command
-        .iter()
-        .any(|arg| arg.contains("{max_seconds}") || arg.contains("{max_millis}"))
-}
-
-/// Substitute the duration-cap placeholders into argv. With no truncation in
-/// play the placeholders still resolve (to the configured cap) so a command
-/// written with `-d {max_millis}` behaves consistently on short audio too.
-pub fn render_command(cfg: &TranscribeConfig, truncate_to_seconds: Option<u64>) -> Vec<String> {
-    let secs = truncate_to_seconds.unwrap_or(cfg.max_seconds);
+/// Substitute the duration-cap placeholders into argv. Both stand for the
+/// configured cap whatever the note (there is no per-note limit), so a
+/// command written with `-t {max_seconds}` is run the same way on short and
+/// on over-long audio, and [`Transcriber::open`] does this once.
+pub fn render_command(cfg: &TranscribeConfig) -> Vec<String> {
+    let seconds = cfg.max_seconds.to_string();
+    // Saturating: a cap too large to count in milliseconds is longer than
+    // any `info.duration`, itself a `u64` of milliseconds, in any case.
+    let millis = cfg.max_seconds.saturating_mul(1000).to_string();
     cfg.command
         .iter()
         .map(|arg| {
-            arg.replace("{max_seconds}", &secs.to_string())
-                .replace("{max_millis}", &(secs * 1000).to_string())
+            arg.replace("{max_seconds}", &seconds)
+                .replace("{max_millis}", &millis)
         })
         .collect()
 }
@@ -601,7 +590,16 @@ fn decoded(raw: &[u8]) -> impl Iterator<Item = char> + '_ {
 /// event-dispatch path as an `Option<Arc<_>>` so the disabled case stays a
 /// pure no-op.
 pub struct Transcriber {
+    /// As configured. `config.command` is the template, placeholders and
+    /// all, and is what the startup log shows ([`Self::describe`]).
     config: TranscribeConfig,
+    /// What runs: `config.command` with its duration-cap placeholders
+    /// expanded ([`render_command`]).
+    argv: Vec<String>,
+    /// Whether the command was handed the cap, and so trims over-long audio
+    /// itself. Such a note is transcribed in part; without this it is not
+    /// transcribed at all ([`Self::plan`]).
+    command_trims: bool,
     /// Single-flight slot. One transcriber process at a time, daemon-wide —
     /// the acceptance criterion, and the reason a burst of voice notes cannot
     /// swamp a small host. Waiting for it is bounded by `timeout_seconds`.
@@ -641,8 +639,14 @@ impl Transcriber {
     pub fn open(config: TranscribeConfig) -> Result<Arc<Self>> {
         validate_transcribe_config(&config)
             .map_err(|e| anyhow::anyhow!("invalid transcribe config: {e}"))?;
+        let argv = render_command(&config);
+        // A placeholder expands to digits, never to itself, so the argv
+        // differs from the template exactly when the template has one.
+        let command_trims = argv != config.command;
         Ok(Arc::new(Self {
             config,
+            argv,
+            command_trims,
             slot: Arc::new(Mutex::new(())),
             live: watch::Sender::new(0),
         }))
@@ -674,6 +678,52 @@ impl Transcriber {
                 ""
             }
         )
+    }
+
+    /// Apply the pre-download caps. Unknown duration/size are *not* treated
+    /// as over-cap: the sender simply omitted the field, and the
+    /// post-download byte check still bounds the real work.
+    ///
+    /// The duration cap is exact (#707): the event's milliseconds against
+    /// `max_seconds`. Rounded to the second first, a note up to 499 ms over
+    /// the cap would pass for one within it, and be transcribed whole, or
+    /// trimmed by the command with no word of it in the body.
+    pub fn plan(&self, note: &AudioNote) -> Plan {
+        let cfg = &self.config;
+        if let Some(size) = note.size_bytes {
+            if size > cfg.max_bytes {
+                return Plan::Skip(
+                    FailureKind::OverSizeCap,
+                    format!(
+                        "not transcribed: {size} bytes exceeds the {} byte \
+                         transcribe.max_bytes cap",
+                        cfg.max_bytes
+                    ),
+                );
+            }
+        }
+        if let Some(ms) = note.duration_ms {
+            if Duration::from_millis(ms) > Duration::from_secs(cfg.max_seconds) {
+                if self.command_trims {
+                    return Plan::Run {
+                        truncate_to_seconds: Some(cfg.max_seconds),
+                    };
+                }
+                return Plan::Skip(
+                    FailureKind::OverDurationCap,
+                    format!(
+                        "not transcribed: {} is longer than the {} transcribe.max_seconds cap, \
+                         and transcribe.command has no {{max_seconds}}/{{max_millis}} \
+                         placeholder to trim with",
+                        format_over_cap(ms, cfg.max_seconds),
+                        format_duration(cfg.max_seconds)
+                    ),
+                );
+            }
+        }
+        Plan::Run {
+            truncate_to_seconds: None,
+        }
     }
 
     /// Keep backfill waiting until the live outcome is stored (#678) and
@@ -757,7 +807,7 @@ impl Transcriber {
         F: FnOnce() -> Fut,
         Fut: Future<Output = std::result::Result<Vec<u8>, String>>,
     {
-        let truncate_to_seconds = match plan(&self.config, note) {
+        let truncate_to_seconds = match self.plan(note) {
             Plan::Skip(kind, reason) => return Transcription::fallback(note, kind, reason),
             Plan::Run {
                 truncate_to_seconds,
@@ -806,7 +856,7 @@ impl Transcriber {
             );
         }
 
-        match self.run_command(audio, truncate_to_seconds).await {
+        match self.run_command(audio).await {
             Ok(transcript) if !transcript.is_empty() => Transcription::Transcribed {
                 body: transcript_body(note, &transcript, truncate_to_seconds),
                 transcript,
@@ -828,10 +878,9 @@ impl Transcriber {
     async fn run_command(
         &self,
         audio: Vec<u8>,
-        truncate_to_seconds: Option<u64>,
     ) -> std::result::Result<String, (FailureKind, String)> {
-        let argv = render_command(&self.config, truncate_to_seconds);
-        let (program, args) = argv
+        let (program, args) = self
+            .argv
             .split_first()
             .ok_or_else(|| (FailureKind::Spawn, "transcribe.command is empty".to_owned()))?;
         let seconds = self.config.timeout_seconds;
@@ -1105,6 +1154,11 @@ mod tests {
         }
     }
 
+    /// What a daemon booted with `config` plans for `note`.
+    fn plan(config: &TranscribeConfig, note: &AudioNote) -> Plan {
+        Transcriber::open(config.clone()).unwrap().plan(note)
+    }
+
     // --- config validation (boot-time fail-safe) ------------------------
 
     #[test]
@@ -1206,7 +1260,7 @@ mod tests {
         );
         // ...and the placeholder is substituted with that cap.
         assert_eq!(
-            render_command(&config, Some(60)),
+            render_command(&config),
             vec![
                 "/bin/whisper".to_owned(),
                 "-d".to_owned(),
@@ -1239,6 +1293,93 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_size_cap_is_checked_before_the_duration_cap() {
+        // Over both: the size is what the reason names, as it always was.
+        let note = voice_note(Some(600_001), Some(99_999_999));
+        for command in [&["/bin/cat"][..], &["/bin/whisper", "{max_seconds}"][..]] {
+            match plan(&cfg(command), &note) {
+                Plan::Skip(kind, _) => assert_eq!(kind, FailureKind::OverSizeCap),
+                other => panic!("expected a skip, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn placeholders_are_expanded_once_at_boot_wherever_they_appear() {
+        // Alone, embedded, repeated and side by side. Near misses are text.
+        let mut config = cfg(&[
+            "/bin/whisper",
+            "-t",
+            "{max_seconds}",
+            "--duration={max_millis}ms",
+            "{max_seconds}:{max_seconds}:{max_millis}{max_millis}",
+            "{max_second}",
+            "max_millis",
+        ]);
+        config.max_seconds = 90;
+        let t = Transcriber::open(config.clone()).unwrap();
+        assert_eq!(
+            t.argv,
+            [
+                "/bin/whisper",
+                "-t",
+                "90",
+                "--duration=90000ms",
+                "90:90:9000090000",
+                "{max_second}",
+                "max_millis",
+            ]
+        );
+        assert!(t.command_trims);
+        // The startup log shows the command as the operator wrote it.
+        let template = config.command.join(" ");
+        assert!(t.describe().starts_with(&template), "{}", t.describe());
+
+        // Nothing to expand: the argv is the template, and it cannot trim.
+        let config = cfg(&["/bin/whisper", "-f", "-", "{max_second}", "max_millis"]);
+        let t = Transcriber::open(config.clone()).unwrap();
+        assert_eq!(t.argv, config.command);
+        assert!(!t.command_trims);
+    }
+
+    #[test]
+    fn a_cap_too_large_for_milliseconds_still_boots() {
+        let mut config = cfg(&["/bin/whisper", "{max_seconds}", "{max_millis}"]);
+        config.max_seconds = u64::MAX;
+        let t = Transcriber::open(config).unwrap();
+        let max = u64::MAX.to_string();
+        assert_eq!(t.argv, ["/bin/whisper", max.as_str(), max.as_str()]);
+        // No `info.duration` is over it.
+        assert_eq!(
+            t.plan(&voice_note(Some(u64::MAX), None)),
+            Plan::Run {
+                truncate_to_seconds: None
+            }
+        );
+    }
+
+    #[test]
+    fn an_absurd_advertised_duration_is_over_the_cap() {
+        // `info.duration` is the sender's to choose. Rounding `u64::MAX` ms
+        // overflowed: a panic in a debug build, "0:00" and a full run in a
+        // release one.
+        let note = voice_note(Some(u64::MAX), None);
+        match plan(&cfg(&["/bin/cat"]), &note) {
+            Plan::Skip(kind, reason) => {
+                assert_eq!(kind, FailureKind::OverDurationCap);
+                assert!(reason.contains("5124095576030:25:52 is longer"), "{reason}");
+            }
+            other => panic!("expected a skip, got {other:?}"),
+        }
+        assert_eq!(
+            plan(&cfg(&["/bin/whisper", "{max_millis}"]), &note),
+            Plan::Run {
+                truncate_to_seconds: Some(600)
+            }
+        );
+    }
+
     // --- body formatting -------------------------------------------------
 
     #[test]
@@ -1246,6 +1387,17 @@ mod tests {
         assert_eq!(format_duration(42), "0:42");
         assert_eq!(format_duration(600), "10:00");
         assert_eq!(format_duration(3_723), "1:02:03");
+    }
+
+    #[test]
+    fn an_over_cap_duration_shows_milliseconds_only_when_it_would_read_as_the_cap() {
+        assert_eq!(format_over_cap(600_001, 600), "10:00.001");
+        assert_eq!(format_over_cap(600_250, 600), "10:00.250");
+        assert_eq!(format_over_cap(600_499, 600), "10:00.499");
+        // From here the rounded duration already differs from the cap.
+        assert_eq!(format_over_cap(600_500, 600), "10:01");
+        assert_eq!(format_over_cap(1_200_000, 600), "20:00");
+        assert_eq!(format_over_cap(3_600_040, 3_600), "1:00:00.040");
     }
 
     #[test]
@@ -1296,6 +1448,91 @@ mod tests {
                 transcript: "ship the thing".to_owned(),
             }
         );
+    }
+
+    /// A transcriber that answers with its last argument: the cap as the
+    /// command was handed it when `limit` is a placeholder, and `limit`
+    /// itself for a command that cannot trim.
+    fn cap_echo(limit: &str) -> TranscribeConfig {
+        let script = "cat >/dev/null; echo \"heard $1\"";
+        cfg(&["/bin/sh", "-c", script, "sh", limit])
+    }
+
+    #[tokio::test]
+    async fn the_duration_cap_is_exact_to_the_millisecond() {
+        // At the default ten-minute cap, then 1, 499 and 500 ms over it.
+        // Rounded to the second the first three all read 10:00, and the two
+        // over the cap used to be planned as if they were within it (#707).
+        // Each: the duration the body shows, and the one a skip reason shows.
+        const NOTES: [(u64, &str, Option<&str>); 4] = [
+            (600_000, "10:00", None),
+            (600_001, "10:00", Some("10:00.001")),
+            (600_499, "10:00", Some("10:00.499")),
+            (600_500, "10:01", Some("10:01")),
+        ];
+        // The command's last argument, and what it is expanded to if at all.
+        const COMMANDS: [(&str, Option<&str>); 3] = [
+            ("{max_seconds}", Some("600")),
+            ("{max_millis}", Some("600000")),
+            ("untrimmed", None),
+        ];
+        for (limit, expanded) in COMMANDS {
+            let t = Transcriber::open(cap_echo(limit)).unwrap();
+            let transcript = format!("heard {}", expanded.unwrap_or(limit));
+            // A live note and the `read` backfill decide alike.
+            for (ms, shown, over) in NOTES {
+                for backfill in [false, true] {
+                    let case = format!("{ms} ms, {limit}, backfill: {backfill}");
+                    let note = voice_note(Some(ms), None);
+                    let mut fetches = 0;
+                    let fetch = || {
+                        fetches += 1;
+                        fetch_ok(b"audio")
+                    };
+                    let out = if backfill {
+                        t.transcribe_backfill(&note, async { true }, fetch)
+                            .await
+                            .expect("a requested backfill must produce an outcome")
+                    } else {
+                        t.transcribe(&note, fetch).await
+                    };
+
+                    let expected = match (over, expanded) {
+                        // Within the cap: the whole note, and no warning.
+                        (None, _) => Transcription::Transcribed {
+                            body: format!("🎙 (voice note, {shown}) {transcript}"),
+                            transcript: transcript.clone(),
+                        },
+                        // Over it, and the command trims: labelled partial.
+                        (Some(_), Some(_)) => Transcription::Transcribed {
+                            body: format!(
+                                "🎙 (voice note, {shown}, first 10:00 transcribed) {transcript}"
+                            ),
+                            transcript: transcript.clone(),
+                        },
+                        // Over it, and nothing trims: not downloaded at all.
+                        (Some(over), None) => {
+                            let reason = format!(
+                                "not transcribed: {over} is longer than the 10:00 \
+                                 transcribe.max_seconds cap, and transcribe.command has no \
+                                 {{max_seconds}}/{{max_millis}} placeholder to trim with"
+                            );
+                            Transcription::Fallback {
+                                body: format!(
+                                    "🎙 (voice note, {shown} — {reason}) Voice message.ogg"
+                                ),
+                                reason,
+                                kind: FailureKind::OverDurationCap,
+                            }
+                        }
+                    };
+                    assert_eq!(out, expected, "{case}");
+                    let skipped = over.is_some() && expanded.is_none();
+                    assert_eq!(fetches, usize::from(!skipped), "{case}");
+                    assert!(out.is_final(), "{case}");
+                }
+            }
+        }
     }
 
     #[tokio::test]

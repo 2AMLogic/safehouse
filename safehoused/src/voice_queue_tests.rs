@@ -847,6 +847,46 @@ async fn an_edited_note_within_the_size_cap_is_transcribed_in_order() {
     gate.finish(daemon);
 }
 
+/// #707: the duration cap is exact for a note that waits in the queue. One
+/// 250 ms over it reads 10:00 like one exactly at it, but is delivered as its
+/// file name and the reason, with no download, no transcriber run and no post
+/// to the room. The command here has no placeholder to trim with.
+#[tokio::test]
+async fn a_queued_note_just_over_the_duration_cap_is_not_downloaded() {
+    let (hs, gate, mut daemon) = voice_daemon("safehoused-voice-over-cap").await;
+    let mut over = note("$over");
+    over["content"]["info"] = json!({"duration": 600_250});
+    hs.post(over.clone());
+    // The gate stays shut: a transcriber run would hold the note here.
+    daemon.sync_until_mail(1).await;
+    let skipped = "🎙 (audio, 10:00 — not transcribed: 10:00.250 is longer than the 10:00 \
+                   transcribe.max_seconds cap, and transcribe.command has no \
+                   {max_seconds}/{max_millis} placeholder to trim with) voice.ogg";
+    // History reuses the final skip and keeps the original attachment name.
+    daemon.assert_note_attachment(&over, "voice.ogg").await;
+    assert_eq!(daemon.bodies().await, pairs(&[("$over", skipped)]));
+    let queue = daemon.backfill.as_mut().unwrap();
+    assert!(queue.try_recv().is_err(), "a skipped note was queued again");
+    {
+        let log = hs.log.lock().unwrap();
+        assert_eq!((log.downloads, log.sends), (0, 0));
+    }
+
+    let mut at = note("$at");
+    at["content"]["info"] = json!({"duration": 600_000});
+    hs.post(at);
+    daemon.sync_until_caught_up(&hs).await;
+    assert!(daemon.bodies().await.is_empty());
+    gate.release();
+    daemon.sync_until_mail(1).await;
+    assert_eq!(
+        daemon.bodies().await,
+        pairs(&[("$at", "🎙 (audio, 10:00) words")])
+    );
+    assert_eq!(hs.log.lock().unwrap().downloads, 1);
+    gate.finish(daemon);
+}
+
 #[tokio::test]
 async fn an_edit_and_a_redaction_of_a_waiting_note_follow_it() {
     let (hs, gate, mut daemon) = voice_daemon("safehoused-voice-redacted").await;
