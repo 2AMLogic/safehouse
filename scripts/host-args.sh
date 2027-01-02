@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 #
-# host-args.sh — the command-line parser shared by provision-host.sh and
-# deprovision-host.sh (issue #711). Each wrapper sources it from its own
-# directory; it is not run on its own.
+# host-args.sh — the command-line parser, help and error exit shared by
+# provision-host.sh and deprovision-host.sh (issue #711). Each wrapper sources
+# it from its own directory; it is not run on its own.
 #
 # An option that takes a value takes the next word. -h and --help are never
 # that value: `--host --help` is an error naming both words, not a host called
@@ -10,9 +10,17 @@
 # send `users create_user` or `users deactivate` for an account nobody named —
 # and after `--user retired-bot --host --help`, for retired-bot itself. Any
 # other value is kept as given, leading dashes included.
-#
-# The sourcing wrapper defines `usage` (prints its own help, exits 0) and
-# `die` (prints to stderr, exits non-zero) before calling parse_host_args.
+
+die() {
+	printf 'fail: %s\n' "$*" >&2
+	exit 1
+}
+
+# Prints the header of the wrapper being run: $0 names it, not this file.
+usage() {
+	awk 'NR > 1 { if (!/^#/) exit; sub(/^# ?/, ""); print }' "$0"
+	exit 0
+}
 
 # parse_host_args ALLOW_USER [ARGUMENT...]
 #
