@@ -6664,32 +6664,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn react_and_redact_report_an_unknown_room() {
-        let (mut write, mut read, _registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
-        send(
-            &mut write,
-            json!({"op": "hello", "persona": "writer_agent"}),
-        )
-        .await;
-        recv(&mut read).await;
-        for req in [
-            json!({"op": "react", "room": "!nope:x", "event_id": "$e", "key": "🤖"}),
-            json!({"op": "redact", "room": "!nope:x", "event_id": "$e"}),
-        ] {
-            send(&mut write, req.clone()).await;
-            let reply = recv(&mut read).await;
-            assert_eq!(reply["ok"], false, "{req}");
-            assert!(
-                reply["error"]
-                    .as_str()
-                    .unwrap()
-                    .contains("no joined room matching"),
-                "{req}: {reply}"
-            );
-        }
-    }
-
-    #[tokio::test]
     async fn reactions_validates_before_resolving_the_room() {
         let (mut write, mut read, _registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
         send(
@@ -7720,7 +7694,21 @@ mod tests {
                 "{reply}"
             );
         }
+        // `required_room` reports a malformed room as a missing one for `react`
+        // and `redact`, so only the unknown room belongs here. Both requests
+        // would succeed in the joined room.
+        for req in [
+            json!({"op": "react", "room": FAKE_OTHER_ROOM, "event_id": FAKE_OTHER_EVENT, "key": "🤖"}),
+            json!({"op": "redact", "room": FAKE_OTHER_ROOM, "event_id": FAKE_OWN_REACTION}),
+        ] {
+            let reply = call(&mut write, &mut read, req.clone()).await;
+            assert!(
+                refusal(&reply).contains("no joined room matching"),
+                "{req}: {reply}"
+            );
+        }
         assert_no_room_requests(&hs);
+        assert!(hs.requests_matching("PUT", "/").is_empty());
     }
 
     #[tokio::test]
@@ -7879,28 +7867,6 @@ mod tests {
             "{reply}"
         );
         assert!(hs.requests_matching("PUT", "/redact/").is_empty());
-    }
-
-    #[tokio::test]
-    async fn react_and_redact_report_an_unknown_room_on_a_live_client() {
-        let hs = FakeHomeserver::start().await;
-        let (mut write, mut read) = spawn_live_conn(&hs).await;
-        for req in [
-            json!({"op": "react", "room": "!elsewhere:example.org", "event_id": "$e", "key": "🤖"}),
-            json!({"op": "redact", "room": "!elsewhere:example.org", "event_id": "$e"}),
-        ] {
-            send(&mut write, req.clone()).await;
-            let reply = recv(&mut read).await;
-            assert_eq!(reply["ok"], false, "{req}");
-            assert!(
-                reply["error"]
-                    .as_str()
-                    .unwrap()
-                    .contains("no joined room matching"),
-                "{req}: {reply}"
-            );
-        }
-        assert!(hs.requests_matching("PUT", "/").is_empty());
     }
 
     #[tokio::test]
