@@ -47,7 +47,11 @@ pub enum Phase {
     Connect,
     Hello,
     /// The op itself was being written or awaited, so the daemon may have it.
-    Request,
+    /// `peek` is whether it went out with `peek: true`, which for a `check`
+    /// can differ from what the caller asked for (#364).
+    Request {
+        peek: bool,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -104,11 +108,12 @@ impl Deadline {
     }
 
     /// Replaces a timeout with what the caller needs to know about it. Any
-    /// other error is returned unchanged.
+    /// other error is returned unchanged. It takes the op's name rather than
+    /// the op, which is gone by the time a reply is awaited (#944).
     pub fn explain(
         &self,
         err: anyhow::Error,
-        op: &Value,
+        name: &str,
         socket: &str,
         phase: Phase,
     ) -> anyhow::Error {
@@ -122,35 +127,39 @@ impl Deadline {
         if !timed_out {
             return err;
         }
-        let name = op.get("op").and_then(Value::as_str).unwrap_or("");
         let what = match phase {
             Phase::Connect => "could not connect",
-            Phase::Hello | Phase::Request => "connected, but got no reply",
+            Phase::Hello | Phase::Request { .. } => "connected, but got no reply",
         };
         let known = match (phase, name) {
             (_, "status") => "The daemon did not answer; it may be stuck.".to_owned(),
             (Phase::Connect | Phase::Hello, _) => {
                 format!("The `{name}` request was not sent.")
             }
-            (Phase::Request, "send") => "The result is unknown: the message may have been \
+            (Phase::Request { .. }, "send") => "The result is unknown: the message may have been \
                  sent. Read the room before trying again."
                 .to_owned(),
-            (Phase::Request, "send_image") => "The result is unknown: the image may have posted. \
+            (Phase::Request { .. }, "send_image") => {
+                "The result is unknown: the image may have posted. \
                  Check room history before retrying."
-                .to_owned(),
-            (Phase::Request, "ack") => "The result is unknown: the delivered mail may \
+                    .to_owned()
+            }
+            (Phase::Request { .. }, "ack") => "The result is unknown: the delivered mail may \
                  come again."
                 .to_owned(),
             // The daemon consumes unless `peek` is true.
-            (Phase::Request, "check") if op.get("peek") != Some(&Value::Bool(true)) => {
+            (Phase::Request { peek: false }, "check") => {
                 "The result is unknown: the mail may already be marked as read. Look in \
                  the room history (read) for it."
                     .to_owned()
             }
-            (Phase::Request, "check" | "read" | "list_rooms" | "members" | "fetch_media") => {
+            (
+                Phase::Request { .. },
+                "check" | "read" | "list_rooms" | "members" | "fetch_media",
+            ) => {
                 format!("`{name}` changes nothing, so it can be tried again.")
             }
-            (Phase::Request, _) => format!(
+            (Phase::Request { .. }, _) => format!(
                 "The result is unknown: `{name}` may have happened. Look (list-rooms, \
                  members) before trying again."
             ),
@@ -236,37 +245,26 @@ mod tests {
             at: Instant::now(),
             limit: Duration::from_secs(1),
         };
-        let explain = |op: Value, phase| {
+        let explain = |name: &str, phase| {
             let err = io::Error::from(io::ErrorKind::WouldBlock).into();
-            deadline.explain(err, &op, "/s.sock", phase).to_string()
+            deadline.explain(err, name, "/s.sock", phase).to_string()
         };
-        for (op, phase, expected) in [
-            (json!({"op": "send"}), Phase::Connect, "was not sent"),
-            (json!({"op": "send"}), Phase::Hello, "was not sent"),
-            (json!({"op": "send"}), Phase::Request, "may have been sent"),
-            (json!({"op": "send_image"}), Phase::Connect, "was not sent"),
-            (json!({"op": "send_image"}), Phase::Hello, "was not sent"),
-            (json!({"op": "leave"}), Phase::Request, "may have happened"),
-            (
-                json!({"op": "create_room"}),
-                Phase::Request,
-                "may have happened",
-            ),
-            (json!({"op": "check"}), Phase::Request, "marked as read"),
-            (
-                json!({"op": "check", "peek": false}),
-                Phase::Request,
-                "marked as read",
-            ),
-            (
-                json!({"op": "check", "peek": true}),
-                Phase::Request,
-                "changes nothing",
-            ),
-            (json!({"op": "status"}), Phase::Request, "did not answer"),
+        let sent = Phase::Request { peek: false };
+        let peeked = Phase::Request { peek: true };
+        for (name, phase, expected) in [
+            ("send", Phase::Connect, "was not sent"),
+            ("send", Phase::Hello, "was not sent"),
+            ("send", sent, "may have been sent"),
+            ("send_image", Phase::Connect, "was not sent"),
+            ("send_image", Phase::Hello, "was not sent"),
+            ("leave", sent, "may have happened"),
+            ("create_room", sent, "may have happened"),
+            ("check", sent, "marked as read"),
+            ("check", peeked, "changes nothing"),
+            ("status", sent, "did not answer"),
         ] {
-            let message = explain(op.clone(), phase);
-            assert!(message.contains(expected), "{op}: {message}");
+            let message = explain(name, phase);
+            assert!(message.contains(expected), "{name}: {message}");
             assert!(message.contains("/s.sock"), "{message}");
         }
     }

@@ -282,8 +282,8 @@ fn firewall_refuses_image_sends_from_a_denied_directory() {
     assert_no_connection(&listener);
 }
 
-/// #530: the shim gives up its copy of the image as soon as the request is
-/// written, and waits for the reply with the rest of the request alone. Here a
+/// #530: the shim gives up its copy of the image, with the rest of the request
+/// (#944), as soon as it is written, and only then waits for the reply. Here a
 /// daemon reads a full-size request to the end of its line before it answers
 /// in each of the ways it can. The image must be whole by then, and the shim
 /// must report each answer as it always has, in one attempt.

@@ -874,11 +874,15 @@ fn tool_result(op_name: &str, reply: Value) -> Result<Value> {
 /// #364: a consuming `check` against a daemon that lists `ack` is sent as a
 /// peek, and the returned token is what the caller must [`acknowledge`] once
 /// the reply is written out. Against an older daemon it is sent unchanged.
+///
+/// #944: the request is dropped as soon as it is written, so none of it is
+/// held while the reply is awaited.
 fn daemon_call(mut op: Value) -> Result<(Value, Option<String>)> {
     guard::check_outbound_op(&op)?;
     validate_check_args(&op)?;
-    let op_name = op["op"].as_str().unwrap_or_default();
-    let room_fields: &[&str] = match op_name {
+    // Owned, because it outlives `op`: a timeout message needs it.
+    let op_name = op["op"].as_str().unwrap_or_default().to_owned();
+    let room_fields: &[&str] = match op_name.as_str() {
         "create_room" => &["parent"], // `space` here is a boolean.
         "add_to_space" => &["space", "room"],
         _ => &["room"],
@@ -897,7 +901,7 @@ fn daemon_call(mut op: Value) -> Result<(Value, Option<String>)> {
     let deadline = deadline::Deadline::for_op(&op)?;
     let stream = deadline
         .connect(&socket)
-        .map_err(|err| deadline.explain(err, &op, &socket, deadline::Phase::Connect))?;
+        .map_err(|err| deadline.explain(err, &op_name, &socket, deadline::Phase::Connect))?;
     let mut reader = BufReader::new(deadline.wrap(&stream));
     let mut writer = deadline.wrap(&stream);
     let mut can_ack = false;
@@ -906,7 +910,7 @@ fn daemon_call(mut op: Value) -> Result<(Value, Option<String>)> {
         let hello = json!({"id": 0, "op": "hello", "persona": persona});
         let reply = send_line(&mut writer, &hello)
             .and_then(|()| read_reply(&mut reader))
-            .map_err(|err| deadline.explain(err, &op, &socket, deadline::Phase::Hello))?;
+            .map_err(|err| deadline.explain(err, &op_name, &socket, deadline::Phase::Hello))?;
         if !succeeded(&reply) {
             bail!(
                 "daemon rejected persona {persona:?}: {}",
@@ -926,21 +930,21 @@ fn daemon_call(mut op: Value) -> Result<(Value, Option<String>)> {
     if deferred {
         op["peek"] = json!(true);
     }
+    // As sent, not as asked: a deferred `check` cannot advance the cursor.
+    let phase = deadline::Phase::Request {
+        peek: op.get("peek") == Some(&Value::Bool(true)),
+    };
 
     op.as_object_mut()
         .context("op must be an object")?
         .insert("id".into(), json!(1));
-    let mut reply = send_line(&mut writer, &op)
-        .and_then(|()| {
-            // #530: the whole request is written, and the reply can be minutes
-            // away. Give up the image, up to 14 MB of Base64, before waiting.
-            // What is left of `op` is all that a timeout message reads.
-            if let Some(image) = op.get_mut("image_base64") {
-                image.take();
-            }
-            read_reply(&mut reader)
-        })
-        .map_err(|err| deadline.explain(err, &op, &socket, deadline::Phase::Request))?;
+    let sent = send_line(&mut writer, &op);
+    // The reply can be minutes away, and nothing reads the request again: not
+    // a message body, nor an image of up to 14 MB of Base64 (#530, #944).
+    drop(op);
+    let mut reply = sent
+        .and_then(|()| read_reply(&mut reader))
+        .map_err(|err| deadline.explain(err, &op_name, &socket, phase))?;
 
     // The token is between this shim and the daemon, never part of the output.
     let token = match reply.as_object_mut() {
@@ -2540,9 +2544,9 @@ mod tests {
                     assert_eq!(socket.later_calls, 0, "{case}");
                     let kind = err.downcast_ref::<std::io::Error>().map(|e| e.kind());
                     assert_eq!(kind, Some(fault), "{case}");
-                    let told = deadline
-                        .explain(err, &value, "/s.sock", deadline::Phase::Request)
-                        .to_string();
+                    let name = value["op"].as_str().unwrap();
+                    let phase = deadline::Phase::Request { peek: false };
+                    let told = deadline.explain(err, name, "/s.sock", phase).to_string();
                     assert_eq!(told.contains("timed out"), fault != BrokenPipe, "{told}");
                 }
             }
@@ -3129,20 +3133,27 @@ mod tests {
         }
     }
 
-    /// A tool call can wait on the daemon for the whole deadline. By then its
-    /// arguments have been moved into the request, and the frame they were
-    /// parsed from is not held beside them (#822).
+    /// A tool call can wait on the daemon for the whole deadline. By then it
+    /// holds neither the frame it was parsed from (#822) nor the request its
+    /// arguments were moved into (#944).
     #[test]
-    fn a_tool_call_awaiting_the_daemon_does_not_hold_its_raw_frame() {
+    fn a_tool_call_awaiting_the_daemon_holds_neither_its_frame_nor_its_request() {
         const BODY: usize = 256 * 1024;
+        const LIMIT: isize = (BODY / 4) as isize;
         let mut env = SocketEnv::new("frame-held", Some("writer_agent"));
         let held_at_send = Arc::new(Mutex::new(None));
         let seen = held_at_send.clone();
         env.serve(move |req| match req["op"].as_str().unwrap() {
             "hello" => json!({"ok": true}),
-            // The shim has sent this and now only waits for the answer.
             "send" => {
                 assert_eq!(req["body"].as_str().unwrap().len(), BODY);
+                // The line can be read here just before the shim, having
+                // written it, drops the request. Until this answers, the shim
+                // does nothing more than that, so give it time to.
+                let give_up = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while held() >= LIMIT && std::time::Instant::now() < give_up {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
                 *seen.lock().unwrap() = Some(held());
                 json!({"ok": true, "event_id": "$sent:x"})
             }
@@ -3160,9 +3171,8 @@ mod tests {
         let reply: Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(reply["result"]["isError"], false, "{reply}");
         let held = held_at_send.lock().unwrap().expect("the message is sent");
-        // The request keeps one copy of the body. The frame would be a second.
         assert!(
-            held < (BODY + BODY / 2) as isize,
+            held < LIMIT,
             "{held} bytes held while waiting for the reply"
         );
     }
