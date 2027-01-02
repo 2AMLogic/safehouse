@@ -4219,35 +4219,7 @@ mod sync_retry_tests {
 #[cfg(test)]
 mod live_transcript_tests {
     use super::*;
-
-    async fn offline_client() -> Client {
-        Client::builder()
-            .homeserver_url("http://127.0.0.1:1")
-            .build()
-            .await
-            .expect("building a client does not require network access")
-    }
-
-    async fn voice(client: &Client, runs: &std::path::Path) -> Arc<VoiceNotes> {
-        let transcriber = Transcriber::open(TranscribeConfig {
-            command: vec![
-                "/bin/sh".into(),
-                "-c".into(),
-                format!("echo run >>{}; cat", runs.display()),
-            ],
-            max_seconds: 600,
-            timeout_seconds: 10,
-            max_bytes: transcribe::DEFAULT_MAX_BYTES,
-            post_transcript: true,
-            backfill_per_read: 2,
-        })
-        .unwrap();
-        let store = TranscriptStore::with_cipher(
-            client.clone(),
-            matrix_sdk_store_encryption::StoreCipher::new().unwrap(),
-        );
-        VoiceNotes::new(transcriber, store).0
-    }
+    use crate::test_support::{live_voice_notes, offline_client};
 
     fn audio_event() -> (OriginalSyncRoomMessageEvent, Value) {
         audio_event_lasting(41_500)
@@ -4273,9 +4245,8 @@ mod live_transcript_tests {
 
     #[tokio::test]
     async fn a_transient_live_failure_is_delivered_but_not_stored() {
-        let dir = test_support::tempdir("safehoused-live-voice");
         let client = offline_client().await;
-        let voice = voice(&client, &dir.join("runs")).await;
+        let voice = live_voice_notes(&client, None);
         let (event, mut content) = audio_event();
         // The offline client cannot download the media: a failure note, but a
         // passing one, so a later `read` may still backfill the transcript.
@@ -4293,14 +4264,12 @@ mod live_transcript_tests {
         assert!(body.contains("voice-message-recording.ogg"), "{body}");
         assert!(body.contains("transcription failed"), "{body}");
         assert_eq!(voice.stored("$voice:example.org").await, None);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
     async fn a_final_live_failure_is_stored_under_the_event_id() {
-        let dir = test_support::tempdir("safehoused-live-voice");
         let client = offline_client().await;
-        let voice = voice(&client, &dir.join("runs")).await;
+        let voice = live_voice_notes(&client, None);
         // Twenty minutes, over the 600s cap with no placeholder to trim with:
         // no retry can change that.
         let (event, mut content) = audio_event_lasting(20 * 60 * 1000);
@@ -4319,7 +4288,6 @@ mod live_transcript_tests {
             voice.stored("$voice:example.org").await.as_deref(),
             Some(body.as_str())
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -4327,7 +4295,7 @@ mod live_transcript_tests {
         let dir = test_support::tempdir("safehoused-live-voice");
         let runs = dir.join("runs");
         let client = offline_client().await;
-        let voice = voice(&client, &runs).await;
+        let voice = live_voice_notes(&client, Some(&runs));
         voice
             .persist(
                 "$voice:example.org",
