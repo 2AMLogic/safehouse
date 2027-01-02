@@ -4160,56 +4160,41 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn resolve_room_by_canonical_alias() {
+    async fn resolve_room_by_id_name_or_alias_counts_each_room_once() {
         let client = client_joined_to(&[
-            ("!a:x", Some("General"), Some("#fleet-vibesql:x"), &[]),
-            ("!b:x", Some("Other"), Some("#other:x"), &[]),
+            (
+                "!b:x",
+                Some("research"),
+                Some("#fleet-vibesql:x"),
+                &["#alt-fleet:x"],
+            ),
+            ("!a:x", Some("#fleet:x"), Some("#fleet:x"), &["#fleet:x"]),
         ])
         .await;
-        assert_eq!(
-            resolved(&client, Some("#fleet-vibesql:x")),
-            Ok("!a:x".to_owned())
-        );
-    }
-
-    #[tokio::test]
-    async fn resolve_room_by_alt_alias() {
-        let client = client_joined_to(&[
-            ("!a:x", Some("General"), Some("#canon:x"), &["#alt-fleet:x"]),
-            ("!b:x", Some("Other"), None, &[]),
-        ])
-        .await;
-        assert_eq!(
-            resolved(&client, Some("#alt-fleet:x")),
-            Ok("!a:x".to_owned())
-        );
-    }
-
-    #[tokio::test]
-    async fn resolve_room_by_id_and_name_unchanged() {
-        // Regression: the existing id/name paths still resolve as before.
-        let client = client_joined_to(&[
-            ("!a:x", Some("writer"), None, &[]),
-            ("!b:x", Some("research"), None, &[]),
-        ])
-        .await;
-        assert_eq!(resolved(&client, Some("!b:x")), Ok("!b:x".to_owned()));
-        assert_eq!(resolved(&client, Some("research")), Ok("!b:x".to_owned()));
-    }
-
-    #[tokio::test]
-    async fn resolve_room_unknown_spec_errors() {
-        let client = client_joined_to(&[("!a:x", Some("writer"), None, &[])]).await;
-        assert_eq!(
-            resolved(&client, Some("nope")),
-            Err("no joined room matching \"nope\"".to_owned())
-        );
+        for (spec, expected) in [
+            ("!b:x", "!b:x"),
+            ("research", "!b:x"),
+            ("#fleet-vibesql:x", "!b:x"),
+            ("#alt-fleet:x", "!b:x"),
+            // The name and both aliases match, but only one room does.
+            ("#fleet:x", "!a:x"),
+        ] {
+            assert_eq!(
+                resolved(&client, Some(spec)),
+                Ok(expected.to_owned()),
+                "selector {spec:?}"
+            );
+        }
     }
 
     #[tokio::test]
     async fn resolve_room_none_spec_defaults_only_when_single_room() {
         let one = client_joined_to(&[("!a:x", Some("writer"), None, &[])]).await;
         assert_eq!(resolved(&one, None), Ok("!a:x".to_owned()));
+        assert_eq!(
+            resolved(&one, Some("nope")),
+            Err("no joined room matching \"nope\"".to_owned())
+        );
 
         let two = client_joined_to(&[
             ("!a:x", Some("writer"), None, &[]),
@@ -4226,18 +4211,6 @@ mod tests {
             resolved(&none, None),
             Err("`room` required: 0 rooms joined".to_owned())
         );
-    }
-
-    #[tokio::test]
-    async fn resolve_room_counts_a_room_matching_by_name_and_alias_once() {
-        // One room reachable through three of its own fields is still one
-        // room: unambiguous, even with a second room joined.
-        let client = client_joined_to(&[
-            ("!a:x", Some("#fleet:x"), Some("#fleet:x"), &["#fleet:x"]),
-            ("!b:x", Some("Other"), None, &[]),
-        ])
-        .await;
-        assert_eq!(resolved(&client, Some("#fleet:x")), Ok("!a:x".to_owned()));
     }
 
     #[tokio::test]
