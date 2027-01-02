@@ -1106,7 +1106,7 @@ fn tool_definitions() -> Value {
 mod tests {
     use super::*;
     use std::{
-        os::unix::net::UnixListener,
+        os::unix::net::{UnixListener, UnixStream},
         path::{Path, PathBuf},
         sync::{Arc, Mutex, MutexGuard},
         thread::JoinHandle,
@@ -1831,11 +1831,12 @@ mod tests {
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     /// The process-wide state one socket test touches: `SAFEHOUSED_SOCKET`
-    /// and `SAFEHOUSE_PERSONA`, plus the fixture's socket file. All of it is
-    /// cleared again on drop, so a failed assertion can't strand any of it
-    /// for the next test.
+    /// and `SAFEHOUSE_PERSONA`, plus the fixture's socket file and the worker
+    /// that [`SocketEnv::serve`] starts. All of it is cleared again on drop,
+    /// so a failed assertion can't strand any of it for the next test.
     struct SocketEnv {
         socket: PathBuf,
+        worker: Option<JoinHandle<()>>,
         _env: MutexGuard<'static, ()>,
     }
 
@@ -1849,15 +1850,83 @@ mod tests {
                 Some(p) => env::set_var("SAFEHOUSE_PERSONA", p),
                 None => env::remove_var("SAFEHOUSE_PERSONA"),
             }
-            Self { socket, _env: lock }
+            Self {
+                socket,
+                worker: None,
+                _env: lock,
+            }
+        }
+
+        /// A stand-in for `safehoused` that serves one connection after
+        /// another for as long as this guard lives, answering each request
+        /// with `reply`. The returned log holds every request as the daemon
+        /// read it, `hello` included, and a request is in it before its reply
+        /// is written.
+        ///
+        /// #576: a connection that closes after a request is a client that is
+        /// done, and the next one is accepted: the `ack`, or the next tool
+        /// call. Only a connection closed before its first frame ends the
+        /// loop, and that is how the guard stops the worker on drop.
+        fn serve(
+            &mut self,
+            mut reply: impl FnMut(&Value) -> Value + Send + 'static,
+        ) -> Arc<Mutex<Vec<Value>>> {
+            let listener = UnixListener::bind(&self.socket).expect("bind fixture socket");
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let seen = requests.clone();
+            self.worker = Some(std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let stream = stream.expect("accept fixture connection");
+                    let mut reader = BufReader::new(&stream);
+                    let mut frames = 0;
+                    loop {
+                        let mut line = String::new();
+                        match reader.read_line(&mut line) {
+                            Ok(0) if frames == 0 => return,
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => frames += 1,
+                        }
+                        let request: Value =
+                            serde_json::from_str(&line).expect("fixture request is json");
+                        let answer = reply(&request);
+                        seen.lock().unwrap().push(request);
+                        if writeln!(&stream, "{answer}").is_err() {
+                            break;
+                        }
+                    }
+                }
+            }));
+            requests
         }
     }
 
     impl Drop for SocketEnv {
         fn drop(&mut self) {
+            // The path is the only way to reach the worker, so it is stopped
+            // before the path is unlinked: by a connection with no frame on
+            // it, closed before the join so that the worker reads its end.
+            // A refused connection means nothing is listening: the worker has
+            // ended by itself and can be joined. After any other failure it
+            // is still in `accept`, and a join would never return.
+            let stopped = self.worker.take().map(|worker| {
+                match UnixStream::connect(&self.socket).map(drop) {
+                    Err(err) if err.kind() != std::io::ErrorKind::ConnectionRefused => Err(err),
+                    _ => Ok(worker.join()),
+                }
+            });
             env::remove_var("SAFEHOUSED_SOCKET");
             env::remove_var("SAFEHOUSE_PERSONA");
             let _ = std::fs::remove_file(&self.socket);
+            // A test that is already failing reports its own panic. A second
+            // one from here would abort the whole run.
+            if std::thread::panicking() {
+                return;
+            }
+            match stopped {
+                Some(Err(err)) => panic!("the fixture worker is still listening: {err}"),
+                Some(Ok(Err(panic))) => std::panic::resume_unwind(panic),
+                Some(Ok(Ok(()))) | None => {}
+            }
         }
     }
 
@@ -1886,6 +1955,66 @@ mod tests {
             }
             seen
         })
+    }
+
+    /// #576: the worker ends with its guard, and with it the listener and the
+    /// worker's hold on the log. That is so after a failed assertion too, and
+    /// the same path can then be served again.
+    #[test]
+    fn a_served_socket_closes_with_its_guard() {
+        for fails in [true, false] {
+            let mut kept = None;
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut env = SocketEnv::new("guard", Some("reader_agent"));
+                let requests = kept.insert(env.serve(|_| json!({"ok": true})));
+
+                // A connection each: the second is accepted after the first
+                // has closed.
+                daemon_call(json!({"op": "list_rooms"})).unwrap();
+                daemon_call(json!({"op": "read"})).unwrap();
+
+                let requests = requests.lock().unwrap();
+                let ops: Vec<&Value> = requests.iter().map(|r| &r["op"]).collect();
+                assert_eq!(ops, ["hello", "list_rooms", "hello", "read"]);
+                assert!(!fails, "a failed assertion");
+            }));
+
+            assert_eq!(outcome.is_err(), fails);
+            assert_eq!(Arc::strong_count(&kept.unwrap()), 1);
+        }
+    }
+
+    /// #576: a fixture that panicked fails the test that used it, unless that
+    /// test is failing already: a second panic during cleanup would abort the
+    /// run. A worker that cannot be woken is reported instead of joined.
+    #[test]
+    fn a_failed_fixture_is_reported_once_and_never_waited_for() {
+        let refuse = |fails: bool| {
+            std::panic::catch_unwind(move || {
+                let mut env = SocketEnv::new("guard-refuses", Some("reader_agent"));
+                env.serve(|_| panic!("the fixture refuses"));
+                daemon_call(json!({"op": "read"})).unwrap_err();
+                assert!(!fails, "a failed assertion");
+            })
+            .unwrap_err()
+        };
+        let refused = refuse(false);
+        assert_eq!(refused.downcast_ref::<&str>(), Some(&"the fixture refuses"));
+        let failed = refuse(true);
+        assert_eq!(failed.downcast_ref::<&str>(), Some(&"a failed assertion"));
+
+        // Nothing is bound at the path, so nothing can wake this worker.
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let stranded = std::panic::catch_unwind(move || {
+            let mut env = SocketEnv::new("guard-unreachable", None);
+            env.worker = Some(std::thread::spawn(move || {
+                let _ = blocked.recv();
+            }));
+        })
+        .unwrap_err();
+        let stranded = stranded.downcast_ref::<String>().unwrap();
+        assert!(stranded.contains("still listening"), "{stranded}");
+        drop(release);
     }
 
     /// #300: `status` is the README's setup health check, so it must work on
@@ -2097,24 +2226,6 @@ mod tests {
 
     // ---- replies are streamed to the client the same way (#596) ------------
 
-    /// A stand-in for `safehoused` that gives each op the reply listed for it.
-    fn daemon_answering(socket: &Path, replies: Value) {
-        let listener = UnixListener::bind(socket).expect("bind fixture socket");
-        std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                let mut writer = stream.expect("accept fixture connection");
-                let reader = BufReader::new(writer.try_clone().unwrap());
-                for line in reader.lines().map_while(std::io::Result::ok) {
-                    let request: Value = serde_json::from_str(&line).unwrap();
-                    let reply = &replies[request["op"].as_str().unwrap()];
-                    if writeln!(writer, "{reply}").is_err() {
-                        break;
-                    }
-                }
-            }
-        });
-    }
-
     /// A `read` reply of `rows` messages whose bodies are mostly escapes.
     fn room_history(rows: usize) -> Value {
         let body = "\"quoted\" back\\slash\ttab\r\nnul\u{0} é \u{1f600} \u{2028} ".repeat(8);
@@ -2138,7 +2249,7 @@ mod tests {
     /// its size, so anything one reply left behind would show in the next.
     #[test]
     fn a_session_reaches_the_client_byte_for_byte() {
-        let env = SocketEnv::new("stdio-session", Some("reader_agent"));
+        let mut env = SocketEnv::new("stdio-session", Some("reader_agent"));
         let png: Vec<u8> = b"\x89PNG\r\n\x1a\n"
             .iter()
             .copied()
@@ -2151,15 +2262,13 @@ mod tests {
             "room_id": "!new:x", "parent_space": "!space:x",
         });
         let image = media_reply("image/png", "shot.png", &png);
-        daemon_answering(
-            &env.socket,
-            json!({
-                "hello": {"ok": true, "ops": []},
-                "read": history,
-                "create_room": half_made,
-                "fetch_media": image,
-            }),
-        );
+        let replies = json!({
+            "hello": {"ok": true, "ops": []},
+            "read": history,
+            "create_room": half_made,
+            "fetch_media": image,
+        });
+        env.serve(move |request| replies[request["op"].as_str().unwrap()].clone());
         let call = |id: u64, tool: &str, arguments: Value| {
             json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
                    "params": {"name": tool, "arguments": arguments}})
@@ -2283,52 +2392,37 @@ mod tests {
     }
 
     impl FakeMailbox {
-        fn start(socket: &Path, lists_ack: bool, rows: &[&str]) -> Self {
-            let listener = UnixListener::bind(socket).expect("bind fixture socket");
-            let requests = Arc::new(Mutex::new(Vec::new()));
+        fn start(env: &mut SocketEnv, lists_ack: bool, rows: &[&str]) -> Self {
             let rows = Arc::new(Mutex::new(args(rows)));
-            let (seen, mail) = (requests.clone(), rows.clone());
-            std::thread::spawn(move || {
-                let mut cursor: usize = 0;
-                for stream in listener.incoming() {
-                    let mut writer = stream.expect("accept fixture connection");
-                    let reader = BufReader::new(writer.try_clone().unwrap());
-                    for line in reader.lines().map_while(std::io::Result::ok) {
-                        let req: Value = serde_json::from_str(&line).unwrap();
-                        seen.lock().unwrap().push(req.clone());
-                        let reply = match req["op"].as_str().unwrap() {
-                            "hello" if lists_ack => json!({"ok": true, "ops": ["check", "ack"]}),
-                            "hello" => json!({"ok": true, "ops": ["check"]}),
-                            "check" => {
-                                let mail = mail.lock().unwrap();
-                                let limit = req["limit"].as_u64().unwrap_or(u64::MAX) as usize;
-                                let end = cursor.saturating_add(limit).min(mail.len());
-                                let unread = &mail[cursor..end];
-                                let peek = req["peek"] == true;
-                                let mut reply = json!({
-                                    "ok": true,
-                                    "advanced": !peek,
-                                    "messages": unread,
-                                });
-                                if lists_ack && !unread.is_empty() {
-                                    reply["ack_token"] = json!(end.to_string());
-                                }
-                                if !peek {
-                                    cursor = end;
-                                }
-                                reply
-                            }
-                            "ack" => {
-                                cursor = req["token"].as_str().unwrap().parse().unwrap();
-                                json!({"ok": true})
-                            }
-                            other => panic!("unexpected op {other}"),
-                        };
-                        if writeln!(writer, "{reply}").is_err() {
-                            break;
-                        }
+            let mail = rows.clone();
+            let mut cursor: usize = 0;
+            let requests = env.serve(move |req| match req["op"].as_str().unwrap() {
+                "hello" if lists_ack => json!({"ok": true, "ops": ["check", "ack"]}),
+                "hello" => json!({"ok": true, "ops": ["check"]}),
+                "check" => {
+                    let mail = mail.lock().unwrap();
+                    let limit = req["limit"].as_u64().unwrap_or(u64::MAX) as usize;
+                    let end = cursor.saturating_add(limit).min(mail.len());
+                    let unread = &mail[cursor..end];
+                    let peek = req["peek"] == true;
+                    let mut reply = json!({
+                        "ok": true,
+                        "advanced": !peek,
+                        "messages": unread,
+                    });
+                    if lists_ack && !unread.is_empty() {
+                        reply["ack_token"] = json!(end.to_string());
                     }
+                    if !peek {
+                        cursor = end;
+                    }
+                    reply
                 }
+                "ack" => {
+                    cursor = req["token"].as_str().unwrap().parse().unwrap();
+                    json!({"ok": true})
+                }
+                other => panic!("unexpected op {other}"),
             });
             Self { requests, rows }
         }
@@ -2423,8 +2517,8 @@ mod tests {
                 json!(1),
                 Value::Null,
             ] {
-                let env = SocketEnv::new("check-args", Some("writer_agent"));
-                let daemon = FakeMailbox::start(&env.socket, lists_ack, &["$a", "$b"]);
+                let mut env = SocketEnv::new("check-args", Some("writer_agent"));
+                let daemon = FakeMailbox::start(&mut env, lists_ack, &["$a", "$b"]);
                 let mut out = Vec::new();
                 mcp_check(arguments.clone(), &mut out).unwrap();
 
@@ -2464,8 +2558,8 @@ mod tests {
                     json!(["$b"]),
                 ),
             ] {
-                let env = SocketEnv::new("check-page", Some("writer_agent"));
-                let daemon = FakeMailbox::start(&env.socket, lists_ack, &["$a", "$b"]);
+                let mut env = SocketEnv::new("check-page", Some("writer_agent"));
+                let daemon = FakeMailbox::start(&mut env, lists_ack, &["$a", "$b"]);
                 let mut out = Vec::new();
                 serve_stdio(frame.as_bytes(), &mut out, &env::temp_dir()).unwrap();
 
@@ -2486,8 +2580,8 @@ mod tests {
     #[test]
     fn an_undelivered_check_is_not_acknowledged() {
         for accepts_writes in [false, true] {
-            let env = SocketEnv::new("ack-undelivered", Some("writer_agent"));
-            let daemon = FakeMailbox::start(&env.socket, true, &["$a", "$b"]);
+            let mut env = SocketEnv::new("ack-undelivered", Some("writer_agent"));
+            let daemon = FakeMailbox::start(&mut env, true, &["$a", "$b"]);
 
             mcp_check(json!({}), &mut Closed { accepts_writes }).unwrap_err();
             cli_check(&["--consume"], &mut Closed { accepts_writes }).unwrap_err();
@@ -2500,8 +2594,8 @@ mod tests {
     #[test]
     fn a_delivered_check_is_acknowledged_and_returns_nothing_next_time() {
         for cli in [false, true] {
-            let env = SocketEnv::new("ack-delivered", Some("writer_agent"));
-            let daemon = FakeMailbox::start(&env.socket, true, &["$a"]);
+            let mut env = SocketEnv::new("ack-delivered", Some("writer_agent"));
+            let daemon = FakeMailbox::start(&mut env, true, &["$a"]);
             let mut out = Vec::new();
 
             if cli {
@@ -2521,8 +2615,8 @@ mod tests {
     /// Mail that arrives after the read is not covered by the `ack`.
     #[test]
     fn mail_arriving_before_the_acknowledgement_stays_unread() {
-        let env = SocketEnv::new("ack-late-mail", Some("writer_agent"));
-        let daemon = FakeMailbox::start(&env.socket, true, &["$a"]);
+        let mut env = SocketEnv::new("ack-late-mail", Some("writer_agent"));
+        let daemon = FakeMailbox::start(&mut env, true, &["$a"]);
 
         let (reply, token) = daemon_call(json!({"op": "check"})).unwrap();
         assert_eq!(reply["advanced"], true);
@@ -2534,8 +2628,8 @@ mod tests {
 
     #[test]
     fn a_peek_is_never_acknowledged() {
-        let env = SocketEnv::new("ack-peek", Some("writer_agent"));
-        let daemon = FakeMailbox::start(&env.socket, true, &["$a"]);
+        let mut env = SocketEnv::new("ack-peek", Some("writer_agent"));
+        let daemon = FakeMailbox::start(&mut env, true, &["$a"]);
 
         mcp_check(json!({"peek": true}), &mut Vec::new()).unwrap();
         cli_check(&[], &mut Vec::new()).unwrap();
@@ -2567,8 +2661,8 @@ mod tests {
 
     #[test]
     fn a_daemon_without_ack_gets_the_consuming_check() {
-        let env = SocketEnv::new("ack-old-daemon", Some("writer_agent"));
-        let daemon = FakeMailbox::start(&env.socket, false, &["$a"]);
+        let mut env = SocketEnv::new("ack-old-daemon", Some("writer_agent"));
+        let daemon = FakeMailbox::start(&mut env, false, &["$a"]);
         let mut out = Vec::new();
 
         mcp_check(json!({}), &mut out).unwrap();
@@ -3117,35 +3211,6 @@ mod tests {
 
     // ---- tool arguments become the daemon request (#446) --------------------
 
-    /// A stand-in for `safehoused` that accepts every op and keeps each
-    /// request as the daemon read it, handshakes aside.
-    fn record_daemon_requests(socket: &Path) -> Arc<Mutex<Vec<Value>>> {
-        let listener = UnixListener::bind(socket).expect("bind fixture socket");
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let seen = requests.clone();
-        std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                let mut writer = stream.expect("accept fixture connection");
-                let reader = BufReader::new(writer.try_clone().unwrap());
-                for line in reader.lines().map_while(std::io::Result::ok) {
-                    let request: Value = serde_json::from_str(&line).unwrap();
-                    let reply = match request["op"].as_str().unwrap() {
-                        "hello" => json!({"ok": true, "ops": []}),
-                        "fetch_media" => media_reply("text/plain", "notes.txt", b"notes"),
-                        _ => json!({"ok": true}),
-                    };
-                    if request["op"] != "hello" {
-                        seen.lock().unwrap().push(request);
-                    }
-                    if writeln!(writer, "{reply}").is_err() {
-                        break;
-                    }
-                }
-            }
-        });
-        requests
-    }
-
     /// #446: the arguments are moved into the daemon request instead of
     /// copied, and the request must be what it was. Each tool forwards its own
     /// fields and nothing else, so a caller's `op` or `id` never replaces the
@@ -3155,8 +3220,13 @@ mod tests {
     /// is opened.
     #[test]
     fn each_tool_forwards_only_its_own_arguments() {
-        let env = SocketEnv::new("tool-args", Some("reader_agent"));
-        let requests = record_daemon_requests(&env.socket);
+        let mut env = SocketEnv::new("tool-args", Some("reader_agent"));
+        // A daemon that accepts every op.
+        let requests = env.serve(|request| match request["op"].as_str().unwrap() {
+            "hello" => json!({"ok": true, "ops": []}),
+            "fetch_media" => media_reply("text/plain", "notes.txt", b"notes"),
+            _ => json!({"ok": true}),
+        });
         let scratch = tempfile::tempdir().unwrap();
         let image = scratch.path().join("shot.gif");
         std::fs::write(&image, b"GIF89a").unwrap();
@@ -3304,7 +3374,9 @@ mod tests {
 
         let forwarded: Vec<&Value> = calls.iter().filter_map(|call| call.2.as_ref()).collect();
         let seen = requests.lock().unwrap();
-        assert_eq!(seen.iter().collect::<Vec<_>>(), forwarded);
+        // Each call opens with a handshake, which carries none of its arguments.
+        let seen: Vec<&Value> = seen.iter().filter(|r| r["op"] != "hello").collect();
+        assert_eq!(seen, forwarded);
         let replies: Vec<Value> = out
             .as_slice()
             .lines()
