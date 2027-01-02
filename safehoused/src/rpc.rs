@@ -322,19 +322,23 @@ impl ThreadState {
     }
 
     /// The persona currently addressed within the thread rooted at
-    /// `root_event_id` (§5.2), if any.
-    pub fn target_for_thread(&self, root_event_id: &str) -> Option<String> {
-        self.thread_target.get(root_event_id).cloned()
+    /// `root_event_id` (§5.2), if any. Borrowed from the index: a caller that
+    /// releases the thread-state lock before using it takes its own copy.
+    pub fn target_for_thread(&self, root_event_id: &str) -> Option<&str> {
+        self.thread_target.get(root_event_id).map(String::as_str)
     }
 
     /// #308: the envelope `to` that `event_id` in `room_id` resolved to when
     /// it was observed: a persona, `"*"`, or whatever an agent's envelope
     /// said. `None` once the entry has aged out, or if this daemon never
     /// observed the event.
-    pub fn recipient_of(&self, room_id: &str, event_id: &str) -> Option<String> {
+    pub fn recipient_of(&self, room_id: &str, event_id: &str) -> Option<&str> {
         // A plain `get`: looking an event up must not refresh its place in
         // the order it will be forgotten in.
-        self.recipients.get(room_id)?.get(event_id).cloned()
+        self.recipients
+            .get(room_id)?
+            .get(event_id)
+            .map(String::as_str)
     }
 
     /// Preserve a known delivery for later edits without observing the
@@ -374,7 +378,7 @@ impl ThreadState {
         room_id: &str,
         thread_root: &str,
         replaces: Option<&str>,
-    ) -> Option<String> {
+    ) -> Option<&str> {
         match replaces {
             Some(original) => self.recipient_of(room_id, original),
             None => self.target_for_thread(thread_root),
@@ -1755,7 +1759,7 @@ pub(super) async fn read_messages(
                     let source_id = replaces.as_deref().or(event_id.as_str());
                     let threads = registry.threads.lock().await;
                     if let Some(to) = source_id.and_then(|id| threads.recipient_of(room_id, id)) {
-                        env.to = to;
+                        to.clone_into(&mut env.to);
                     } else if replaces.is_none() {
                         missing_recipients.push(index);
                     }
@@ -4444,7 +4448,7 @@ mod tests {
         }
         assert!(threads.recipient_of(TEST_ROOM, "$rootA").is_none());
         assert_eq!(
-            threads.recipient_of(OTHER_ROOM, "$rootB").as_deref(),
+            threads.recipient_of(OTHER_ROOM, "$rootB"),
             Some("research_agent")
         );
         assert_eq!(
@@ -4549,11 +4553,8 @@ mod tests {
         }
         assert_eq!(threads.threads_with_replies(), 0);
         // Everything else an observation records is still there.
-        assert_eq!(threads.recipient_of(TEST_ROOM, "$0").as_deref(), Some("*"));
-        assert_eq!(
-            threads.target_for_thread("$1").as_deref(),
-            Some("research_agent")
-        );
+        assert_eq!(threads.recipient_of(TEST_ROOM, "$0"), Some("*"));
+        assert_eq!(threads.target_for_thread("$1"), Some("research_agent"));
         assert_eq!(
             threads.root_for_task(TEST_ROOM, "task_2").as_deref(),
             Some("$2")
@@ -4582,10 +4583,7 @@ mod tests {
             "$root",
             &thread_env("research_agent", Some("t")),
         );
-        assert_eq!(
-            threads.target_for_thread("$root").as_deref(),
-            Some("research_agent")
-        );
+        assert_eq!(threads.target_for_thread("$root"), Some("research_agent"));
 
         threads.observe(
             TEST_ROOM,
@@ -4593,10 +4591,7 @@ mod tests {
             "$reply1",
             &thread_env("writer_agent", Some("t")),
         );
-        assert_eq!(
-            threads.target_for_thread("$root").as_deref(),
-            Some("writer_agent")
-        );
+        assert_eq!(threads.target_for_thread("$root"), Some("writer_agent"));
     }
 
     #[test]
@@ -4632,18 +4627,16 @@ mod tests {
         );
         // The thread now answers to writer_agent...
         assert_eq!(
-            threads.route_for(TEST_ROOM, "$root", None).as_deref(),
+            threads.route_for(TEST_ROOM, "$root", None),
             Some("writer_agent")
         );
         // ...and an edit of the earlier reply still goes where that reply went.
         assert_eq!(
-            threads.recipient_of(TEST_ROOM, "$early").as_deref(),
+            threads.recipient_of(TEST_ROOM, "$early"),
             Some("research_agent")
         );
         assert_eq!(
-            threads
-                .route_for(TEST_ROOM, "$edit", Some("$early"))
-                .as_deref(),
+            threads.route_for(TEST_ROOM, "$edit", Some("$early")),
             Some("research_agent")
         );
         // An edit of an event with nothing on record resolves no route. It
@@ -4658,12 +4651,12 @@ mod tests {
         let mut threads = ThreadState::default();
         threads.observe(TEST_ROOM, "$b", "$b", &thread_env("*", None));
         // A broadcast is a destination too: its correction is a broadcast.
-        assert_eq!(threads.recipient_of(TEST_ROOM, "$b").as_deref(), Some("*"));
+        assert_eq!(threads.recipient_of(TEST_ROOM, "$b"), Some("*"));
         assert!(threads.recipient_of(OTHER_ROOM, "$b").is_none());
         // Seen again (a send's sync round trip, a replayed event): what it
         // resolved to the first time stands.
         threads.observe(TEST_ROOM, "$b", "$b", &thread_env("writer_agent", None));
-        assert_eq!(threads.recipient_of(TEST_ROOM, "$b").as_deref(), Some("*"));
+        assert_eq!(threads.recipient_of(TEST_ROOM, "$b"), Some("*"));
     }
 
     #[test]
@@ -4704,9 +4697,9 @@ mod tests {
         // resolving to someone else, and the next-oldest is looked up. The
         // replay changes nothing, and neither one is any newer for it.
         threads.observe(TEST_ROOM, "$0", "$0", &thread_env("writer_agent", None));
-        assert_eq!(threads.recipient_of(TEST_ROOM, "$0").as_deref(), Some("*"));
+        assert_eq!(threads.recipient_of(TEST_ROOM, "$0"), Some("*"));
         assert_eq!(
-            threads.recipient_of(TEST_ROOM, "$1").as_deref(),
+            threads.recipient_of(TEST_ROOM, "$1"),
             Some("research_agent")
         );
 
@@ -4723,7 +4716,7 @@ mod tests {
         // The quiet room's event of the same id was never the busy room's to
         // forget.
         assert_eq!(
-            threads.recipient_of(OTHER_ROOM, "$0").as_deref(),
+            threads.recipient_of(OTHER_ROOM, "$0"),
             Some("research_agent")
         );
     }
@@ -4997,12 +4990,7 @@ mod tests {
         delivered("$early", "research_agent").await;
         delivered("$later", "writer_agent").await;
         assert_eq!(
-            registry
-                .threads
-                .lock()
-                .await
-                .target_for_thread("$root")
-                .as_deref(),
+            registry.threads.lock().await.target_for_thread("$root"),
             Some("writer_agent")
         );
 
@@ -8581,8 +8569,7 @@ mod tests {
                 .threads
                 .lock()
                 .await
-                .target_for_thread("$root")
-                .as_deref(),
+                .target_for_thread("$root"),
             Some("writer_agent")
         );
 
