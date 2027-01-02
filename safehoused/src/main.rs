@@ -4914,28 +4914,14 @@ mod catch_up_tests {
         log: Arc<std::sync::Mutex<RoomLog>>,
     ) -> std::io::Result<()> {
         let mut stream = BufReader::new(stream);
-        let mut request_line = String::new();
-        stream.read_line(&mut request_line).await?;
+        let Some((head, body)) = crate::test_support::read_http_request(&mut stream).await else {
+            return Ok(());
+        };
+        let request_line = head.lines().next().unwrap_or("");
         let mut parts = request_line.split_whitespace();
         let method = parts.next().unwrap_or("").to_owned();
         let target = parts.next().unwrap_or("").to_owned();
         let (path, query) = target.split_once('?').unwrap_or((&target, ""));
-        let mut content_length = 0usize;
-        loop {
-            let mut header = String::new();
-            stream.read_line(&mut header).await?;
-            let header = header.trim_end();
-            if header.is_empty() {
-                break;
-            }
-            if let Some((name, value)) = header.split_once(':') {
-                if name.eq_ignore_ascii_case("content-length") {
-                    content_length = value.trim().parse().unwrap_or(0);
-                }
-            }
-        }
-        let mut body = vec![0; content_length];
-        stream.read_exact(&mut body).await?;
 
         let (status, reply) = match (method.as_str(), path) {
             ("GET", "/_matrix/client/versions") => (

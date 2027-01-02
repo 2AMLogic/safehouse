@@ -7647,32 +7647,18 @@ mod tests {
             barrier: Option<Arc<tokio::sync::Barrier>>,
             held: Option<mpsc::UnboundedSender<HeldSend>>,
         ) -> std::io::Result<()> {
-            use tokio::io::AsyncReadExt;
             let mut stream = BufReader::new(stream);
-            let mut request_line = String::new();
-            stream.read_line(&mut request_line).await?;
+            let Some((head, body)) = crate::test_support::read_http_request(&mut stream).await
+            else {
+                return Ok(());
+            };
+            let request_line = head.lines().next().unwrap_or("");
             let mut parts = request_line.split_whitespace();
             let method = parts.next().unwrap_or("").to_owned();
             let target = parts.next().unwrap_or("");
             let (path, query) = target.split_once('?').unwrap_or((target, ""));
             let path = percent_decode(path);
             let query = query.to_owned();
-            let mut content_length = 0usize;
-            loop {
-                let mut header = String::new();
-                stream.read_line(&mut header).await?;
-                let header = header.trim_end();
-                if header.is_empty() {
-                    break;
-                }
-                if let Some((name, value)) = header.split_once(':') {
-                    if name.eq_ignore_ascii_case("content-length") {
-                        content_length = value.trim().parse().unwrap_or(0);
-                    }
-                }
-            }
-            let mut body = vec![0; content_length];
-            stream.read_exact(&mut body).await?;
             let filed = self
                 .files
                 .lock()
