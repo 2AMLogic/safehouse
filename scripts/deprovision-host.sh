@@ -26,7 +26,13 @@
 # --host derives the bot login as `safehoused-<name>` (the same convention
 # provision-host.sh uses); --user names the bot login directly, for
 # accounts that predate that convention or were minted with an explicit
-# override.
+# override. With both, --user names the account, in either order.
+#
+# --host and --user take the next word as their value. -h and --help are
+# refused there: `--host --help` is an error that names both, not a host
+# called "--help", so a call that loses a value sends nothing — not even for
+# an account another option named. Any other value is kept as given, leading
+# dashes included.
 
 set -euo pipefail
 
@@ -54,28 +60,15 @@ usage() {
 	exit 0
 }
 
-HOST=""
-USER_OVERRIDE=""
-while [ $# -gt 0 ]; do
-	case "$1" in
-	-h | --help) usage ;;
-	--host)
-		HOST=${2:-}
-		[ -n "$HOST" ] || die "--host requires a value"
-		shift 2
-		;;
-	--user)
-		USER_OVERRIDE=${2:-}
-		[ -n "$USER_OVERRIDE" ] || die "--user requires a value"
-		shift 2
-		;;
-	*) die "unknown argument: $1 (try --help)" ;;
-	esac
-done
-[ -n "$HOST" ] || [ -n "$USER_OVERRIDE" ] || die "one of --host <name> or --user <bot-login> is required"
-
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO_ROOT=$(cd "$SCRIPT_DIR/.." && pwd)
+
+# The command line is read by the parser shared with provision-host.sh
+# (issue #711), which sets HOST and USER_OVERRIDE.
+# shellcheck source-path=SCRIPTDIR source=host-args.sh
+. "$SCRIPT_DIR/host-args.sh"
+parse_host_args "--host --user" "$@"
+[ -n "$HOST" ] || [ -n "$USER_OVERRIDE" ] || die "one of --host <name> or --user <bot-login> is required"
 
 command -v cargo >/dev/null 2>&1 ||
 	die "cargo not found — install Rust from https://rustup.rs and re-run."
