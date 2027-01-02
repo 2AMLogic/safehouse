@@ -49,7 +49,12 @@ See `decisions.md` for all nineteen (D1–D19) with rationale. The load-bearing 
    in our threat model.
 4. **Store passphrase and database directory are coupled.** Persist together, atomically. If the
    session blob is missing but the SQLite store exists, the store is undecryptable — purge and
-   cold-start. A half-written state here is the most likely way to brick the daemon.
+   cold-start. A half-written state here is the most likely way to brick the daemon. `boot()`
+   refuses such a store and leaves the purge to the operator, because it may hold room keys. The
+   one store it removes itself is the one a first start created and then saved no session for (a
+   refused login, an unreachable homeserver, an unwritable `session.json`), so fixing the cause
+   and starting again works (#644). A first start that is killed mid-login (Ctrl-C, SIGTERM) still
+   leaves its store behind, and the next start refuses it: delete `<state_dir>/store` by hand.
 5. **Never copy code from `baibot`** (AGPL) — it would make safehoused AGPL virally. Reading it is
    clean; copying is not. `mxlink` is LGPL — also read-only for us. See D8's decision table.
 6. **Never add a TCP listener or an in-process plugin ABI.** Security property *and* licensing
