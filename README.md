@@ -361,6 +361,16 @@ export SAFEHOUSE_FLEET_ROOM='!fleet-room-id:example.com'
 scripts/provision-host.sh --host studio
 ```
 
+**A help flag is never a host or login name (issue #711).** `--host`, and `--user` on
+`scripts/deprovision-host.sh`, take the next word as their value. `-h` and `--help` are refused
+there: `--host --help` fails, naming both words, before anything is sent. It used to create or
+deactivate the account of a host called `--help`, and `--user retired-bot --host --help` deactivated
+`retired-bot`. Neither word can therefore be a host label or a bot login for these scripts, and an
+install whose `SAFEHOUSE_HOST_LABEL` (what `scripts/install.sh` passes as `--host`; default: the
+machine's short hostname) is one of them stops at the account step with the same error. Any other
+value is kept as given, leading dashes included, and after a complete option either word still
+prints that script's help.
+
 **The invite addresses the new account by its full Matrix ID, never by the homeserver URL (issue #510).** The
 provisioner reports the new account as `USER_ID=@<bot>:<server-name>`, taking the server name from
 the admin account's own ID as the login returned it, and the wrapper uses that one ID for the

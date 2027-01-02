@@ -353,6 +353,11 @@ const SECRET_KEYWORDS: &[&str] = &[
     "authorization",
 ];
 
+/// The separators `assigned_value` accepts after a keyword (`=>` begins with
+/// `=`). A line with none of them cannot be an assignment, so the keyword
+/// search skips it before lowercasing.
+const ASSIGNMENT_SEPARATORS: [char; 2] = ['=', ':'];
+
 /// Substrings that mark a value as illustrative rather than live. A documented
 /// example (`AKIAIOSFODNN7EXAMPLE`) or an obviously redacted value must not
 /// cost an operator a refused send — false positives are what make a guard get
@@ -516,25 +521,16 @@ fn url_with_credentials(word: &str) -> Option<String> {
 
 /// `token = <high-entropy value>` and friends, on a single line.
 fn keyword_assignment(body: &str) -> Option<SecretFinding> {
-    for line in body.lines() {
+    for line in body.lines().filter(|l| l.contains(ASSIGNMENT_SEPARATORS)) {
         let lower = line.to_ascii_lowercase();
         for keyword in SECRET_KEYWORDS {
-            let mut from = 0;
-            while let Some(hit) = lower[from..].find(keyword) {
-                let start = from + hit;
-                let end = start + keyword.len();
-                from = end;
+            for (start, _) in lower.match_indices(keyword) {
                 // Must be a whole identifier, not the tail of another word
                 // ("tokenizer", "subtoken") — otherwise prose trips it.
-                let before_ok = start == 0
-                    || !lower[..start]
-                        .chars()
-                        .next_back()
-                        .is_some_and(|c| c.is_ascii_alphanumeric());
-                if !before_ok {
+                if lower[..start].ends_with(|c: char| c.is_ascii_alphanumeric()) {
                     continue;
                 }
-                let after = &line[end..];
+                let after = &line[start + keyword.len()..];
                 let Some(value) = assigned_value(after) else {
                     continue;
                 };
@@ -557,8 +553,7 @@ fn assigned_value(after: &str) -> Option<&str> {
     let after = after.trim_start_matches(['"', '\'', ' ']);
     let after = after
         .strip_prefix("=>")
-        .or_else(|| after.strip_prefix('='))
-        .or_else(|| after.strip_prefix(':'))?;
+        .or_else(|| after.strip_prefix(ASSIGNMENT_SEPARATORS))?;
     let after = after.trim_start();
     let after = after
         .strip_prefix("Bearer ")
@@ -1653,20 +1648,125 @@ mod tests {
 
     #[test]
     fn scanning_ordinary_words_does_not_allocate_per_word() {
-        // The send example in `skills/safehouse/SKILL.md`, and a long log line.
+        // The send example in `skills/safehouse/SKILL.md`, the same 1,024
+        // words as one long line and as a log of 1,024 lines.
         let skill_example = "build green on main; PR #42 ready for review";
-        let log_line = "build succeeded ".repeat(1024);
-        for body in [skill_example, &log_line] {
+        let long_line = "build succeeded ".repeat(1024);
+        let plain_log = "build succeeded\n".repeat(1024);
+        for body in [skill_example, long_line.as_str(), plain_log.as_str()] {
             let before = ALLOCATIONS.get();
             let finding = scan_secret(body);
             let allocations = ALLOCATIONS.get() - before;
             assert_eq!(finding, None);
-            // What is left is the assignment rule's lowercase copy of the line.
-            assert!(
-                allocations <= 1,
+            // No line carries an assignment separator, so the assignment
+            // rule lowercases nothing.
+            assert_eq!(
+                allocations,
+                0,
                 "{allocations} allocations scanning {} words",
                 body.split_whitespace().count()
             );
+        }
+
+        // A separator on every line costs the assignment rule one lowercase
+        // copy per line — never one per word or per keyword.
+        let separated_log = "build: succeeded\n".repeat(1024);
+        let before = ALLOCATIONS.get();
+        let finding = scan_secret(&separated_log);
+        let allocations = ALLOCATIONS.get() - before;
+        assert_eq!(finding, None);
+        assert!(
+            allocations <= 1024,
+            "{allocations} allocations scanning 1,024 lines"
+        );
+    }
+
+    #[test]
+    fn assignment_rule_keeps_line_keyword_and_occurrence_order() {
+        let assignment = |excerpt: &str| {
+            Some(SecretFinding {
+                rule: "credential-shaped assignment",
+                excerpt: excerpt.into(),
+            })
+        };
+        let token = "9f3Ac7vQ2pLzR8mX1sT4";
+        let password = "hs7Kd93mZq1Xv8Lt";
+        let long = "Zk3p9QvX2mLr7TsA1bN4wY6cE8dF0gH2";
+
+        // The keyword matches in any case and after `=`, `:` or `=>`; the
+        // value keeps its own case.
+        for (body, excerpt) in [
+            ("PASSWORD: hs7Kd93mZq1Xv8Lt", "hs7K… (16 chars)"),
+            ("Token=9f3Ac7vQ2pLzR8mX1sT4", "9f3A… (20 chars)"),
+            ("api_key => 9f3Ac7vQ2pLzR8mX1sT4", "9f3A… (20 chars)"),
+            ("Api-Key=>9f3Ac7vQ2pLzR8mX1sT4", "9f3A… (20 chars)"),
+            (
+                "\"Client_Secret\": \"Zk3p9QvX2mLr7TsA1bN4wY6cE8dF0gH2\"",
+                "Zk3p… (32 chars)",
+            ),
+            ("token: Hs7Kd93mZq1Xv8Lt", "Hs7K… (16 chars)"),
+        ] {
+            assert_eq!(scan_secret(body), assignment(excerpt), "{body}");
+        }
+
+        // Within a keyword, occurrences are read left to right: a word, a
+        // reference or another word's tail comes before a live value.
+        for (body, expected) in [
+            (
+                format!("token: correct-horse-battery-staple token: {token}"),
+                assignment("9f3A… (20 chars)"),
+            ),
+            (
+                format!("token: ${{VAULT_TOKEN}} token: {token}"),
+                assignment("9f3A… (20 chars)"),
+            ),
+            (
+                format!("subtoken: {token} my_token={token}"),
+                assignment("9f3A… (20 chars)"),
+            ),
+            (format!("tokenizer: {token}"), None),
+            (format!("token {token}"), None),
+        ] {
+            assert_eq!(scan_secret(&body), expected, "{body}");
+        }
+
+        // On one line the keyword decides before the position does, and a
+        // keyword inside another keyword's name loses to the longer one.
+        for (body, excerpt) in [
+            (
+                format!("token: {token} password: {password}"),
+                "hs7K… (16 chars)",
+            ),
+            (
+                format!("password: {password} token: {token}"),
+                "hs7K… (16 chars)",
+            ),
+            (format!("secret_key={long}"), "Zk3p… (32 chars)"),
+        ] {
+            assert_eq!(scan_secret(&body), assignment(excerpt), "{body}");
+        }
+
+        // Across lines the first line with a live value decides, whatever
+        // keyword it used; lines without a separator are not an obstacle.
+        for (body, excerpt) in [
+            (
+                format!("token: {token}\npassword: {password}"),
+                "9f3A… (20 chars)",
+            ),
+            (
+                format!("password: {password}\ntoken: {token}"),
+                "hs7K… (16 chars)",
+            ),
+            (
+                format!("token {token}\nbuild succeeded\npassword: {password}"),
+                "hs7K… (16 chars)",
+            ),
+            (
+                format!("token: correct-horse-battery-staple\napi_key = {token}"),
+                "9f3A… (20 chars)",
+            ),
+        ] {
+            assert_eq!(scan_secret(&body), assignment(excerpt), "{body}");
         }
     }
 
