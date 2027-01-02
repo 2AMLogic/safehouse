@@ -7,7 +7,8 @@
 #   1. Builds `safehoused` and the `safehouse-mcp` agent shim from this checked-out
 #      repo into ~/.local/bin.
 #   2. Writes a 0600 config.toml (prompts for homeserver + bot credentials +
-#      recovery passphrase; generates the store passphrase for you).
+#      recovery passphrase; generates the store passphrase for you — 32 bytes
+#      read from /dev/urandom with `od`).
 #   3. Verifies the first boot in the foreground — password login, headless
 #      cross-signing, recovery enable, then a clean shutdown — and surfaces the
 #      daemon's own error verbatim if anything is wrong (bad password, wrong
@@ -45,6 +46,12 @@
 #                     Safe to use at any time to refresh an installed pair.
 
 set -euo pipefail
+# Bash options can also arrive from the caller (SHELLOPTS, BASHOPTS, BASH_ENV,
+# `bash -a`). Two of them would undo guarantees made below: allexport exports
+# every variable as it is assigned, secrets included, and nocasematch makes the
+# store passphrase check accept uppercase.
+set +a
+shopt -u nocasematch
 
 # ---------------------------------------------------------------------------
 # Cosmetics + small helpers
@@ -269,15 +276,6 @@ shell_quote() {
 	printf "'%s'" "$s"
 }
 
-gen_passphrase() {
-	if command -v openssl >/dev/null 2>&1; then
-		openssl rand -hex 32
-	else
-		LC_ALL=C tr -dc 'a-f0-9' </dev/urandom | head -c 64
-		printf '\n'
-	fi
-}
-
 if [ -f "$CONFIG" ]; then
 	step "Config already present — keeping it (idempotent re-run)"
 
@@ -306,6 +304,32 @@ else
 	printf 'Homeserver base URL [%s]: ' "$HOMESERVER_DEFAULT"
 	read -r HOMESERVER
 	HOMESERVER=${HOMESERVER:-$HOMESERVER_DEFAULT}
+
+	# The store passphrase is 32 bytes from the kernel, written as 64 lowercase
+	# hex digits. It is generated and checked here, before this run creates
+	# anything — no account on the homeserver, no config on disk — so a read
+	# that fails or comes back short stops the install instead of reaching the
+	# config. One bounded read, no pipeline: od's own exit status is the one
+	# tested. -v stops od folding a repeated line into "*". Existing configs and
+	# --binaries-only never get here, so only a fresh config needs od.
+	#
+	# Un-export first: if the caller's environment exported a variable of this
+	# name, the assignment would otherwise hand the new value to every child
+	# process below, the provisioner included. (allexport would do the same; it
+	# is turned off at the top.)
+	export -n STORE_PASSPHRASE
+	STORE_PASSPHRASE=$(LC_ALL=C od -A n -v -N 32 -t x1 /dev/urandom) ||
+		die "could not generate the store passphrase — 'od' must be able to read
+     32 bytes from /dev/urandom. No account or config was created; fix that
+     and re-run."
+	STORE_PASSPHRASE=${STORE_PASSPHRASE//[[:space:]]/}
+	# The digits are listed rather than given as ranges, so no locale's
+	# collation can widen what passes.
+	if [ "${#STORE_PASSPHRASE}" -ne 64 ] || [[ $STORE_PASSPHRASE == *[!0123456789abcdef]* ]]; then
+		die "could not generate the store passphrase — 'od' did not return 32 bytes
+     as 64 lowercase hex digits. No account or config was created; fix that
+     and re-run."
+	fi
 
 	if [ -n "${SAFEHOUSE_ADMIN_HOMESERVER:-}" ] && [ -n "${SAFEHOUSE_ADMIN_USERNAME:-}" ] &&
 		[ -n "${SAFEHOUSE_ADMIN_PASSWORD:-}" ] && [ -n "${SAFEHOUSE_ADMIN_ROOM:-}" ]; then
@@ -360,8 +384,6 @@ else
 	read -r -s RECOVERY
 	printf '\n'
 	[ -n "$RECOVERY" ] || die "recovery passphrase must not be empty."
-
-	STORE_PASSPHRASE=$(gen_passphrase)
 
 	# Soft reachability probe — the daemon surfaces the authoritative error, but
 	# catching an obviously-wrong URL here saves a confusing boot failure.
