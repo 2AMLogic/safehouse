@@ -2743,6 +2743,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::test_support::{model_runs, offline_client};
 
     #[tokio::test]
     async fn installer_report_names_bound_socket_byte_for_byte() {
@@ -2761,16 +2762,6 @@ mod tests {
         );
         UnixStream::connect(&path).await.unwrap();
         std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    /// A `Client` that performs no network I/O: `homeserver_url` skips
-    /// server-name discovery, and `build()` does not log in or sync.
-    async fn offline_client() -> Client {
-        Client::builder()
-            .homeserver_url("http://127.0.0.1:1")
-            .build()
-            .await
-            .expect("building a client does not require network access")
     }
 
     /// Spawn `handle_conn` on one end of a socket pair, returning the other
@@ -3321,10 +3312,10 @@ mod tests {
     // ---- `invite` op request-parsing (issue #39) --------------------------
     //
     // `resolve_room` needs a live homeserver's joined rooms, which the
-    // offline test client never has (see `offline_client` above) — so these
-    // exercise the parts of the op that fail *before* room resolution
-    // (missing/malformed `user`) plus the room-resolution failure itself
-    // (unknown room), matching the issue's test plan.
+    // offline test client never has (see `test_support::offline_client`) —
+    // so these exercise the parts of the op that fail *before* room
+    // resolution (missing/malformed `user`) plus the room-resolution failure
+    // itself (unknown room), matching the issue's test plan.
 
     #[tokio::test]
     async fn invite_requires_user_field() {
@@ -9738,8 +9729,7 @@ mod tests {
         // The loop-back half: a voice reply reaching `read` (this daemon's
         // own after a restart, or a peer's) must not be handed to the
         // transcriber as if a human had spoken it.
-        let dir = crate::test_support::tempdir("safehoused-read-tts");
-        let (registry, _voice, mut rx) = voice_registry(&dir.join("runs"), 2).await;
+        let (registry, _voice, mut rx) = voice_registry(None).await;
         let mut reply = voice_event("$reply");
         reply["content"][tts::TTS_KEY] =
             json!({"v": 1, "from": "writer_agent", "source_event_id": "$text"});
@@ -9768,37 +9758,22 @@ mod tests {
             .unwrap();
         assert_eq!(rows[0]["routing"], "unresolved");
         assert_eq!(rx.try_recv().unwrap().event_id, "$human");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // --- #231: voice-note transcripts in `read` ----------------------------
 
     /// A registry whose `read` sees a transcript store and a transcriber that
-    /// logs each model run to `runs` (one line per run) and echoes stdin.
+    /// echoes stdin, queueing at most two notes per read
+    /// (`test_support::read_voice_notes`). Given `runs`, the transcriber logs
+    /// each model run there, one line per run, for `model_runs` to count.
     async fn voice_registry(
-        runs: &std::path::Path,
-        backfill_per_read: usize,
+        runs: Option<&std::path::Path>,
     ) -> (
         Arc<Registry>,
         Arc<VoiceNotes>,
         tokio::sync::mpsc::Receiver<crate::transcripts::BackfillJob>,
     ) {
-        let script = format!("echo run >>{}; cat", runs.display());
-        let transcriber =
-            crate::transcribe::Transcriber::open(crate::transcribe::TranscribeConfig {
-                command: vec!["/bin/sh".into(), "-c".into(), script],
-                max_seconds: 600,
-                timeout_seconds: 10,
-                max_bytes: crate::transcribe::DEFAULT_MAX_BYTES,
-                post_transcript: false,
-                backfill_per_read,
-            })
-            .unwrap();
-        let store = crate::transcripts::TranscriptStore::with_cipher(
-            offline_client().await,
-            matrix_sdk_store_encryption::StoreCipher::new().unwrap(),
-        );
-        let (voice, rx) = VoiceNotes::new(transcriber, store);
+        let (voice, rx) = crate::test_support::read_voice_notes(runs).await;
         let registry = Registry::new(vec!["writer".into()], Mailbox::open_in_memory().unwrap());
         registry.set_voice_notes(voice.clone());
         (registry, voice, rx)
@@ -9833,16 +9808,9 @@ mod tests {
             .expect("row has an envelope body")
     }
 
-    fn model_runs(runs: &std::path::Path) -> usize {
-        std::fs::read_to_string(runs)
-            .map(|s| s.lines().count())
-            .unwrap_or(0)
-    }
-
     #[tokio::test]
     async fn read_returns_the_live_transcript_for_an_audio_row() {
-        let dir = crate::test_support::tempdir("safehoused-read-voice");
-        let (registry, voice, mut rx) = voice_registry(&dir.join("runs"), 2).await;
+        let (registry, voice, mut rx) = voice_registry(None).await;
         // What `on_message` stores after a live transcription.
         voice
             .persist(
@@ -9865,13 +9833,11 @@ mod tests {
         // The attachment is still described from the original event.
         assert!(rows[0].get("attachment").is_some(), "{}", rows[0]);
         assert!(rx.try_recv().is_err(), "a stored note is not queued");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
     async fn read_threaded_voice_note_gets_transcript_and_thread_root() {
-        let dir = crate::test_support::tempdir("safehoused-read-voice-thread");
-        let (registry, voice, _rx) = voice_registry(&dir.join("runs"), 2).await;
+        let (registry, voice, _rx) = voice_registry(None).await;
         voice
             .persist(
                 "$tv",
@@ -9893,13 +9859,11 @@ mod tests {
         assert!(rows[0].get("attachment").is_some(), "{}", rows[0]);
         // A main-timeline voice note has no thread_root key at all.
         assert!(rows[1].get("thread_root").is_none(), "{}", rows[1]);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
     async fn read_returns_the_stored_final_failure_note() {
-        let dir = crate::test_support::tempdir("safehoused-read-voice");
-        let (registry, voice, _rx) = voice_registry(&dir.join("runs"), 2).await;
+        let (registry, voice, _rx) = voice_registry(None).await;
         let body = "🎙 (voice note, 0:42 — transcription failed: x) voice-message-recording.ogg";
         voice
             .persist(
@@ -9915,14 +9879,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(body_of(&rows[0]), body);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
     async fn read_backfills_old_notes_bounded_then_never_again() {
         let dir = crate::test_support::tempdir("safehoused-read-voice");
         let runs = dir.join("runs");
-        let (registry, voice, mut rx) = voice_registry(&runs, 2).await;
+        let (registry, voice, mut rx) = voice_registry(Some(&runs)).await;
         let events: Vec<Value> = (0..5).map(|i| voice_event(&format!("$old{i}"))).collect();
 
         // First read: every row keeps its file name, and only the two newest
@@ -10003,8 +9966,7 @@ mod tests {
 
     #[tokio::test]
     async fn read_leaves_non_audio_rows_unchanged() {
-        let dir = crate::test_support::tempdir("safehoused-read-voice");
-        let (registry, _voice, mut rx) = voice_registry(&dir.join("runs"), 2).await;
+        let (registry, _voice, mut rx) = voice_registry(None).await;
         let text = message_event("$t", json!({ "msgtype": "m.text", "body": "hello" }));
         let with_voice = read_messages(TEST_ROOM, vec![text.clone()], "", &registry)
             .await
@@ -10016,7 +9978,6 @@ mod tests {
         assert_eq!(with_voice, without_voice);
         assert_eq!(body_of(&with_voice[0]), "hello");
         assert!(rx.try_recv().is_err());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
