@@ -1,7 +1,6 @@
-//! The stub daemon that `arguments`, `outbound_refusal` and `send_image` run a
-//! command against, and their check that nothing called one. They include this
-//! file by path. It is kept out of `common`, which the other targets include
-//! as well and would leave unused.
+//! A stub daemon for tests that expect one request or no connection at all.
+//! Tests include this file by path so other targets can use `common` without
+//! compiling unused helpers.
 
 use std::{
     fmt::Debug,
