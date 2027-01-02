@@ -68,6 +68,10 @@ See `decisions.md` for all nineteen (D1–D19) with rationale. The load-bearing 
     `flock` on `<state_dir>/safehoused.lock` (`safehoused/src/state_lock.rs`) just before `boot()`
     and holds it until the process exits; a second start exits non-zero naming the directory.
     Anything new that opens the store, session, mailbox or socket goes *after* that call.
+    Anything new that can be checked from the config file alone goes *before* it (#687), next to
+    the persona, `[egress]`, `[transcribe]` and `[tts]` checks: a check that runs after `boot()`
+    reports a typo only once the daemon has logged in, which on a first start registers a device
+    and leaves a session and a store behind.
     `--print-config` and `--schema-version` take no lock. The file is never unlinked (the lock is
     on the inode), so one left behind by a crash is not a stale lock.
 
@@ -360,10 +364,14 @@ whether Element X displays a nonzero duration for a playable Opus reply. Schema 
   `--no-redact` to opt out). The secret-field list is `SECRET_FIELDS` next to `Config`. A unit test
   fails if a secret-looking field is added without it, and `Config` deliberately has no `Debug`.
   Config parse errors no longer echo the offending line, and egress transport errors log the sink
-  URL redacted (reqwest's error text used to carry the full URL). `<state_dir>/session.json` holds
-  the access token in cleartext, so it is a secret on disk too. Still open: Matrix access-token
-  auth instead of a password (Ask 1b on #215). It needs a spike first, because the cold start
-  relies on `AuthData::Password` for the headless cross-signing bootstrap (D10).
+  URL redacted (reqwest's error text used to carry the full URL). A parse error gives the line and
+  column, the kind of error and what the field accepts, with the value cut out whole (#638): a
+  quote or backtick inside the value used to end the redaction early. So a type error reads
+  `invalid type, expected a sequence` and no longer says what type it found.
+  `<state_dir>/session.json` holds the access token in cleartext, so it is a secret on disk too.
+  Still open: Matrix access-token auth instead of a password (Ask 1b on #215). It needs a spike
+  first, because the cold start relies on `AuthData::Password` for the headless cross-signing
+  bootstrap (D10).
 - **Owner-only state (#310, `safehoused/src/state_dir.rs`):** the daemon no longer depends on who
   created `state_dir`. At every boot, before the store is opened, it creates the directory `0700`,
   removes group/other access from an existing one and from an existing `session.json`, and logs

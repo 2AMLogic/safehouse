@@ -109,6 +109,11 @@ fn image_calls_round_trip_through_the_persona_handshake() {
         (b"GIF87a\x01", "image/gif", true, true),
         (b"GIF89a\x01", "image/gif", false, true),
         (b"RIFF\x04\0\0\0WEBPVP8 ", "image/webp", false, true),
+        // #597: the 12 bytes that are read for the type, alone and then with
+        // one and two bytes of the rest, which end in `==` and in `=`.
+        (b"RIFF\x04\0\0\0WEBP", "image/webp", true, true),
+        (b"RIFF\x05\0\0\0WEBPV", "image/webp", false, true),
+        (b"RIFF\x06\0\0\0WEBPVP", "image/webp", false, true),
         (b"GIF89a", "image/gif", true, false),
     ] {
         fs::write(&image, bytes).unwrap();
@@ -158,7 +163,8 @@ fn image_calls_round_trip_through_the_persona_handshake() {
                 .unwrap()
                 .remove("image_base64")
                 .unwrap();
-            assert_eq!(STANDARD.decode(encoded.as_str().unwrap()).unwrap(), bytes);
+            // The text itself, and so its padding.
+            assert_eq!(encoded, STANDARD.encode(bytes));
             let mut expected =
                 json!({"id":1, "op":"send_image", "content_type":mime, "filename":"plot.txt"});
             if full {
@@ -227,16 +233,27 @@ fn invalid_arguments_and_files_open_no_connection() {
         b"GIF89",
         b"RIFFWEBP",
         b"RIFF1234WEB",
+        // #597: as many bytes as the type is read from, and more.
+        b"RIFF1234WEBX",
+        b"RIFF1234WAVEfmt ",
     ] {
         fs::write(&image, bytes).unwrap();
         check_file(path, "PNG");
     }
     fs::write(&image, b"").unwrap();
     check_file(path, "empty");
-    fs::File::create(&image)
-        .unwrap()
-        .set_len(10 * 1024 * 1024 + 1)
-        .unwrap();
+    // The most that is read of a file that is not an image, and one byte
+    // more, which is too long whatever it starts with.
+    let resize = |len: u64| {
+        let file = fs::OpenOptions::new().write(true).open(&image).unwrap();
+        file.set_len(len).unwrap();
+    };
+    resize(10 * 1024 * 1024);
+    check_file(path, "PNG");
+    resize(10 * 1024 * 1024 + 1);
+    check_file(path, "10 MiB");
+    fs::write(&image, b"GIF89a").unwrap();
+    resize(10 * 1024 * 1024 + 1);
     check_file(path, "10 MiB");
     assert_no_connection(&listener);
 }
@@ -425,6 +442,77 @@ fn a_sender_awaiting_its_reply_no_longer_holds_the_image() {
         assert!(
             median < encoded_kib,
             "{sender}: {median} KiB resident could still hold the {encoded_kib} KiB of Base64"
+        );
+    }
+}
+
+/// #597: the most each sender ever holds while it turns a full-size image
+/// into its request, as the median peak resident memory of nine fresh
+/// processes. A daemon reads `hello` and leaves it unanswered, by which point
+/// the whole request is built and none of it is sent. The peak must have no
+/// room for the 10 MiB file beside its Base64: the file is encoded as it is
+/// read. Like the measurement above, it depends on the allocator and the
+/// build, so it is not for CI. Run it by hand, on Linux, against a release
+/// build:
+///
+/// `cargo test --release -p safehouse-mcp --test send_image -- --ignored --nocapture`
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "a memory measurement to run by hand"]
+fn a_sender_building_its_request_never_holds_the_file_beside_its_base64() {
+    let dir = tempdir().unwrap();
+    let (image, bytes) = full_size_image(dir.path());
+    let file = image.to_str().unwrap();
+    let call = json!({
+        "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+        "params": {"name": "safehouse_send_image", "arguments": {"file": file}}
+    });
+    let file_kib = bytes.len() / 1024;
+    let encoded_kib = bytes.len().div_ceil(3) * 4 / 1024;
+    let socket = dir.path().join("daemon.sock");
+    let mut medians = Vec::new();
+    for via_cli in [true, false] {
+        let mut peak_kib: Vec<usize> = Vec::new();
+        for _ in 0..9 {
+            let listener = UnixListener::bind(&socket).unwrap();
+            let args: &[&str] = if via_cli {
+                &["send-image", "--file", file]
+            } else {
+                &[]
+            };
+            let mut child = shim(&socket, "30", args).spawn().unwrap();
+            // Held open, so that the MCP server stays up after its one call.
+            let mut stdin = child.stdin.take().unwrap();
+            if !via_cli {
+                writeln!(stdin, "{call}").unwrap();
+            }
+            // Held open as well: a sender that loses its daemon exits.
+            let (stream, _) = listener.accept().unwrap();
+            let hello = BufReader::new(&stream).lines().next().unwrap().unwrap();
+            assert!(hello.contains("\"hello\""), "{hello}");
+            let status = fs::read_to_string(format!("/proc/{}/status", child.id())).unwrap();
+            let peak = status.lines().find_map(|line| line.strip_prefix("VmHWM:"));
+            peak_kib.push(
+                peak.and_then(|kib| kib.trim().strip_suffix("kB"))
+                    .and_then(|kib| kib.trim().parse().ok())
+                    .unwrap_or_else(|| panic!("no VmHWM in {status}")),
+            );
+            child.kill().unwrap();
+            child.wait().unwrap();
+            fs::remove_file(&socket).unwrap();
+        }
+        peak_kib.sort_unstable();
+        let median = peak_kib[peak_kib.len() / 2];
+        let sender = if via_cli { "CLI" } else { "MCP" };
+        println!("{sender}: {median} KiB at peak, of {peak_kib:?}");
+        medians.push((sender, median));
+    }
+    // Both figures are printed before either can fail.
+    for (sender, median) in medians {
+        assert!(
+            median < file_kib + encoded_kib,
+            "{sender}: a peak of {median} KiB could hold the {file_kib} KiB file beside its \
+             {encoded_kib} KiB of Base64"
         );
     }
 }

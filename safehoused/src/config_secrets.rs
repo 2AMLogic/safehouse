@@ -30,7 +30,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use serde::de::DeserializeOwned;
 use toml::Value;
 
 /// What a redacted value is replaced with.
@@ -366,33 +365,22 @@ pub fn render_document(
 
 // ---- parse errors that do not echo values -------------------------------------
 
-/// Field names a `#[serde(deny_unknown_fields)]` struct accepts, recovered from
-/// serde's own "unknown field `x`, expected one of `a`, `b`" message. Used to
-/// keep field names readable in a sanitized parse error and by the drift test
-/// over `crate::SECRET_FIELDS`. Fails safe: if the message format ever
-/// changes this returns nothing, which only makes errors terser.
-pub fn struct_field_names<T: DeserializeOwned>() -> Vec<String> {
-    const PROBE: &str = "__safehoused_field_probe__";
-    let Err(err) = toml::from_str::<T>(&format!("{PROBE} = 0\n")) else {
-        return Vec::new();
-    };
-    let message = err.message();
-    let Some((_, expected)) = message.split_once("expected") else {
-        return Vec::new();
-    };
-    backtick_segments(expected)
-        .into_iter()
-        .filter(|name| name != PROBE)
-        .collect()
-}
+/// serde's error kinds whose message carries the offending value: `invalid
+/// type: string "hunter2", expected u32`, `unknown variant `hunter2`, expected
+/// `sealed` or `federated``.
+const VALUE_BEARING_KINDS: [&str; 3] = ["invalid type", "invalid value", "unknown variant"];
 
-fn backtick_segments(s: &str) -> Vec<String> {
-    s.split('`')
-        .enumerate()
-        .filter(|(i, _)| i % 2 == 1)
-        .map(|(_, seg)| seg.to_owned())
-        .collect()
-}
+/// What serde writes after the value in each of [`VALUE_BEARING_KINDS`].
+/// Everything past it is fixed text from the code: a type name, or the
+/// variants an enum accepts.
+const EXPECTED: &str = ", expected ";
+
+/// How serde ends an `unknown variant` for an enum that has no variants. That
+/// message has no [`EXPECTED`] of its own, so one found in it is the value's.
+const NO_VARIANTS: &str = ", there are no variants";
+
+/// What a message of unknown shape that quotes something is replaced with.
+const OPAQUE: &str = "invalid value";
 
 /// A config parse error that never echoes a value from the file.
 ///
@@ -400,15 +388,23 @@ fn backtick_segments(s: &str) -> Vec<String> {
 /// own messages quote values (`invalid type: string "hunter2"`, `unknown
 /// variant `hunter2``) — either can put a secret pasted into the wrong field
 /// into a terminal, a journal, or an agent transcript. This keeps the line and
-/// column, keeps the message, and replaces every quoted or backticked segment
-/// with `…` unless it is a known field name or a key actually present in the
-/// document (keys are names, not secrets).
-pub fn sanitized_parse_error(raw: &str, err: &toml::de::Error, known_names: &[String]) -> String {
-    let mut keep: Vec<String> = known_names.to_vec();
-    if let Ok(doc) = toml::from_str::<Value>(raw) {
-        collect_keys(&doc, &mut keep);
-    }
-    let message = scrub_quoted(err.message(), &keep);
+/// column and removes the value from the message:
+///
+/// - A message of one of [`VALUE_BEARING_KINDS`] is rebuilt from its kind and
+///   the text after its *last* [`EXPECTED`]. The value sits between those two,
+///   so it is cut whole; nothing inside it (a quote, a backtick, `, expected `
+///   itself) can end the cut early, which is how a scrubber that looked for
+///   the closing quote leaked the rest of such a value (#638). The cost is
+///   that a type error no longer says what type the value had.
+/// - `missing field` and `unknown field` are kept: they name only keys, and
+///   keys are names, not secrets. So is the TOML parser's own message for a
+///   file that is not valid TOML, which describes syntax and names at most a
+///   key.
+/// - Any other message is kept only if it quotes nothing; otherwise it
+///   becomes [`OPAQUE`], since a quoted segment of unknown origin may be a
+///   value.
+pub fn sanitized_parse_error(raw: &str, err: &toml::de::Error) -> String {
+    let message = value_free_message(raw, err);
     match err.span() {
         Some(span) => {
             let (line, column) = line_column(raw, span.start);
@@ -418,44 +414,39 @@ pub fn sanitized_parse_error(raw: &str, err: &toml::de::Error, known_names: &[St
     }
 }
 
-fn collect_keys(node: &Value, out: &mut Vec<String>) {
-    if let Value::Table(table) = node {
-        for (key, value) in table {
-            out.push(key.clone());
-            collect_keys(value, out);
-        }
+fn value_free_message(raw: &str, err: &toml::de::Error) -> String {
+    let message = err.message();
+    // Checked before anything is asked of the file: these are the messages
+    // that carry a value, so none may reach a branch that keeps its message.
+    if let Some(kind) = VALUE_BEARING_KINDS
+        .into_iter()
+        .find(|kind| message.starts_with(kind))
+    {
+        let expected = message
+            .rsplit_once(EXPECTED)
+            .filter(|_| !message.ends_with(NO_VARIANTS));
+        return match expected {
+            Some((_, expected)) => format!("{kind}{EXPECTED}{expected}"),
+            None => kind.to_owned(),
+        };
+    }
+    let names_only_keys =
+        message.starts_with("missing field `") || message.starts_with("unknown field `");
+    if names_only_keys || !message.contains(['`', '"', '\'']) || is_syntax_error(raw, err) {
+        message.to_owned()
+    } else {
+        OPAQUE.to_owned()
     }
 }
 
-fn scrub_quoted(message: &str, keep: &[String]) -> String {
-    let mut out = String::with_capacity(message.len());
-    let mut rest = message;
-    while let Some(start) = rest.find(['`', '"']) {
-        let quote = rest[start..].chars().next().unwrap_or('"');
-        out.push_str(&rest[..start]);
-        let after = &rest[start + 1..];
-        match after.find(quote) {
-            Some(end) => {
-                let segment = &after[..end];
-                out.push(quote);
-                if keep.iter().any(|k| k == segment) {
-                    out.push_str(segment);
-                } else {
-                    out.push('…');
-                }
-                out.push(quote);
-                rest = &after[end + 1..];
-            }
-            None => {
-                // An unterminated quote: drop everything after it.
-                out.push(quote);
-                out.push('…');
-                rest = "";
-            }
-        }
-    }
-    out.push_str(rest);
-    out
+/// Whether `err` is the TOML parser's own: reading `raw` with no target type
+/// fails in the same place with the same message. Comparing the two errors,
+/// rather than only asking whether the second read fails, keeps a
+/// deserializer's message from passing as a syntax error should
+/// `toml::Value` ever refuse a file the parser accepted.
+fn is_syntax_error(raw: &str, err: &toml::de::Error) -> bool {
+    toml::from_str::<Value>(raw)
+        .is_err_and(|syntax| syntax.message() == err.message() && syntax.span() == err.span())
 }
 
 fn line_column(raw: &str, offset: usize) -> (usize, usize) {
@@ -469,7 +460,7 @@ fn line_column(raw: &str, offset: usize) -> (usize, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
+    use crate::test_support::Scratch;
 
     #[test]
     fn key_name_rule_matches_passphrase_not_just_password() {
@@ -611,21 +602,157 @@ mod tests {
         );
     }
 
+    // ---- parse errors ------------------------------------------------------
+
+    /// A stand-in for `Config` with a field of each shape whose errors carry
+    /// the offending value. Only ever deserialized, never read.
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct Probe {
+        list: Vec<String>,
+        #[serde(default)]
+        count: u32,
+        #[serde(default)]
+        mode: Option<ProbeMode>,
+        #[serde(default)]
+        letter: Option<char>,
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "lowercase")]
+    enum ProbeMode {
+        Sealed,
+        Federated,
+    }
+
+    /// The sanitized error for `raw` read as a [`Probe`].
+    fn probe_error(raw: &str) -> String {
+        let Err(err) = toml::from_str::<Probe>(raw) else {
+            panic!("parsed:\n{raw}");
+        };
+        sanitized_parse_error(raw, &err)
+    }
+
+    /// A `toml` error carrying exactly `message`, the way a deserializer
+    /// reports one of its own.
+    fn custom(message: &str) -> toml::de::Error {
+        serde::de::Error::custom(message)
+    }
+
     #[test]
-    fn scrub_keeps_known_names_and_hides_everything_else() {
-        let keep = vec!["homeserver_mode".to_owned()];
+    fn the_whole_value_is_cut_whatever_characters_it_holds() {
+        // #638: a scrubber that looked for the closing quote stopped at a quote
+        // inside the value and printed the rest of it. These are serde's real
+        // messages for each value, so a change in their format fails here.
+        for value in [
+            "hunter2",
+            "hun\"ter2",
+            "hun`ter2",
+            "hun'ter2",
+            "\"hunter2\"",
+            "`hunter2`",
+            "hun\", expected ter2",
+            "hun`, expected `ter2",
+            "hun, there are no variants",
+            "hun\nter2",
+        ] {
+            let toml_value = toml::Value::from(value);
+            for (key, message) in [
+                ("list", "invalid type, expected a sequence"),
+                ("count", "invalid type, expected u32"),
+                ("mode", "unknown variant, expected `sealed` or `federated`"),
+                ("letter", "invalid value, expected a character"),
+            ] {
+                // `list` is the one mandatory field, so every other case
+                // supplies it and fails on its own line.
+                let (raw, line) = match key {
+                    "list" => (format!("{key} = {toml_value}\n"), 1),
+                    _ => (format!("list = []\n{key} = {toml_value}\n"), 2),
+                };
+                assert_eq!(
+                    probe_error(&raw),
+                    format!("line {line}, column {}: {message}", key.len() + 4),
+                    "{raw}"
+                );
+            }
+        }
+        // A number is a value too.
         assert_eq!(
-            scrub_quoted(
-                "unknown variant `hunter2`, expected `sealed` in `homeserver_mode`",
-                &keep
+            probe_error("list = []\ncount = -20260101\n"),
+            "line 2, column 9: invalid value, expected u32"
+        );
+    }
+
+    #[test]
+    fn a_value_bearing_message_with_nothing_after_the_value_keeps_only_its_kind() {
+        for (message, kind) in [
+            (
+                "unknown variant `hunter2`, there are no variants",
+                "unknown variant",
             ),
-            "unknown variant `…`, expected `…` in `homeserver_mode`"
-        );
+            // No `, expected ` of serde's own here, so this one is the value's.
+            (
+                "unknown variant `hun, expected ter2`, there are no variants",
+                "unknown variant",
+            ),
+            ("invalid value: `hunter2`", "invalid value"),
+        ] {
+            assert_eq!(sanitized_parse_error("", &custom(message)), kind);
+        }
+    }
+
+    #[test]
+    fn errors_that_name_only_keys_are_kept() {
         assert_eq!(
-            scrub_quoted("invalid type: string \"hunter2\", expected u32", &keep),
-            "invalid type: string \"…\", expected u32"
+            probe_error("lst = []\n"),
+            "line 1, column 1: unknown field `lst`, expected one of \
+             `list`, `count`, `mode`, `letter`"
         );
-        assert_eq!(scrub_quoted("bad `unterminated", &keep), "bad `…");
+        let missing = probe_error("count = 1\n");
+        assert!(missing.ends_with("missing field `list`"), "{missing}");
+    }
+
+    #[test]
+    fn the_parsers_own_error_is_kept_and_carries_no_value() {
+        for raw in [
+            // An unterminated string, an unquoted one, an unclosed list.
+            "list = \"hunter2\n",
+            "list = hunter2\n",
+            "list = [\"hunter2\"\n",
+            "list = 'hunter2' 'hunter2'\n",
+            "list = [\"hunter2\" \"hunter2\"]\n",
+            // A key defined twice names the key.
+            "count = 1\ncount = 'hunter2'\n",
+        ] {
+            let parser_error = toml::from_str::<Value>(raw).unwrap_err();
+            let sanitized = probe_error(raw);
+            assert!(sanitized.starts_with("line "), "{sanitized}");
+            assert!(sanitized.ends_with(parser_error.message()), "{sanitized}");
+            assert!(!sanitized.contains("hunter2"), "{sanitized}");
+        }
+    }
+
+    #[test]
+    fn a_message_of_unknown_shape_is_kept_only_if_it_quotes_nothing() {
+        assert_eq!(
+            sanitized_parse_error("", &custom("wanted string or table")),
+            "wanted string or table"
+        );
+        for message in [
+            "no good: `hunter2`",
+            "no good: \"hunter2\"",
+            "no good: 'hunter2'",
+        ] {
+            assert_eq!(sanitized_parse_error("", &custom(message)), OPAQUE);
+            // Nor does it pass as the parser's own error just because the file
+            // is not valid TOML: the parser said something else.
+            assert!(toml::from_str::<Value>("list = hunter2\n").is_err());
+            assert_eq!(
+                sanitized_parse_error("list = hunter2\n", &custom(message)),
+                OPAQUE
+            );
+        }
     }
 
     #[test]
@@ -636,42 +763,12 @@ mod tests {
 
     // ---- *_file ------------------------------------------------------------
 
-    fn secret_file(contents: &[u8], mode: u32) -> (tempdir::Dir, PathBuf) {
-        let dir = tempdir::Dir::new();
-        let path = dir.path().join("secret");
-        let mut f = fs::File::create(&path).unwrap();
-        f.write_all(contents).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+    /// `contents` at `secret` in a scratch directory of its own, which is
+    /// removed when the returned guard drops.
+    fn secret_file(contents: &[u8], mode: u32) -> (Scratch, PathBuf) {
+        let dir = Scratch::new("safehoused-secrets-test");
+        let path = dir.write("secret", contents, mode);
         (dir, path)
-    }
-
-    /// A tiny self-cleaning temp dir — no new dev-dependency for it.
-    mod tempdir {
-        use std::path::{Path, PathBuf};
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        pub struct Dir(PathBuf);
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-
-        impl Dir {
-            pub fn new() -> Self {
-                let path = std::env::temp_dir().join(format!(
-                    "safehoused-secrets-test-{}-{}",
-                    std::process::id(),
-                    NEXT.fetch_add(1, Ordering::SeqCst)
-                ));
-                std::fs::create_dir_all(&path).unwrap();
-                Dir(path)
-            }
-            pub fn path(&self) -> &Path {
-                &self.0
-            }
-        }
-        impl Drop for Dir {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
     }
 
     #[test]
