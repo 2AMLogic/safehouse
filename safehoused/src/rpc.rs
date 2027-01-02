@@ -1599,17 +1599,23 @@ async fn handle_op(
                 .mailbox
                 .check(persona, !check.peek, check.limit)
                 .await?;
+            // #435: the entries serialize into the reply as they are, once.
+            // #723: each entry is consumed here, so its decoded body and
+            // extensions are released as soon as their JSON exists rather
+            // than held beside a JSON copy of the whole page.
+            // `MailboxEntry`'s `Serialize` is the entry shape: `room_id`,
+            // `event_id`, `sender`, `envelope`, then `matrix` (#194,
+            // envelope-v1 §7a) only when the event carried metadata, and
+            // `redaction` (#229, §7b) only on a redaction notification —
+            // control data the client acts on (remove its archived copy of
+            // `(room_id, redaction.redacts)`).
+            let mut messages = Vec::with_capacity(result.entries.len());
+            for entry in result.entries {
+                messages.push(json!(entry));
+            }
             let mut reply = json!({
                 "ok": true,
                 "advanced": !check.peek,
-                // #435: the entries serialize into the reply as they are,
-                // once. `MailboxEntry`'s `Serialize` is the entry shape:
-                // `room_id`, `event_id`, `sender`, `envelope`, then `matrix`
-                // (#194, envelope-v1 §7a) only when the event carried
-                // metadata, and `redaction` (#229, §7b) only on a redaction
-                // notification — control data the client acts on (remove
-                // its archived copy of `(room_id, redaction.redacts)`).
-                "messages": result.entries,
                 // #188: tells a context-bounded caller whether a cap (default
                 // or explicit `limit`) left unread mail behind, so it can
                 // choose to call `check` again rather than assume the
@@ -1624,6 +1630,9 @@ async fn handle_op(
                 // that reports it clears it. Documented in envelope-v1 §7d.
                 "evicted_unread": result.evicted_unread,
             });
+            // #465: the finished rows move into the reply, as `read`'s do.
+            // `json!` would serialize them into a second tree.
+            reply["messages"] = Value::Array(messages);
             // #364: what `ack` takes; absent when there are no messages.
             if let Some(token) = result.ack_token {
                 reply["ack_token"] = json!(token);
@@ -5290,6 +5299,100 @@ mod tests {
             json!({"parent": {"id": 7}, "tags": ["a", "b"]})
         );
         assert_eq!(msgs[0]["matrix"]["in_reply_to"], "$native");
+    }
+
+    /// #723: the handler builds each row from a consumed `MailboxEntry` and
+    /// moves the finished rows into the reply, so no decoded body outlives
+    /// its own JSON. The reply is still the object it was: every key in
+    /// place, the rows in mailbox order whatever their shape, and the facts
+    /// around `messages` read off the same `check` result.
+    #[tokio::test]
+    async fn check_reply_keeps_its_shape_when_each_entry_is_released_as_serialized() {
+        let (mut write, mut read, registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
+        deliver(&registry, "writer_agent", "$plain").await;
+        let env = env_to("@robb:x", "writer_agent");
+        registry
+            .mailbox
+            .deliver_with_matrix(
+                &registry.mailbox_recipients(false, &env),
+                "!room:x",
+                "$meta",
+                "@robb:x",
+                &env,
+                std::future::ready(crate::envelope::MatrixMeta {
+                    thread_root: Some("$root".to_owned()),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+        for event_id in ["$last", "$beyond"] {
+            deliver(&registry, "writer_agent", event_id).await;
+        }
+        call(
+            &mut write,
+            &mut read,
+            json!({"op": "hello", "persona": "writer_agent"}),
+        )
+        .await;
+
+        // A peeked page of three, oldest first, with a fourth left behind.
+        let reply = call(
+            &mut write,
+            &mut read,
+            json!({"op": "check", "peek": true, "limit": 3}),
+        )
+        .await;
+        let token = reply["ack_token"].clone();
+        assert!(token.is_string(), "{reply}");
+        let entry = |event_id: &str, matrix: Option<Value>| {
+            let mut entry = json!({
+                "room_id": "!room:x",
+                "event_id": event_id,
+                "sender": "@robb:x",
+                "envelope": {
+                    "v": 1, "from": "@robb:x", "to": "writer_agent", "type": "chat",
+                    "body": "hi",
+                },
+            });
+            if let Some(matrix) = matrix {
+                entry["matrix"] = matrix;
+            }
+            entry
+        };
+        let mut expected = json!({
+            "ok": true,
+            "id": null,
+            "advanced": false,
+            "messages": [
+                entry("$plain", None),
+                entry("$meta", Some(json!({"thread_root": "$root"}))),
+                entry("$last", None),
+            ],
+            "more_available": true,
+            "remaining": 1,
+            "evicted_unread": 0,
+        });
+        expected["ack_token"] = token;
+        assert_eq!(reply, expected);
+
+        // The consuming check takes the whole backlog, and the page after it
+        // is the same object with no rows and no token.
+        let reply = call(&mut write, &mut read, json!({"op": "check"})).await;
+        assert_eq!(event_ids(&reply), ["$plain", "$meta", "$last", "$beyond"]);
+        let reply = call(&mut write, &mut read, json!({"op": "check"})).await;
+        assert_eq!(
+            reply,
+            json!({
+                "ok": true,
+                "id": null,
+                "advanced": true,
+                "messages": [],
+                "more_available": false,
+                "remaining": 0,
+                "evicted_unread": 0,
+            })
+        );
     }
 
     // ---- #229: redaction notifications through check ------------------------
