@@ -1682,7 +1682,8 @@ pub(super) async fn read_messages(
         // delivery reads it.
         let replaces = envelope::apply_correction(&mut content);
         if let Some(body) = event_id.as_str().and_then(|id| transcripts.get(id)) {
-            transcribe::apply_body(&mut content, body);
+            // Cloned: a repeated event id needs the map's copy again.
+            transcribe::apply_body(&mut content, body.clone());
         }
         let mut obj = serde_json::Map::new();
         obj.insert("own".into(), json!(sender == own));
