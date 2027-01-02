@@ -79,6 +79,14 @@ See `decisions.md` for all nineteen (D1–D19) with rationale. The load-bearing 
     and leaves a session and a store behind.
     `--print-config` and `--schema-version` take no lock. The file is never unlinked (the lock is
     on the inode), so one left behind by a crash is not a stale lock.
+11. **Don't call `Room::leave()` (#760).** In matrix-sdk 0.19 it also leaves every predecessor of
+    the room, so leaving an upgraded room took the daemon out of the older one as well.
+    `leave::leave_and_forget` sends the one `/leave` itself and `leave::mark_left` moves that room
+    to `Left` in the store; boot cleanup (`reconcile_left_rooms`) uses `mark_left` alone and sends
+    nothing. Moving a room to `Left` must also delete its invite marker — the SDK's record of
+    whose invite the daemon accepted, which lets that user supply the room's older keys for a
+    day. The SDK's call for that is private, so `leave::InviteMarkers` deletes the row through a
+    second handle on the crypto store, opened on first need with the store passphrase.
 
 ## Recommended first moves (in order)
 

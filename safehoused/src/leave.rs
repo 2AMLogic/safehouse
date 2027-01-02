@@ -8,6 +8,13 @@
 //! the #57 stale-entry hazard all over again — it keeps being replayed at boot
 //! and stays addressable over RPC).
 //!
+//! That path leaves the one room it was given (#760). `Room::leave()` in
+//! matrix-sdk 0.19 also leaves every predecessor of the room, so a leave of an
+//! upgraded room took the daemon out of the older one too. The request and the
+//! store's move to `Left` are therefore made here, for that room alone:
+//! [`mark_left`], with [`InviteMarkers`] for the one part of it the SDK keeps
+//! private.
+//!
 //! The watcher is deliberately split into a cheap observer and a periodic
 //! enforcer:
 //!
@@ -23,6 +30,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    path::PathBuf,
     sync::Mutex,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -30,11 +38,15 @@ use std::{
 use anyhow::{Context, Result};
 use matrix_sdk::{
     ruma::{
-        api::client::membership::leave_room,
+        api::{client::membership::leave_room, error::ErrorKind},
         events::tag::{TagName, Tags},
-        MilliSecondsSinceUnixEpoch, OwnedUserId, UserId,
+        MilliSecondsSinceUnixEpoch, OwnedUserId, RoomId, UserId,
     },
-    Client, Room, RoomMemberships, RoomState,
+    Client, HttpError, Room, RoomMemberships, RoomState, SqliteCryptoStore,
+};
+use matrix_sdk_base::{
+    crypto::store::{types::Changes, CryptoStore},
+    RoomInfoNotableUpdateReasons,
 };
 
 /// How long a room must have been continuously down to just this daemon before
@@ -217,35 +229,193 @@ pub fn systime_from_ms(ts: MilliSecondsSinceUnixEpoch) -> SystemTime {
     UNIX_EPOCH + Duration::from_millis(u64::from(ts.0))
 }
 
-/// Leave `room` and then forget it, optionally recording `reason` on the
-/// membership event.
+/// Clears a room's *invite marker* when the daemon leaves it (#760).
 ///
-/// `Room::leave()` in matrix-sdk 0.18 sends no reason, and the reason is
-/// exactly what remaining members see in the `m.room.member` event — so when
-/// one is given, the reasoned CS-API leave goes out first. `Room::leave()` then
-/// drives the store's `Joined -> Left` transition (tolerating the 403 a
-/// server that already considers us gone may answer with, see the SDK's
-/// `leave_impl`), which is the precondition `Room::forget()` enforces.
-pub async fn leave_and_forget(client: &Client, room: &Room, reason: Option<&str>) -> Result<()> {
-    if let Some(reason) = reason {
-        let mut request = leave_room::v3::Request::new(room.room_id().to_owned());
-        request.reason = Some(reason.to_owned());
-        client
-            .send(request)
-            .await
-            .with_context(|| format!("leaving {} (with reason)", room.room_id()))?;
+/// When the daemon accepts an invite, the SDK records who sent it
+/// (`RoomPendingKeyBundleDetails`), and for a day it accepts a bundle of older
+/// room keys from that user. The record has to go when the daemon leaves. If it
+/// stayed, and another client on the account rejoined the room the same day,
+/// the earlier inviter could still supply old keys for a join they had no part
+/// in.
+///
+/// `Room::leave()` clears the record, but it also leaves every predecessor of
+/// the room, and the call that only clears it is private to the SDK. So this
+/// opens the crypto store's database a second time and deletes the one row.
+/// The SDK reads that row from the database on every lookup, so its own handle
+/// sees the change. A second writer on the database is safe for this: the one
+/// write is a single `DELETE`, and no write transaction of the SDK's reads
+/// before it writes, so each side only ever waits for the other to commit.
+///
+/// The second handle is opened at most once per process, and only when a room
+/// being left has a marker: opening a passphrase-protected store derives its
+/// key again, which takes noticeable time. Deliberately no `Debug`, like the
+/// boot secrets the passphrase comes from.
+pub struct InviteMarkers {
+    store_dir: PathBuf,
+    passphrase: Option<String>,
+    store: tokio::sync::OnceCell<SqliteCryptoStore>,
+}
+
+impl InviteMarkers {
+    /// `store_dir` and `passphrase` are the ones the client's own store was
+    /// opened with.
+    pub fn new(store_dir: impl Into<PathBuf>, passphrase: Option<&str>) -> Self {
+        Self {
+            store_dir: store_dir.into(),
+            passphrase: passphrase.map(str::to_owned),
+            store: tokio::sync::OnceCell::new(),
+        }
     }
-    // Skip when a concurrent sync already processed the leave above: `leave()`
-    // errors on an already-`Left` room, and all we still need from it is the
-    // store transition that has then already happened.
+
+    async fn store(&self) -> Result<&SqliteCryptoStore> {
+        self.store
+            .get_or_try_init(|| {
+                SqliteCryptoStore::open(&self.store_dir, self.passphrase.as_deref())
+            })
+            .await
+            .with_context(|| format!("opening the crypto store in {}", self.store_dir.display()))
+    }
+
+    /// Delete `room_id`'s marker through this handle.
+    async fn delete(&self, room_id: &RoomId) -> Result<()> {
+        let changes = Changes {
+            rooms_pending_key_bundle: HashMap::from([(room_id.to_owned(), None)]),
+            ..Default::default()
+        };
+        self.store()
+            .await?
+            .save_changes(changes)
+            .await
+            .with_context(|| format!("clearing the invite marker of {room_id}"))
+    }
+}
+
+/// `room_id`'s invite marker as the client itself sees it: the inviter, or
+/// `None` when the room has no marker. One read, through the client's handle.
+async fn invite_marker(client: &Client, room_id: &RoomId) -> Result<Option<OwnedUserId>> {
+    let details = client
+        .get_pending_key_bundle_details_for_room(room_id)
+        .await
+        .with_context(|| format!("reading the invite marker of {room_id}"))?;
+    Ok(details.map(|details| details.inviter))
+}
+
+/// What clears `room_id`'s invite marker, with its store open, or `None` when
+/// the room has no marker and so nothing to clear.
+async fn marker_clearer<'a>(
+    client: &Client,
+    room_id: &RoomId,
+    markers: Option<&'a InviteMarkers>,
+) -> Result<Option<&'a InviteMarkers>> {
+    if invite_marker(client, room_id).await?.is_none() {
+        return Ok(None);
+    }
+    let markers = markers.with_context(|| {
+        format!(
+            "{room_id} has an invite marker, and this daemon was given no crypto store \
+             handle to clear it with"
+        )
+    })?;
+    markers.store().await?;
+    Ok(Some(markers))
+}
+
+/// Delete `room_id`'s invite marker, if it has one.
+async fn clear_invite_marker(
+    client: &Client,
+    room_id: &RoomId,
+    markers: Option<&InviteMarkers>,
+) -> Result<()> {
+    let Some(markers) = marker_clearer(client, room_id, markers).await? else {
+        return Ok(());
+    };
+    markers.delete(room_id).await?;
+    // The delete went through the second handle, and what the SDK accepts is
+    // decided through the client's. Its answer is the one that counts.
+    if let Some(inviter) = invite_marker(client, room_id).await? {
+        anyhow::bail!(
+            "the invite marker of {room_id} (from {inviter}) is still set after clearing it"
+        );
+    }
+    Ok(())
+}
+
+/// Move `room` to `Left` in the store: no request, and no other room touched.
+/// It is what the SDK's `BaseClient::room_left` does at the end of its own
+/// leave, for the one room.
+///
+/// The invite marker is cleared first, as it is there. If that fails the room
+/// is still joined locally, and the caller can try again.
+pub async fn mark_left(
+    client: &Client,
+    room: &Room,
+    markers: Option<&InviteMarkers>,
+) -> Result<()> {
+    let room_id = room.room_id();
+    clear_invite_marker(client, room_id, markers).await?;
+    // A sync that has already processed the leave made this transition.
     if room.state() != RoomState::Left {
-        room.leave()
-            .await
-            .with_context(|| format!("leaving {}", room.room_id()))?;
+        room.update_and_save_room_info(|mut info| {
+            info.mark_as_left();
+            info.mark_state_partially_synced();
+            // The daemon's own member event changed.
+            info.mark_members_missing();
+            (info, RoomInfoNotableUpdateReasons::MEMBERSHIP)
+        })
+        .await
+        .with_context(|| format!("marking {room_id} as left"))?;
     }
+    Ok(())
+}
+
+/// Whether a refused `/leave` means the server already has the daemon out of
+/// the room. The Matrix error code decides, not the HTTP status: a 403 with
+/// another code (a suspended account, a proxy's own refusal) says nothing
+/// about membership.
+fn already_left(err: &HttpError) -> bool {
+    matches!(err.client_api_error_kind(), Some(ErrorKind::Forbidden))
+}
+
+/// Leave `room` and then forget it, optionally recording `reason` on the
+/// membership event. Only `room`: if it replaced an older room in an upgrade,
+/// the daemon stays in the older one (#760).
+///
+/// One `/leave` request goes out, carrying the reason, which is exactly what
+/// the remaining members see in the `m.room.member` event. It is sent here
+/// and not through `Room::leave()`, which in matrix-sdk 0.19 sends no reason
+/// and also leaves every predecessor of the room that it finds in the store.
+/// [`mark_left`] then makes the store's `Joined -> Left` transition, which is
+/// the precondition `Room::forget()` enforces.
+///
+/// A refusal with the Matrix error code `M_FORBIDDEN` means the server already
+/// considers the daemon gone: the room is marked left and forgotten all the
+/// same. It is the one error the SDK's own leave tolerates. Any other failure,
+/// another 403 included, fails the leave and changes nothing in the store.
+pub async fn leave_and_forget(
+    client: &Client,
+    room: &Room,
+    reason: Option<&str>,
+    markers: Option<&InviteMarkers>,
+) -> Result<()> {
+    let room_id = room.room_id();
+    // Before the request, so that a store that will not open fails the leave
+    // while the daemon is still in the room on both sides.
+    marker_clearer(client, room_id, markers).await?;
+
+    let mut request = leave_room::v3::Request::new(room_id.to_owned());
+    request.reason = reason.map(str::to_owned);
+    match client.send(request).await {
+        Ok(_) => {}
+        Err(err) if already_left(&err) => println!(
+            "safehoused: the server refused the leave of {room_id} with M_FORBIDDEN; \
+             treating the room as already left"
+        ),
+        Err(err) => return Err(err).with_context(|| format!("leaving {room_id}")),
+    }
+    mark_left(client, room, markers).await?;
     room.forget()
         .await
-        .with_context(|| format!("forgetting {}", room.room_id()))
+        .with_context(|| format!("forgetting {room_id}"))
 }
 
 /// When the daemon's current run of aloneness in `room` started, as best the
@@ -353,7 +523,11 @@ pub async fn is_server_notice_room(room: &Room) -> bool {
 /// Also the boot-time pass (`main.rs` calls it once before the sync loop), so a
 /// daemon restarting into a room that emptied while it was down acts on the
 /// room's own last-leave timestamp rather than starting the clock over.
-pub async fn sweep_alone_rooms(client: &Client, watch: &AloneWatch) {
+pub async fn sweep_alone_rooms(
+    client: &Client,
+    watch: &AloneWatch,
+    markers: Option<&InviteMarkers>,
+) {
     let Some(own_user) = client.user_id() else {
         return;
     };
@@ -395,7 +569,7 @@ pub async fn sweep_alone_rooms(client: &Client, watch: &AloneWatch) {
             "safehoused: leaving {room_id} (alone since {})",
             rfc3339_utc(since)
         );
-        match leave_and_forget(client, &room, Some(ALONE_LEAVE_REASON)).await {
+        match leave_and_forget(client, &room, Some(ALONE_LEAVE_REASON), markers).await {
             Ok(()) => watch.clear(&room_id),
             Err(err) => eprintln!("safehoused: leaving {room_id} failed: {err:#}"),
         }
@@ -405,10 +579,14 @@ pub async fn sweep_alone_rooms(client: &Client, watch: &AloneWatch) {
 /// The enforcer task: [`sweep_alone_rooms`] on a timer, for the life of the
 /// daemon. Spawned only when `leave_when_alone` is on, so with the default
 /// config not one line of this module's watching half ever runs.
-pub async fn watch_alone_rooms(client: Client, watch: std::sync::Arc<AloneWatch>) {
+pub async fn watch_alone_rooms(
+    client: Client,
+    watch: std::sync::Arc<AloneWatch>,
+    markers: Option<std::sync::Arc<InviteMarkers>>,
+) {
     loop {
         tokio::time::sleep(ALONE_SWEEP_INTERVAL).await;
-        sweep_alone_rooms(&client, &watch).await;
+        sweep_alone_rooms(&client, &watch, markers.as_deref()).await;
     }
 }
 
@@ -571,6 +749,54 @@ mod tests {
         tags.insert(TagName::Favorite, TagInfo::new());
         tags.insert(TagName::User("u.fleet".parse().unwrap()), TagInfo::new());
         assert!(!tagged_server_notice(Some(&tags)));
+    }
+
+    /// #760: the daemon's store has a passphrase, and such a store hashes the
+    /// room id a marker is filed under with a key the passphrase unlocks. A
+    /// second handle finds the row the SDK's own handle wrote only if it
+    /// arrives at the same key.
+    #[tokio::test]
+    async fn a_second_handle_on_a_passphrase_protected_store_deletes_one_rooms_marker() {
+        use matrix_sdk::ruma::room_id;
+        use matrix_sdk_base::crypto::store::types::RoomPendingKeyBundleDetails;
+
+        let dir = crate::test_support::tempdir("safehoused-invite-marker-test");
+        let (left, kept) = (room_id!("!left:x"), room_id!("!kept:x"));
+        let marker = |room_id: &RoomId| RoomPendingKeyBundleDetails {
+            room_id: room_id.to_owned(),
+            invite_accepted_at: MilliSecondsSinceUnixEpoch::now(),
+            inviter: user_id!("@ops:x").to_owned(),
+        };
+        // The handle the SDK's client holds.
+        let sdk = SqliteCryptoStore::open(&dir, Some("store passphrase"))
+            .await
+            .expect("store");
+        sdk.save_changes(Changes {
+            rooms_pending_key_bundle: [left, kept]
+                .map(|room_id| (room_id.to_owned(), Some(marker(room_id))))
+                .into(),
+            ..Default::default()
+        })
+        .await
+        .expect("markers");
+        let inviter = async |room_id: &RoomId| {
+            let details = sdk.get_pending_key_bundle_details_for_room(room_id).await;
+            details.expect("read").map(|details| details.inviter)
+        };
+        assert!(inviter(left).await.is_some(), "the premise: a marker");
+
+        let another_passphrase = InviteMarkers::new(&dir, Some("another passphrase"));
+        another_passphrase
+            .delete(left)
+            .await
+            .expect_err("the store does not open");
+        assert!(inviter(left).await.is_some(), "and the marker is kept");
+
+        let markers = InviteMarkers::new(&dir, Some("store passphrase"));
+        markers.delete(left).await.expect("delete");
+        assert_eq!(inviter(left).await, None, "the SDK's handle sees it gone");
+        assert!(inviter(kept).await.is_some(), "and only that room's");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -31,6 +31,12 @@ serde_json = "1"
 # encrypt stored voice-note transcripts (#231): matrix-sdk-sqlite hashes a
 # custom value's key but writes the value itself in the clear.
 matrix-sdk-store-encryption = "0.19"
+# Already vendored transitively via matrix-sdk (same version; Apache-2.0).
+# Used directly by safehoused/src/leave.rs (#760), which moves one room to
+# `Left` itself because `Room::leave()` also leaves every predecessor: it
+# names the two types matrix-sdk uses there and does not re-export, the
+# room-info update reason and the crypto store's change set.
+matrix-sdk-base = { version = "0.19", features = ["e2e-encryption"] }
 # Already vendored transitively via matrix-sdk-sqlite; used directly here for
 # the mailbox read-cursor store (D17), not for any Matrix state.
 rusqlite = "0.40"

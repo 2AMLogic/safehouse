@@ -61,7 +61,7 @@ use serde_json::{json, value::RawValue, Value};
 
 use crate::{
     egress::{Egress, EgressConfig},
-    leave::AloneWatch,
+    leave::{AloneWatch, InviteMarkers},
     mailbox::{Mailbox, UndecryptableEvent},
     rpc::Registry,
     state_lock::StateDirLock,
@@ -564,6 +564,14 @@ async fn run() -> Result<()> {
     let mailbox = Mailbox::open(&mailbox_path)
         .with_context(|| format!("opening mailbox store {}", mailbox_path.display()))?;
     let registry = Registry::new(config.personas.clone(), mailbox);
+    // #760: a leave clears the room's invite marker through a second handle
+    // on the crypto store `boot` opened, so it is given the same directory
+    // and passphrase. Nothing is opened until a room that has a marker is
+    // left.
+    registry.set_invite_markers(Arc::new(InviteMarkers::new(
+        store_dir(&config),
+        Some(&secrets.store_passphrase),
+    )));
     let socket_path = config
         .socket_path
         .clone()
@@ -767,7 +775,8 @@ async fn start_routing(
     // Evict rooms the server no longer considers joined before anything walks
     // the store's room list — otherwise the stale entries below would also be
     // thread-replayed (403 noise) and stay addressable over RPC (#57).
-    reconcile_left_rooms(client).await;
+    let markers = contexts.registry.invite_markers();
+    reconcile_left_rooms(client, markers.map(Arc::as_ref)).await;
 
     // #326: an invite that reached no handler is joined here, before the
     // loop starts — a room joined now is thread-replayed like any other.
@@ -780,8 +789,12 @@ async fn start_routing(
     // period immediately instead of waiting it out from startup. Then the
     // enforcer task takes over for the life of the process.
     if let Some(watch) = contexts.alone_watch.clone() {
-        leave::sweep_alone_rooms(client, &watch).await;
-        tokio::spawn(leave::watch_alone_rooms(client.clone(), watch));
+        leave::sweep_alone_rooms(client, &watch, markers.map(Arc::as_ref)).await;
+        tokio::spawn(leave::watch_alone_rooms(
+            client.clone(),
+            watch,
+            markers.cloned(),
+        ));
     }
 
     // Rebuild thread state and deliver downtime mail before the first RPC
@@ -1058,7 +1071,11 @@ async fn resilient_sync(
 /// never repair this, so boot reconciles against the server's own
 /// `GET /joined_rooms`. Best-effort: a failed query or eviction is logged and
 /// skipped — a stale entry (the status quo) must never block boot.
-async fn reconcile_left_rooms(client: &Client) {
+///
+/// The eviction is local (#760): the server has already let go of the room, so
+/// there is nothing to ask it for, and `Room::leave()` would also take the
+/// daemon out of every predecessor of an upgraded room.
+async fn reconcile_left_rooms(client: &Client, markers: Option<&InviteMarkers>) {
     let server: std::collections::HashSet<_> =
         match client.send(joined_rooms::v3::Request::new()).await {
             Ok(response) => response.joined_rooms.into_iter().collect(),
@@ -1073,9 +1090,7 @@ async fn reconcile_left_rooms(client: &Client) {
         if server.contains(room.room_id()) {
             continue;
         }
-        // `leave()` is the SDK's public path to a `Left` store transition; on
-        // a room the server already considers left it is a no-op re-leave.
-        match room.leave().await {
+        match leave::mark_left(client, &room, markers).await {
             Ok(()) => println!(
                 "safehoused: evicted {} — left/forgotten out-of-band, server no longer lists it",
                 room.room_id()
@@ -1346,12 +1361,18 @@ fn is_redacted(event: &Value) -> bool {
         || event["content"].as_object().is_none_or(|c| c.is_empty())
 }
 
+/// Where the SDK's sqlite stores live: the state, the crypto store, the event
+/// cache and the media cache.
+fn store_dir(config: &Config) -> PathBuf {
+    config.state_dir.join("store")
+}
+
 /// Cold/warm/recovery boot. The sequence Q-J verified live: build client on an
 /// encrypted sqlite store, login or restore, wait for the E2EE init tasks
 /// (cross-signing bootstrap via MSC3967), then reconcile recovery state with
 /// the mandatory passphrase.
 async fn boot(config: &Config, secrets: &BootSecrets) -> Result<(Client, InitialSync)> {
-    let store_dir = config.state_dir.join("store");
+    let store_dir = store_dir(config);
 
     // The lock holder tightens existing state before opening the store.
     let existing_session =
@@ -4465,6 +4486,7 @@ mod catch_up_tests {
     use super::*;
 
     include!("voice_queue_tests.rs");
+    include!("leave_tests.rs");
 
     const ROOM: &str = "!fleet:example.org";
     const BOT: &str = "@safehoused:example.org";
@@ -4525,7 +4547,17 @@ mod catch_up_tests {
         /// Whether `/join` is refused, as it is for an invite the server has
         /// revoked.
         refuse_joins: bool,
+        /// Every `/leave` and `/forget` the daemon has sent, in arrival order.
+        exits: Vec<Exit>,
+        /// The status and body every `/leave` is refused with.
+        refuse_leaves: Option<(u16, Value)>,
+        /// Rooms the account has left: `/joined_rooms` no longer lists them.
+        gone: Vec<String>,
     }
+
+    /// A `/leave` or `/forget` request: which of the two, the room, and the
+    /// body.
+    type Exit = (&'static str, String, Value);
 
     enum Item {
         /// An event in [`ROOM`]'s timeline.
@@ -4634,6 +4666,30 @@ mod catch_up_tests {
         /// From now on `/join` succeeds.
         fn allow_joins(&self) {
             self.log.lock().unwrap().refuse_joins = false;
+        }
+
+        /// Every `/leave` and `/forget` the daemon has sent, in arrival order.
+        fn exits(&self) -> Vec<Exit> {
+            self.log.lock().unwrap().exits.clone()
+        }
+
+        /// From now on `/leave` is refused with `status` and `body`.
+        fn refuse_leaves(&self, status: u16, body: Value) {
+            self.log.lock().unwrap().refuse_leaves = Some((status, body));
+        }
+
+        /// Another client on the account leaves `room` and forgets it. The
+        /// homeserver stops listing the room and no `/sync` mentions it (#57).
+        fn leave_elsewhere(&self, room: &str) {
+            self.log.lock().unwrap().gone.push(room.to_owned());
+        }
+
+        /// Another client on the account joins [`OTHER_ROOM`]: `event` arrives
+        /// in it with the next batch of [`ROOM`].
+        fn join_other_elsewhere(&self, event: Value) {
+            let mut log = self.log.lock().unwrap();
+            log.gone.retain(|room| room != OTHER_ROOM);
+            log.beside = Some(event);
         }
 
         /// The `since` of every `/sync` request so far.
@@ -4777,10 +4833,16 @@ mod catch_up_tests {
     }
 
     /// The `invite_state` of an invite to [`BOT`] from `inviter`, as a
-    /// homeserver sends it: the stripped `m.room.member` event that carries
-    /// the inviter as its sender.
+    /// homeserver sends it: the inviter's own stripped `m.room.member` event,
+    /// and the one that invites [`BOT`] and carries the inviter as its
+    /// sender. The SDK records who the daemon accepted an invite from only
+    /// when it has both (#760).
     fn invite_state(inviter: &str) -> Value {
         json!({"invite_state": {"events": [
+            {
+                "type": "m.room.member", "state_key": inviter, "sender": inviter,
+                "content": {"membership": "join"},
+            },
             {
                 "type": "m.room.member", "state_key": BOT, "sender": inviter,
                 "content": {"membership": "invite"},
@@ -4844,6 +4906,7 @@ mod catch_up_tests {
                         joined.push(room.clone());
                     }
                 }
+                joined.retain(|room| !log.gone.contains(room));
                 (200, json!({"joined_rooms": joined}))
             }
             // `/join`: recorded, so a test sees exactly when the daemon
@@ -4858,7 +4921,33 @@ mod catch_up_tests {
                         json!({"errcode": "M_FORBIDDEN", "error": "invite revoked"}),
                     )
                 } else {
+                    log.gone.retain(|gone| *gone != room);
                     (200, json!({"room_id": room}))
+                }
+            }
+            // `/leave` and `/forget`: recorded, so a test sees exactly which
+            // rooms the daemon asked to leave and to forget, and how.
+            ("POST", p)
+                if p.starts_with("/_matrix/client/v3/rooms/")
+                    && (p.ends_with("/leave") || p.ends_with("/forget")) =>
+            {
+                let (verb, suffix) = if p.ends_with("/leave") {
+                    ("leave", "/leave")
+                } else {
+                    ("forget", "/forget")
+                };
+                let room = room_of(p, suffix).to_owned();
+                let sent = serde_json::from_slice(&body).expect("a JSON body");
+                let mut log = log.lock().unwrap();
+                log.exits.push((verb, room.clone(), sent));
+                match log.refuse_leaves.clone() {
+                    Some(refusal) if verb == "leave" => refusal,
+                    _ => {
+                        if verb == "leave" {
+                            log.gone.push(room);
+                        }
+                        (200, json!({}))
+                    }
                 }
             }
             ("GET", "/_matrix/client/v3/sync") => {
@@ -4978,6 +5067,23 @@ mod catch_up_tests {
         vec!["writer_agent".to_owned(), "reviewer_agent".to_owned()]
     }
 
+    /// A client on the store in `dir`, with the daemon's session restored.
+    async fn open_store(hs: &Homeserver, dir: &Path) -> Client {
+        let client = Client::builder()
+            .homeserver_url(&hs.url)
+            .sqlite_store(dir.join("store"), None)
+            .request_config(matrix_sdk::config::RequestConfig::new().disable_retry())
+            .build()
+            .await
+            .expect("client");
+        let session: MatrixSession = serde_json::from_value(json!({
+            "user_id": BOT, "device_id": "BOTDEVICE", "access_token": "token",
+        }))
+        .expect("session json");
+        client.restore_session(session).await.expect("restore");
+        client
+    }
+
     /// One run of the daemon on the state in `dir`; dropping it is the stop.
     struct Daemon {
         client: Client,
@@ -5017,22 +5123,12 @@ mod catch_up_tests {
             invite_allowlist: Option<Vec<&str>>,
             voice: Option<&Gate>,
         ) -> Self {
-            let client = Client::builder()
-                .homeserver_url(&hs.url)
-                .sqlite_store(dir.join("store"), None)
-                .request_config(matrix_sdk::config::RequestConfig::new().disable_retry())
-                .build()
-                .await
-                .expect("client");
-            let session: MatrixSession = serde_json::from_value(json!({
-                "user_id": BOT, "device_id": "BOTDEVICE", "access_token": "token",
-            }))
-            .expect("session json");
-            client.restore_session(session).await.expect("restore");
+            let client = open_store(hs, dir).await;
             let catch_up = initial_sync(&client).await.expect("initial sync");
 
             let mailbox = Mailbox::open(&dir.join("mailbox.sqlite3")).expect("mailbox");
             let registry = Registry::new(personas, mailbox);
+            registry.set_invite_markers(Arc::new(InviteMarkers::new(dir.join("store"), None)));
             let transcriber = match voice {
                 Some(gate) => {
                     let store = TranscriptStore::open(client.clone(), "passphrase")

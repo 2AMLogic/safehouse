@@ -130,6 +130,7 @@ const ROUTING_UNRESOLVED: &str = "unresolved";
 use crate::{
     envelope::{self, Envelope},
     json_line,
+    leave::InviteMarkers,
     mailbox::Mailbox,
     transcribe,
     transcripts::VoiceNotes,
@@ -194,6 +195,10 @@ pub struct Registry {
     /// configured. Unset, no `send` ever synthesizes; one that asks
     /// (`"speak": true`) still succeeds and reports `audio_error`.
     tts: std::sync::OnceLock<Arc<Synthesizer>>,
+    /// What a leave clears a room's invite marker with (#760), set once at
+    /// boot. Unset, a room that has a marker cannot be left: the leave is
+    /// refused before any request is sent.
+    invite_markers: std::sync::OnceLock<Arc<InviteMarkers>>,
 }
 
 /// A snapshot of an in-progress sync retry/backoff cycle (#85). See
@@ -586,6 +591,7 @@ impl Registry {
             retry_state: std::sync::Mutex::new(None),
             voice: std::sync::OnceLock::new(),
             tts: std::sync::OnceLock::new(),
+            invite_markers: std::sync::OnceLock::new(),
         })
     }
 
@@ -597,6 +603,18 @@ impl Registry {
     /// Hand the `send` op the speech synthesizer (#277). Called once at boot.
     pub fn set_tts(&self, tts: Arc<Synthesizer>) {
         let _ = self.tts.set(tts);
+    }
+
+    /// Hand every leave its way to clear an invite marker (#760). Called once
+    /// at boot.
+    pub fn set_invite_markers(&self, markers: Arc<InviteMarkers>) {
+        let _ = self.invite_markers.set(markers);
+    }
+
+    /// The `leave` op's, the `leave_when_alone` watcher's and boot cleanup's
+    /// way to clear an invite marker (#760).
+    pub fn invite_markers(&self) -> Option<&Arc<InviteMarkers>> {
+        self.invite_markers.get()
     }
 
     /// Record that a room event (message, invite, redaction, or
@@ -1462,7 +1480,8 @@ async fn handle_op(
             // Leave *and* forget, via the same path the `leave_when_alone`
             // watcher uses: a left-but-remembered room is the #57 stale-entry
             // hazard — it keeps being thread-replayed at boot and stays
-            // addressable over RPC.
+            // addressable over RPC. Only the room named: an upgraded room's
+            // older room is left with a `leave` of its own (#760).
             let spec = required_room("leave", &req)?;
             let reason = optional_str(&req, "reason")?;
             let room = resolve_room(client, Some(spec)).context("resolving `room`")?;
@@ -1471,7 +1490,8 @@ async fn handle_op(
                 "safehoused: leaving {room_id} on request from {persona}{}",
                 reason.map(|r| format!(" ({r})")).unwrap_or_default()
             );
-            crate::leave::leave_and_forget(client, &room, reason).await?;
+            let markers = registry.invite_markers().map(Arc::as_ref);
+            crate::leave::leave_and_forget(client, &room, reason, markers).await?;
             Ok(json!({
                 "ok": true,
                 "room_id": room_id,

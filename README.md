@@ -295,7 +295,9 @@ same class of invisible-until-it-bites-you problem, just for the binary instead 
    resolves `room` through the same id/name/alias path as `send`/`read`/`invite`, and is gated by
    the same persona `hello` every op but `status` requires. `room` is mandatory here — there is no
    "the only joined room" shorthand for a destructive op. `reason`, when given, lands on the
-   membership event the room's remaining members see.
+   membership event the room's remaining members see. Only the room named is left: if it replaced
+   an older room in a room upgrade, the daemon stays in the older room, and getting it out of that
+   one takes a `leave` of its own.
 
    **Seeing who is in a room** is the read-only companion (#250): send a `members` op —
    `{"op": "members", "room": "<id|name|alias>"}`, or from a shell
