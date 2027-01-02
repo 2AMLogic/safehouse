@@ -786,7 +786,7 @@ fn unix_now() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::refused;
+    use crate::test_support::{refused, Scratch};
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt, BufReader},
         net::TcpListener,
@@ -1174,7 +1174,7 @@ mod tests {
 
     #[tokio::test]
     async fn consider_ignores_rooms_not_in_the_allowlist() {
-        let dir = crate::test_support::tempdir("safehoused-egress-test");
+        let dir = Scratch::new("safehoused-egress-test");
         let egress = Egress::open_in_memory(config(
             &["!allowed:x"],
             &["secret"],
@@ -1191,12 +1191,11 @@ mod tests {
             .await
             .unwrap();
         assert!(!queued, "a room outside the allowlist must never queue");
-        std::fs::remove_dir_all(dir).ok();
     }
 
     #[tokio::test]
     async fn consider_ignores_non_feed_eligible_envelopes() {
-        let dir = crate::test_support::tempdir("safehoused-egress-test");
+        let dir = Scratch::new("safehoused-egress-test");
         let egress =
             Egress::open_in_memory(config(&["!r:x"], &["secret"], 0, dir.join("sink.jsonl")))
                 .unwrap();
@@ -1208,7 +1207,6 @@ mod tests {
             .consider("!r:x", "$2", &env("completion", None))
             .await
             .unwrap());
-        std::fs::remove_dir_all(dir).ok();
     }
 
     /// How many rows (of any state) exist in the delay buffer — used to
@@ -1253,7 +1251,7 @@ mod tests {
 
     #[tokio::test]
     async fn consider_publishes_when_visibility_is_public() {
-        let dir = crate::test_support::tempdir("safehoused-egress-test");
+        let dir = Scratch::new("safehoused-egress-test");
         let egress =
             Egress::open_in_memory(config(&["!r:x"], &["secret"], 0, dir.join("sink.jsonl")))
                 .unwrap();
@@ -1265,7 +1263,6 @@ mod tests {
             .unwrap();
         assert!(queued, "visibility: \"public\" must be publish-eligible");
         assert_eq!(pending_publish_row_count(&egress).await, 1);
-        std::fs::remove_dir_all(dir).ok();
     }
 
     /// Mixed daemon versions share signal rooms: older ones send envelopes as
@@ -1276,7 +1273,7 @@ mod tests {
     /// `to_event_content`.
     #[tokio::test]
     async fn consider_publishes_completions_sent_as_notice_or_text() {
-        let dir = crate::test_support::tempdir("safehoused-egress-test");
+        let dir = Scratch::new("safehoused-egress-test");
         let egress =
             Egress::open_in_memory(config(&["!r:x"], &["secret"], 0, dir.join("sink.jsonl")))
                 .unwrap();
@@ -1309,12 +1306,11 @@ mod tests {
             );
         }
         assert_eq!(pending_publish_row_count(&egress).await, 2);
-        std::fs::remove_dir_all(dir).ok();
     }
 
     #[tokio::test]
     async fn consider_withholds_when_visibility_is_private() {
-        let dir = crate::test_support::tempdir("safehoused-egress-test");
+        let dir = Scratch::new("safehoused-egress-test");
         let egress =
             Egress::open_in_memory(config(&["!r:x"], &["secret"], 0, dir.join("sink.jsonl")))
                 .unwrap();
@@ -1330,12 +1326,11 @@ mod tests {
             0,
             "a withheld completion must leave nothing queued, not merely nothing due"
         );
-        std::fs::remove_dir_all(dir).ok();
     }
 
     #[tokio::test]
     async fn consider_withholds_when_visibility_is_absent() {
-        let dir = crate::test_support::tempdir("safehoused-egress-test");
+        let dir = Scratch::new("safehoused-egress-test");
         let egress =
             Egress::open_in_memory(config(&["!r:x"], &["secret"], 0, dir.join("sink.jsonl")))
                 .unwrap();
@@ -1349,12 +1344,11 @@ mod tests {
             .unwrap();
         assert!(!queued, "an absent visibility key must never publish");
         assert_eq!(pending_publish_row_count(&egress).await, 0);
-        std::fs::remove_dir_all(dir).ok();
     }
 
     #[tokio::test]
     async fn consider_withholds_when_visibility_is_non_string() {
-        let dir = crate::test_support::tempdir("safehoused-egress-test");
+        let dir = Scratch::new("safehoused-egress-test");
         let egress =
             Egress::open_in_memory(config(&["!r:x"], &["secret"], 0, dir.join("sink.jsonl")))
                 .unwrap();
@@ -1378,12 +1372,11 @@ mod tests {
             );
         }
         assert_eq!(pending_publish_row_count(&egress).await, 0);
-        std::fs::remove_dir_all(dir).ok();
     }
 
     #[tokio::test]
     async fn consider_withholds_unrecognized_visibility_strings() {
-        let dir = crate::test_support::tempdir("safehoused-egress-test");
+        let dir = Scratch::new("safehoused-egress-test");
         let egress =
             Egress::open_in_memory(config(&["!r:x"], &["secret"], 0, dir.join("sink.jsonl")))
                 .unwrap();
@@ -1398,12 +1391,11 @@ mod tests {
             "an unrecognized visibility string must never publish"
         );
         assert_eq!(pending_publish_row_count(&egress).await, 0);
-        std::fs::remove_dir_all(dir).ok();
     }
 
     #[tokio::test]
     async fn publish_only_after_delay_elapses() {
-        let dir = crate::test_support::tempdir("safehoused-egress-test");
+        let dir = Scratch::new("safehoused-egress-test");
         let sink = dir.join("sink.jsonl");
         let egress =
             Egress::open_in_memory(config(&["!r:x"], &["nothing"], 0, sink.clone())).unwrap();
@@ -1434,12 +1426,11 @@ mod tests {
         let again = egress.publish_due(2_000).await.unwrap();
         assert!(again.is_empty(), "a published row must never re-emit");
         assert_eq!(std::fs::read_to_string(&sink).unwrap().lines().count(), 1);
-        std::fs::remove_dir_all(dir).ok();
     }
 
     #[tokio::test]
     async fn retraction_inside_the_window_suppresses_publish() {
-        let dir = crate::test_support::tempdir("safehoused-egress-test");
+        let dir = Scratch::new("safehoused-egress-test");
         let sink = dir.join("sink.jsonl");
         let egress =
             Egress::open_in_memory(config(&["!r:x"], &["nothing"], 0, sink.clone())).unwrap();
@@ -1458,12 +1449,11 @@ mod tests {
         let due = egress.publish_due(5_000).await.unwrap();
         assert!(due.is_empty(), "a retracted completion must never publish");
         assert!(!sink.exists(), "the sink must stay empty for a retraction");
-        std::fs::remove_dir_all(dir).ok();
     }
 
     #[tokio::test]
     async fn retraction_of_unrelated_event_does_not_suppress() {
-        let dir = crate::test_support::tempdir("safehoused-egress-test");
+        let dir = Scratch::new("safehoused-egress-test");
         let sink = dir.join("sink.jsonl");
         let egress =
             Egress::open_in_memory(config(&["!r:x"], &["nothing"], 0, sink.clone())).unwrap();
@@ -1481,12 +1471,11 @@ mod tests {
 
         let due = egress.publish_due(5_000).await.unwrap();
         assert_eq!(due.len(), 1, "unrelated retraction must not suppress");
-        std::fs::remove_dir_all(dir).ok();
     }
 
     #[tokio::test]
     async fn consider_redacts_before_queuing() {
-        let dir = crate::test_support::tempdir("safehoused-egress-test");
+        let dir = Scratch::new("safehoused-egress-test");
         let sink = dir.join("sink.jsonl");
         // Deny the repo owner substring; it must be gone from the queued payload.
         let egress =
@@ -1516,7 +1505,6 @@ mod tests {
         assert_eq!(sink_body.lines().count(), 1);
         let line: Value = serde_json::from_str(sink_body.lines().next().unwrap()).unwrap();
         assert_eq!(line["payload"], queued);
-        std::fs::remove_dir_all(dir).ok();
     }
 
     #[tokio::test]
@@ -1543,7 +1531,7 @@ mod tests {
         let mut reversed = patterns;
         reversed.reverse();
         for deny in [patterns, reversed] {
-            let dir = crate::test_support::Scratch::new("safehoused-egress-test");
+            let dir = Scratch::new("safehoused-egress-test");
             let sink = dir.join("sink.jsonl");
             let egress = Egress::open_in_memory(config(&["!r:x"], &deny, 0, sink.clone())).unwrap();
             assert!(egress.consider("!r:x", "$1", &completion).await.unwrap());
@@ -1561,7 +1549,7 @@ mod tests {
     async fn buffer_is_durable_across_reopen() {
         // Mirrors mailbox.rs's restart test: a completion queued before a
         // "restart" (fresh handle over the same file) still publishes after.
-        let dir = crate::test_support::tempdir("safehoused-egress-test");
+        let dir = Scratch::new("safehoused-egress-test");
         let db = dir.join("egress.sqlite3");
         let sink = dir.join("sink.jsonl");
         {
@@ -1576,12 +1564,11 @@ mod tests {
         let reopened = Egress::open(config(&["!r:x"], &["nothing"], 0, sink.clone()), &db).unwrap();
         let due = reopened.publish_due(2_000).await.unwrap();
         assert_eq!(due.len(), 1, "a buffered row must survive a restart");
-        std::fs::remove_dir_all(dir).ok();
     }
 
     #[tokio::test]
     async fn duplicate_enqueue_is_ignored() {
-        let dir = crate::test_support::tempdir("safehoused-egress-test");
+        let dir = Scratch::new("safehoused-egress-test");
         let egress =
             Egress::open_in_memory(config(&["!r:x"], &["nothing"], 0, dir.join("sink.jsonl")))
                 .unwrap();
@@ -1597,14 +1584,13 @@ mod tests {
             1,
             "the same source event must queue at most once"
         );
-        std::fs::remove_dir_all(dir).ok();
     }
 
     // ---- pre-existing `egress.sqlite3` migration (attempts/failed) ---------
 
     #[tokio::test]
     async fn opening_a_pre_31_store_adds_attempts_and_failed_columns() {
-        let dir = crate::test_support::tempdir("safehoused-egress-test");
+        let dir = Scratch::new("safehoused-egress-test");
         let db = dir.join("egress.sqlite3");
         let sink = dir.join("sink.jsonl");
         let cfg = config(&["!r:x"], &["nothing"], 0, sink.clone());
@@ -1660,7 +1646,6 @@ mod tests {
                 json!({"room_id": "!r:x", "event_id": "$new", "payload": new_payload}),
             ]
         );
-        std::fs::remove_dir_all(dir).ok();
     }
 
     // ---- HTTP sink (#31) ----------------------------------------------------
@@ -1979,7 +1964,7 @@ mod tests {
 
     #[tokio::test]
     async fn file_and_http_sinks_publish_the_same_redacted_body() {
-        let dir = crate::test_support::tempdir("safehoused-egress-test");
+        let dir = Scratch::new("safehoused-egress-test");
         let sink = dir.join("sink.jsonl");
         let (url, received) = spawn_mock_sink(vec![200]).await;
         let to_file =
@@ -2068,7 +2053,6 @@ mod tests {
         assert_eq!(lines, expected);
         // ...and the HTTP sink POSTs the same two bodies.
         assert_eq!(*received.lock().await, lines);
-        std::fs::remove_dir_all(dir).ok();
     }
 
     // ---- one write per file-sink record (#640) -----------------------------
@@ -2162,7 +2146,7 @@ mod tests {
 
     #[tokio::test]
     async fn with_both_sinks_configured_only_the_http_sink_is_written() {
-        let dir = crate::test_support::tempdir("safehoused-egress-test");
+        let dir = Scratch::new("safehoused-egress-test");
         let sink = dir.join("sink.jsonl");
         let (url, received) = spawn_mock_sink(vec![200]).await;
         let mut both = http_config(&["!r:x"], &["rjwalters"], 0, url);
@@ -2188,7 +2172,6 @@ mod tests {
             [json!({ "room_id": "!r:x", "event_id": "$1", "payload": queued })]
         );
         assert!(!sink.exists(), "the file sink was written as well");
-        std::fs::remove_dir_all(dir).ok();
     }
 
     #[tokio::test]
@@ -2289,7 +2272,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_undecodable_row_fails_the_poll_after_earlier_rows_are_recorded() {
-        let dir = crate::test_support::tempdir("safehoused-egress-test");
+        let dir = Scratch::new("safehoused-egress-test");
         let sink = dir.join("sink.jsonl");
         let egress =
             Egress::open_in_memory(config(&["!r:x"], &["nothing"], 0, sink.clone())).unwrap();
@@ -2333,6 +2316,5 @@ mod tests {
                 ]
             );
         }
-        std::fs::remove_dir_all(dir).ok();
     }
 }
