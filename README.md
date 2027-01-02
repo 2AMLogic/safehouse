@@ -756,23 +756,24 @@ so no agent is handed an opaque file by accident.
 
 #### A created room whose Space link failed (#303)
 
-`create_room` with `parent` does two things in order: it creates the room and sets it up, then
-writes the two halves of the Space link (`m.space.child` in the Space, `m.space.parent` in the
-room). If a link write fails, the room already exists. The reply is then still an error, but not a
-bare one:
+When you pass `parent`, `create_room` includes a canonical `m.space.parent` event in the
+initial state of the new room or nested Space. It then writes `m.space.child` in the parent
+Space using the new room's id. If that write fails, the room already exists and names its
+parent. The error reply includes both ids and the reason the write failed.
 
 ```json
 {"ok": false, "partial": true, "room_id": "!new:example.org", "name": "ops", "type": "room",
- "parent_space": "!space:example.org", "link_error": "writing m.space.parent in the child room: …",
+ "parent_space": "!space:example.org", "link_error": "writing m.space.child in the space: …",
  "error": "room !new:example.org was created, but linking it under Space !space:example.org failed: …"}
 ```
 
-It carries every field of a successful reply, plus `partial: true` and `link_error`, which names the
-half that failed. `parent_space` is the Space the request resolved to; the room is not linked under
-it yet. **Do not send `create_room` again**: that makes a second room with the same name. Send
-`add_to_space` with `space` set to the returned `parent_space` and `room` set to the returned
-`room_id`. It writes whichever half is missing, and ids resolve at once, with no sync needed first.
-Through `safehouse-mcp` the same reply is the text of a tool result marked `isError`.
+In a `partial: true` reply, `parent_space` identifies the requested Space. `list_rooms` reports
+`parent_space: null` until both sides of the link have synced. Through `safehouse-mcp` the
+error reply is the text of a tool result marked `isError`.
+
+**Do not send `create_room` again.** That makes a second room with the same name. To finish the
+link, send `add_to_space` with `space` set to the returned `parent_space` and `room` set to the
+returned `room_id`. These ids resolve immediately, even before the next sync.
 
 #### Posting an image
 

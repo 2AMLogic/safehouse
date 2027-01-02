@@ -1608,7 +1608,7 @@ mod tests {
             "name": "ops",
             "type": "room",
             "parent_space": "!space:example.org",
-            "link_error": "writing m.space.parent in the child room: refused",
+            "link_error": "writing m.space.child in the space: refused",
             "error": "room !child:example.org was created, but linking it failed",
         });
         let result = tool_result("create_room", reply.clone()).unwrap();
