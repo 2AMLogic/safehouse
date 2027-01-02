@@ -5,15 +5,26 @@
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::Cell,
+    io::ErrorKind,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use matrix_sdk::Client;
+use matrix_sdk_store_encryption::StoreCipher;
 use serde_json::{json, Map, Value};
+use tokio::sync::mpsc;
 
-use crate::envelope::Envelope;
+use crate::{
+    envelope::Envelope,
+    transcribe::{render_command, TranscribeConfig, Transcriber, DEFAULT_MAX_BYTES},
+    transcripts::{BackfillJob, TranscriptStore, VoiceNotes},
+};
 
 /// Counts the calling thread's allocator requests, so a test can pin how
 /// many a piece of work makes without seeing the tests running beside it
@@ -152,6 +163,107 @@ impl Drop for Scratch {
     }
 }
 
+/// A `Client` that performs no network I/O: `homeserver_url` skips
+/// server-name discovery, and `build()` does not log in or sync. Each call
+/// builds a fresh client with its own in-memory stores, so nothing one test
+/// stores is visible to another.
+pub(crate) async fn offline_client() -> Client {
+    Client::builder()
+        .homeserver_url("http://127.0.0.1:1")
+        .build()
+        .await
+        .expect("building a client does not require network access")
+}
+
+/// The test transcriber's argv (#587): it echoes the audio on stdin back as
+/// the transcript. Without `runs` that is plain `cat`, which needs no scratch
+/// directory. With `runs` it first appends one line to that file, so a test
+/// can count the model's runs with [`model_runs`].
+///
+/// The script is fixed and the log path reaches the shell as `$1`, a separate
+/// argument, never as script text: spliced into the script, a path with a
+/// space in it (`TMPDIR="/tmp/voice logs"`) made the shell append to a sibling
+/// file named `voice`, and every run went uncounted. `&&` rather than `;`, so
+/// a run that could not be logged fails instead of succeeding uncounted.
+fn echo_command(runs: Option<&Path>) -> Vec<String> {
+    let Some(runs) = runs else {
+        return vec!["/bin/cat".to_owned()];
+    };
+    // `display()` would swap a non-UTF-8 byte for U+FFFD and log somewhere
+    // the test never looks.
+    let runs = runs
+        .to_str()
+        .unwrap_or_else(|| panic!("the run log path {runs:?} is not UTF-8"));
+    vec![
+        "/bin/sh".to_owned(),
+        "-c".to_owned(),
+        r#"echo run >>"$1" && cat"#.to_owned(),
+        // `$0`, then the log as `$1`.
+        "sh".to_owned(),
+        runs.to_owned(),
+    ]
+}
+
+/// How many times the transcriber given `runs` has run: one line per run, and
+/// no file until the first.
+pub(crate) fn model_runs(runs: &Path) -> usize {
+    match std::fs::read_to_string(runs) {
+        Ok(log) => log.lines().count(),
+        Err(err) if err.kind() == ErrorKind::NotFound => 0,
+        Err(err) => panic!("read the run log {runs:?}: {err}"),
+    }
+}
+
+/// The voice fixture behind [`live_voice_notes`] and [`read_voice_notes`]:
+/// the [`echo_command`] transcriber, a transcript store in `client`'s state
+/// store under a throwaway cipher, and the backfill queue's receiver.
+fn echo_voice_notes(
+    client: Client,
+    post_transcript: bool,
+    runs: Option<&Path>,
+) -> (Arc<VoiceNotes>, mpsc::Receiver<BackfillJob>) {
+    let config = TranscribeConfig {
+        command: echo_command(runs),
+        max_seconds: 600,
+        timeout_seconds: 10,
+        max_bytes: DEFAULT_MAX_BYTES,
+        post_transcript,
+        backfill_per_read: 2,
+    };
+    // Every argument is rendered before it runs, the log path included. A
+    // path with a duration placeholder in it would be logged to under another
+    // name, and a test asserting that no run happened would pass regardless.
+    assert_eq!(
+        render_command(&config, None),
+        config.command,
+        "the run log path {runs:?} contains a transcriber placeholder"
+    );
+    let transcriber = Transcriber::open(config).expect("the test transcriber's config is valid");
+    let store = TranscriptStore::with_cipher(client, StoreCipher::new().unwrap());
+    VoiceNotes::new(transcriber, store)
+}
+
+/// Voice notes as the live path (`transcribe_audio_body` in `main.rs`) holds
+/// them: transcripts are kept in `client`'s own state store, the client the
+/// test then hands to the live path, and `post_transcript` is on. The
+/// backfill queue is not the live path's, so its receiver is dropped.
+///
+/// `runs` as for [`echo_command`]: `None` unless the test counts model runs.
+pub(crate) fn live_voice_notes(client: &Client, runs: Option<&Path>) -> Arc<VoiceNotes> {
+    echo_voice_notes(client.clone(), true, runs).0
+}
+
+/// Voice notes as the `read` op (`rpc.rs`) holds them: a store of their own
+/// on a fresh [`offline_client`], `post_transcript` off, at most two notes
+/// queued per read, and the backfill queue's receiver for the test to drain.
+///
+/// `runs` as for [`echo_command`]: `None` unless the test counts model runs.
+pub(crate) async fn read_voice_notes(
+    runs: Option<&Path>,
+) -> (Arc<VoiceNotes>, mpsc::Receiver<BackfillJob>) {
+    echo_voice_notes(offline_client().await, false, runs)
+}
+
 /// A test-fixture `Envelope` with the four fields every caller varies
 /// (`from`/`to`/`kind`/`body`) parameterized and the rest defaulted —
 /// `v: 1`, `task_id: None`, `wake: None`, `meta: None`. This is the shape
@@ -209,6 +321,7 @@ pub(crate) fn element_edit(target: &str, new_body: &str) -> Value {
 
 mod tests {
     use super::*;
+    use crate::transcribe::{self, Transcription};
 
     fn mode(path: &Path) -> u32 {
         std::fs::metadata(path).unwrap().permissions().mode() & 0o7777
@@ -256,5 +369,69 @@ mod tests {
         assert_eq!(mode(&text), 0o600);
         assert_eq!(mode(&bytes), 0o400);
         assert_eq!(mode(&shared), 0o644);
+    }
+
+    /// #587: every run is counted in the log the test reads, whatever the
+    /// scratch directory is called. The name here has a space, which split
+    /// the old spliced-in path in two, and quotes and a `$` that must reach
+    /// the shell as text.
+    #[tokio::test]
+    async fn the_run_log_counts_each_run_under_a_path_the_shell_would_split() {
+        let parent = Scratch::new("safehoused-voice-fixture");
+        let dir = parent.join(r#"voice logs "$HOME" 'quoted'"#);
+        std::fs::create_dir(&dir).unwrap();
+        let runs = dir.join("runs");
+        let (voice, _rx) = read_voice_notes(Some(&runs)).await;
+        assert_eq!(model_runs(&runs), 0, "nothing has run yet");
+
+        let note = transcribe::audio_note_from_content(&json!({
+            "msgtype": "m.audio",
+            "body": "voice-message-recording.ogg",
+            "info": { "duration": 41_500 },
+        }))
+        .unwrap();
+        for expected in 1..=2 {
+            let outcome = voice
+                .transcriber()
+                .transcribe(&note, || async { Ok(b"spoken".to_vec()) })
+                .await;
+            let Transcription::Transcribed { transcript, .. } = &outcome else {
+                panic!("the test transcriber failed: {outcome:?}");
+            };
+            assert_eq!(transcript, "spoken");
+            assert_eq!(model_runs(&runs), expected);
+        }
+
+        // The log is the only file written. The split path used to land in
+        // a file beside the directory, named up to its first space.
+        let names = |dir: &Path| -> Vec<std::ffi::OsString> {
+            std::fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect()
+        };
+        assert_eq!(names(parent.path()), [dir.file_name().unwrap()]);
+        assert_eq!(names(&dir), ["runs"]);
+    }
+
+    /// A log path that rendering would rewrite is refused up front, so it can
+    /// never be logged to under one name and read under another.
+    #[tokio::test]
+    async fn a_run_log_path_with_a_transcriber_placeholder_is_refused() {
+        for placeholder in ["{max_seconds}", "{max_millis}"] {
+            let runs = PathBuf::from(format!("/voice logs {placeholder}/runs"));
+            let refused = tokio::spawn(async move {
+                read_voice_notes(Some(&runs)).await;
+            })
+            .await
+            .expect_err("the fixture accepted a path rendering rewrites")
+            .into_panic();
+            let message = refused.downcast_ref::<String>().unwrap();
+            assert!(
+                message.contains("contains a transcriber placeholder")
+                    && message.contains(placeholder),
+                "{message}"
+            );
+        }
     }
 }
