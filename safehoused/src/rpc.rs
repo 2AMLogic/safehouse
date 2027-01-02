@@ -69,8 +69,9 @@ const DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// `status` replies (#220) — the op-level counterpart of `known_types`. A
 /// client probes for an op it needs (`"react" in ops`) instead of sending it
 /// and parsing an `unknown op` error; a daemon predating this field simply
-/// has no `ops` key, which a client reads as "no `react`/`redact`". Kept in
-/// step with `handle_op` by the `advertised_ops_are_all_dispatched` test.
+/// has no `ops` key, which a client reads as "no `react`/`redact`". The
+/// `status_and_hello_advertise_the_same_capabilities` test sends each one and
+/// fails if it has no handler.
 const OPS: &[&str] = &[
     "hello",
     "status",
@@ -3080,6 +3081,10 @@ mod tests {
     /// type vocabulary (#95), the running binary's version (#101), every op
     /// this build answers (#220) and the file size limit (#388). Each is
     /// compared whole, so one reply cannot lose an entry the other keeps.
+    ///
+    /// Each advertised op is then sent over the same connection and must reach
+    /// a handler. The client is offline and has joined no rooms, so these
+    /// minimal requests finish locally or stop at validation or room lookup.
     #[tokio::test]
     async fn status_and_hello_advertise_the_same_capabilities() {
         let (mut write, mut read, _registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
@@ -3129,6 +3134,15 @@ mod tests {
         }
         for key in ["connected", "rooms"] {
             assert!(status.get(key).is_some(), "status lacks {key}: {status}");
+        }
+
+        for op in OPS {
+            let request = json!({"op": op, "persona": "writer_agent"});
+            let reply = call(&mut write, &mut read, request).await;
+            let error = reply["error"].as_str().unwrap_or("");
+            for refusal in ["unknown op", "hello first"] {
+                assert!(!error.contains(refusal), "{op}: {reply}");
+            }
         }
     }
 
@@ -8924,22 +8938,6 @@ mod tests {
         let room = hs.daemon_child_room();
         assert!(room.is_state_partially_or_fully_synced());
         assert_eq!(room.name(), None);
-    }
-
-    #[tokio::test]
-    async fn advertised_ops_are_all_dispatched() {
-        // Every op in `OPS` reaches a real handler: none falls through to
-        // `handle_op`'s `unknown op` arm. Run against the fake homeserver
-        // with retries off, so ops that make Matrix requests fail fast on
-        // a 404 instead of retrying an unreachable host.
-        let hs = FakeHomeserver::start().await;
-        let (mut write, mut read) = spawn_live_conn(&hs).await;
-        for op in OPS {
-            send(&mut write, json!({"op": op, "persona": "writer_agent"})).await;
-            let reply = recv(&mut read).await;
-            let error = reply["error"].as_str().unwrap_or("");
-            assert!(!error.contains("unknown op"), "{op}: {reply}");
-        }
     }
 
     /// The README's "Socket ops" table has one row per entry in `OPS`, and no
