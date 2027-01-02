@@ -104,7 +104,7 @@ fn main() -> Result<()> {
 
     // The command line is read once (#648), and reading it touches nothing.
     // What it asks for is acted on below.
-    let line = parse_args(&raw_args);
+    let line = parse_args(raw_args);
 
     // Answer --help/--version before anything else so they work regardless of
     // whether stdin is a TTY, a pipe, or /dev/null (e.g. in CI).
@@ -134,8 +134,8 @@ fn main() -> Result<()> {
     // bare invocation (no args) falls through unchanged to the stdio MCP
     // server below — see AC "no subcommand preserves existing behavior".
     if let Some(sub) = line.sub {
-        if let Some(command) = build_cli_op(sub, line.fields)? {
-            return run_cli(sub, command);
+        if let Some(command) = build_cli_op(&sub, line.fields)? {
+            return run_cli(&sub, command);
         }
         if !sub.starts_with('-') {
             eprintln!("safehouse-mcp: unknown subcommand {sub:?}");
@@ -430,9 +430,9 @@ fn count(flag: &str, raw: &str) -> Result<u64> {
 type Fields = Map<String, Value>;
 
 /// A command line, as [`parse_args`] read it.
-struct Parsed<'a> {
+struct Parsed {
     /// The first word: a subcommand's name, if [`build_cli_op`] knows it.
-    sub: Option<&'a str>,
+    sub: Option<String>,
     /// `--help` or `--version`, if the command line asks for one.
     request: Option<Request>,
     /// What the flags after the first word set, or what is wrong with them.
@@ -457,20 +457,23 @@ struct Parsed<'a> {
 ///
 /// Any other value is taken as given, leading dashes included. Of the other
 /// mistakes, the first from the left is the one reported.
-fn parse_args(args: &[String]) -> Parsed<'_> {
-    let mut args = args.iter().map(String::as_str);
+///
+/// The words are taken, not borrowed, so that a text value (a message body, a
+/// caption) moves into the op as it arrived instead of being copied (#898).
+fn parse_args(args: Vec<String>) -> Parsed {
+    let mut args = args.into_iter();
     let sub = args.next();
-    let sub_name = sub.unwrap_or_default();
-    let mut request = sub.and_then(Request::named);
+    let sub_name = sub.as_deref().unwrap_or_default();
+    let mut request = Request::named(sub_name);
     let mut fields = Fields::new();
     // Kept rather than returned: a later word can still be a request.
     let mut mistake = None;
     while let Some(arg) = args.next() {
-        if let Some(asked) = Request::named(arg) {
+        if let Some(asked) = Request::named(&arg) {
             request.get_or_insert(asked);
             continue;
         }
-        let Some(kind) = flag_kind(sub_name, arg) else {
+        let Some(kind) = flag_kind(sub_name, &arg) else {
             mistake.get_or_insert_with(|| anyhow::anyhow!("{sub_name}: unknown argument {arg:?}"));
             continue;
         };
@@ -482,7 +485,7 @@ fn parse_args(args: &[String]) -> Parsed<'_> {
                     mistake.get_or_insert_with(|| anyhow::anyhow!("{arg} requires a value"));
                     break;
                 };
-                if let Some(asked) = Request::named(given) {
+                if let Some(asked) = Request::named(&given) {
                     let asked = match asked {
                         Request::Help => "help",
                         Request::Version => "the version",
@@ -499,7 +502,7 @@ fn parse_args(args: &[String]) -> Parsed<'_> {
                 }
                 if let Flag::Count(_) = kind {
                     // Every occurrence must be a number, not only the last.
-                    match count(arg, given) {
+                    match count(&arg, &given) {
                         Ok(number) => (field, json!(number)),
                         Err(err) => {
                             mistake.get_or_insert(err);
@@ -507,7 +510,7 @@ fn parse_args(args: &[String]) -> Parsed<'_> {
                         }
                     }
                 } else {
-                    (field, json!(given))
+                    (field, Value::String(given))
                 }
             }
         };
@@ -1143,12 +1146,32 @@ mod tests {
     /// as `main` does either side of the firewall.
     fn cli_command(sub: &str, flags: &[&str]) -> Result<Option<CliCommand>> {
         let line = args(&[&[sub], flags].concat());
-        build_cli_op(sub, parse_args(&line).fields)
+        build_cli_op(sub, parse_args(line).fields)
     }
 
     /// The op [`cli_command`] builds for a word that is a subcommand.
     fn cli_op(sub: &str, flags: &[&str]) -> Result<Value> {
         cli_command(sub, flags).map(|command| command.expect("a subcommand").op)
+    }
+
+    /// #898: a text value is moved from the command line into the op. Equal
+    /// text would not show a copy, so this compares where the text is stored.
+    #[test]
+    fn a_text_value_reaches_the_op_without_being_copied() {
+        for (sub, flags, field) in [
+            ("send", &["--to", "*", "--body"][..], "body"),
+            ("leave", &["--room", "fleet", "--reason"], "reason"),
+        ] {
+            let mut line = args(&[&[sub], flags].concat());
+            let value = "x".repeat(64 * 1024);
+            let stored_at = value.as_ptr();
+            line.push(value);
+            let command = build_cli_op(sub, parse_args(line).fields).unwrap();
+            let op = command.expect("a subcommand").op;
+            let given = op[field].as_str().unwrap();
+            assert_eq!(given.len(), 64 * 1024, "{sub}");
+            assert_eq!(given.as_ptr(), stored_at, "{sub}: {field} was copied");
+        }
     }
 
     #[test]
@@ -1294,8 +1317,7 @@ mod tests {
     /// What [`parse_args`] makes of a command line: its request, and whether
     /// its flags are in order (`Ok`) or what is wrong with them.
     fn read(line: &[&str]) -> (Option<Request>, Result<(), String>) {
-        let line = args(line);
-        let parsed = parse_args(&line);
+        let parsed = parse_args(args(line));
         let flags = parsed.fields.map(drop).map_err(|err| err.to_string());
         (parsed.request, flags)
     }
