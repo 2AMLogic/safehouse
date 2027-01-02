@@ -2016,8 +2016,14 @@ mod tests {
         let t = Transcriber::open(cfg(&["/bin/cat"])).unwrap();
         let note = voice_note(Some(1_000), None);
         let guard = t.hold_backfill();
-        let mut backfill =
-            Box::pin(t.transcribe_backfill(&note, async { true }, || fetch_ok(b"old")));
+        let mut backfill = Box::pin(t.transcribe_backfill(&note, async { true }, || async {
+            assert_eq!(
+                *t.live.borrow(),
+                0,
+                "the backfill began its download beside a live note"
+            );
+            fetch_ok(b"old").await
+        }));
         assert!(
             backfill.as_mut().now_or_never().is_none(),
             "the backfill ran beside a live note"
