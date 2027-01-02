@@ -461,6 +461,9 @@ impl std::ops::Index<usize> for MailboxCheckResult {
 
 pub struct Mailbox {
     conn: Mutex<Connection>,
+    /// See [`Mailbox::deferred_targets_reads`].
+    #[cfg(test)]
+    deferred_targets_reads: std::sync::atomic::AtomicUsize,
 }
 
 /// The fields shared by every recipient of one event, ready for SQLite.
@@ -678,6 +681,8 @@ impl Mailbox {
         .context("creating mailbox redaction idempotency index")?;
         Ok(Self {
             conn: Mutex::new(conn),
+            #[cfg(test)]
+            deferred_targets_reads: Default::default(),
         })
     }
 
@@ -918,6 +923,9 @@ impl Mailbox {
 
     /// Whether a queued event redacts or edits `event_id`.
     pub async fn deferred_targets(&self, room_id: &str, event_id: &str) -> Result<bool> {
+        #[cfg(test)]
+        self.deferred_targets_reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.conn
             .lock()
             .await
@@ -1428,6 +1436,17 @@ impl Mailbox {
             .prepare_cached(DEFERRED_EXCEEDS_SQL)
             .expect("queued events check");
         stmt.get_status(rusqlite::StatementStatus::Run)
+    }
+
+    /// How many times [`Self::deferred_targets`] has locked this mailbox to
+    /// ask the database since it was opened — tests only (#738). Counted
+    /// here because that query's statement is not a cached one, so SQLite
+    /// keeps no count of its runs as it does for
+    /// [`Self::deferred_exceeds_runs`].
+    #[cfg(test)]
+    pub(crate) fn deferred_targets_reads(&self) -> usize {
+        self.deferred_targets_reads
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Overwrite one stored row's `matrix` blob verbatim — tests only.
