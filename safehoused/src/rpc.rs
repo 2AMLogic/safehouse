@@ -7855,14 +7855,14 @@ mod tests {
                 json!(false),
             ] {
                 req["room"] = room;
-                let reply = ask(&mut write, &mut read, req.clone()).await;
+                let reply = call(&mut write, &mut read, req.clone()).await;
                 assert!(
                     refusal(&reply).contains("`room` must be a string"),
                     "{req}: {reply}"
                 );
             }
             req["room"] = json!(FAKE_OTHER_ROOM);
-            let reply = ask(&mut write, &mut read, req).await;
+            let reply = call(&mut write, &mut read, req).await;
             assert!(
                 refusal(&reply).contains("no joined room matching"),
                 "{reply}"
@@ -7881,7 +7881,7 @@ mod tests {
             ("parent", json!({"op": "create_room", "name": "ops"})),
         ] {
             req[field] = json!({"room_id": FAKE_OTHER_ROOM});
-            let reply = ask(&mut write, &mut read, req).await;
+            let reply = call(&mut write, &mut read, req).await;
             assert!(
                 refusal(&reply).contains(&format!("`{field}` must be a string")),
                 "{reply}"
@@ -7890,7 +7890,7 @@ mod tests {
         assert_no_room_requests(&hs);
 
         // Even with a single Space joined, null means no parent.
-        let reply = ask(
+        let reply = call(
             &mut write,
             &mut read,
             json!({"op": "create_room", "name": "ops", "parent": null}),
@@ -8191,7 +8191,7 @@ mod tests {
             (FAKE_OTHER_ROOM, json!(5), "limit=5"),
             (FAKE_ROOM, json!(101), "limit=100"),
         ] {
-            let reply = ask(
+            let reply = call(
                 &mut write,
                 &mut read,
                 json!({"op": "read", "room": room, "limit": limit}),
@@ -8620,7 +8620,7 @@ mod tests {
         for (space, kind) in [(false, "room"), (true, "space")] {
             let hs = FakeHomeserver::with_space(FakeSpaceState::new()).await;
             let (mut write, mut read) = spawn_live_conn(&hs).await;
-            let reply = ask(
+            let reply = call(
                 &mut write,
                 &mut read,
                 json!({"op": "create_room", "name": "ops", "space": space}),
@@ -8796,7 +8796,7 @@ mod tests {
             let hs = FakeHomeserver::with_space(FakeSpaceState::new()).await;
             let (mut write, mut read) = spawn_live_conn(&hs).await;
             let asked = Instant::now();
-            let reply = ask(
+            let reply = call(
                 &mut write,
                 &mut read,
                 json!({"op": "create_room", "id": 1, "name": "", "space": space}),
@@ -8821,7 +8821,7 @@ mod tests {
             assert_eq!(room.name(), None);
             assert_eq!(room.is_space(), space);
             if space {
-                let linked = ask(
+                let linked = call(
                     &mut write,
                     &mut read,
                     json!({"op": "add_to_space", "id": 2, "space": FAKE_CHILD, "room": FAKE_SPACE}),
@@ -8855,7 +8855,7 @@ mod tests {
         let (mut write, mut read) = spawn_live_conn(&hs).await;
 
         let asked = Instant::now();
-        let reply = ask(
+        let reply = call(
             &mut write,
             &mut read,
             json!({"op": "create_room", "name": "ops"}),
@@ -8869,7 +8869,7 @@ mod tests {
         let waited = asked.elapsed();
         assert!(waited < CREATE_ROOM_VISIBILITY_TIMEOUT, "{waited:?}");
 
-        let linked = ask(
+        let linked = call(
             &mut write,
             &mut read,
             json!({"op": "add_to_space", "id": 2, "space": FAKE_SPACE, "room": "ops"}),
@@ -8907,7 +8907,7 @@ mod tests {
         let create = json!({"op": "create_room", "id": 1, "name": "ops"});
         let reply = tokio::time::timeout(
             3 * CREATE_ROOM_VISIBILITY_TIMEOUT,
-            ask(&mut write, &mut read, create),
+            call(&mut write, &mut read, create),
         )
         .await
         .expect("create_room is still waiting after three times its limit");
@@ -9011,15 +9011,6 @@ mod tests {
         out
     }
 
-    async fn ask(
-        write: &mut tokio::net::unix::OwnedWriteHalf,
-        read: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
-        req: Value,
-    ) -> Value {
-        send(write, req).await;
-        recv(read).await
-    }
-
     fn refusal(reply: &Value) -> &str {
         assert_eq!(reply["ok"], false, "{reply}");
         assert!(reply.get("data_base64").is_none(), "{reply}");
@@ -9031,7 +9022,7 @@ mod tests {
         let hs = FakeHomeserver::with_files().await;
         let (mut write, mut read) = spawn_live_conn(&hs).await;
         for data in [random_bytes(4096), Vec::new()] {
-            let sent = ask(
+            let sent = call(
                 &mut write,
                 &mut read,
                 json!({"op": "send_file", "file_base64": b64(&data), "filename": "s.tar"}),
@@ -9050,7 +9041,7 @@ mod tests {
                     assert_ne!(files.media.last().unwrap(), &data);
                 }
             }
-            let got = ask(
+            let got = call(
                 &mut write,
                 &mut read,
                 json!({"op": "fetch_file", "room": FAKE_ROOM,
@@ -9069,7 +9060,7 @@ mod tests {
         // uploads above.
         let mut image = b"\x89PNG\r\n\x1a\n".to_vec();
         image.extend(random_bytes(4096));
-        let sent = ask(
+        let sent = call(
             &mut write,
             &mut read,
             json!({"op": "send_image", "id": 9, "content_type": "image/png",
@@ -9084,7 +9075,7 @@ mod tests {
             assert_eq!(files.events.last().unwrap().1, "m.room.encrypted");
             assert_ne!(files.media.last().unwrap(), &image);
         }
-        let got = ask(
+        let got = call(
             &mut write,
             &mut read,
             json!({"op": "fetch_media", "room": FAKE_ROOM, "event_id": sent["event_id"]}),
@@ -9135,7 +9126,7 @@ mod tests {
                 let mut req = upload.clone();
                 let fields = fields.as_object().unwrap().clone();
                 req.as_object_mut().unwrap().extend(fields);
-                let sent = ask(&mut write, &mut read, req.clone()).await;
+                let sent = call(&mut write, &mut read, req.clone()).await;
                 assert_eq!(sent["ok"], true, "{sent}");
                 let events = hs.requests_matching("PUT", "/send/m.room.message/");
                 let event = events.last().expect("the upload's event");
@@ -9201,14 +9192,14 @@ mod tests {
         let mut image = b"\x89PNG\r\n\x1a\n".to_vec();
         image.extend(random_bytes(LEN));
 
-        let file = ask(
+        let file = call(
             &mut write,
             &mut read,
             json!({"op": "send_file", "file_base64": b64(&data), "filename": "s.tar"}),
         )
         .await;
         assert_eq!(file["ok"], true, "{file}");
-        let picture = ask(
+        let picture = call(
             &mut write,
             &mut read,
             json!({"op": "send_image", "content_type": "image/png",
@@ -9245,7 +9236,7 @@ mod tests {
             );
         }
 
-        let after = ask(&mut write, &mut read, json!({"op": "list_rooms", "id": 3})).await;
+        let after = call(&mut write, &mut read, json!({"op": "list_rooms", "id": 3})).await;
         assert_eq!(after["ok"], true, "{after}");
         assert_eq!(after["id"], 3);
     }
@@ -9258,7 +9249,7 @@ mod tests {
         let encoded = b64(data);
         // Put a multibyte character at the 200-character media name limit.
         let name = format!("{}é", "a".repeat(199));
-        let sent = ask(
+        let sent = call(
             &mut write,
             &mut read,
             json!({"op": "send_image", "content_type": "image/png",
@@ -9266,7 +9257,7 @@ mod tests {
         )
         .await;
         assert_eq!(sent["ok"], true, "{sent}");
-        let got = ask(
+        let got = call(
             &mut write,
             &mut read,
             json!({"op": "fetch_media", "id": 7, "event_id": sent["event_id"]}),
@@ -9303,7 +9294,7 @@ mod tests {
                 "event_id \"nope\" is not an event id",
             ),
         ] {
-            let reply = ask(&mut write, &mut read, req).await;
+            let reply = call(&mut write, &mut read, req).await;
             assert_eq!(reply, json!({"ok": false, "id": 1, "error": error}));
         }
         assert!(hs.requests_matching("GET", "/event/").is_empty());
@@ -9331,7 +9322,7 @@ mod tests {
                 json!({"msgtype": "m.text", "body": "hi"}),
             ),
         ]);
-        let reply = ask(
+        let reply = call(
             &mut write,
             &mut read,
             json!({"op": "fetch_media", "id": 2, "event_id": "$over"}),
@@ -9344,7 +9335,7 @@ mod tests {
                 "error": "attachment is 10485761 bytes; fetch_media returns at most 10 MiB",
             })
         );
-        let reply = ask(
+        let reply = call(
             &mut write,
             &mut read,
             json!({"op": "fetch_media", "event_id": "$within"}),
@@ -9354,7 +9345,7 @@ mod tests {
             refusal(&reply).starts_with("deserializing the event"),
             "{reply}"
         );
-        let reply = ask(
+        let reply = call(
             &mut write,
             &mut read,
             json!({"op": "fetch_media", "event_id": "$text"}),
@@ -9369,19 +9360,19 @@ mod tests {
     async fn fetch_file_refuses_a_wrong_hash_and_a_wrong_event() {
         let hs = FakeHomeserver::with_files().await;
         let (mut write, mut read) = spawn_live_conn(&hs).await;
-        let file = ask(
+        let file = call(
             &mut write,
             &mut read,
             json!({"op": "send_file", "file_base64": b64(b"payload")}),
         )
         .await;
-        let text = ask(
+        let text = call(
             &mut write,
             &mut read,
             json!({"op": "send", "to": "*", "body": "hi"}),
         )
         .await;
-        let image = ask(
+        let image = call(
             &mut write,
             &mut read,
             json!({"op": "send_image", "content_type": "image/png",
@@ -9395,7 +9386,7 @@ mod tests {
             (&text["event_id"], zero.as_str(), "`m.file` events only"),
             (&image["event_id"], zero.as_str(), "`m.file` events only"),
         ] {
-            let reply = ask(
+            let reply = call(
                 &mut write,
                 &mut read,
                 json!({"op": "fetch_file", "event_id": event_id, "sha256": sha}),
@@ -9421,7 +9412,7 @@ mod tests {
             ("$react", "not a readable message"),
             ("$plain", "not sent encrypted"),
         ] {
-            let reply = ask(
+            let reply = call(
                 &mut write,
                 &mut read,
                 json!({"op": "fetch_file", "event_id": event_id, "sha256": zero}),
@@ -9444,7 +9435,7 @@ mod tests {
                 json!({"op": "send_file", "room": room, "file_base64": b64(b"x")}),
                 json!({"op": "fetch_file", "room": room, "event_id": "$e", "sha256": sha}),
             ] {
-                let reply = ask(&mut write, &mut read, req).await;
+                let reply = call(&mut write, &mut read, req).await;
                 assert!(refusal(&reply).contains(expected), "{reply}");
             }
         }
@@ -9480,7 +9471,7 @@ mod tests {
                 json!({"op": "react", "room": room, "event_id": FAKE_OTHER_EVENT, "key": "x"}),
             ),
         ] {
-            let reply = ask(&mut write, &mut read, req).await;
+            let reply = call(&mut write, &mut read, req).await;
             assert_eq!(
                 refusal(&reply),
                 format!("{op} refuses unencrypted room {room}")
@@ -9505,7 +9496,7 @@ mod tests {
         let (mut write, mut read) = spawn_live_conn(&hs).await;
         // #484: the two listings are checked whole, arrays included.
         assert_eq!(
-            ask(&mut write, &mut read, json!({"op": "list_rooms"})).await,
+            call(&mut write, &mut read, json!({"op": "list_rooms"})).await,
             json!({
                 "ok": true,
                 "id": null,
@@ -9524,7 +9515,7 @@ mod tests {
             json!({"op": "members"}),
         ] {
             assert_eq!(
-                ask(&mut write, &mut read, req).await,
+                call(&mut write, &mut read, req).await,
                 json!({
                     "ok": true,
                     "id": null,
@@ -9541,14 +9532,14 @@ mod tests {
             json!({"op": "create_room", "name": "child", "parent": FAKE_SPACE}),
             json!({"op": "add_to_space", "space": FAKE_SPACE, "room": FAKE_CHILD}),
         ] {
-            let reply = ask(&mut write, &mut read, req).await;
+            let reply = call(&mut write, &mut read, req).await;
             assert_eq!(reply["ok"], true, "{reply}");
         }
         // The linked room is listed after its Space, and names it as parent
         // once a sync has brought both halves of the link back.
         let listed = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
-                let reply = ask(&mut write, &mut read, json!({"op": "list_rooms"})).await;
+                let reply = call(&mut write, &mut read, json!({"op": "list_rooms"})).await;
                 if !reply["rooms"][1]["parent_space"].is_null() {
                     break reply;
                 }
@@ -9580,7 +9571,7 @@ mod tests {
                 ],
             })
         );
-        let reply = ask(
+        let reply = call(
             &mut write,
             &mut read,
             json!({"op": "leave", "room": FAKE_SPACE}),
@@ -9599,7 +9590,7 @@ mod tests {
             json!({"op": "send", "room": FAKE_ROOM, "to": "*", "body": "hi"}),
             json!({"op": "react", "room": FAKE_ROOM, "event_id": FAKE_OTHER_EVENT, "key": "x"}),
         ] {
-            let reply = ask(&mut write, &mut read, req).await;
+            let reply = call(&mut write, &mut read, req).await;
             assert_eq!(reply["ok"], true, "{reply}");
             assert_eq!(reply["room_id"], FAKE_ROOM, "{reply}");
         }
@@ -9633,7 +9624,7 @@ mod tests {
         ] {
             let mut req = base.clone();
             req[field] = bad;
-            let reply = ask(&mut write, &mut read, req).await;
+            let reply = call(&mut write, &mut read, req).await;
             assert!(
                 refusal(&reply).starts_with(&format!("`{field}` must be ")),
                 "{base} {field}: {reply}"
@@ -9660,7 +9651,7 @@ mod tests {
                 json!({"op": "leave", "room": FAKE_SPACE, "reason": {}}),
             ),
         ] {
-            let reply = ask(&mut write, &mut read, req).await;
+            let reply = call(&mut write, &mut read, req).await;
             assert!(
                 refusal(&reply).starts_with(&format!("`{field}` must be ")),
                 "{field}: {reply}"
@@ -9673,7 +9664,7 @@ mod tests {
     async fn send_accepts_null_and_valid_optional_fields() {
         let hs = FakeHomeserver::start().await;
         let (mut write, mut read) = spawn_live_conn(&hs).await;
-        let reply = ask(
+        let reply = call(
             &mut write,
             &mut read,
             json!({"op": "send", "to": "*", "body": "hi", "type": null,
@@ -9684,7 +9675,7 @@ mod tests {
         assert_eq!(reply["type"], "chat");
         assert!(reply.get("degraded_from").is_none());
 
-        let reply = ask(
+        let reply = call(
             &mut write,
             &mut read,
             json!({"op": "send", "to": "*", "body": "next", "type": "task",
@@ -9713,7 +9704,7 @@ mod tests {
         ] {
             let hs = FakeHomeserver::with_space(FakeSpaceState::new()).await;
             let (mut write, mut read) = spawn_live_conn(&hs).await;
-            let reply = ask(
+            let reply = call(
                 &mut write,
                 &mut read,
                 json!({"op": "create_room", "name": "ops", "space": space, "invite": invite}),
@@ -9739,7 +9730,7 @@ mod tests {
         let mut meta = crate::test_support::completion_meta();
         meta["visibility"] = json!("public");
         meta["x_trace"] = json!({"parent": {"id": 7}, "tags": ["a", "b"]});
-        let reply = ask(
+        let reply = call(
             &mut write,
             &mut read,
             json!({"op": "send", "room": FAKE_ROOM, "from": "admin", "to": "research_agent",
@@ -9771,7 +9762,7 @@ mod tests {
         let hs = FakeHomeserver::with_files().await;
         let (mut write, mut read) = spawn_live_conn(&hs).await;
         let data = vec![0u8; file::MAX_FILE_BYTES + 1];
-        let reply = ask(
+        let reply = call(
             &mut write,
             &mut read,
             json!({"op": "send_file", "file_base64": b64(&data)}),
@@ -9792,13 +9783,13 @@ mod tests {
             b"\x7fELF\x02\x01\x01\x00".to_vec(),
             b"ustar all-ascii archive".to_vec(),
         ] {
-            let sent = ask(
+            let sent = call(
                 &mut write,
                 &mut read,
                 json!({"op": "send_file", "file_base64": b64(&data), "filename": "a.tar"}),
             )
             .await;
-            let reply = ask(
+            let reply = call(
                 &mut write,
                 &mut read,
                 json!({"op": "fetch_media", "event_id": sent["event_id"]}),
@@ -9806,7 +9797,7 @@ mod tests {
             .await;
             assert!(refusal(&reply).contains("isn't served"), "{reply}");
 
-            let history = ask(&mut write, &mut read, json!({"op": "read"})).await;
+            let history = call(&mut write, &mut read, json!({"op": "read"})).await;
             let row = history["messages"]
                 .as_array()
                 .unwrap()
@@ -9860,15 +9851,6 @@ mod tests {
         );
     }
 
-    async fn send_and_recv(
-        write: &mut tokio::net::unix::OwnedWriteHalf,
-        read: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
-        req: Value,
-    ) -> Value {
-        send(write, req).await;
-        recv(read).await
-    }
-
     /// The order of the Matrix requests a speaking send makes, by kind.
     fn send_order(hs: &FakeHomeserver) -> Vec<&'static str> {
         hs.requests
@@ -9896,7 +9878,7 @@ mod tests {
         let registry = tts_registry("cat", tts::SpeakWhen::VoiceReply, 10);
         human_sent(&registry, true).await;
         let (mut write, mut read) = spawn_live_conn_with(&hs, registry).await;
-        let reply = send_and_recv(
+        let reply = call(
             &mut write,
             &mut read,
             json!({
@@ -9954,7 +9936,7 @@ mod tests {
         let registry = tts_registry("cat", tts::SpeakWhen::VoiceReply, 10);
         human_sent(&registry, false).await;
         let (mut write, mut read) = spawn_live_conn_with(&hs, registry).await;
-        let reply = send_and_recv(
+        let reply = call(
             &mut write,
             &mut read,
             json!({"op": "send", "room": FAKE_ROOM, "to": "@alice:example.org", "body": "ok"}),
@@ -10006,7 +9988,7 @@ mod tests {
         );
         human_sent(&registry, true).await;
         let (mut write, mut read) = spawn_live_conn_with(&hs, registry).await;
-        let reply = send_and_recv(
+        let reply = call(
             &mut write,
             &mut read,
             json!({"op": "send", "room": FAKE_ROOM, "to": "@alice:example.org", "body": "ok"}),
@@ -10028,7 +10010,7 @@ mod tests {
         let registry = tts_registry("cat >/dev/null; sleep 30", tts::SpeakWhen::Always, 1);
         let (mut write, mut read) = spawn_live_conn_with(&hs, registry).await;
         let begun = Instant::now();
-        let reply = send_and_recv(
+        let reply = call(
             &mut write,
             &mut read,
             json!({"op": "send", "room": FAKE_ROOM, "to": "@alice:example.org", "body": "ok"}),
@@ -10068,7 +10050,7 @@ mod tests {
         );
         registry.set_tts(synth);
         let (mut write, mut read) = spawn_live_conn_with(&hs, registry).await;
-        let reply = send_and_recv(
+        let reply = call(
             &mut write,
             &mut read,
             json!({"op": "send", "room": FAKE_ROOM, "to": "@alice:example.org", "body": "ok"}),
@@ -10092,7 +10074,7 @@ mod tests {
     async fn an_explicit_speak_without_tts_configured_still_sends_the_text() {
         let hs = FakeHomeserver::start().await;
         let (mut write, mut read) = spawn_live_conn(&hs).await;
-        let reply = send_and_recv(
+        let reply = call(
             &mut write,
             &mut read,
             json!({"op": "send", "room": FAKE_ROOM, "to": "@alice:example.org", "body": "ok", "speak": true}),
@@ -10108,7 +10090,7 @@ mod tests {
     async fn without_a_speak_request_an_unconfigured_daemon_adds_nothing() {
         let hs = FakeHomeserver::start().await;
         let (mut write, mut read) = spawn_live_conn(&hs).await;
-        let reply = send_and_recv(
+        let reply = call(
             &mut write,
             &mut read,
             json!({"op": "send", "room": FAKE_ROOM, "to": "@alice:example.org", "body": "ok"}),
@@ -10127,7 +10109,7 @@ mod tests {
         let hs = FakeHomeserver::start().await;
         let registry = tts_registry("cat", tts::SpeakWhen::Explicit, 10);
         let (mut write, mut read) = spawn_live_conn_with(&hs, registry).await;
-        let reply = send_and_recv(
+        let reply = call(
             &mut write,
             &mut read,
             json!({"op": "send", "room": FAKE_ROOM, "to": "@alice:example.org", "body": "do it",
@@ -10148,7 +10130,7 @@ mod tests {
         let registry = tts_registry("cat", tts::SpeakWhen::VoiceReply, 10);
         human_sent(&registry, true).await;
         let (mut write, mut read) = spawn_live_conn_with(&hs, registry).await;
-        let reply = send_and_recv(
+        let reply = call(
             &mut write,
             &mut read,
             json!({"op": "send", "room": FAKE_ROOM, "to": "@alice:example.org", "body": "ok", "speak": false}),
@@ -10167,14 +10149,14 @@ mod tests {
         let hs = FakeHomeserver::start().await;
         let registry = tts_registry("cat", tts::SpeakWhen::Always, 10);
         let (mut write, mut read) = spawn_live_conn_with(&hs, registry).await;
-        let reply = send_and_recv(
+        let reply = call(
             &mut write,
             &mut read,
             json!({"op": "send", "room": FAKE_ROOM, "to": "@alice:example.org", "body": "hi"}),
         )
         .await;
         assert_eq!(reply["audio_event_id"], json!(FAKE_AUDIO_ID), "{reply}");
-        let reply = send_and_recv(
+        let reply = call(
             &mut write,
             &mut read,
             json!({"op": "send", "room": FAKE_ROOM, "to": "@alice:example.org", "body": "do it",
@@ -10206,7 +10188,7 @@ mod tests {
             true,
         );
         let (mut write, mut read) = spawn_live_conn_with(&hs, registry).await;
-        let reply = send_and_recv(
+        let reply = call(
             &mut write,
             &mut read,
             json!({"op": "send", "room": FAKE_ROOM, "to": "@alice:example.org", "body": "ok",
