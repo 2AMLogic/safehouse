@@ -3270,25 +3270,6 @@ mod tests {
         assert_eq!(command.output, Some(output));
     }
 
-    /// An existing `--output` is refused before the socket is opened, so the
-    /// daemon never downloads an attachment that cannot be written.
-    #[test]
-    fn fetch_media_cli_refuses_to_overwrite_before_calling_the_daemon() {
-        let scratch = fresh_base();
-        let output = scratch.path().join("keep.png");
-        std::fs::write(&output, b"original").unwrap();
-
-        let err = cli_command(
-            "fetch-media",
-            &["--event-id", "$x:e", "--output", output.to_str().unwrap()],
-        )
-        .unwrap_err()
-        .to_string();
-
-        assert!(err.contains("refusing to overwrite"), "{err}");
-        assert_eq!(std::fs::read(&output).unwrap(), b"original");
-    }
-
     /// Two links that lead to no file: one dangles and one names itself. Each
     /// still holds its name, which only a look at the entry itself shows.
     fn links_to_no_file(dir: &Path) -> [PathBuf; 2] {
@@ -3302,6 +3283,9 @@ mod tests {
 
     /// A repeated `--output` keeps its last value, the only one checked, and
     /// neither value stays in the op. That holds whatever has taken the name.
+    /// The single flag, refused before the daemon is called, is
+    /// `a_taken_output_is_refused_and_reaches_no_daemon` in
+    /// `tests/fetch_media_output.rs`.
     #[test]
     fn fetch_media_checks_only_the_last_output_and_sends_neither() {
         let scratch = fresh_base();
