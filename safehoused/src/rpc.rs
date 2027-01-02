@@ -7882,58 +7882,89 @@ mod tests {
         assert!(hs.requests_matching("PUT", "/redact/").is_empty());
     }
 
+    /// Every request reads both pages afresh, whatever its key or limit. A
+    /// `limit` of zero returns no row, but must not stop the scan early (#460):
+    /// `truncated` and `undecryptable` describe every annotation, not just the
+    /// first page.
     #[tokio::test]
     async fn reactions_reads_every_page_of_the_relations_api() {
         let hs = FakeHomeserver::start().await;
         let (mut write, mut read) = spawn_live_conn(&hs).await;
-        send(
-            &mut write,
-            json!({"op": "reactions", "id": 9, "room": FAKE_ROOM, "event_id": FAKE_OTHER_EVENT}),
-        )
-        .await;
-        let reply = recv(&mut read).await;
-        assert_eq!(
-            reply,
-            json!({
-                "ok": true, "id": 9, "room_id": FAKE_ROOM, "event_id": FAKE_OTHER_EVENT,
-                "reactions": [
-                    {"event_id": "$bob-claim", "sender": "@bob:example.org", "key": "🤖", "ts": 10},
-                    {"event_id": "$dave-claim", "sender": "@dave:example.org", "key": "🤖", "ts": 10},
-                    {"event_id": "$carol-ack", "sender": "@carol:example.org", "key": "👍", "ts": 15},
-                    {"event_id": "$alice-claim", "sender": "@alice:example.org", "key": "🤖", "ts": 20},
-                ],
-                "undecryptable": 1,
-                "truncated": false,
-            })
-        );
-        // Live from the relations API, annotations only, oldest first, both
-        // pages; and the target event itself is never fetched.
-        let pages = hs.requests_matching("GET", "/relations/");
-        assert_eq!(pages.len(), 2, "{pages:?}");
-        for page in &pages {
-            assert!(page.path.ends_with("/m.annotation"), "{page:?}");
-            assert!(page.query.split('&').any(|kv| kv == "dir=f"), "{page:?}");
+        let rows = [
+            json!({"event_id": "$bob-claim", "sender": "@bob:example.org", "key": "🤖", "ts": 10}),
+            json!({"event_id": "$dave-claim", "sender": "@dave:example.org", "key": "🤖", "ts": 10}),
+            json!({"event_id": "$carol-ack", "sender": "@carol:example.org", "key": "👍", "ts": 15}),
+            json!({"event_id": "$alice-claim", "sender": "@alice:example.org", "key": "🤖", "ts": 20}),
+        ];
+        for (options, expected, truncated) in [
+            (json!({"id": 9}), &rows[..], false),
+            (json!({"id": 3, "key": "🤖", "limit": 2}), &rows[..2], true),
+            (json!({"id": 4, "key": "🤖", "limit": 0}), &rows[..0], true),
+        ] {
+            let mut req =
+                json!({"op": "reactions", "room": FAKE_ROOM, "event_id": FAKE_OTHER_EVENT});
+            req.as_object_mut()
+                .unwrap()
+                .extend(options.as_object().unwrap().clone());
+            let pages_before = hs.requests_matching("GET", "/relations/").len();
+            let reply = call(&mut write, &mut read, req).await;
+            assert_eq!(
+                reply,
+                json!({
+                    "ok": true, "id": options["id"], "room_id": FAKE_ROOM,
+                    "event_id": FAKE_OTHER_EVENT,
+                    "reactions": expected,
+                    // The sealed annotation's key is unknown, so it counts
+                    // under a filter too.
+                    "undecryptable": 1,
+                    "truncated": truncated,
+                }),
+                "{options}"
+            );
+            // Live from the relations API, annotations only, oldest first, both
+            // pages; and the target event itself is never fetched.
+            let pages = hs.requests_matching("GET", "/relations/");
+            let pages = &pages[pages_before..];
+            assert_eq!(pages.len(), 2, "{options}: {pages:?}");
+            for page in pages {
+                assert!(page.path.ends_with("/m.annotation"), "{options}: {page:?}");
+                assert!(
+                    page.query.split('&').any(|kv| kv == "dir=f"),
+                    "{options}: {page:?}"
+                );
+            }
+            assert!(
+                !pages[0].query.split('&').any(|kv| kv.starts_with("from=")),
+                "{options}: {pages:?}"
+            );
+            assert!(
+                pages[1].query.split('&').any(|kv| kv == "from=page2"),
+                "{options}: {pages:?}"
+            );
+            assert!(
+                hs.requests_matching("GET", "/event/").is_empty(),
+                "{options}"
+            );
         }
-        assert!(pages[1].query.split('&').any(|kv| kv == "from=page2"));
-        assert!(hs.requests_matching("GET", "/event/").is_empty());
     }
 
     #[tokio::test]
     async fn reactions_stops_at_1000_annotations_across_uneven_pages() {
+        let hs = FakeHomeserver::start().await;
+        let (mut write, mut read) = spawn_live_conn(&hs).await;
         for (target, limit, truncated) in [
             ("$more", 50, true),
             ("$exact", 50, false),
             ("$oversized", 50, true),
             ("$exact", 0, true),
         ] {
-            let hs = FakeHomeserver::start().await;
-            let (mut write, mut read) = spawn_live_conn(&hs).await;
-            send(
+            let pages_before = hs.requests_matching("GET", "/relations/").len();
+            let reply = call(
                 &mut write,
+                &mut read,
                 json!({"op": "reactions", "room": FAKE_ROOM, "event_id": target, "key": "🤖", "limit": limit}),
             )
             .await;
-            let reply = recv(&mut read).await;
             let expected = if limit == 0 {
                 json!([])
             } else {
@@ -7944,69 +7975,27 @@ mod tests {
                 "{target} limit={limit}: {reply}"
             );
             assert_eq!(reply["truncated"], truncated, "{target} limit={limit}");
-            assert_eq!(reply["undecryptable"], 0);
+            assert_eq!(reply["undecryptable"], 0, "{target} limit={limit}");
+            // Only this call's requests: `$exact` is read twice.
             let pages = hs.requests_matching("GET", "/relations/");
-            assert_eq!(pages.len(), 11, "{pages:?}");
+            let pages = &pages[pages_before..];
+            assert_eq!(pages.len(), 11, "{target} limit={limit}: {pages:?}");
             for page in &pages[..10] {
                 assert!(
                     page.query.split('&').any(|kv| kv == "limit=100"),
-                    "{page:?}"
+                    "{target} limit={limit}: {page:?}"
                 );
             }
             let last = &pages[10].query;
-            assert!(last.split('&').any(|kv| kv == "from=990"), "{last}");
-            assert!(last.split('&').any(|kv| kv == "limit=10"), "{last}");
+            assert!(
+                last.split('&').any(|kv| kv == "from=990"),
+                "{target} limit={limit}: {last}"
+            );
+            assert!(
+                last.split('&').any(|kv| kv == "limit=10"),
+                "{target} limit={limit}: {last}"
+            );
         }
-    }
-
-    #[tokio::test]
-    async fn reactions_filters_by_key_and_reports_truncation() {
-        let hs = FakeHomeserver::start().await;
-        let (mut write, mut read) = spawn_live_conn(&hs).await;
-        send(
-            &mut write,
-            json!({"op": "reactions", "room": FAKE_ROOM, "event_id": FAKE_OTHER_EVENT, "key": "🤖", "limit": 2}),
-        )
-        .await;
-        let reply = recv(&mut read).await;
-        assert_eq!(reply["ok"], true, "{reply}");
-        let ids: Vec<&str> = reply["reactions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|r| r["event_id"].as_str().unwrap())
-            .collect();
-        assert_eq!(ids, ["$bob-claim", "$dave-claim"]);
-        assert_eq!(reply["truncated"], true);
-        // The sealed annotation's key is unknown, so it counts under a filter too.
-        assert_eq!(reply["undecryptable"], 1);
-    }
-
-    /// #460: a `limit` of zero returns no row, but the scan must not stop
-    /// early on that account. The later page is still read, so `truncated`
-    /// and `undecryptable` describe every annotation, not just the first page.
-    #[tokio::test]
-    async fn reactions_at_limit_zero_still_reads_every_page() {
-        let hs = FakeHomeserver::start().await;
-        let (mut write, mut read) = spawn_live_conn(&hs).await;
-        send(
-            &mut write,
-            json!({"op": "reactions", "id": 4, "room": FAKE_ROOM, "event_id": FAKE_OTHER_EVENT, "key": "🤖", "limit": 0}),
-        )
-        .await;
-        let reply = recv(&mut read).await;
-        assert_eq!(
-            reply,
-            json!({
-                "ok": true, "id": 4, "room_id": FAKE_ROOM, "event_id": FAKE_OTHER_EVENT,
-                "reactions": [],
-                "undecryptable": 1,
-                "truncated": true,
-            })
-        );
-        let pages = hs.requests_matching("GET", "/relations/");
-        assert_eq!(pages.len(), 2, "{pages:?}");
-        assert!(pages[1].query.split('&').any(|kv| kv == "from=page2"));
     }
 
     #[tokio::test]
