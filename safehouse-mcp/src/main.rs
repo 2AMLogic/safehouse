@@ -651,10 +651,10 @@ fn build_cli_op(sub: &str, flags: Result<Flags<'_>>) -> Result<Option<CliCommand
 
 /// #364: tells the daemon that a `check` reply has been written out, so its
 /// entries are read. Call only after a successful flush. The daemon commits
-/// before it answers, so an `ack` that fails has an unknown outcome (#690):
-/// the entries may come again, or not. That is reported on stderr and nothing
-/// else, as the reply is already delivered, and best effort at that: a stderr
-/// nobody reads must not take the server down.
+/// before it answers, so an `ack` whose reply is lost has an unknown outcome
+/// (#690): the entries may come again, or not. Any failure is reported on
+/// stderr and nothing else, as the `check` reply is already delivered, and best
+/// effort at that: a stderr nobody reads must not take the server down.
 fn acknowledge(token: String) {
     let err = match daemon_call(json!({"op": "ack", "token": token})) {
         Ok((reply, _)) if reply.get("ok") == Some(&Value::Bool(true)) => return,
