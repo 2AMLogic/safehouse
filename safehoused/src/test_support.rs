@@ -17,7 +17,10 @@ use std::{
 use matrix_sdk::Client;
 use matrix_sdk_store_encryption::StoreCipher;
 use serde_json::{json, Value};
-use tokio::sync::mpsc;
+use tokio::{
+    io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt},
+    sync::mpsc,
+};
 
 use crate::{
     envelope::Envelope,
@@ -262,6 +265,45 @@ pub(crate) fn element_edit(target: &str, new_body: &str) -> Value {
     })
 }
 
+/// Read one HTTP/1.1 request from `reader`: its head (the request line and
+/// each header line, as sent) and its body, which is empty for a bodiless
+/// request such as a `GET`. `None` if the peer went away before sending all
+/// of it.
+///
+/// The one `Content-Length` framing behind the daemon's homeserver fixtures:
+/// the catch-up one in `main.rs`, the RPC one in `rpc.rs` and the egress mock
+/// sink (#825). It borrows the caller's buffered reader because a fixture
+/// may keep reading the same stream after the request — to notice a client
+/// dropped during a long poll, or to stall a send.
+pub(crate) async fn read_http_request<R>(reader: &mut R) -> Option<(String, Vec<u8>)>
+where
+    R: AsyncBufRead + Unpin,
+{
+    let mut head = String::new();
+    let mut content_length = 0usize;
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line).await.ok()?;
+        // At EOF read_line can return just the '\r' of the final CRLF.
+        // Require the newline before trimming the line to test for a blank.
+        let trimmed = line.strip_suffix('\n')?.trim_end();
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = trimmed.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                content_length = value.trim().parse().unwrap_or(0);
+            }
+        }
+        head.push_str(&line);
+    }
+    let mut body = vec![0u8; content_length];
+    if content_length > 0 && reader.read_exact(&mut body).await.is_err() {
+        return None;
+    }
+    Some((head, body))
+}
+
 mod tests {
     use super::*;
     use crate::transcribe::{self, Transcription};
@@ -393,6 +435,39 @@ mod tests {
                     && message.contains(placeholder),
                 "{message}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn http_request_reader_returns_the_head_as_sent_and_leaves_the_caller_the_stream() {
+        let mut rest = b"POST /ingest?key=probe-secret HTTP/1.1\r\nhost: sink\r\n\
+                        Content-Length: 5\r\n\r\nhello\
+                        GET /next HTTP/1.1\r\n\r\n"
+            .as_slice();
+        let (head, body) = read_http_request(&mut rest).await.unwrap();
+        assert_eq!(
+            head,
+            "POST /ingest?key=probe-secret HTTP/1.1\r\nhost: sink\r\nContent-Length: 5\r\n"
+        );
+        assert_eq!(body, b"hello");
+
+        let (head, body) = read_http_request(&mut rest).await.unwrap();
+        assert_eq!(head, "GET /next HTTP/1.1\r\n");
+        assert!(body.is_empty());
+        assert!(rest.is_empty());
+    }
+
+    #[tokio::test]
+    async fn http_request_reader_refuses_a_connection_that_closes_mid_request() {
+        let partials: [&[u8]; 4] = [
+            b"",
+            b"GET /landing HTTP/1.1\r\nhost: sink\r\n",
+            b"GET /landing HTTP/1.1\r\nhost: sink\r\n\r",
+            b"PUT /send HTTP/1.1\r\nhost: sink\r\nContent-Length: 5\r\n\r\nhel",
+        ];
+        for partial in partials {
+            let read = read_http_request(&mut std::io::Cursor::new(partial)).await;
+            assert!(read.is_none(), "{:?}", String::from_utf8_lossy(partial));
         }
     }
 }
