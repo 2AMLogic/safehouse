@@ -51,22 +51,19 @@ done
 HOME="$T/home" "$INSTALL" --check >/dev/null || fail "--check after install should pass"
 pass "user-level install to .agents and .claude; --check clean"
 
-# --- drift is detected, and a reinstall fixes it -----------------------------
+# --- drift is detected; one reinstall repairs both copies --------------------
+# A stale copy is rewritten, and a symlink is replaced, not written through.
 echo "local edit" >>"$T/home/.claude/skills/safehouse/SKILL.md"
 out=$(HOME="$T/home" "$INSTALL" --check) && fail "--check missed a stale copy"
 grep -q "^stale .*\.claude" <<<"$out" || fail "--check did not name the stale copy: $out"
-HOME="$T/home" "$INSTALL" >/dev/null
-HOME="$T/home" "$INSTALL" --check >/dev/null || fail "reinstall did not fix drift"
-pass "--check reports a stale copy; reinstall fixes it"
-
-# --- a symlinked target is replaced, not written through ----------------------
 echo "someone else's file" >"$T/other.md"
 rm "$T/home/.agents/skills/safehouse/SKILL.md"
 ln -s "$T/other.md" "$T/home/.agents/skills/safehouse/SKILL.md"
 HOME="$T/home" "$INSTALL" >/dev/null
 [ "$(cat "$T/other.md")" = "someone else's file" ] || fail "install wrote through a symlink"
 [ ! -L "$T/home/.agents/skills/safehouse/SKILL.md" ] || fail "symlink not replaced"
-pass "symlinked target replaced, its target untouched"
+out=$(HOME="$T/home" "$INSTALL" --check) || fail "reinstall did not repair both copies: $out"
+pass "--check reports a stale copy; one reinstall fixes it and replaces a symlink, its target untouched"
 
 # --- a destination directory linked to the source keeps the source (#775) ---
 # Runs a throwaway copy of the installer and skill: the bug deleted the source
