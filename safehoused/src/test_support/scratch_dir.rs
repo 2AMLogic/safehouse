@@ -7,6 +7,12 @@
 //! `crate::test_support`; they compile this file with `#[path]` instead, so
 //! their setup is the unit fixtures' rather than a second copy with rules of
 //! its own (#745, #857). A `use crate::…` here would break those builds.
+//!
+//! The same goes for the directory's owner, [`Scratch`]: one type for all
+//! three crates, holding only what each of them calls. A method no test in an
+//! integration suite calls is dead code in that crate, and CI refuses the
+//! warning, so `new_in`, `join` and `write` are inherent impls in
+//! `test_support` instead.
 
 use std::{
     path::{Path, PathBuf},
@@ -60,4 +66,35 @@ pub(crate) fn tempdir_in(root: &Path, prefix: &str) -> PathBuf {
     std::fs::create_dir(&dir)
         .unwrap_or_else(|err| panic!("create scratch directory {dir:?}: {err}"));
     dir
+}
+
+/// A scratch directory the test owns outright, removed with everything in it
+/// when the guard drops — on the unwind from a failed assertion too.
+///
+/// The only way to make one is [`tempdir`] / [`tempdir_in`], which create the
+/// directory and fail if the name is already taken. The path is out of a
+/// test's reach (`pub(super)`, for `new_in` in the parent module), so a test
+/// cannot wrap a directory it did not create; that is what makes the
+/// recursive delete safe. The fixtures this replaced named their directory
+/// after the process id alone and opened it with `create_dir_all`, so a
+/// reused pid adopted whatever an earlier run had left there: a stale file
+/// was read as the test's own input, and the whole directory was deleted at
+/// the end (#584).
+pub(crate) struct Scratch(pub(super) PathBuf);
+
+impl Scratch {
+    /// A fresh directory under the OS temp dir; `prefix` as for [`tempdir`].
+    pub(crate) fn new(prefix: &str) -> Self {
+        Self(tempdir(prefix))
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
