@@ -3291,11 +3291,23 @@ mod tests {
 
     #[tokio::test]
     async fn ops_before_hello_are_rejected() {
+        // The hello-first gate is one persona check in `handle_conn`, not a
+        // per-op allowlist, so one connection covers every op: the refusal
+        // fires before `handle_op`, which is why no request fields are sent.
         let (mut write, mut read, _registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
-        send(&mut write, json!({"op": "list_rooms"})).await;
-        let reply = recv(&mut read).await;
-        assert_eq!(reply["ok"], false);
-        assert_eq!(reply["error"], "hello first");
+        for op in [
+            "list_rooms",
+            "members",
+            "leave",
+            "react",
+            "redact",
+            "reactions",
+        ] {
+            send(&mut write, json!({"op": op})).await;
+            let reply = recv(&mut read).await;
+            assert_eq!(reply["ok"], false, "{op}");
+            assert_eq!(reply["error"], "hello first", "{op}");
+        }
     }
 
     #[tokio::test]
@@ -3507,26 +3519,6 @@ mod tests {
                 .contains("no joined room matching"),
             "{reply}"
         );
-    }
-
-    #[tokio::test]
-    async fn members_requires_hello_first() {
-        let (mut write, mut read, _registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
-        send(&mut write, json!({"op": "members", "room": "!x:y"})).await;
-        let reply = recv(&mut read).await;
-        assert_eq!(reply["ok"], false);
-        assert_eq!(reply["error"], "hello first");
-    }
-
-    #[tokio::test]
-    async fn leave_requires_hello_first() {
-        // The gate the issue means by "gated like `invite`": the single
-        // persona check in `handle_conn`, not a per-op allowlist.
-        let (mut write, mut read, _registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
-        send(&mut write, json!({"op": "leave", "room": "!x:y"})).await;
-        let reply = recv(&mut read).await;
-        assert_eq!(reply["ok"], false);
-        assert_eq!(reply["error"], "hello first");
     }
 
     #[tokio::test]
@@ -6784,21 +6776,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn react_and_redact_require_hello_first() {
-        let (mut write, mut read, _registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
-        for op in ["react", "redact"] {
-            send(
-                &mut write,
-                json!({"op": op, "room": "!r:x", "event_id": "$e", "key": "🤖"}),
-            )
-            .await;
-            let reply = recv(&mut read).await;
-            assert_eq!(reply["ok"], false);
-            assert_eq!(reply["error"], "hello first");
-        }
-    }
-
-    #[tokio::test]
     async fn react_and_redact_validate_before_resolving_the_room() {
         let (mut write, mut read, _registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
         send(
@@ -6859,19 +6836,6 @@ mod tests {
                 "{req}: {reply}"
             );
         }
-    }
-
-    #[tokio::test]
-    async fn reactions_requires_hello_first() {
-        let (mut write, mut read, _registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
-        send(
-            &mut write,
-            json!({"op": "reactions", "room": "!r:x", "event_id": "$e"}),
-        )
-        .await;
-        let reply = recv(&mut read).await;
-        assert_eq!(reply["ok"], false);
-        assert_eq!(reply["error"], "hello first");
     }
 
     #[tokio::test]
