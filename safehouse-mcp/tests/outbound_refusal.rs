@@ -4,28 +4,19 @@
 //! outgoing text; this pins that none of the four routes around it.
 
 mod common;
+#[path = "common/daemon.rs"]
+mod daemon;
 #[path = "common/exchange.rs"]
 mod exchange;
 
-use std::{
-    fs,
-    io::{BufRead, BufReader, ErrorKind, Write},
-    os::unix::net::UnixListener,
-    path::Path,
-    process::Output,
-    thread,
-};
+use std::{fs, os::unix::net::UnixListener, path::Path, process::Output};
 
 use common::{finish, shim};
+use daemon::{assert_no_connection, serve_one};
 use serde_json::{json, Value};
 use tempfile::tempdir;
 
 const LEAK: &str = "GH_PAT=ghp_AbCdEfGhIjKlMnOpQrStUvWxYz0123456";
-
-fn assert_no_connection(listener: &UnixListener) {
-    listener.set_nonblocking(true).unwrap();
-    assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
-}
 
 /// The refusal as the CLI reports it: a failed exit, nothing on stdout and
 /// the reason on stderr.
@@ -85,26 +76,19 @@ fn an_assigned_token_is_refused_before_any_socket_is_opened() {
 fn an_assigned_redaction_reaches_the_daemon() {
     let dir = tempdir().unwrap();
     let socket = dir.path().join("daemon.sock");
-    let listener = UnixListener::bind(&socket).unwrap();
-    let daemon = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
-        let hello: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
-        assert_eq!(hello, json!({"id": 0, "op": "hello", "persona": "tester"}));
-        writeln!(stream, "{}", json!({"id": 0, "ok": true})).unwrap();
-        let op: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
-        writeln!(stream, "{}", json!({"id": 1, "ok": true})).unwrap();
-        op
-    });
     let body = "GH_PAT=<in 1Password>";
-    let output = finish(
-        shim(&socket, "3", &["send", "--to", "*", "--body", body])
-            .spawn()
-            .unwrap(),
-    );
+    let hello_reply = json!({"id": 0, "ok": true});
+    let answer = format!("{}\n", json!({"id": 1, "ok": true}));
+    let (request, output) = serve_one(&socket, &hello_reply, &answer, || {
+        finish(
+            shim(&socket, "3", &["send", "--to", "*", "--body", body])
+                .spawn()
+                .unwrap(),
+        )
+    });
     assert!(output.status.success(), "{output:?}");
     assert_eq!(
-        daemon.join().unwrap(),
+        request,
         json!({"id": 1, "op": "send", "to": "*", "body": body})
     );
 }

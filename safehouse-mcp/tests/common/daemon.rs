@@ -1,7 +1,7 @@
-//! The stub daemon that `arguments` and `send_image` run a command against,
-//! and their check that nothing called one. They include this file by path.
-//! It is kept out of `common`, which the other targets include as well and
-//! would leave unused.
+//! The stub daemon that `arguments`, `outbound_refusal` and `send_image` run a
+//! command against, and their check that nothing called one. They include this
+//! file by path. It is kept out of `common`, which the other targets include
+//! as well and would leave unused.
 
 use std::{
     fmt::Debug,
