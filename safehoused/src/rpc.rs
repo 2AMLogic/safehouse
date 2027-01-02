@@ -3108,37 +3108,57 @@ mod tests {
     // ---- `status` op (#85) — liveness/staleness observability -------------
 
     #[tokio::test]
-    async fn status_is_queryable_before_hello() {
-        // Deliberate design choice: unlike every other op, `status` needs no
-        // authenticated persona — a wedged daemon reachable enough to accept
-        // a connection but never getting to persona auth is exactly the case
-        // liveness checking needs to survive.
+    async fn status_before_hello_tracks_startup_and_sync_recovery() {
         let (mut write, mut read, registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
-        send(&mut write, json!({"op": "status"})).await;
-        let reply = recv(&mut read).await;
-        assert_eq!(reply["ok"], true);
-        assert!(registry.lock_conns().is_empty());
-    }
+        // A health check can keep polling without registering a persona.
+        let mut status = async || {
+            let reply = call(&mut write, &mut read, json!({"op": "status"})).await;
+            assert_eq!(reply["ok"], true, "{reply}");
+            assert!(registry.lock_conns().is_empty());
+            reply
+        };
 
-    #[tokio::test]
-    async fn status_before_hello_keeps_existing_fields_and_has_empty_rooms() {
-        let (mut write, mut read, _registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
-        send(&mut write, json!({"op": "status"})).await;
-        let reply = recv(&mut read).await;
-        assert_eq!(reply["ok"], true);
-        for k in [
-            "connected",
+        let startup = status().await;
+        assert_eq!(startup["connected"], true);
+        assert_eq!(startup["rooms"], json!([]));
+        for key in ["known_types", "version", "ops"] {
+            assert!(startup.get(key).is_some(), "missing existing key {key}");
+        }
+        for key in [
             "last_event_received_secs_ago",
             "last_sync_completed_secs_ago",
             "retry_attempt",
             "retry_backoff_secs",
-            "known_types",
-            "version",
-            "ops",
         ] {
-            assert!(reply.get(k).is_some(), "missing existing key {k}");
+            assert_eq!(startup.get(key), Some(&Value::Null), "{key}");
         }
-        assert_eq!(reply["rooms"], json!([]));
+
+        registry.record_retry_attempt(2, 4);
+        let waiting = status().await;
+        assert_eq!(waiting["connected"], false);
+        assert_eq!(waiting["retry_attempt"], 2);
+        assert_eq!(waiting["retry_backoff_secs"], 4);
+        assert_eq!(
+            waiting.get("last_sync_completed_secs_ago"),
+            Some(&Value::Null)
+        );
+
+        registry.record_event_received();
+        registry.record_sync_completed();
+        let recovered = status().await;
+        assert_eq!(recovered["connected"], true);
+        assert_eq!(recovered["last_event_received_secs_ago"], 0);
+        assert_eq!(recovered["last_sync_completed_secs_ago"], 0);
+        assert_eq!(recovered.get("retry_attempt"), Some(&Value::Null));
+        assert_eq!(recovered.get("retry_backoff_secs"), Some(&Value::Null));
+
+        // A later retry must keep the time of the last successful sync.
+        registry.record_retry_attempt(3, 8);
+        let retrying = status().await;
+        assert_eq!(retrying["connected"], false);
+        assert_eq!(retrying["retry_attempt"], 3);
+        assert_eq!(retrying["retry_backoff_secs"], 8);
+        assert!(retrying["last_sync_completed_secs_ago"].is_number());
     }
 
     #[tokio::test]
@@ -3193,73 +3213,6 @@ mod tests {
         assert_eq!(recv(&mut read).await["rooms"], before_hello["rooms"]);
 
         assert_eq!(hs.requests.lock().unwrap().len(), requests_before);
-    }
-
-    #[tokio::test]
-    async fn status_reports_null_fields_before_anything_has_happened() {
-        // Edge case from the issue's test plan: a daemon that has never
-        // completed a sync (or seen an event) reports absent fields, not a
-        // bogus zero timestamp.
-        let (mut write, mut read, _registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
-        send(&mut write, json!({"op": "status"})).await;
-        let reply = recv(&mut read).await;
-        assert_eq!(reply["connected"], true);
-        assert!(reply["last_event_received_secs_ago"].is_null());
-        assert!(reply["last_sync_completed_secs_ago"].is_null());
-        assert!(reply["retry_attempt"].is_null());
-        assert!(reply["retry_backoff_secs"].is_null());
-    }
-
-    #[tokio::test]
-    async fn status_reflects_recorded_event_and_sync_timestamps() {
-        let (mut write, mut read, registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
-        registry.record_event_received();
-        registry.record_sync_completed();
-
-        send(&mut write, json!({"op": "status"})).await;
-        let reply = recv(&mut read).await;
-        assert_eq!(reply["connected"], true);
-        assert_eq!(reply["last_event_received_secs_ago"], 0);
-        assert_eq!(reply["last_sync_completed_secs_ago"], 0);
-    }
-
-    #[tokio::test]
-    async fn status_surfaces_an_in_progress_retry_attempt() {
-        let (mut write, mut read, registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
-        // A later retry must keep the time of the last successful sync.
-        registry.record_sync_completed();
-        registry.record_retry_attempt(3, 8);
-
-        send(&mut write, json!({"op": "status"})).await;
-        let reply = recv(&mut read).await;
-        assert_eq!(
-            reply["connected"], false,
-            "an in-progress retry means not currently connected"
-        );
-        assert_eq!(reply["retry_attempt"], 3);
-        assert_eq!(reply["retry_backoff_secs"], 8);
-        assert!(reply["last_sync_completed_secs_ago"].is_number());
-    }
-
-    #[tokio::test]
-    async fn status_a_completed_sync_clears_a_stale_retry_state() {
-        // A sync succeeding after a retry must clear the retry snapshot —
-        // otherwise `status` would keep reporting a stale in-backoff state
-        // after the connection actually recovered.
-        let (mut write, mut read, registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
-        registry.record_retry_attempt(2, 4);
-        let waiting = call(&mut write, &mut read, json!({"op": "status"})).await;
-        assert_eq!(waiting["connected"], false);
-        assert!(waiting["last_sync_completed_secs_ago"].is_null());
-        assert_eq!(waiting["retry_attempt"], 2);
-        assert_eq!(waiting["retry_backoff_secs"], 4);
-
-        registry.record_sync_completed();
-        let recovered = call(&mut write, &mut read, json!({"op": "status"})).await;
-        assert_eq!(recovered["connected"], true);
-        assert!(recovered["last_sync_completed_secs_ago"].is_number());
-        assert!(recovered["retry_attempt"].is_null());
-        assert!(recovered["retry_backoff_secs"].is_null());
     }
 
     #[tokio::test]
