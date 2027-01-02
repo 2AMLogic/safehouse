@@ -130,6 +130,24 @@ impl Daemon {
             .collect()
     }
 
+    /// Peek at the delivered note and read the same event from history (#643).
+    async fn assert_note_attachment(&self, event: &Value, name: &str) {
+        let mailbox = &self.contexts.registry.mailbox;
+        let mail = mailbox.check("writer_agent", false, None).await.unwrap();
+        let entry = mail
+            .entries
+            .iter()
+            .find(|entry| event["event_id"] == entry.event_id)
+            .expect("note in mailbox");
+        let row = read_one(self, event).await;
+        assert_eq!(row["envelope"]["body"], entry.envelope.body);
+        assert_eq!(row["attachment"]["name"], name);
+        assert_eq!(
+            entry.matrix.as_ref().and_then(|m| m.attachment.as_ref()),
+            Some(&row["attachment"])
+        );
+    }
+
     /// How often this run has asked the database how many events wait in a
     /// room: once to decide whether arriving events wait (#625), and once
     /// each time the queue is pumped with an untranscribed note at its head.
@@ -218,7 +236,8 @@ fn finish(daemon: Daemon, gate: &Gate, dir: &Path) {
 #[tokio::test]
 async fn a_note_holds_up_its_own_room_only() {
     let (hs, dir, gate, mut daemon) = voice_daemon("safehoused-voice-other-rooms").await;
-    hs.post_with(note("$note"), human("$there", None, "same response"));
+    let audio = note("$note");
+    hs.post_with(audio.clone(), human("$there", None, "same response"));
     hs.post(human("$after", None, "after"));
     daemon.sync_until_caught_up(&hs).await;
     assert_eq!(daemon.bodies().await, pairs(&[("$there", "same response")]));
@@ -234,6 +253,7 @@ async fn a_note_holds_up_its_own_room_only() {
 
     gate.release();
     daemon.sync_until_mail(3).await;
+    daemon.assert_note_attachment(&audio, "voice.ogg").await;
     assert_eq!(
         daemon.bodies().await,
         pairs(&[("$note", HEARD), ("$after", "after"), ("$later", "later")])
@@ -345,7 +365,8 @@ async fn a_restart_without_transcription_delivers_the_queue_before_new_mail() {
     let (hs, dir, gate, mut daemon) = voice_daemon("safehoused-voice-disabled").await;
     hs.post(human("$one", None, "one"));
     hs.post(human("$two", None, "two"));
-    hs.post(note("$note"));
+    let audio = note("$note");
+    hs.post(audio.clone());
     hs.post(human("$behind", None, "behind"));
     hs.post(human("$last", None, "last"));
     let reads = daemon.queue_reads().await;
@@ -376,6 +397,7 @@ async fn a_restart_without_transcription_delivers_the_queue_before_new_mail() {
     let mut daemon = Daemon::start(&hs, &dir).await;
     // The first event found the queue; the second did not have to ask.
     assert_eq!(daemon.queue_reads().await, 1);
+    daemon.assert_note_attachment(&audio, "voice.ogg").await;
     assert_eq!(
         daemon.bodies().await,
         pairs(&[
@@ -599,7 +621,8 @@ async fn queued_audio_keeps_the_edit_and_rechecks_for_stored_transcripts() {
     // The worker reports the filename it received when the file is too large.
     edit["content"]["info"] = json!({"size": transcribe::DEFAULT_MAX_BYTES + 1});
     hs.post(edit.clone());
-    hs.post(note("$saved"));
+    let audio = note("$saved");
+    hs.post(audio.clone());
     hs.post(human("$after", None, "after"));
 
     // Stop between routing the response and pumping the queue.
@@ -630,6 +653,8 @@ async fn queued_audio_keeps_the_edit_and_rechecks_for_stored_transcripts() {
     };
     assert!(voice.persist("$saved", &saved).await);
     daemon.sync_until_mail(3).await;
+    daemon.assert_note_attachment(&edit, "corrected.ogg").await;
+    daemon.assert_note_attachment(&audio, "voice.ogg").await;
     let bodies = daemon.bodies().await;
     assert_eq!(bodies[0].0, "$edit");
     assert!(bodies[0].1.ends_with(") corrected.ogg"), "{bodies:?}");

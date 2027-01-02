@@ -15,7 +15,7 @@ use std::{
 
 use matrix_sdk::Client;
 use matrix_sdk_store_encryption::StoreCipher;
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
 use crate::{
@@ -219,31 +219,11 @@ pub(crate) async fn read_voice_notes(
     echo_voice_notes(offline_client().await, false, runs)
 }
 
-/// A test-fixture `Envelope` with the four fields every caller varies
-/// (`from`/`to`/`kind`/`body`) parameterized and the rest defaulted —
-/// `v: 1`, `task_id: None`, `wake: None`, `meta: None`. This is the shape
-/// shared by `egress.rs`, `envelope.rs`, `mailbox.rs`, and `rpc.rs`'s
-/// `#[cfg(test)]`-only `Envelope` builders, consolidated here (#140) so a
-/// future change to `Envelope`'s shape needs updating in one place instead
-/// of five.
-///
-/// Callers needing a non-default `task_id` or `meta` should use
-/// struct-update syntax against this constructor (e.g.
-/// `Envelope { meta, ..envelope(...) }`) rather than this function growing
-/// more parameters.
+/// Shared test fixture (#140) with the defaults from [`Envelope::new`].
+/// Override optional fields with struct update syntax, e.g.
+/// `Envelope { meta, ..envelope(...) }`.
 pub(crate) fn envelope(from: &str, to: &str, kind: &str, body: &str) -> Envelope {
-    Envelope {
-        v: 1,
-        from: from.to_owned(),
-        to: to.to_owned(),
-        kind: kind.to_owned(),
-        task_id: None,
-        body: body.to_owned(),
-        wake: None,
-        meta: None,
-        in_reply_to: None,
-        extra: Map::new(),
-    }
+    Envelope::new(from, to, kind, body)
 }
 
 /// A fixture `completion-v1` payload shared by `egress.rs`'s and `rpc.rs`'s

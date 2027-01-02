@@ -1688,6 +1688,10 @@ pub(super) async fn read_messages(
         // into, before anything below looks at the body, exactly as live
         // delivery reads it.
         let replaces = envelope::apply_correction(&mut content);
+        let event_id = parsed.get("event_id").and_then(Value::as_str);
+        if let Some(body) = event_id.and_then(|id| transcripts.get(id)) {
+            transcribe::apply_body(&mut content, body);
+        }
         let mut message = json!({
             "event_id": parsed.get("event_id"),
             "sender": sender,
@@ -1699,12 +1703,6 @@ pub(super) async fn read_messages(
         // `fetch_media` when it needs them.
         if let Some(a) = envelope::attachment_from_content(&content) {
             obj.insert("attachment".into(), a);
-        }
-        let event_id = parsed.get("event_id").and_then(Value::as_str);
-        // #231: fold in the stored voice-note body after the attachment is
-        // described (from the original content) and before synthesis.
-        if let Some(body) = event_id.and_then(|id| transcripts.get(id)) {
-            transcribe::apply_body(&mut content, body);
         }
         // #224: a top-level `thread_root` is emitted only when the event
         // carries an `m.thread` relation with a string root id, so a thread
@@ -9821,7 +9819,7 @@ mod tests {
         .unwrap();
         assert_eq!(body_of(&rows[0]), "🎙 (voice note, 0:42) ship it");
         // The attachment is still described from the original event.
-        assert!(rows[0].get("attachment").is_some(), "{}", rows[0]);
+        assert_eq!(rows[0]["attachment"]["name"], "voice-message-recording.ogg");
         assert!(rx.try_recv().is_err(), "a stored note is not queued");
     }
 

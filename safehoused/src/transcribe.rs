@@ -499,28 +499,17 @@ impl Transcription {
     }
 }
 
-/// Fold an outcome into the event `content` that envelope synthesis will read,
-/// in place. Kept here (rather than inline in `on_message`) so the rewrite
-/// itself is unit-testable without a `Client` or a homeserver.
-///
-/// Rewrites `body`, and drops `formatted_body`/`format`: an `m.audio` event's
-/// HTML caption, if any, described the *file*, and leaving it would have
-/// `envelope::matrix_meta_from_content` hand agents markup that contradicts
-/// the body they were given. Nothing else about the content is touched — the
-/// `url`/`file`/`info` keys stay exactly as the sender wrote them, and the
-/// original room event is of course never modified at all.
-pub fn apply_to_content(content: &mut Value, outcome: &Transcription) {
-    apply_body(content, outcome.body());
-}
-
-/// [`apply_to_content`] for a body that was transcribed earlier and stored
-/// (#231): the `read` op and a replayed live event fold the stored body in
-/// exactly the way a fresh outcome is folded in.
+/// Apply a fresh or stored transcription outcome to the local copy of an
+/// audio event. Without an explicit `filename`, the sender's `body` names the
+/// attachment. Keep that name for both `check` and `read` (#643), and drop
+/// the old HTML caption so it cannot contradict the new envelope body.
 pub fn apply_body(content: &mut Value, body: &str) {
     let Some(map) = content.as_object_mut() else {
         return;
     };
-    map.insert("body".to_owned(), Value::String(body.to_owned()));
+    let original = map.insert("body".to_owned(), Value::String(body.to_owned()));
+    map.entry("filename")
+        .or_insert(original.unwrap_or_default());
     map.remove("formatted_body");
     map.remove("format");
 }
@@ -1670,9 +1659,10 @@ mod tests {
             })
             .await;
         let mut content = audio_content();
-        apply_to_content(&mut content, &outcome);
+        apply_body(&mut content, outcome.body());
 
         assert_eq!(content["body"], "🎙 (voice note, 0:42) ship the thing");
+        assert_eq!(content["filename"], "Voice message.ogg");
         // The file's HTML caption must not survive — it would contradict the
         // body agents were handed (#194's matrix meta reads it).
         assert!(content.get("formatted_body").is_none());
@@ -1692,11 +1682,27 @@ mod tests {
             .transcribe(&voice_note(Some(41_500), None), || fetch_ok(b"audio"))
             .await;
         let mut content = audio_content();
-        apply_to_content(&mut content, &outcome);
+        apply_body(&mut content, outcome.body());
 
+        assert_eq!(content["filename"], "Voice message.ogg");
         let body = content["body"].as_str().unwrap();
         assert!(body.contains("Voice message.ogg"), "{body}");
         assert!(body.contains("transcription failed"), "{body}");
+    }
+
+    #[test]
+    fn apply_body_preserves_filename_precedence_and_the_unicode_name_limit() {
+        let mut content = audio_content();
+        content["body"] = json!("🎵".repeat(201));
+        let mut named = content.clone();
+        named["filename"] = json!("recording.ogg");
+
+        let capped = "🎵".repeat(200);
+        for (mut audio, expected) in [(content, capped.as_str()), (named, "recording.ogg")] {
+            apply_body(&mut audio, "🎙 (audio) words");
+            let attachment = crate::envelope::attachment_from_content(&audio).unwrap();
+            assert_eq!(attachment["name"], expected);
+        }
     }
 
     #[test]

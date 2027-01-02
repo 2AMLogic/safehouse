@@ -52,9 +52,13 @@ mod guard;
 mod media;
 mod send_image;
 
+#[cfg(test)]
+#[path = "../tests/common/media_fixture.rs"]
+mod media_fixture;
+
 use std::{
     env,
-    io::{BufRead, BufReader, BufWriter, IsTerminal, Write},
+    io::{BufRead, BufReader, BufWriter, ErrorKind, IsTerminal, Write},
     path::{Path, PathBuf},
 };
 
@@ -633,13 +637,26 @@ fn build_cli_op(sub: &str, flags: Result<Flags<'_>>) -> Result<Option<CliCommand
             // Taken back out of the op: the path is the shim's, not the daemon's.
             if let Some(Value::String(path)) = op.as_object_mut().and_then(|op| op.remove("output"))
             {
-                // Refused here, before the daemon downloads anything. The
-                // write itself is create-new too (`media.rs`), so a file that
+                // Refused here, before the daemon downloads anything. It is
+                // the name that must be free, so the entry itself is looked
+                // at and a link is not followed (#657): one that dangles or
+                // loops leads to no file and still holds the name. The write
+                // itself is create-new too (`media.rs`), so an entry that
                 // appears in between is still left alone.
-                anyhow::ensure!(
-                    !Path::new(&path).exists(),
-                    "fetch-media: refusing to overwrite {path}, which already exists"
-                );
+                match std::fs::symlink_metadata(&path) {
+                    Ok(_) => {
+                        bail!("fetch-media: refusing to overwrite {path}, which already exists")
+                    }
+                    // Free, or under a directory that is missing, which the
+                    // write reports.
+                    Err(err) if err.kind() == ErrorKind::NotFound => {}
+                    // Not known to be free. Said now, with the path, and
+                    // not after a download.
+                    Err(err) => {
+                        return Err(err)
+                            .with_context(|| format!("fetch-media: checking --output {path}"))
+                    }
+                }
                 output = Some(PathBuf::from(path));
             }
             op
@@ -2711,6 +2728,7 @@ mod tests {
 
     // ---- opening an attachment (#366) ---------------------------------------
 
+    use crate::media_fixture::fresh_base;
     use base64::Engine as _;
     use std::os::unix::fs::PermissionsExt;
 
@@ -2773,7 +2791,7 @@ mod tests {
 
     #[test]
     fn fetch_media_output_is_the_shims_business_and_never_reaches_the_daemon() {
-        let scratch = tempfile::tempdir().unwrap();
+        let scratch = fresh_base();
         let output = scratch.path().join("new.png");
         let command = cli_command(
             "fetch-media",
@@ -2789,7 +2807,7 @@ mod tests {
     /// daemon never downloads an attachment that cannot be written.
     #[test]
     fn fetch_media_cli_refuses_to_overwrite_before_calling_the_daemon() {
-        let scratch = tempfile::tempdir().unwrap();
+        let scratch = fresh_base();
         let output = scratch.path().join("keep.png");
         std::fs::write(&output, b"original").unwrap();
 
@@ -2804,29 +2822,119 @@ mod tests {
         assert_eq!(std::fs::read(&output).unwrap(), b"original");
     }
 
+    /// Two links that lead to no file: one dangles and one names itself. Each
+    /// still holds its name, which only a look at the entry itself shows.
+    fn links_to_no_file(dir: &Path) -> [PathBuf; 2] {
+        [("dangling.png", "missing.png"), ("loop.png", "loop.png")].map(|(name, target)| {
+            let link = dir.join(name);
+            std::os::unix::fs::symlink(target, &link).unwrap();
+            assert!(!link.exists(), "{name} leads to a file");
+            link
+        })
+    }
+
+    /// #657: the name is what must be free, so a link that leads to no file
+    /// is refused as a file is, before the socket is opened. The daemon used
+    /// to download the whole attachment first. The link stays as it was.
+    #[test]
+    fn fetch_media_cli_refuses_an_output_link_that_leads_to_no_file() {
+        let scratch = fresh_base();
+        for link in links_to_no_file(scratch.path()) {
+            let target = std::fs::read_link(&link).unwrap();
+
+            let err = cli_command(
+                "fetch-media",
+                &["--event-id", "$x:e", "--output", link.to_str().unwrap()],
+            )
+            .unwrap_err()
+            .to_string();
+
+            assert_eq!(
+                err,
+                format!(
+                    "fetch-media: refusing to overwrite {}, which already exists",
+                    link.display()
+                )
+            );
+            assert_eq!(std::fs::read_link(&link).unwrap(), target);
+        }
+        assert_eq!(entries(scratch.path()), ["dangling.png", "loop.png"]);
+    }
+
     /// A repeated `--output` keeps its last value, the only one checked, and
-    /// neither value stays in the op.
+    /// neither value stays in the op. That holds whatever has taken the name.
     #[test]
     fn fetch_media_checks_only_the_last_output_and_sends_neither() {
-        let scratch = tempfile::tempdir().unwrap();
-        let (taken, free) = (
+        let scratch = fresh_base();
+        let (file, free) = (
             scratch.path().join("keep.png"),
             scratch.path().join("new.png"),
         );
-        std::fs::write(&taken, b"original").unwrap();
+        std::fs::write(&file, b"original").unwrap();
+        let [dangling, looping] = links_to_no_file(scratch.path());
         let build = |first: &Path, last: &Path| {
             let (first, last) = (first.to_str().unwrap(), last.to_str().unwrap());
             let flags = ["--event-id", "$e:x", "--output", first, "--output", last];
             cli_command("fetch-media", &flags)
         };
 
-        let command = build(&taken, &free).unwrap().unwrap();
-        assert_eq!(command.op, json!({"op": "fetch_media", "event_id": "$e:x"}));
-        assert_eq!(command.output.as_deref(), Some(free.as_path()));
+        for taken in [&file, &dangling, &looping] {
+            let command = build(taken, &free).unwrap().unwrap();
+            assert_eq!(command.op, json!({"op": "fetch_media", "event_id": "$e:x"}));
+            assert_eq!(command.output.as_deref(), Some(free.as_path()));
 
-        let err = build(&free, &taken).unwrap_err().to_string();
-        assert!(err.contains("refusing to overwrite"), "{err}");
-        assert_eq!(std::fs::read(&taken).unwrap(), b"original");
+            let err = build(&free, taken).unwrap_err().to_string();
+            assert!(err.contains("refusing to overwrite"), "{taken:?}: {err}");
+        }
+        assert_eq!(std::fs::read(&file).unwrap(), b"original");
+        assert_eq!(
+            entries(scratch.path()),
+            ["dangling.png", "keep.png", "loop.png"]
+        );
+    }
+
+    /// Only a name found to be absent counts as free. Under a directory that
+    /// is missing it is passed on, and the write reports it as before. Any
+    /// other failure to look is reported here with the path, so the daemon is
+    /// not asked for an attachment that has nowhere to go.
+    #[test]
+    fn fetch_media_cli_reports_an_output_it_cannot_check() {
+        let scratch = fresh_base();
+        let build = |output: &Path| {
+            let flags = ["--event-id", "$e:x", "--output", output.to_str().unwrap()];
+            cli_command("fetch-media", &flags)
+        };
+        let unchecked = |output: &Path| {
+            let err = build(output).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!("fetch-media: checking --output {}", output.display())
+            );
+            let cause = err.root_cause().downcast_ref::<std::io::Error>();
+            cause.expect("the error from the file system").kind()
+        };
+
+        let orphan = scratch.path().join("missing").join("new.png");
+        assert_eq!(build(&orphan).unwrap().unwrap().output, Some(orphan));
+
+        let file = scratch.path().join("keep.png");
+        std::fs::write(&file, b"original").unwrap();
+        assert_eq!(
+            unchecked(&file.join("new.png")),
+            std::io::ErrorKind::NotADirectory
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), b"original");
+
+        // Root may search any directory, so there is nothing to refuse.
+        if !rustix::process::geteuid().is_root() {
+            let locked = scratch.path().join("locked");
+            std::fs::create_dir(&locked).unwrap();
+            let mode = |mode| std::fs::set_permissions(&locked, PermissionsExt::from_mode(mode));
+            mode(0o000).unwrap();
+            let kind = unchecked(&locked.join("new.png"));
+            mode(0o700).unwrap();
+            assert_eq!(kind, std::io::ErrorKind::PermissionDenied);
+        }
     }
 
     /// #366, against a stub daemon: the tool asks for that `event_id` (and
@@ -2914,7 +3022,7 @@ mod tests {
 
     #[test]
     fn undelivered_fetch_media_removes_automatic_files() {
-        let scratch = tempfile::tempdir().unwrap();
+        let scratch = fresh_base();
         let frame = fetch_media_frame(1, json!({"event_id": "$shot:example.org"}));
         let pdf = media_reply("application/pdf", "report.pdf", b"%PDF-1.7");
         let long = media_reply(
@@ -2990,7 +3098,7 @@ mod tests {
                 media_reply("application/pdf", "../../report.pdf", pdf),
             ],
         );
-        let scratch = tempfile::tempdir().unwrap();
+        let scratch = fresh_base();
         let output = scratch.path().join("report.pdf");
 
         let command = cli_command(
@@ -3085,7 +3193,7 @@ mod tests {
                 &env.socket,
                 vec![json!({"ok": true, "ops": ["fetch_media"]}), reply],
             );
-            let scratch = tempfile::tempdir().unwrap();
+            let scratch = fresh_base();
             let output = scratch.path().join("out.bin");
             let command = cli_command(
                 "fetch-media",
