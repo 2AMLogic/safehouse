@@ -154,45 +154,12 @@ fn a_command_that_exits_without_calling_fails_its_daemon_with_its_output() {
     }
 }
 
-/// Where a flag may stand, each word is still the request it always was:
-/// alone (as `scripts/test-install-binaries.sh` runs `--version`), after a
-/// subcommand, and after that subcommand's flags.
-#[test]
-fn help_and_version_are_answered_wherever_a_flag_may_stand() {
-    let dir = tempdir().unwrap();
-    let socket = dir.path().join("daemon.sock");
-    let listener = UnixListener::bind(&socket).unwrap();
-
-    for (word, is_help) in [
-        ("--help", true),
-        ("-h", true),
-        ("--version", false),
-        ("-V", false),
-    ] {
-        for args in [
-            vec![word],
-            vec!["leave", word],
-            vec!["read", "--room", "fleet", "--limit", "5", word],
-            vec!["send", "--to", "*", "--body", "--other", "--wake", word],
-            // What else is wrong with the line does not matter, as before.
-            vec!["send", word, "--bogus"],
-            vec!["read", "--bogus", word],
-            vec!["not-a-subcommand", "--room", word],
-        ] {
-            let output = run(&socket, &args);
-            if is_help {
-                assert_help(&output, &args);
-            } else {
-                assert_version(&output, &args);
-            }
-        }
-    }
-    assert_no_connection(&listener);
-}
-
 /// The invention firewall (#181) lets a request through, since it reaches no
 /// room, and refuses everything else before a flag is acted on: it comes
 /// before a mistake in the arguments is reported and before a file is read.
+/// Each word is a request alone (as `scripts/test-install-binaries.sh` runs
+/// `--version`) and after a subcommand, whatever else is wrong with the line.
+/// The parser's own test in `main.rs` covers every place a request may stand.
 #[test]
 fn a_denied_directory_answers_help_and_version_and_refuses_the_rest() {
     let dir = tempdir().unwrap();
@@ -215,13 +182,17 @@ fn a_denied_directory_answers_help_and_version_and_refuses_the_rest() {
 
     for args in [
         &["--help"][..],
+        &["-h"],
+        &["leave", "--help"],
         &["read", "--room", "fleet", "--help"],
+        &["read", "--bogus", "--help"],
         &["leave", "--room", "fleet", "--reason", "done", "-h"],
     ] {
         assert_help(&run_denied(args), args);
     }
     for args in [
         &["--version"][..],
+        &["-V"],
         &["send", "--to", "*", "--body", "status?", "-V"],
     ] {
         assert_version(&run_denied(args), args);
