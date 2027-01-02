@@ -1616,6 +1616,10 @@ mod tests {
         let unread = mailbox.check("writer_agent", true, None).await.unwrap();
         let bodies: Vec<_> = unread.iter().map(|e| e.envelope.body.clone()).collect();
         assert_eq!(bodies, vec!["msg 0", "msg 1", "msg 2"]);
+        // #188: `more_available` only fires when a cap actually truncated the
+        // result; a backlog that fits under the default cap is fully drained.
+        assert!(!unread.more_available);
+        assert_eq!(unread.remaining, 0);
     }
 
     #[tokio::test]
@@ -1736,30 +1740,6 @@ mod tests {
         assert_eq!(rest.len(), 50);
         assert!(!rest.more_available);
         assert_eq!(rest.remaining, 0);
-    }
-
-    /// #188: a mailbox whose entire unread backlog fits under the default cap
-    /// must report `more_available: false` — the signal only fires when a cap
-    /// actually truncated the result, never unconditionally.
-    #[tokio::test]
-    async fn check_more_available_is_false_when_the_whole_backlog_fits() {
-        let mailbox = Mailbox::open_in_memory().unwrap();
-        for i in 0..3 {
-            mailbox
-                .deliver(
-                    "writer_agent",
-                    "!room:x",
-                    &format!("$event{i}"),
-                    "@robb:x",
-                    &env("@robb:x", "writer_agent", &format!("msg {i}")),
-                )
-                .await
-                .unwrap();
-        }
-        let unread = mailbox.check("writer_agent", true, None).await.unwrap();
-        assert_eq!(unread.len(), 3);
-        assert!(!unread.more_available);
-        assert_eq!(unread.remaining, 0);
     }
 
     async fn deliver_bodies(mailbox: &Mailbox, persona: &str, bodies: &[String]) {
