@@ -7,7 +7,6 @@
 use std::{
     fs,
     io::{BufRead, BufReader, Read},
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, ExitStatus, Stdio},
     sync::{Arc, Mutex},
@@ -15,11 +14,14 @@ use std::{
 };
 
 mod common;
+#[path = "common/media_fixture.rs"]
+mod media_fixture;
 #[path = "common/socket_worker.rs"]
 mod socket_worker;
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use common::{finish, shim};
+use media_fixture::fresh_base;
 use serde_json::{json, Value};
 use tempfile::{tempdir, TempDir};
 
@@ -366,15 +368,6 @@ fn media_daemon(refusal: Option<&str>) -> Daemon {
     })
 }
 
-/// A directory the shim agrees to save into whatever the umask here: it
-/// refuses one that another user could write to.
-fn scratch() -> TempDir {
-    tempfile::Builder::new()
-        .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir()
-        .unwrap()
-}
-
 /// `fetch-media` with `flags`, keeping what it saves by itself in `scratch`.
 fn fetch_media(daemon: &Daemon, scratch: &Path, flags: &[&str]) -> Command {
     let args = [&["fetch-media", "--event-id", "$pdf:x"], flags].concat();
@@ -389,7 +382,7 @@ fn fetch_media(daemon: &Daemon, scratch: &Path, flags: &[&str]) -> Command {
 fn fetch_media_prints_the_path_of_the_file_it_saved() {
     let daemon = media_daemon(None);
     let notice = {
-        let scratch = scratch();
+        let scratch = fresh_base();
         let healthy = run(fetch_media(&daemon, scratch.path(), &[]), Reader::Stays);
         assert!(healthy.status.success(), "{}", healthy.stderr);
         let notice = healthy.json()["untrusted_content"].clone();
@@ -399,7 +392,7 @@ fn fetch_media_prints_the_path_of_the_file_it_saved() {
     };
 
     for explicit in [false, true] {
-        let scratch = scratch();
+        let scratch = fresh_base();
         let output = scratch.path().join("report.pdf");
         let flags: &[&str] = if explicit {
             &["--output", output.to_str().unwrap()]
@@ -429,7 +422,7 @@ fn fetch_media_prints_the_path_of_the_file_it_saved() {
 fn a_fetch_media_refusal_is_printed_and_exits_1() {
     let diagnostic = r#"attachment type "application/zip" isn't served"#;
     let daemon = media_daemon(Some(diagnostic));
-    let scratch = scratch();
+    let scratch = fresh_base();
     let output = scratch.path().join("out.bin");
     let healthy = run(
         fetch_media(
@@ -461,7 +454,7 @@ fn a_fetch_media_refusal_is_printed_and_exits_1() {
 #[test]
 fn a_fetch_media_that_cannot_be_written_out_removes_its_own_file() {
     let daemon = media_daemon(None);
-    let scratch = scratch();
+    let scratch = fresh_base();
     let mut command = fetch_media(&daemon, scratch.path(), &[]);
     command.stdout(unread_pipe());
     let run = run(command, Reader::GoneBeforeStart);
