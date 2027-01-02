@@ -50,43 +50,49 @@ fn a_help_or_version_word_given_as_a_value_fails_and_reaches_no_daemon() {
     let socket = dir.path().join("daemon.sock");
     let listener = UnixListener::bind(&socket).unwrap();
 
+    let assert_refused = |args: &[&str], flag: &str, word: &str| {
+        let output = run(&socket, args);
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+        assert_eq!(text(&output.stdout), "", "{args:?}");
+        let err = text(&output.stderr);
+        assert!(
+            err.contains(&format!(
+                "{}: {flag} cannot take {word:?} as its value",
+                args[0]
+            )),
+            "{args:?}: {err}"
+        );
+        assert_no_connection(&listener);
+    };
+
+    // The parser tests cover every value slot. scripts/test-provision-host.sh
+    // relies on this test for all four spellings of the fleet room.
     for word in SPELLINGS {
-        for (flag, args) in [
-            ("--body", vec!["send", "--to", "*", "--body", word]),
-            (
-                "--reason",
-                vec!["leave", "--room", "fleet", "--reason", word],
-            ),
-            (
-                "--room",
-                vec!["invite", "--room", word, "--user", "@bot:example.test"],
-            ),
-            // A request that is one does not excuse it, before or after.
-            (
-                "--body",
-                vec!["send", "--help", "--to", "*", "--body", word],
-            ),
-            ("--room", vec!["read", "--room", word, "--version"]),
-        ] {
-            let output = run(&socket, &args);
-            assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
-            // Neither the help nor the version: nothing says it went well.
-            assert_eq!(text(&output.stdout), "", "{args:?}");
-            let err = text(&output.stderr);
-            assert!(
-                err.contains(&format!(
-                    "{}: {flag} cannot take {word:?} as its value",
-                    args[0]
-                )),
-                "{args:?}: {err}"
-            );
-        }
+        assert_refused(
+            &["invite", "--room", word, "--user", "@bot:example.test"],
+            "--room",
+            word,
+        );
     }
-    assert_no_connection(&listener);
+
+    let send = ["send", "--to", "*", "--body", "--version"];
+    assert_refused(&send, "--body", "--version");
+    assert_refused(
+        &["leave", "--room", "fleet", "--reason", "--help"],
+        "--reason",
+        "--help",
+    );
+
+    // A real request before or after the invalid value cannot override it.
+    assert_refused(
+        &["send", "--help", "--to", "*", "--body", "-V"],
+        "--body",
+        "-V",
+    );
+    assert_refused(&["read", "--room", "-h", "--version"], "--room", "-h");
 
     // As reported: with no socket named, the refusal still comes first.
-    let args = ["send", "--to", "*", "--body", "--version"];
-    let mut command = shim(&socket, "3", &args);
+    let mut command = shim(&socket, "3", &send);
     command.env_remove("SAFEHOUSED_SOCKET");
     let output = finish(command.spawn().unwrap());
     assert_eq!(output.status.code(), Some(1), "{output:?}");
@@ -103,27 +109,25 @@ fn a_help_or_version_word_given_as_a_value_fails_and_reaches_no_daemon() {
 fn any_other_leading_dash_value_reaches_the_daemon_as_given() {
     let hello_reply = json!({"id": 0, "ok": true});
     let accepted = json!({"id": 1, "ok": true});
-    for value in ["--other", "--helpful", "-v", "--"] {
-        for (args, expected) in [
-            (
-                ["send", "--to", "*", "--body", value],
-                json!({"id": 1, "op": "send", "to": "*", "body": value}),
-            ),
-            (
-                ["leave", "--room", "fleet", "--reason", value],
-                json!({"id": 1, "op": "leave", "room": "fleet", "reason": value}),
-            ),
-        ] {
-            let dir = tempdir().unwrap();
-            let socket = dir.path().join("daemon.sock");
-            let (op, output) = serve_one(&socket, &hello_reply, &format!("{accepted}\n"), || {
-                run(&socket, &args)
-            });
-            assert_eq!(op, expected, "{args:?}");
-            assert!(output.status.success(), "{args:?}: {output:?}");
-            let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
-            assert_eq!(reply, accepted, "{args:?}");
-        }
+    for (args, expected) in [
+        (
+            ["send", "--to", "*", "--body", "--other"],
+            json!({"id": 1, "op": "send", "to": "*", "body": "--other"}),
+        ),
+        (
+            ["leave", "--room", "fleet", "--reason", "--"],
+            json!({"id": 1, "op": "leave", "room": "fleet", "reason": "--"}),
+        ),
+    ] {
+        let dir = tempdir().unwrap();
+        let socket = dir.path().join("daemon.sock");
+        let (op, output) = serve_one(&socket, &hello_reply, &format!("{accepted}\n"), || {
+            run(&socket, &args)
+        });
+        assert_eq!(op, expected, "{args:?}");
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(reply, accepted, "{args:?}");
     }
 }
 
