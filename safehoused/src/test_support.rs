@@ -1,6 +1,6 @@
 //! Shared `#[cfg(test)]`-only helpers used by more than one module's test
 //! suite. Consolidated here so the collision-avoidance rationale in
-//! [`tempdir`] lives in exactly one place instead of drifting between
+//! [`tempdir_in`] lives in exactly one place instead of drifting between
 //! per-module copies (#105).
 
 pub(crate) mod refused;
@@ -31,11 +31,18 @@ use crate::{
 // In a file of their own, with no imports from the daemon, so that
 // `tests/state_dir_lock.rs` and `tests/first_login_failure.rs` can compile
 // the same file (#745, #857). That file owns `Scratch` too; what only the
-// daemon's own tests do with it is an inherent impl here, because a method
-// no integration test calls is dead code in its crate (#1063).
+// daemon's own tests use is here, because an item no integration test reaches
+// is dead code in its crate (#1063).
 mod scratch_dir;
-use scratch_dir::tempdir_in;
-pub(crate) use scratch_dir::{tempdir, Scratch};
+pub(crate) use scratch_dir::Scratch;
+use scratch_dir::{temp_root, tempdir_in};
+
+/// A fresh directory under the OS temp dir, named and made as [`tempdir_in`]
+/// does, for a test that removes it itself. [`Scratch::new`] is the same
+/// directory with an owner.
+pub(crate) fn tempdir(prefix: &str) -> PathBuf {
+    tempdir_in(&temp_root(), prefix)
+}
 
 /// Counts the calling thread's allocator requests, so a test can pin how
 /// many a piece of work makes without seeing the tests running beside it
@@ -81,12 +88,6 @@ pub(crate) fn allocations() -> usize {
 }
 
 impl Scratch {
-    /// A fresh directory under `root`, for a fixture whose paths must stay
-    /// short (a Unix socket address).
-    pub(crate) fn new_in(root: &Path, prefix: &str) -> Self {
-        Self(tempdir_in(root, prefix))
-    }
-
     /// The path of `name` inside the directory. Creates nothing.
     pub(crate) fn join(&self, name: impl AsRef<Path>) -> PathBuf {
         self.path().join(name)
