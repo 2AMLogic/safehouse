@@ -44,12 +44,15 @@ pub const SUPPORTED_VERSION: u32 = 1;
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug)]
 pub enum Inbound {
-    /// A supported-version envelope, or one synthesized for a human message
-    /// (§5), plus — when a human's leading `@token` failed to resolve to any
-    /// locally-known persona — the raw token as typed (`Some("typo-agent")`).
-    /// Messages that already carried an envelope (agent traffic) never
-    /// produce a token. Safe to dispatch to local agents.
-    Envelope(Envelope, Option<String>),
+    /// A supported envelope or one synthesized for a human message (§5).
+    /// Safe to dispatch to local agents.
+    Envelope {
+        env: Envelope,
+        /// The raw token for the §5.1 ack when a human's leading `@token`
+        /// failed to resolve to a local persona (e.g. `Some("typo-agent")`).
+        unknown_persona: Option<String>,
+        addressing: Addressing,
+    },
     /// The event carried an `org.safehouse.envelope` whose `v` this daemon does
     /// not support (§7.2, §9). The receiver MUST NOT dispatch or guess-parse
     /// it; the caller logs it and surfaces it to the human instead. Carries the
@@ -57,7 +60,8 @@ pub enum Inbound {
     UnsupportedVersion(u64),
 }
 
-/// Where replay can look for evidence of the original recipient.
+/// How the recipient was determined, for startup replay and history reads.
+#[derive(Clone, Debug)]
 pub(crate) enum Addressing {
     Carried,
     HumanExplicit,
@@ -1073,12 +1077,8 @@ pub fn thread_relation(root_event_id: &str, latest_event_id: &str) -> Value {
 /// to human-message synthesis. Guessing would let a future `v: 2` envelope be
 /// dispatched as though the daemon user were a human speaker.
 ///
-/// The [`Inbound::Envelope`] variant carries, alongside the resolved envelope,
-/// the raw `@token` as typed when a human's leading `@token` failed to
-/// resolve to any locally-known persona (`Some("typo-agent")`). Messages that
-/// already carried an envelope (agent traffic) never produce a token — the
-/// caller uses it to post the visible ack §5.1 requires; silent misdelivery
-/// is explicitly disallowed there.
+/// [`Inbound::Envelope`] records how the recipient was determined. Only human
+/// messages can also yield an unknown persona token for the visible §5.1 ack.
 ///
 /// `thread_agent` is the persona the caller has already resolved (from its
 /// own thread-tracking state) as "the agent for the thread this event
@@ -1094,15 +1094,6 @@ pub fn from_event_json(
     personas: &[String],
     thread_agent: Option<&str>,
 ) -> Inbound {
-    from_event_json_with_addressing(content, sender, personas, thread_agent).0
-}
-
-pub(crate) fn from_event_json_with_addressing(
-    content: &Value,
-    sender: &str,
-    personas: &[String],
-    thread_agent: Option<&str>,
-) -> (Inbound, Addressing) {
     if let Some(raw) = content.get(ENVELOPE_KEY) {
         // Read `v` before attempting to interpret the rest. An envelope with a
         // present-but-unsupported integer `v` is never guess-parsed and never
@@ -1110,7 +1101,7 @@ pub(crate) fn from_event_json_with_addressing(
         // another daemon, never from Element (§5).
         if let Some(v) = raw.get("v").and_then(Value::as_u64) {
             if v != u64::from(SUPPORTED_VERSION) {
-                return (Inbound::UnsupportedVersion(v), Addressing::Carried);
+                return Inbound::UnsupportedVersion(v);
             }
         }
         // Supported version (or a malformed envelope with no integer `v`):
@@ -1144,7 +1135,11 @@ pub(crate) fn from_event_json_with_addressing(
                     env.meta = None;
                 }
             }
-            return (Inbound::Envelope(env, None), Addressing::Carried);
+            return Inbound::Envelope {
+                env,
+                unknown_persona: None,
+                addressing: Addressing::Carried,
+            };
         }
     }
     let body = content
@@ -1153,7 +1148,11 @@ pub(crate) fn from_event_json_with_addressing(
         .unwrap_or_default();
     let (env, unknown_persona, addressing) =
         synthesize_for_human(sender, body, personas, thread_agent);
-    (Inbound::Envelope(env, unknown_persona), addressing)
+    Inbound::Envelope {
+        env,
+        unknown_persona,
+        addressing,
+    }
 }
 
 /// §5 synthesis, in priority order: §5.1 explicit `@token` address, §5.2
@@ -1264,13 +1263,17 @@ mod tests {
     fn supported_version_parses_to_envelope() {
         let content = envelope_content(u64::from(SUPPORTED_VERSION));
         match from_event_json(&content, "@robb:safehouse.local", &personas(), None) {
-            Inbound::Envelope(env, unknown) => {
+            Inbound::Envelope {
+                env,
+                unknown_persona,
+                addressing: Addressing::Carried,
+            } => {
                 assert_eq!(env.v, SUPPORTED_VERSION);
                 assert_eq!(env.from, "writer_agent");
                 assert_eq!(env.to, "research_agent");
                 assert_eq!(env.kind, "handoff");
                 assert_eq!(env.body, "confirm sources");
-                assert!(unknown.is_none());
+                assert!(unknown_persona.is_none());
             }
             other => panic!("expected Envelope, got {other:?}"),
         }
@@ -1302,13 +1305,17 @@ mod tests {
         let content =
             json!({ "msgtype": "m.text", "body": "@research-agent confirm the source list" });
         match from_event_json(&content, "@robb:safehouse.local", &personas(), None) {
-            Inbound::Envelope(env, unknown) => {
+            Inbound::Envelope {
+                env,
+                unknown_persona,
+                addressing: Addressing::HumanExplicit,
+            } => {
                 assert_eq!(env.v, SUPPORTED_VERSION);
                 assert_eq!(env.from, "@robb:safehouse.local");
                 assert_eq!(env.to, "research_agent");
                 assert_eq!(env.kind, "chat");
                 assert_eq!(env.body, "confirm the source list");
-                assert!(unknown.is_none());
+                assert!(unknown_persona.is_none());
             }
             other => panic!("expected Envelope, got {other:?}"),
         }
@@ -1318,11 +1325,15 @@ mod tests {
     fn unaddressed_human_message_broadcasts() {
         let content = json!({ "msgtype": "m.text", "body": "hmm, the timeline looks off" });
         match from_event_json(&content, "@robb:safehouse.local", &personas(), None) {
-            Inbound::Envelope(env, unknown) => {
+            Inbound::Envelope {
+                env,
+                unknown_persona,
+                addressing: Addressing::HumanImplicit,
+            } => {
                 assert_eq!(env.to, "*");
                 assert_eq!(env.kind, "chat");
                 assert_eq!(env.body, "hmm, the timeline looks off");
-                assert!(unknown.is_none());
+                assert!(unknown_persona.is_none());
             }
             other => panic!("expected Envelope, got {other:?}"),
         }
@@ -2103,14 +2114,18 @@ mod tests {
             }
         });
         match from_event_json(&content, "@robb:safehouse.local", &[], None) {
-            Inbound::Envelope(env, unknown) => {
+            Inbound::Envelope {
+                env,
+                unknown_persona,
+                ..
+            } => {
                 assert_eq!(env.v, 1);
                 assert_eq!(env.from, "writer_agent");
                 assert_eq!(env.to, "research_agent");
                 assert_eq!(env.kind, "handoff");
                 assert_eq!(env.task_id.as_deref(), Some("source_check"));
                 assert_eq!(env.body, "Need the source list confirmed.");
-                assert!(unknown.is_none());
+                assert!(unknown_persona.is_none());
             }
             other => panic!("expected Envelope, got {other:?}"),
         }
@@ -2134,7 +2149,7 @@ mod tests {
             }
         });
         match from_event_json(&content, "@robb:safehouse.local", &[], None) {
-            Inbound::Envelope(env, _unknown) => {
+            Inbound::Envelope { env, .. } => {
                 assert_eq!(env.wake, Some(true));
                 // And it survives round-tripping back out to event content.
                 let rendered = to_event_content(&env, None);
@@ -2154,7 +2169,7 @@ mod tests {
     fn synthesized_human_envelope_omits_wake_when_absent() {
         let content = json!({ "msgtype": "m.text", "body": "hmm" });
         match from_event_json(&content, "@robb:safehouse.local", &[], None) {
-            Inbound::Envelope(env, _unknown) => {
+            Inbound::Envelope { env, .. } => {
                 assert_eq!(env.wake, None);
                 let rendered = to_event_content(&env, None);
                 assert!(rendered[ENVELOPE_KEY].get("wake").is_none());
@@ -2173,12 +2188,16 @@ mod tests {
             ENVELOPE_KEY: { "v": 1, "from": "someone" }
         });
         match from_event_json(&content, "@robb:safehouse.local", &[], None) {
-            Inbound::Envelope(env, unknown) => {
+            Inbound::Envelope {
+                env,
+                unknown_persona,
+                addressing: Addressing::HumanImplicit,
+            } => {
                 assert_eq!(env.from, "@robb:safehouse.local");
                 assert_eq!(env.to, "*");
                 assert_eq!(env.kind, "chat");
                 assert_eq!(env.body, "hmm, the timeline looks off");
-                assert!(unknown.is_none());
+                assert!(unknown_persona.is_none());
             }
             other => panic!("expected Envelope, got {other:?}"),
         }
@@ -2188,7 +2207,7 @@ mod tests {
     fn from_event_json_no_body_field_defaults_to_empty() {
         let content = json!({});
         match from_event_json(&content, "@robb:safehouse.local", &[], None) {
-            Inbound::Envelope(env, _unknown) => {
+            Inbound::Envelope { env, .. } => {
                 assert_eq!(env.body, "");
                 assert_eq!(env.to, "*");
             }
@@ -2234,8 +2253,15 @@ mod tests {
         let content = handoff_with_extensions(1);
         let raw = content[ENVELOPE_KEY].clone();
         match from_event_json(&content, "@safehoused-hostb:server", &personas(), None) {
-            Inbound::Envelope(env, unknown) => {
-                assert!(unknown.is_none(), "agent traffic never yields a token");
+            Inbound::Envelope {
+                env,
+                unknown_persona,
+                ..
+            } => {
+                assert!(
+                    unknown_persona.is_none(),
+                    "agent traffic never yields a token"
+                );
                 assert_eq!(env.kind, "handoff");
                 assert_eq!(env.task_id.as_deref(), Some("source_check"));
                 assert_eq!(env.in_reply_to.as_deref(), Some("request_7"));
@@ -2272,7 +2298,7 @@ mod tests {
         });
         let raw = content[ENVELOPE_KEY].clone();
         match from_event_json(&content, "@safehoused-hostb:server", &personas(), None) {
-            Inbound::Envelope(env, _unknown) => {
+            Inbound::Envelope { env, .. } => {
                 assert!(env.extra.is_empty(), "{:?}", env.extra);
                 assert_eq!(env.in_reply_to.as_deref(), Some("request_7"));
                 assert_eq!(env.wake, Some(true));
@@ -2340,7 +2366,7 @@ mod tests {
     fn synthesized_envelopes_carry_no_extensions() {
         let content = json!({ "msgtype": "m.text", "body": "hmm" });
         match from_event_json(&content, "@robb:safehouse.local", &[], None) {
-            Inbound::Envelope(env, _unknown) => {
+            Inbound::Envelope { env, .. } => {
                 assert!(env.in_reply_to.is_none());
                 assert!(env.extra.is_empty());
                 assert_eq!(
@@ -2451,10 +2477,14 @@ mod tests {
             }
         });
         match from_event_json(&content, "@safehoused-hosta:server", &personas(), None) {
-            Inbound::Envelope(env, unknown) => {
+            Inbound::Envelope {
+                env,
+                unknown_persona,
+                ..
+            } => {
                 assert_eq!(env.from, "writer_agent");
                 assert_eq!(env.to, "does_not_exist");
-                assert!(unknown.is_none());
+                assert!(unknown_persona.is_none());
             }
             other => panic!("expected Envelope, got {other:?}"),
         }
@@ -2495,7 +2525,7 @@ mod tests {
             &personas(),
             thread_agent,
         ) {
-            Inbound::Envelope(env, _unknown) => env,
+            Inbound::Envelope { env, .. } => env,
             other => panic!("expected Envelope, got {other:?}"),
         }
     }
@@ -2631,8 +2661,12 @@ mod tests {
                 }
             }
             match from_event_json(&content, "@bot:example.org", &personas(), None) {
-                Inbound::Envelope(env, unknown) => {
-                    assert!(unknown.is_none());
+                Inbound::Envelope {
+                    env,
+                    unknown_persona,
+                    ..
+                } => {
+                    assert!(unknown_persona.is_none());
                     parsed.push(env);
                 }
                 other => panic!("{msgtype:?}: expected Envelope, got {other:?}"),
@@ -2651,7 +2685,7 @@ mod tests {
     fn from_event_json_synthesizes_from_human_notice() {
         let content = json!({ "msgtype": "m.notice", "body": "@research-agent check this" });
         match from_event_json(&content, "@alice:example.org", &personas(), None) {
-            Inbound::Envelope(env, _) => {
+            Inbound::Envelope { env, .. } => {
                 assert_eq!(env.to, "research_agent");
                 assert_eq!(env.body, "check this");
             }
@@ -2665,7 +2699,7 @@ mod tests {
             let mut content = completion_content(valid_completion_meta());
             content["msgtype"] = json!(msgtype);
             match from_event_json(&content, "@bot:example.org", &personas(), None) {
-                Inbound::Envelope(env, _) => {
+                Inbound::Envelope { env, .. } => {
                     assert_eq!(env.kind, "completion", "{msgtype}");
                     assert_eq!(env.meta.as_ref(), Some(&valid_completion_meta()));
                 }
@@ -2774,7 +2808,11 @@ mod tests {
     ) -> (Option<String>, Envelope, Option<String>) {
         let replaces = apply_correction(&mut content);
         match from_event_json(&content, "@robb:safehouse.local", &personas(), original_to) {
-            Inbound::Envelope(env, unknown) => (replaces, env, unknown),
+            Inbound::Envelope {
+                env,
+                unknown_persona,
+                ..
+            } => (replaces, env, unknown_persona),
             other => panic!("expected Envelope, got {other:?}"),
         }
     }
@@ -2991,8 +3029,12 @@ mod tests {
     fn completion_with_valid_meta_round_trips() {
         let content = completion_content(valid_completion_meta());
         let env = match from_event_json(&content, "@safehoused-hosta:server", &personas(), None) {
-            Inbound::Envelope(env, unknown) => {
-                assert!(unknown.is_none());
+            Inbound::Envelope {
+                env,
+                unknown_persona,
+                ..
+            } => {
+                assert!(unknown_persona.is_none());
                 env
             }
             other => panic!("expected Envelope, got {other:?}"),
@@ -3038,7 +3080,7 @@ mod tests {
             }
         });
         match from_event_json(&content, "@safehoused-hosta:server", &personas(), None) {
-            Inbound::Envelope(env, _unknown) => {
+            Inbound::Envelope { env, .. } => {
                 assert_eq!(env.kind, "chat");
                 assert!(env.meta.is_none());
                 // Prose body is untouched — the human still reads it.
@@ -3078,7 +3120,7 @@ mod tests {
         for meta in malformed {
             let content = completion_content(meta.clone());
             match from_event_json(&content, "@safehoused-hosta:server", &personas(), None) {
-                Inbound::Envelope(env, _unknown) => {
+                Inbound::Envelope { env, .. } => {
                     assert_eq!(env.kind, "chat", "meta {meta} should degrade");
                     assert!(env.meta.is_none(), "meta {meta} should be cleared");
                     assert_eq!(env.body, "Merged PR #42.");
@@ -3114,8 +3156,12 @@ mod tests {
         let content = completion_content(meta.clone());
         let raw = content[ENVELOPE_KEY].clone();
         match from_event_json(&content, "@safehoused-hosta:server", &personas(), None) {
-            Inbound::Envelope(env, unknown) => {
-                assert!(unknown.is_none());
+            Inbound::Envelope {
+                env,
+                unknown_persona,
+                ..
+            } => {
+                assert!(unknown_persona.is_none());
                 assert_eq!(env.kind, "completion");
                 assert_eq!(env.meta.as_ref(), Some(&meta));
                 assert_eq!(serde_json::to_value(&env).unwrap(), raw);
@@ -3220,8 +3266,15 @@ mod tests {
 
     fn ingest(content: &Value) -> Envelope {
         match from_event_json(content, "@safehoused-hosta:server", &personas(), None) {
-            Inbound::Envelope(env, unknown) => {
-                assert!(unknown.is_none(), "agent traffic never yields a token");
+            Inbound::Envelope {
+                env,
+                unknown_persona,
+                ..
+            } => {
+                assert!(
+                    unknown_persona.is_none(),
+                    "agent traffic never yields a token"
+                );
                 env
             }
             other => panic!("expected Envelope, got {other:?}"),

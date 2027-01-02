@@ -1305,14 +1305,13 @@ fn replay_thread_events(
             continue;
         }
         let thread_agent = threads.route_for(room_id, thread_root, replaces.as_deref());
-        let (inbound, addressing) = envelope::from_event_json_with_addressing(
-            &content,
-            sender,
-            personas,
-            thread_agent.as_deref(),
-        );
         // §7.2: the live path drops unsupported versions, so replay does too.
-        let envelope::Inbound::Envelope(mut env, _) = inbound else {
+        let envelope::Inbound::Envelope {
+            mut env,
+            addressing,
+            ..
+        } = envelope::from_event_json(&content, sender, personas, thread_agent.as_deref())
+        else {
             continue;
         };
         // A retained mailbox recipient can be an implicit reply to an old
@@ -1765,7 +1764,11 @@ async fn on_message(
         &registry.personas,
         thread_agent.as_deref(),
     ) {
-        envelope::Inbound::Envelope(env, unknown_persona) => (env, unknown_persona),
+        envelope::Inbound::Envelope {
+            env,
+            unknown_persona,
+            ..
+        } => (env, unknown_persona),
         envelope::Inbound::UnsupportedVersion(v) => {
             eprintln!(
                 "safehoused: ignoring unsupported envelope version {v} from {} in {} (event {event_id})",
@@ -3552,7 +3555,7 @@ mod replay_tests {
                 "x_trace": {"parent": {"id": 7}, "tags": ["a", "b"]},
             }
         });
-        let envelope::Inbound::Envelope(env, _) =
+        let envelope::Inbound::Envelope { env, .. } =
             envelope::from_event_json(&content, "@safehoused-hostb:x", &personas(), None)
         else {
             panic!("expected Envelope");
