@@ -149,47 +149,12 @@ mod tests {
     use crate::test_support::Scratch;
     use std::{
         os::unix::{fs::PermissionsExt, net::UnixListener},
-        sync::{Mutex, MutexGuard},
+        process::Command,
     };
 
     /// A scratch directory removed when the test ends.
     fn new_scratch() -> Scratch {
         Scratch::new("safehoused-state-test")
-    }
-
-    /// Pins the process umask to 022 — the common default, under which the
-    /// old code made a 755 directory and a 644 token file — so these tests
-    /// mean the same thing whatever umask `cargo test` was started under
-    /// (under 077 the creation test would pass without the fix). The umask
-    /// is process-wide, so the guard also serializes the tests that pin it;
-    /// a test elsewhere that creates a file meanwhile gets 022's ordinary
-    /// modes, and none of them asserts a mode it did not set itself.
-    struct Umask022 {
-        previous: libc::mode_t,
-        _serial: MutexGuard<'static, ()>,
-    }
-
-    impl Umask022 {
-        fn pin() -> Self {
-            static SERIAL: Mutex<()> = Mutex::new(());
-            let serial = SERIAL
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            // SAFETY: `umask` only swaps the calling process's file mode
-            // creation mask; it cannot fail and touches no memory.
-            let previous = unsafe { libc::umask(0o022) };
-            Self {
-                previous,
-                _serial: serial,
-            }
-        }
-    }
-
-    impl Drop for Umask022 {
-        fn drop(&mut self) {
-            // SAFETY: as in `pin`.
-            unsafe { libc::umask(self.previous) };
-        }
     }
 
     /// The permission bits in octal, so a failed assertion reads as a mode.
@@ -222,9 +187,41 @@ mod tests {
         state
     }
 
+    /// Runs the checks that depend on the umask in a child under 022, the common
+    /// default. Under an inherited 077, files would be private even if the
+    /// daemon forgot to ask for it. A umask is process-wide, so setting it here
+    /// would change the modes of files other tests create.
     #[test]
+    fn modes_are_right_under_the_common_umask() {
+        const CHILD: &str = "SAFEHOUSE_TEST_STATE_DIR_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            a_missing_state_dir_is_created_owner_only_and_the_session_written_at_0600();
+            a_leftover_loose_temp_file_does_not_lend_its_mode_to_the_session();
+            a_shared_socket_outside_state_dir_keeps_its_mode();
+            return;
+        }
+        let output = Command::new("/bin/sh")
+            .args(["-c", "umask 022 && exec \"$0\" \"$@\""])
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "state_dir::tests::modes_are_right_under_the_common_umask",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        // A filter that matches nothing also exits 0.
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "child under umask 022: {}\n{stdout}{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
     fn a_missing_state_dir_is_created_owner_only_and_the_session_written_at_0600() {
-        let _umask = Umask022::pin();
         let scratch = new_scratch();
         let parent = scratch.join("lib");
         let state = parent.join("safehoused");
@@ -258,7 +255,6 @@ mod tests {
 
     #[test]
     fn a_loose_state_dir_and_session_are_tightened_with_one_line_each() {
-        let _umask = Umask022::pin();
         let scratch = new_scratch();
         let state = loose_state(&scratch);
         let session = session_path(&state);
@@ -294,9 +290,7 @@ mod tests {
         assert_eq!(mode(&session), "600");
     }
 
-    #[test]
     fn a_leftover_loose_temp_file_does_not_lend_its_mode_to_the_session() {
-        let _umask = Umask022::pin();
         let scratch = new_scratch();
         let state = scratch.join("state");
         let _lock = crate::state_lock::StateDirLock::acquire(&state).unwrap();
@@ -316,9 +310,7 @@ mod tests {
         assert!(!tmp.exists());
     }
 
-    #[test]
     fn a_shared_socket_outside_state_dir_keeps_its_mode() {
-        let _umask = Umask022::pin();
         // A long TMPDIR can exceed the Unix socket address limit before bind().
         let scratch = Scratch::new_in(Path::new("/tmp"), "sh-sock");
         // The operator's `socket_path`, deliberately reachable by other users.
