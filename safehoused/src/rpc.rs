@@ -4053,8 +4053,7 @@ mod tests {
     /// copy made while the request is alive can never share one.
     #[test]
     fn build_send_envelope_validates_meta_and_sends_it_whole() {
-        let mut meta = crate::test_support::completion_meta();
-        meta["visibility"] = json!("public");
+        let mut meta = crate::test_support::public_completion_meta();
         meta["x_trace"] = json!({"parent": {"id": 7}, "tags": ["a", "b"]});
         let mut req = json!({"to": "*", "body": "shipped it", "type": "completion", "meta": meta});
         let body_buffer = req["body"].as_str().unwrap().as_ptr();
@@ -9627,8 +9626,7 @@ mod tests {
     async fn a_completion_sent_over_the_socket_reaches_the_room_whole() {
         let hs = FakeHomeserver::start().await;
         let (mut write, mut read) = spawn_live_conn(&hs).await;
-        let mut meta = crate::test_support::completion_meta();
-        meta["visibility"] = json!("public");
+        let mut meta = crate::test_support::public_completion_meta();
         meta["x_trace"] = json!({"parent": {"id": 7}, "tags": ["a", "b"]});
         let reply = call(
             &mut write,

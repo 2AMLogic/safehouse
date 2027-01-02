@@ -124,11 +124,9 @@ fn redaction(event_id: &str, target: &str) -> Value {
 /// A peer agent's completion that the public feed would take.
 fn public_completion(event_id: &str) -> Value {
     let mut event = handoff(event_id, "*", "done");
-    let mut meta = test_support::completion_meta();
-    meta["visibility"] = json!("public");
     let env = &mut event["content"][envelope::ENVELOPE_KEY];
     env["type"] = json!("completion");
-    env["meta"] = meta;
+    env["meta"] = test_support::public_completion_meta();
     event
 }
 
