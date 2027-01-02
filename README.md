@@ -847,7 +847,11 @@ written to **stderr** and the JSON to stdout, so `safehouse-mcp read | jq` still
 JSON document; the reply also gains an additive `untrusted_content` field for consumers that only
 read stdout. The enclosure is therefore only visually intact for a reader that keeps the two streams
 separate — a consumer that merges stderr into stdout sees the markers interleaved with the JSON, and
-should key off `untrusted_content` instead. Bodies are never rewritten. `status`/`send` replies are the daemon
+should key off `untrusted_content` instead. What the CLI writes to stderr — these markers, and the
+notice `fetch-media` prints — is best effort (#729): if stderr cannot be written, for instance
+because whatever was reading it has gone, the command still prints its JSON, exits with the op's
+status and acknowledges a consuming `check`. Only a failed write to stdout is an error.
+Bodies are never rewritten. `status`/`send` replies are the daemon
 describing its own state and are deliberately left unfenced. `list-rooms` is unfenced too, except
 that each room's name is the remote-authored `m.room.name` (#185): the shim replaces `name` with
 `name_untrusted` (the raw value, for matching) and `name_display` (flattened to one line with
