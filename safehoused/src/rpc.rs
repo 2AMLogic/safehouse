@@ -49,6 +49,7 @@ use matrix_sdk::{
     },
     Client, Room, RoomMemberships, RoomState,
 };
+use rustix::io::Errno;
 use serde_json::{json, Value};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -870,8 +871,8 @@ fn temporary_accept_error(err: &io::Error) -> bool {
         err.kind(),
         Interrupted | WouldBlock | ConnectionAborted | ConnectionReset | TimedOut | OutOfMemory
     ) || matches!(
-        err.raw_os_error(),
-        Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS)
+        Errno::from_io_error(err),
+        Some(Errno::MFILE | Errno::NFILE | Errno::NOBUFS)
     )
 }
 
@@ -2930,21 +2931,21 @@ mod tests {
     #[test]
     fn accept_error_classification() {
         for code in [
-            libc::EMFILE,
-            libc::ENFILE,
-            libc::ENOBUFS,
-            libc::ENOMEM,
-            libc::EINTR,
-            libc::EAGAIN,
-            libc::ECONNABORTED,
-            libc::ECONNRESET,
-            libc::ETIMEDOUT,
+            Errno::MFILE,
+            Errno::NFILE,
+            Errno::NOBUFS,
+            Errno::NOMEM,
+            Errno::INTR,
+            Errno::AGAIN,
+            Errno::CONNABORTED,
+            Errno::CONNRESET,
+            Errno::TIMEDOUT,
         ] {
-            let err = io::Error::from_raw_os_error(code);
+            let err = io::Error::from(code);
             assert!(temporary_accept_error(&err), "{err}");
         }
-        for code in [libc::EBADF, libc::EINVAL, libc::ENOTSOCK, libc::EACCES] {
-            let err = io::Error::from_raw_os_error(code);
+        for code in [Errno::BADF, Errno::INVAL, Errno::NOTSOCK, Errno::ACCESS] {
+            let err = io::Error::from(code);
             assert!(!temporary_accept_error(&err), "{err}");
         }
     }
@@ -2964,8 +2965,8 @@ mod tests {
         .await;
 
         let mut attempts = [
-            Err(io::Error::from_raw_os_error(libc::EMFILE)),
-            Err(io::Error::from_raw_os_error(libc::ENFILE)),
+            Err(io::Error::from(Errno::MFILE)),
+            Err(io::Error::from(Errno::NFILE)),
             Ok(server),
         ]
         .into_iter();
@@ -2996,13 +2997,13 @@ mod tests {
         let err = serve_connections(offline_client().await, registry, connections, async || {
             calls += 1;
             assert_eq!(calls, 1, "retried a broken listener");
-            Err(io::Error::from_raw_os_error(libc::EBADF))
+            Err(io::Error::from(Errno::BADF))
         })
         .await
         .unwrap_err();
         assert_eq!(
             err.downcast_ref::<io::Error>().unwrap().raw_os_error(),
-            Some(libc::EBADF)
+            Some(Errno::BADF.raw_os_error())
         );
     }
 

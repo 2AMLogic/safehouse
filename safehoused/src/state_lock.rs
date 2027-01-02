@@ -85,7 +85,9 @@ impl Drop for StateDirLock {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::BTreeSet, fs, os::fd::AsRawFd};
+    use std::{collections::BTreeSet, fs};
+
+    use rustix::io::{fcntl_getfd, FdFlags};
 
     use super::*;
     use crate::test_support::tempdir;
@@ -171,12 +173,9 @@ mod tests {
         // The daemon forgets the guard and relies on the kernel closing its
         // descriptor at exit. Explicit unlock on drop would mask a descriptor
         // inherited across exec, so check close-on-exec before dropping it.
-        // SAFETY: held owns the open descriptor; F_GETFD only reads its flags.
-        let flags = unsafe { libc::fcntl(held.file.as_raw_fd(), libc::F_GETFD) };
-        assert_ne!(flags, -1, "reading the lock descriptor flags");
-        assert_ne!(
-            flags & libc::FD_CLOEXEC,
-            0,
+        let flags = fcntl_getfd(&held.file).expect("reading the lock descriptor flags");
+        assert!(
+            flags.contains(FdFlags::CLOEXEC),
             "the lock descriptor must close on exec"
         );
         let mut child = std::process::Command::new("/bin/sh")

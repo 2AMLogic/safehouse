@@ -6,6 +6,12 @@
 //! sync v2 loop (D13), decrypt inbound room messages and print them to
 //! stdout. No agents, no unix socket yet — that's the next step.
 
+// This process holds the Matrix keys. Its system calls go through rustix's
+// safe functions, so `unsafe` is an error here. Darwin is exempt: the RPC
+// socket code declares C functions rustix does not wrap (`rpc/socket.rs`,
+// `rpc/socket/darwin.rs`).
+#![cfg_attr(not(target_vendor = "apple"), deny(unsafe_code))]
+
 mod backoff;
 mod config_secrets;
 mod deferred;

@@ -62,7 +62,7 @@ jobs:
         run: |
           mkdir -p "$TMPDIR"
           # Keep --workspace to reuse the test binary built above.
-          # -p safehoused would drop the rustix process feature enabled by safehouse-mcp.
+          # -p safehoused would drop the rustix net feature enabled by safehouse-mcp's tests.
           cargo test --locked --workspace --bin safehoused rpc::tests::installer_report_names_bound_socket_byte_for_byte -- --exact
       - name: shellcheck (provisioning wrapper)
         run: shellcheck scripts/provision-host.sh scripts/test-provision-host.sh

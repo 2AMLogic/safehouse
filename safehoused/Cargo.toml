@@ -29,16 +29,22 @@ sha2 = "0.10"
 # Outbound-only HTTP POST client for the egress sink (#31). Never used to
 # accept inbound connections — see egress.rs's `Sink::Http`.
 reqwest = { workspace = true }
-# Already vendored transitively (tokio, matrix-sdk; MIT/Apache-2.0). Used
-# directly by transcribe.rs to signal a transcriber's whole process group
-# (`killpg`), so a wrapper's ffmpeg/whisper-cli children stop with it (#231).
-libc = "0.2"
-# Directory-relative operations keep RPC socket ownership tied to one directory.
-rustix = { version = "1", features = ["fs"] }
+# "fs": directory-relative operations keep RPC socket ownership tied to one
+# directory. "process": transcribe.rs signals a transcriber's whole process
+# group, so a wrapper's ffmpeg/whisper-cli children stop with it (#231), and
+# rpc/socket.rs reads the effective user id. Both are safe functions, so the
+# daemon needs no `unsafe` outside Darwin (#668).
+rustix = { version = "1", features = ["fs", "process"] }
 # Already vendored transitively via rusqlite (MIT/Apache-2.0). Its
 # insertion-ordered map holds each room's recent event destinations once,
 # where a map and a queue held every event id twice (#581).
 hashlink = "0.12"
+
+# Already vendored transitively (tokio, matrix-sdk; MIT/Apache-2.0). Only the
+# Darwin RPC socket code uses it directly, for C declarations rustix does not
+# wrap: `O_SEARCH`, `pthread_fchdir_np` and the <sys/acl.h> calls.
+[target.'cfg(target_vendor = "apple")'.dependencies]
+libc = "0.2"
 
 # Already in the tree via matrix-sdk (Apache-2.0). The #377 tests encrypt an
 # event and hand its room key over separately.
