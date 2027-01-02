@@ -1,16 +1,17 @@
 //! Shared `#[cfg(test)]`-only helpers used by more than one module's test
-//! suite. Consolidated here so the collision-avoidance rationale below lives
-//! in exactly one place instead of drifting between per-module copies (#105).
+//! suite. Consolidated here so the collision-avoidance rationale in
+//! [`tempdir`] lives in exactly one place instead of drifting between
+//! per-module copies (#105).
+
+pub(crate) mod refused;
 
 use std::{
+    alloc::{GlobalAlloc, Layout, System},
+    cell::Cell,
     io::ErrorKind,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc,
-    },
-    time::{SystemTime, UNIX_EPOCH},
+    sync::Arc,
 };
 
 use matrix_sdk::Client;
@@ -24,46 +25,52 @@ use crate::{
     transcripts::{BackfillJob, TranscriptStore, VoiceNotes},
 };
 
-/// A unique scratch directory under the OS temp dir, cleaned up by the
-/// caller — or by a [`Scratch`], which does it on drop. Avoids pulling in a
-/// `tempfile` dependency for a handful of tests.
-///
-/// pid + wall-clock nanos alone are not sufficient uniqueness under parallel
-/// test execution: macOS/APFS's `SystemTime::now()` granularity is coarser
-/// than 1ns, so two tests starting in the same burst can observe identical
-/// nanos and collide on the same directory name. `create_dir_all` succeeds
-/// silently on an existing dir, so the tests then share one on-disk file —
-/// and whichever test finishes (and runs its trailing `remove_dir_all`)
-/// first deletes the file out from under the other test's still-open
-/// connection, which SQLite reports as `SQLITE_READONLY_DBMOVED` (#55). A
-/// process-wide atomic counter makes each call unique regardless of clock
-/// resolution.
-///
-/// `prefix` distinguishes callers' scratch directories (e.g.
-/// `"safehoused-mailbox-test"` / `"safehoused-egress-test"`) so directories
-/// from different test suites remain easy to tell apart on disk.
-pub(crate) fn tempdir(prefix: &str) -> PathBuf {
-    let root = std::env::temp_dir();
-    std::fs::create_dir_all(&root).unwrap();
-    tempdir_in(&root, prefix)
+// In a file of their own, with no imports from the daemon, so that
+// `tests/state_dir_lock.rs` can compile the same file (#745).
+mod scratch_dir;
+pub(crate) use scratch_dir::{tempdir, tempdir_in};
+
+/// Counts the calling thread's allocator requests, so a test can pin how
+/// many a piece of work makes without seeing the tests running beside it
+/// (#561). The same arrangement as `safehouse-mcp`'s guard tests.
+struct CountingAllocator;
+
+thread_local! {
+    static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
 }
 
-/// Like `tempdir`, with an explicit parent for path-length-limited fixtures.
-pub(crate) fn tempdir_in(root: &Path, prefix: &str) -> PathBuf {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let dir = root.join(format!(
-        "{prefix}-{}-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos(),
-        seq
-    ));
-    std::fs::create_dir(&dir)
-        .unwrap_or_else(|err| panic!("create scratch directory {dir:?}: {err}"));
-    dir
+#[global_allocator]
+static ALLOCATOR: CountingAllocator = CountingAllocator;
+
+// SAFETY: every request is forwarded unchanged to `System`; the counter
+// is a thread-local `Cell` with no destructor, so touching it allocates
+// nothing and is valid for the whole life of the thread.
+unsafe impl GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        ALLOCATIONS.set(ALLOCATIONS.get() + 1);
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        ALLOCATIONS.set(ALLOCATIONS.get() + 1);
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        ALLOCATIONS.set(ALLOCATIONS.get() + 1);
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+}
+
+/// How many requests the calling thread has made of the allocator so far.
+/// Read it before and after the work being measured, on a runtime that
+/// keeps that work on the test's own thread (`#[tokio::test]`'s default).
+pub(crate) fn allocations() -> usize {
+    ALLOCATIONS.get()
 }
 
 /// A scratch directory the test owns outright, removed with everything in it
@@ -257,6 +264,24 @@ pub(crate) fn element_edit(target: &str, new_body: &str) -> Value {
 mod tests {
     use super::*;
     use crate::transcribe::{self, Transcription};
+
+    #[test]
+    fn refused_endpoint_reserves_the_port_and_refuses_connections() {
+        use std::net::{TcpListener, TcpStream};
+
+        let (socket, url) = refused::endpoint();
+        let addr = socket.local_addr().unwrap();
+        assert!(addr.ip().is_loopback());
+        assert_eq!(url, format!("http://{addr}"));
+        assert_eq!(
+            TcpListener::bind(addr).unwrap_err().kind(),
+            ErrorKind::AddrInUse
+        );
+        assert_eq!(
+            TcpStream::connect(addr).unwrap_err().kind(),
+            ErrorKind::ConnectionRefused
+        );
+    }
 
     fn mode(path: &Path) -> u32 {
         std::fs::metadata(path).unwrap().permissions().mode() & 0o7777

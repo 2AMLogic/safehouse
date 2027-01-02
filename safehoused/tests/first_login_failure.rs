@@ -13,6 +13,9 @@
 //! thread while the test waits for the daemon, so a panic in the stub fails
 //! the test, and its listener closes when the test drops it.
 
+#[path = "../src/test_support/refused.rs"]
+mod refused;
+
 use std::{
     collections::BTreeMap,
     convert::Infallible,
@@ -177,13 +180,6 @@ impl Homeserver {
     }
 }
 
-/// A homeserver URL nothing answers at: the port was bound, so it is a real
-/// one, and then released.
-fn unreachable_homeserver() -> String {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    format!("http://{}", listener.local_addr().unwrap())
-}
-
 /// A minimal valid config pointing at `state_dir` and `homeserver`.
 fn write_config(dir: &Path, state_dir: &Path, homeserver: &str) -> PathBuf {
     let path = dir.join("config.toml");
@@ -301,12 +297,21 @@ async fn a_failed_first_login_does_not_block_the_next_start() {
     );
 
     // The homeserver is down. The start has to get as far as trying it.
-    write_config(dir, &state_dir, &unreachable_homeserver());
-    let start = safehoused(&mut homeserver, dir, &config, None).await;
+    let start = {
+        let (_port, url) = refused::endpoint();
+        write_config(dir, &state_dir, &url);
+        safehoused(&mut homeserver, dir, &config, None).await
+    };
     assert_eq!(start.exit_code, Some(1), "stderr: {}", start.stderr);
     assert!(
         !start.stderr.contains("session.json is missing"),
         "the start after a refused login is not refused for a leftover store: {}",
+        start.stderr
+    );
+    let connection_refused = std::io::Error::from_raw_os_error(libc::ECONNREFUSED);
+    assert!(
+        start.stderr.contains(&connection_refused.to_string()),
+        "the start should report a refused connection to the homeserver: {}",
         start.stderr
     );
     assert_eq!(
