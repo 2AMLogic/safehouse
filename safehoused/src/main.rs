@@ -4499,11 +4499,11 @@ mod live_transcript_tests {
         let client = offline_client().await;
         // `post_transcript` is on, and the command has no placeholder.
         let voice = live_voice_notes(&client, Some(&runs));
-        let (event, mut content) = audio_event_lasting(600_250);
+        let mut content = audio_content(600_250);
         let posted = transcribe_audio_body(
             Some(&voice),
             &client,
-            &event,
+            VOICE_ID,
             "!r:example.org",
             &mut content,
             None,
@@ -4520,10 +4520,7 @@ mod live_transcript_tests {
              transcribe.max_seconds cap, and transcribe.command has no \
              {max_seconds}/{max_millis} placeholder to trim with) voice-message-recording.ogg"
         );
-        assert_eq!(
-            voice.stored("$voice:example.org").await.as_deref(),
-            Some(body.as_str())
-        );
+        assert_eq!(voice.stored(VOICE_ID).await.as_deref(), Some(body.as_str()));
     }
 
     #[tokio::test]
