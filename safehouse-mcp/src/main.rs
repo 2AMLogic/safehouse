@@ -2938,6 +2938,16 @@ mod tests {
                     tool_result("check", expected).unwrap(),
                     "{frame}"
                 );
+                // An older daemon gets the consuming check unchanged, with no
+                // `ack` to follow. Read the log before `unread()` adds to it.
+                if !lists_ack && frame == omitted {
+                    assert_eq!(daemon.ops(), ["check"], "{frame}");
+                    assert_eq!(
+                        daemon.requests.lock().unwrap()[1].get("peek"),
+                        None,
+                        "{frame}"
+                    );
+                }
                 assert_eq!(daemon.unread(), unread, "{frame}");
             }
         }
@@ -3039,20 +3049,6 @@ mod tests {
         let seen = requests.lock().unwrap();
         assert_eq!(seen.len(), 2, "the ack must not get through: {seen:?}");
         assert_eq!(seen[1]["peek"], true);
-    }
-
-    #[test]
-    fn a_daemon_without_ack_gets_the_consuming_check() {
-        let mut env = SocketEnv::new("ack-old-daemon", Some("writer_agent"));
-        let daemon = FakeMailbox::start(&mut env, false, &["$a"]);
-        let mut out = Vec::new();
-
-        mcp_check(json!({}), &mut out).unwrap();
-
-        assert!(String::from_utf8(out).unwrap().contains("$a"));
-        assert_eq!(daemon.ops(), ["check"]);
-        assert_eq!(daemon.requests.lock().unwrap()[1].get("peek"), None);
-        assert_eq!(daemon.unread(), json!([]));
     }
 
     // ---- nothing of the reply is held through the acknowledgement (#784) ---
