@@ -376,6 +376,12 @@ pub struct Egress {
 impl Egress {
     /// Open the egress subsystem: validate config, open (creating if needed) the
     /// durable delay-buffer store at `db_path`.
+    ///
+    /// The daemon has already run [`validate_egress_config`] on `config` by
+    /// the time it gets here: `run()` makes that check before it logs in
+    /// (#687), while this has to wait for the state lock, because it writes
+    /// to the state directory. The check is repeated here so that no caller
+    /// can open a feed the guard refuses.
     pub fn open(config: EgressConfig, db_path: &Path) -> Result<Arc<Self>> {
         validate_egress_config(&config)
             .map_err(|e| anyhow::anyhow!("invalid egress config: {e}"))?;

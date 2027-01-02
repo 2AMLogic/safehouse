@@ -68,6 +68,10 @@ See `decisions.md` for all nineteen (D1–D19) with rationale. The load-bearing 
     `flock` on `<state_dir>/safehoused.lock` (`safehoused/src/state_lock.rs`) just before `boot()`
     and holds it until the process exits; a second start exits non-zero naming the directory.
     Anything new that opens the store, session, mailbox or socket goes *after* that call.
+    Anything new that can be checked from the config file alone goes *before* it (#687), next to
+    the persona, `[egress]`, `[transcribe]` and `[tts]` checks: a check that runs after `boot()`
+    reports a typo only once the daemon has logged in, which on a first start registers a device
+    and leaves a session and a store behind.
     `--print-config` and `--schema-version` take no lock. The file is never unlinked (the lock is
     on the inode), so one left behind by a crash is not a stale lock.
 

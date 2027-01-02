@@ -413,6 +413,10 @@ pub struct Synthesizer {
 impl Synthesizer {
     /// Validate config and build the runtime. Fails the boot on a config that
     /// cannot work (`Transcriber::open`'s precedent).
+    ///
+    /// Touches neither the disk nor the homeserver, and must stay that way:
+    /// `run()` calls it before the state lock and `boot()`, so that a bad
+    /// `[tts]` block is refused before the daemon logs in (#687).
     pub fn open(config: TtsConfig) -> Result<Arc<Self>> {
         validate_tts_config(&config).map_err(|e| anyhow::anyhow!("invalid tts config: {e}"))?;
         let mime = config.content_type.parse().map_err(|e| {

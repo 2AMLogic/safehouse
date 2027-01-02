@@ -485,6 +485,20 @@ async fn run() -> Result<()> {
     // otherwise come up accepting invites from anyone on any server (#198).
     validate_homeserver_mode(config.homeserver_mode, &config.invite_allowlist)
         .map_err(|err| anyhow::anyhow!(err))?;
+    // #687: every other check that reads only the config fails fast up here
+    // as well — this one, and the `[egress]`, `[transcribe]` and `[tts]`
+    // guards below. They used to run after `boot()`, so a typo was reported
+    // only once the daemon had logged in and synced: on a first start that
+    // registered a device and left a session and a store behind for a daemon
+    // that never served an agent, and with the homeserver down the typo was
+    // not reported at all. A new check that needs neither the homeserver nor
+    // the state directory belongs here, not after `boot()`.
+    for persona in &config.personas {
+        anyhow::ensure!(
+            envelope::valid_persona(persona),
+            "invalid persona {persona:?} in config"
+        );
+    }
     // Before any handler or RPC can send: every envelope event this process
     // writes takes its msgtype from here.
     envelope::set_envelope_msgtype(config.envelope_msgtype);
@@ -492,12 +506,32 @@ async fn run() -> Result<()> {
     // before any homeserver I/O, so a missing/ambiguous/over-permissive
     // reference fails the boot by name instead of halfway through login.
     let secrets = BootSecrets::resolve(&config, &config_dir)?;
+    // The egress boot guard runs here too (#687), on the config `Egress::open`
+    // is handed after `boot()`. Opening the delay buffer has to wait for the
+    // state lock; refusing a feed with no deny patterns does not.
     let egress_config = config
         .egress
         .clone()
-        .map(|cfg| egress::resolve_sink_url(cfg, &config_dir))
+        .map(|cfg| {
+            let cfg = egress::resolve_sink_url(cfg, &config_dir)?;
+            egress::validate_egress_config(&cfg)?;
+            Ok::<_, String>(cfg)
+        })
         .transpose()
         .map_err(|err| anyhow::anyhow!("invalid egress config: {err}"))?;
+    // Both `open`s validate their block and build in-memory state: no disk,
+    // no homeserver. So they run here (#687) and the results are kept for the
+    // wiring after `boot()`, which is where the client they attach to exists.
+    let transcriber = config
+        .transcribe
+        .clone()
+        .map(|cfg| Transcriber::open(cfg).context("initializing transcription"))
+        .transpose()?;
+    let synthesizer = config
+        .tts
+        .clone()
+        .map(|cfg| Synthesizer::open(cfg).context("initializing text-to-speech"))
+        .transpose()?;
     // #309: one process per state directory. Taken after the checks above,
     // which only read the config and its secret files, and before `boot()`:
     // a second start on a held directory exits here, with the session, the
@@ -511,12 +545,6 @@ async fn run() -> Result<()> {
     std::mem::forget(state_lock);
     let (client, catch_up) = boot(&config, &secrets).await?;
 
-    for persona in &config.personas {
-        anyhow::ensure!(
-            envelope::valid_persona(persona),
-            "invalid persona {persona:?} in config"
-        );
-    }
     let mailbox_path = config
         .mailbox_path
         .clone()
@@ -529,9 +557,10 @@ async fn run() -> Result<()> {
         .clone()
         .unwrap_or_else(|| config.state_dir.join("safehoused.sock"));
 
-    // Optional public-feed egress (#30). Built (and its boot guard enforced)
-    // only when configured; otherwise `None` threads through every handler as a
-    // no-op, so the daemon runs exactly as it did before this feature existed.
+    // Optional public-feed egress (#30). Built only when configured (its boot
+    // guard already passed, before `boot()`); otherwise `None` threads through
+    // every handler as a no-op, so the daemon runs exactly as it did before
+    // this feature existed.
     let egress: EgressHandle = match egress_config {
         Some(cfg) => {
             let db_path = config.state_dir.join("egress.sqlite3");
@@ -546,16 +575,15 @@ async fn run() -> Result<()> {
     };
 
     // Optional local voice-note transcription (#200). Same shape as egress:
-    // built (and its boot guard enforced) only when configured, otherwise
-    // `None` threads through `on_message` and the daemon behaves exactly as
-    // it did before this feature existed.
+    // wired in only when configured (built, and its boot guard passed, before
+    // `boot()`), otherwise `None` threads through `on_message` and the daemon
+    // behaves exactly as it did before this feature existed.
     //
     // #231: with it comes the encrypted per-event transcript store (in the
     // state store opened with `store_passphrase`) and the background worker
     // that transcribes old voice notes the `read` op queues, one at a time.
-    let transcriber: TranscribeHandle = match config.transcribe.clone() {
-        Some(cfg) => {
-            let transcriber = Transcriber::open(cfg).context("initializing transcription")?;
+    let transcriber: TranscribeHandle = match transcriber {
+        Some(transcriber) => {
             println!(
                 "safehoused: voice-note transcription enabled: {}",
                 transcriber.describe()
@@ -574,12 +602,11 @@ async fn run() -> Result<()> {
         None => None,
     };
 
-    // Optional local text-to-speech (#277). Same shape once more: built (and
-    // its boot guard enforced) only when configured, and handed to the
-    // registry for the `send` op; otherwise `Registry::tts` stays unset and
-    // no reply is ever synthesized.
-    if let Some(cfg) = config.tts.clone() {
-        let synth = Synthesizer::open(cfg).context("initializing text-to-speech")?;
+    // Optional local text-to-speech (#277). Same shape once more: handed to
+    // the registry for the `send` op only when configured (built, and its
+    // boot guard passed, before `boot()`); otherwise `Registry::tts` stays
+    // unset and no reply is ever synthesized.
+    if let Some(synth) = synthesizer {
         println!("safehoused: text-to-speech enabled: {}", synth.describe());
         registry.set_tts(synth);
     }
@@ -2336,8 +2363,9 @@ mod config_tests {
 
     #[test]
     fn egress_rooms_without_deny_patterns_is_a_boot_error() {
-        // The daemon must refuse to boot (via `Egress::open` -> the guard) when
-        // a room is opted in but no deny patterns are configured.
+        // The daemon must refuse to boot (via the guard: `run()` calls it
+        // before `boot()`, and `Egress::open` again) when a room is opted in
+        // but no deny patterns are configured.
         let config: Config = toml::from_str(&config_toml(
             "[egress]\n\
              rooms = [\"!feed:example\"]\n\
