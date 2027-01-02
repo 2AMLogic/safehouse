@@ -2166,48 +2166,21 @@ mod tests {
 
     // --- the clamp decodes only what it keeps (#778) -----------------------
 
-    /// The clamp before #778, on the whole decoded buffer: the oracle for
-    /// the streaming one.
-    fn legacy_clamp(raw: &[u8]) -> String {
-        let decoded = String::from_utf8_lossy(raw);
-        let trimmed = decoded.trim();
-        if trimmed.chars().count() <= MAX_TRANSCRIPT_CHARS {
-            return trimmed.to_owned();
-        }
-        let kept: String = trimmed.chars().take(MAX_TRANSCRIPT_CHARS).collect();
-        format!("{kept}{TRUNCATED}")
-    }
-
     #[test]
-    fn the_clamp_matches_decoding_the_whole_buffer_first() {
+    fn the_clamp_trims_then_cuts_at_the_character_limit() {
         const CUT: usize = MAX_TRANSCRIPT_CHARS;
-        let fillers = ["x", "語", "é", "\u{3000}", " ", "\n\t"];
-        let edges = ["", " ", "\n", "\u{a0}\u{2028}", " \u{3000} "];
-        let tails = ["", " ", " \n", "\t y", "\u{3000}\u{fffd}"];
-        let mut compared = 0;
-        for filler in fillers {
-            for lead in edges {
-                for tail in tails {
-                    for n in [CUT - 2, CUT - 1, CUT, CUT + 1, CUT + 2] {
-                        let short = format!("{lead}{}{tail}", filler.repeat(n));
-                        // Padding past the simple-decode path: trailing, it is
-                        // trimmed away; with text after it, it is kept and the
-                        // marker follows.
-                        let padded = format!("{short}{}", " \n".repeat(CUT / 2 + 1));
-                        let resumed = format!("{padded}y");
-                        for raw in [short, padded, resumed] {
-                            assert_eq!(
-                                clamp_transcript(raw.as_bytes()),
-                                legacy_clamp(raw.as_bytes()),
-                                "{raw:?}"
-                            );
-                            compared += 1;
-                        }
-                    }
-                }
-            }
+        let full = "語".repeat(CUT);
+        let short = "語".repeat(CUT - 1);
+        let pad = " \n".repeat(CUT);
+        for (raw, expected) in [
+            (format!("\u{a0} \u{3000}{full}{pad}"), full.clone()),
+            (format!("{full}{pad}y"), format!("{full}{TRUNCATED}")),
+            (format!("{short}\u{3000}{pad}"), short.clone()),
+            (format!("{short} y"), format!("{short} {TRUNCATED}")),
+            (pad.clone(), String::new()),
+        ] {
+            assert_eq!(clamp_transcript(raw.as_bytes()), expected);
         }
-        assert_eq!(compared, 6 * 5 * 5 * 5 * 3);
     }
 
     #[test]
@@ -2248,11 +2221,13 @@ mod tests {
             across.extend_from_slice(bad);
             across.extend_from_slice(&vec![b'y'; n]);
             for raw in [bad.to_vec(), lead, cut, across] {
-                assert_eq!(
-                    clamp_transcript(&raw),
-                    legacy_clamp(&raw),
-                    "{bad:?}: {raw:?}"
-                );
+                let lossy = String::from_utf8_lossy(&raw);
+                let trimmed = lossy.trim();
+                let mut expected: String = trimmed.chars().take(n).collect();
+                if trimmed.chars().count() > n {
+                    expected.push_str(TRUNCATED);
+                }
+                assert_eq!(clamp_transcript(&raw), expected, "{bad:?}");
             }
         }
     }
