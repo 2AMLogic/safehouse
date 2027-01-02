@@ -310,7 +310,8 @@ impl VoiceNotes {
             if tts::is_tts_event(content) {
                 continue;
             }
-            if transcribe::audio_note_from_content(content).is_none() {
+            // Only the worker needs the audio metadata and owned filename.
+            if content["msgtype"] != "m.audio" {
                 continue;
             }
             if let Some(body) = self.stored(event_id).await {
@@ -345,13 +346,14 @@ impl VoiceNotes {
         {
             return Admission::Passed;
         }
-        let job = BackfillJob {
+        // Reserve before copying potentially large waveforms under the lock.
+        let Ok(slot) = self.queue.try_reserve() else {
+            return Admission::Full;
+        };
+        slot.send(BackfillJob {
             event_id: event_id.to_owned(),
             content: content.clone(),
-        };
-        if self.queue.try_send(job).is_err() {
-            return Admission::Full;
-        }
+        });
         backfill.entry(event_id.to_owned()).or_default().pending = true;
         Admission::Queued
     }
@@ -546,25 +548,63 @@ mod tests {
     #[tokio::test]
     async fn a_full_queue_still_returns_stored_bodies_for_older_rows() {
         let (voice, mut rx) = voice_notes(&["/bin/cat"], 2).await;
+        voice.store.put("$old", "stored transcript").await.unwrap();
+        let mut note = audio("new.ogg");
+        note["url"] = json!("mxc://example.org/abc");
+        let events = [event("$old", audio("old.ogg")), event("$new", note)];
+        voice.bodies_for_read(&events).await;
+        voice
+            .backfill_one(rx.try_recv().expect("first attempt"), |_| async {
+                Err("try again".to_owned())
+            })
+            .await;
+
+        // Fill both slots before the retry. Being turned away must leave
+        // the failed note eligible and the older transcript visible.
         voice
             .bodies_for_read(&[event("$p0", audio("p0.ogg")), event("$p1", audio("p1.ogg"))])
             .await;
-        voice.store.put("$old", "stored transcript").await.unwrap();
-        // The queue is full: the uncached newer event, met first, fails to
-        // enqueue, but the older stored one must still come back.
-        let events = vec![
-            event("$old", audio("old.ogg")),
-            event("$new", audio("new.ogg")),
-        ];
         let bodies = voice.bodies_for_read(&events).await;
         assert_eq!(
             bodies.get("$old").map(String::as_str),
             Some("stored transcript")
         );
-        let queued: Vec<String> = std::iter::from_fn(|| rx.try_recv().ok())
-            .map(|j| j.event_id)
-            .collect();
-        assert_eq!(queued, vec!["$p1", "$p0"], "$new must not be queued");
+        assert_eq!(
+            record(&voice, "$new"),
+            Some(BackfillState {
+                pending: false,
+                failures: 1
+            })
+        );
+
+        // Free one slot, then read again while the retry is in flight.
+        assert_eq!(rx.try_recv().unwrap().event_id, "$p1");
+        voice.bodies_for_read(&events).await;
+        assert_eq!(rx.try_recv().unwrap().event_id, "$p0");
+        let retry = rx.try_recv().expect("queued once there was room");
+        assert_eq!(retry.event_id, "$new");
+        assert_eq!(retry.content, events[1]["content"]);
+        voice.bodies_for_read(&events).await;
+        assert!(rx.try_recv().is_err(), "queued the retry twice");
+    }
+
+    #[tokio::test]
+    async fn a_closed_queue_leaves_the_retry_record_unchanged() {
+        let (voice, mut rx) = voice_notes(&["/bin/cat"], 1).await;
+        voice.store.put("$old", "stored transcript").await.unwrap();
+        let events = [
+            event("$old", audio("old.ogg")),
+            event("$new", audio("new.ogg")),
+        ];
+        voice.bodies_for_read(&events).await;
+        voice.finish(rx.try_recv().unwrap().event_id, Attempt::Failed);
+        let failed = record(&voice, "$new").unwrap();
+
+        rx.close();
+        let bodies = voice.bodies_for_read(&events).await;
+        assert_eq!(bodies["$old"], "stored transcript");
+        assert_eq!(record(&voice, "$new"), Some(failed));
+        assert!(rx.try_recv().is_err());
     }
 
     #[tokio::test]
@@ -580,7 +620,15 @@ mod tests {
     #[tokio::test]
     async fn zero_backfill_queues_nothing() {
         let (voice, mut rx) = voice_notes(&["/bin/cat"], 0).await;
-        voice.bodies_for_read(&[event("$a", audio("a.ogg"))]).await;
+        voice.store.put("$old", "stored transcript").await.unwrap();
+        let events = [
+            event("$old", json!({ "msgtype": "m.audio" })),
+            event("$a", audio("a.ogg")),
+        ];
+        assert_eq!(
+            voice.bodies_for_read(&events).await["$old"],
+            "stored transcript"
+        );
         assert!(rx.try_recv().is_err());
     }
 
