@@ -89,10 +89,36 @@ CARGO_TARGET_DIR="$T/target-one" outside "$FIX_INSTALL" --binaries-only ||
 installed_from one "$T/target-one/release" "clean checkout, CARGO_TARGET_DIR set"
 pass "with CARGO_TARGET_DIR set, a clean checkout installs the pair Cargo built there"
 
+# A logical cd cancels link/.. and lands in the caller's scripts/ directory
+# (#764). Give the caller a valid workspace so the wrong build succeeds but
+# prints "caller". Following the link puts both executables in the quoted
+# checkout's default target directory, so the installer must also decode
+# the escaped double quotes in Cargo's JSON paths.
+CALLER="$T/caller"
+mkdir -p "$CALLER/scripts" "$CALLER/safehoused/src" "$CALLER/safehouse-mcp/src" "$FIX/sub"
+cp "$FIX/Cargo.toml" "$CALLER/Cargo.toml"
+for crate in safehoused safehouse-mcp; do
+	cp "$FIX/$crate/Cargo.toml" "$CALLER/$crate/Cargo.toml"
+	printf 'fn main() { println!("caller"); }\n' >"$CALLER/$crate/src/main.rs"
+done
+ln -s "../checkout \"A\"/sub" "$CALLER/link"
 generation two
-outside "$FIX_INSTALL" --binaries-only || fail "installer failed with the default target directory"
-installed_from two "$FIX/target/release" "default target directory in a quoted checkout path"
-pass "both installed files match Cargo's output when the checkout path contains double quotes"
+(cd "$CALLER" && link/../scripts/install.sh --binaries-only) ||
+	fail "installer failed when run as link/../scripts/install.sh"
+installed_from two "$FIX/target/release" "linked checkout with a quoted default target path"
+pass "run as link/../scripts/install.sh, both installed files match Cargo's output in the quoted checkout"
+
+# A set CDPATH used to make the installer's first cd print its directory into
+# the second lookup, so it exited before building anything. Generation two is
+# already built, so Cargo reports both artifacts fresh here: the installer must
+# still copy them over whatever is installed.
+printf '#!/bin/sh\necho stale\n' >"$FIX_BIN/safehouse-mcp"
+cp "$FIX_BIN/safehouse-mcp" "$FIX_BIN/safehoused"
+(cd "$FIX" && CDPATH=. scripts/install.sh --binaries-only) ||
+	fail "installer failed with CDPATH set"
+installed_from two "$FIX/target/release" "stale installed pair, fresh build, CDPATH set"
+pass "with CDPATH set and nothing to rebuild, a rerun replaces a stale safehoused and safehouse-mcp"
+
 generation three
 CARGO_TARGET_DIR="$T/target-three" outside "$FIX_INSTALL" --binaries-only ||
 	fail "installer failed with CARGO_TARGET_DIR set over a checkout holding an earlier build"
@@ -110,37 +136,5 @@ CARGO_TARGET_DIR="$T/target-three" CARGO_BUILD_TARGET="$host" outside "$FIX_INST
 	fail "installer failed with a build target set"
 installed_from four "$T/target-three/$host/release" "build target set"
 pass "with a build target set, the pair comes from the per-target directory, not the earlier build beside it"
-
-# The checkout is the one the installer's own path leads to, not the caller's
-# (#764). Run as `link/../scripts/install.sh`, with `link` pointing into this
-# checkout from another, the installer used to resolve its workspace the way a
-# logical cd does — cancelling `link/..` — and built the CALLER's directory
-# instead (bash's logical cd goes there when it exists). Exit status alone
-# misses that: the caller is a valid workspace too, so its build still installs
-# cleanly. Both installed files must be this checkout's build, byte for byte.
-CALLER="$T/caller"
-mkdir -p "$CALLER/scripts" "$CALLER/safehoused/src" "$CALLER/safehouse-mcp/src" "$FIX/sub"
-cp "$FIX/Cargo.toml" "$CALLER/Cargo.toml"
-for crate in safehoused safehouse-mcp; do
-	cp "$FIX/$crate/Cargo.toml" "$CALLER/$crate/Cargo.toml"
-	printf 'fn main() { println!("caller"); }\n' >"$CALLER/$crate/src/main.rs"
-done
-ln -s "../checkout \"A\"/sub" "$CALLER/link"
-generation five
-(cd "$CALLER" && link/../scripts/install.sh --binaries-only) ||
-	fail "installer failed when run as link/../scripts/install.sh"
-installed_from five "$FIX/target/release" "run as link/../scripts/install.sh"
-pass "run as link/../scripts/install.sh, both installed files are the wanted checkout's build, not the caller's"
-
-# A set CDPATH used to make the installer's first cd print its directory into
-# the second lookup, so it exited before building anything. Generation five is
-# already built, so Cargo reports both artifacts fresh here: the installer must
-# still copy them over whatever is installed.
-printf '#!/bin/sh\necho stale\n' >"$FIX_BIN/safehouse-mcp"
-cp "$FIX_BIN/safehouse-mcp" "$FIX_BIN/safehoused"
-(cd "$FIX" && CDPATH=. scripts/install.sh --binaries-only) ||
-	fail "installer failed with CDPATH set"
-installed_from five "$FIX/target/release" "stale installed pair, fresh build, CDPATH set"
-pass "with CDPATH set and nothing to rebuild, a rerun replaces a stale safehoused and safehouse-mcp"
 
 echo "all passed"
