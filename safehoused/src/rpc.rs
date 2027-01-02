@@ -1088,15 +1088,16 @@ async fn handle_op(
                         Ok(claim) => {
                             // A new inbound turn can arrive while Matrix is accepting the text.
                             // Decide speech from the same snapshot as the rich-reply fallback.
-                            let should_speak = match registry.tts.get() {
-                                Some(synth) => tts::should_speak(
-                                    synth.when(),
-                                    outbound.speak,
-                                    env.kind == "chat",
-                                    threads.inbound_was_voice(room_id, root.as_deref(), &env.to),
-                                ),
-                                None => outbound.speak == Some(true),
-                            };
+                            // With no `[tts]`, only an explicit request goes on to
+                            // `speak_reply`, which reports that speech is not configured.
+                            let when = registry
+                                .tts
+                                .get()
+                                .map_or(tts::SpeakWhen::Explicit, |synth| synth.when());
+                            let should_speak =
+                                tts::should_speak(when, outbound.speak, env.kind == "chat", || {
+                                    threads.inbound_was_voice(room_id, root.as_deref(), &env.to)
+                                });
                             break (root, relation, should_speak, claim);
                         }
                         Err(in_flight) => in_flight,
@@ -1445,7 +1446,7 @@ async fn handle_op(
             // the natural "create Space, then create child into it by name"
             // sequence fails. Wait (bounded) for the state to arrive before
             // acknowledging, so a follow-up op can address the room by `name`.
-            await_room_name_visible(client, room.room_id(), name).await;
+            await_room_name_visible(&room, name).await;
             Ok(reply)
         }
         "invite" => {
@@ -1782,6 +1783,9 @@ pub(super) async fn read_messages(
         }
         messages.push(message);
     }
+    // A repeated event id may need the same transcript again. Once every
+    // row owns its body, free the map before the mailbox wait (#855).
+    drop(transcripts);
 
     // Batch cache misses so the mailbox scans the room's saved thread
     // targets once, keeping those of these events, before checking retained
@@ -2527,25 +2531,38 @@ struct OutboundSend {
 /// homeserver is struggling, where blocking the RPC longer helps nobody.
 const CREATE_ROOM_VISIBILITY_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Poll the store until the just-created `room_id` resolves to `name`, or the
-/// bounded wait expires. Timeout is soft: the room exists either way, only
-/// by-name addressing lags until the next sync — log it and move on.
-async fn await_room_name_visible(client: &Client, room_id: &RoomId, name: &str) {
-    let deadline = tokio::time::Instant::now() + CREATE_ROOM_VISIBILITY_TIMEOUT;
-    loop {
-        if let Some(room) = client.get_room(room_id) {
-            if room.name().as_deref() == Some(name) {
-                return;
-            }
+/// Wait until the just-created `room` has synced and resolves to `name`, or
+/// the bounded wait expires. The SDK announces each change to a room's
+/// details, so nothing is polled.
+///
+/// The SDK reports an empty `m.room.name` as no name at all, so an empty
+/// `name` is matched by an unnamed room (#779); compared as given it could
+/// never match, and the reply sat out the whole limit. The room must have
+/// synced as well, because an unnamed room matches an empty `name` before any
+/// state arrives, and `is_space` would not yet see a new Space.
+///
+/// Timeout is soft: the room exists either way, only by-name addressing lags
+/// until the next sync — log it and move on.
+async fn await_room_name_visible(room: &Room, name: &str) {
+    // Subscribed before the first look, so no change can fall between the two.
+    let mut updates = room.subscribe_info();
+    let named = async {
+        while !(room.is_state_partially_or_fully_synced()
+            && room.name().unwrap_or_default() == name)
+        {
+            // `room` holds what is being watched, so this ends only on a change.
+            updates.next().await;
         }
-        if tokio::time::Instant::now() >= deadline {
-            eprintln!(
-                "safehoused: created room {room_id} still not name-resolvable after \
-                 {CREATE_ROOM_VISIBILITY_TIMEOUT:?} — by-name addressing lags until the next sync"
-            );
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    if timeout(CREATE_ROOM_VISIBILITY_TIMEOUT, named)
+        .await
+        .is_err()
+    {
+        eprintln!(
+            "safehoused: created room {} still not name-resolvable after \
+             {CREATE_ROOM_VISIBILITY_TIMEOUT:?} — by-name addressing lags until the next sync",
+            room.room_id()
+        );
     }
 }
 
@@ -7339,6 +7356,11 @@ mod tests {
         /// How many `m.space.parent` writes (the second half of a link) to
         /// refuse before accepting one.
         fail_parent_writes: usize,
+        /// #779: how many syncs hand out the room `createRoom` makes before
+        /// one carries its `m.room.name`. `usize::MAX` never sends the name.
+        unnamed_syncs: usize,
+        /// How many syncs have handed that room out without its name so far.
+        unnamed_syncs_served: usize,
         /// Accepted state: `(room, type, state_key)` to `(event id, content)`.
         state: std::collections::BTreeMap<(String, String, String), (String, Value)>,
         next_event: usize,
@@ -7379,12 +7401,21 @@ mod tests {
                 .map(|(_, content)| content)
         }
 
-        /// Every joined room with all of its state, as a sync returns it.
-        /// `next_batch` moves whenever the state does: the SDK discards a
-        /// response whose token it has already seen.
-        fn sync(&self) -> Value {
+        /// Every joined room with all of its state, as a sync returns it,
+        /// less the new room's name while `unnamed_syncs` holds it back.
+        /// `next_batch` moves whenever the state does, and with each sync
+        /// that holds the name back: the SDK discards a response whose token
+        /// it has already seen.
+        fn sync(&mut self) -> Value {
+            let unnamed = self.content(FAKE_CHILD, "m.room.create", "").is_some()
+                && self.unnamed_syncs_served < self.unnamed_syncs;
+            let next_batch = format!("s{}-{}", self.next_event, self.unnamed_syncs_served);
+            self.unnamed_syncs_served += usize::from(unnamed);
             let mut join = serde_json::Map::new();
             for ((room, kind, key), (event_id, content)) in &self.state {
+                if unnamed && room == FAKE_CHILD && kind == "m.room.name" {
+                    continue;
+                }
                 let entry = join.entry(room.clone()).or_insert_with(|| {
                     json!({
                         "state": {"events": []},
@@ -7400,7 +7431,7 @@ mod tests {
                     }));
             }
             json!({
-                "next_batch": format!("s{}", self.next_event),
+                "next_batch": next_batch,
                 "rooms": {"join": join},
             })
         }
@@ -7576,6 +7607,20 @@ mod tests {
         fn space_state(&self, room: &str, kind: &str, key: &str) -> Option<Value> {
             let space = self.space.as_ref().expect("a `with_space` homeserver");
             space.lock().unwrap().content(room, kind, key).cloned()
+        }
+
+        /// #779: how many syncs a `with_space` homeserver has answered with
+        /// the new room but not its name.
+        fn unnamed_syncs_served(&self) -> usize {
+            let space = self.space.as_ref().expect("a `with_space` homeserver");
+            space.lock().unwrap().unnamed_syncs_served
+        }
+
+        /// The new room as the daemon's own client holds it.
+        fn daemon_child_room(&self) -> Room {
+            let client = self.client.lock().unwrap().clone().expect("a client");
+            let child = <&RoomId>::try_from(FAKE_CHILD).expect("room id");
+            client.get_room(child).expect("the daemon knows the room")
         }
 
         async fn serve_one(
@@ -8381,6 +8426,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sync_delivers_addressed_messages_with_malformed_optional_fields() {
+        let mut room = EditRoom::start().await;
+        for (id, mut content) in [
+            (
+                "$bad_id",
+                json!({"msgtype": "m.text", "m.mentions": {"user_ids": ["robb"]}}),
+            ),
+            (
+                "$null_ids",
+                json!({"msgtype": "m.text", "m.mentions": {"user_ids": null}}),
+            ),
+            (
+                "$room",
+                json!({"msgtype": "m.text", "m.mentions": {"room": "true"}}),
+            ),
+            (
+                "$reply",
+                json!({"msgtype": "m.text", "m.relates_to": {"m.in_reply_to": {}}}),
+            ),
+            ("$image", json!({"msgtype": "m.image"})),
+        ] {
+            content["body"] = json!("@research-agent check the figures");
+            room.deliver(id, content).await;
+            let row = room.read_latest().await;
+            assert_eq!(row["event_id"], id);
+            assert_eq!(row["envelope"]["to"], "research_agent");
+            assert_eq!(row["envelope"]["body"], "check the figures");
+
+            let got = room.check("research_agent").await;
+            assert_eq!(got.len(), 1, "{id}: {got:?}");
+            assert_eq!(got[0]["event_id"], id);
+            assert_eq!(got[0]["envelope"], row["envelope"]);
+            assert!(room.check("writer_agent").await.is_empty());
+            if id == "$bad_id" {
+                assert_eq!(got[0]["matrix"]["mentions"], json!(["robb"]));
+            }
+            if id == "$image" {
+                assert_eq!(row["attachment"]["msgtype"], "m.image");
+                assert_eq!(got[0]["matrix"]["attachment"], row["attachment"]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn sync_requires_a_string_msgtype_and_body() {
+        let mut room = EditRoom::start().await;
+        for (id, content) in [
+            ("$no_type", json!({"body": "hi"})),
+            ("$no_body", json!({"msgtype": "m.text"})),
+            ("$bad_type", json!({"msgtype": null, "body": "hi"})),
+            ("$bad_body", json!({"msgtype": "m.text", "body": 42})),
+        ] {
+            room.deliver(id, content).await;
+            assert_eq!(room.read_latest().await["event_id"], id);
+            for persona in ["research_agent", "writer_agent"] {
+                assert!(room.check(persona).await.is_empty(), "{id}: {persona}");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn sync_delivers_edits_with_unusable_replacement_content() {
         let mut room = EditRoom::start().await;
         room.deliver("$orig", text("@research-agent check the figures"))
@@ -8692,6 +8798,152 @@ mod tests {
         );
         let creates = hs.requests_matching("POST", "/createRoom");
         assert_eq!(creates.len(), 1, "{creates:?}");
+    }
+
+    /// #779: the SDK reports an empty `m.room.name` as no name, so the wait
+    /// for `""` to appear could not end before its limit, and then warned
+    /// about a name that was never coming. The reply now follows the room's
+    /// first sync, which also makes a new Space usable as one straight away.
+    #[tokio::test]
+    async fn create_room_with_an_empty_name_replies_once_the_room_has_synced() {
+        for (space, kind) in [(false, "room"), (true, "space")] {
+            let hs = FakeHomeserver::with_space(FakeSpaceState::new()).await;
+            let (mut write, mut read) = spawn_live_conn(&hs).await;
+            let asked = Instant::now();
+            let reply = ask(
+                &mut write,
+                &mut read,
+                json!({"op": "create_room", "id": 1, "name": "", "space": space}),
+            )
+            .await;
+            // The warning is logged only by a wait that ran to its limit.
+            let waited = asked.elapsed();
+            assert!(waited < CREATE_ROOM_VISIBILITY_TIMEOUT, "{waited:?}");
+            assert_eq!(
+                reply,
+                json!({
+                    "ok": true,
+                    "id": 1,
+                    "room_id": FAKE_CHILD,
+                    "name": "",
+                    "type": kind,
+                    "parent_space": null,
+                })
+            );
+            let room = hs.daemon_child_room();
+            assert!(room.is_state_partially_or_fully_synced());
+            assert_eq!(room.name(), None);
+            assert_eq!(room.is_space(), space);
+            if space {
+                let linked = ask(
+                    &mut write,
+                    &mut read,
+                    json!({"op": "add_to_space", "id": 2, "space": FAKE_CHILD, "room": FAKE_SPACE}),
+                )
+                .await;
+                assert_eq!(
+                    linked,
+                    json!({
+                        "ok": true,
+                        "id": 2,
+                        "space": FAKE_CHILD,
+                        "room": FAKE_SPACE,
+                        "already_linked": false,
+                    })
+                );
+            }
+        }
+    }
+
+    /// #779: a homeserver may sync a new room before its name. Replying as
+    /// soon as the room has synced would bring back #58, where the next op
+    /// cannot find the room by the name this one just reported.
+    #[tokio::test]
+    async fn create_room_waits_for_a_name_that_syncs_after_the_room() {
+        const UNNAMED_SYNCS: usize = 15;
+        let hs = FakeHomeserver::with_space(FakeSpaceState {
+            unnamed_syncs: UNNAMED_SYNCS,
+            ..FakeSpaceState::new()
+        })
+        .await;
+        let (mut write, mut read) = spawn_live_conn(&hs).await;
+
+        let asked = Instant::now();
+        let reply = ask(
+            &mut write,
+            &mut read,
+            json!({"op": "create_room", "name": "ops"}),
+        )
+        .await;
+        assert_eq!(reply["ok"], true, "{reply}");
+        // Not before the name: every sync that held it back had gone out.
+        assert_eq!(hs.unnamed_syncs_served(), UNNAMED_SYNCS);
+        assert_eq!(hs.daemon_child_room().name().as_deref(), Some("ops"));
+        // And not because the wait ran out.
+        let waited = asked.elapsed();
+        assert!(waited < CREATE_ROOM_VISIBILITY_TIMEOUT, "{waited:?}");
+
+        let linked = ask(
+            &mut write,
+            &mut read,
+            json!({"op": "add_to_space", "id": 2, "space": FAKE_SPACE, "room": "ops"}),
+        )
+        .await;
+        assert_eq!(
+            linked,
+            json!({
+                "ok": true,
+                "id": 2,
+                "space": FAKE_SPACE,
+                "room": FAKE_CHILD,
+                "already_linked": false,
+            })
+        );
+    }
+
+    /// #779: the limit still ends the wait for a name that does not come
+    /// (#58). The room exists, so the reply is a success all the same.
+    ///
+    /// This sits through the limit in real time. Pausing tokio's clock once
+    /// the wait had begun did not skip it: with the sync loop's requests
+    /// still in flight, that version of this test took ten minutes of CPU to
+    /// pass.
+    #[tokio::test]
+    async fn create_room_gives_up_on_a_name_that_never_syncs() {
+        let hs = FakeHomeserver::with_space(FakeSpaceState {
+            unnamed_syncs: usize::MAX,
+            ..FakeSpaceState::new()
+        })
+        .await;
+        let (mut write, mut read) = spawn_live_conn(&hs).await;
+
+        let asked = Instant::now();
+        let create = json!({"op": "create_room", "id": 1, "name": "ops"});
+        let reply = tokio::time::timeout(
+            3 * CREATE_ROOM_VISIBILITY_TIMEOUT,
+            ask(&mut write, &mut read, create),
+        )
+        .await
+        .expect("create_room is still waiting after three times its limit");
+        // The whole limit, and so the warning, which only its expiry logs.
+        let waited = asked.elapsed();
+        assert!(waited >= CREATE_ROOM_VISIBILITY_TIMEOUT, "{waited:?}");
+        assert_eq!(
+            reply,
+            json!({
+                "ok": true,
+                "id": 1,
+                "room_id": FAKE_CHILD,
+                "name": "ops",
+                "type": "room",
+                "parent_space": null,
+            })
+        );
+        // The room had synced all along. Only its name was missing.
+        assert!(hs.unnamed_syncs_served() > 1);
+        let room = hs.daemon_child_room();
+        assert!(room.is_state_partially_or_fully_synced());
+        assert_eq!(room.name(), None);
     }
 
     #[tokio::test]
@@ -10198,15 +10450,15 @@ mod tests {
         let mut ev = voice_event("$tv");
         ev["content"]["m.relates_to"] = json!({"rel_type": "m.thread", "event_id": "$root",
             "is_falling_back": true, "m.in_reply_to": {"event_id": "$prev"}});
-        let rows = read_messages(TEST_ROOM, vec![ev, voice_event("$plain")], "", &registry)
-            .await
-            .unwrap();
+        let page = vec![ev.clone(), voice_event("$plain"), ev];
+        let rows = read_messages(TEST_ROOM, page, "", &registry).await.unwrap();
         // #232 transcript and #224 thread_root on the same threaded row.
         assert_eq!(body_of(&rows[0]), "🎙 (voice note, 0:42) ship it");
         assert_eq!(rows[0]["thread_root"], "$root");
         assert!(rows[0].get("attachment").is_some(), "{}", rows[0]);
         // A main-timeline voice note has no thread_root key at all.
         assert!(rows[1].get("thread_root").is_none(), "{}", rows[1]);
+        assert_eq!(rows[2], rows[0], "same transcript on a repeated id");
     }
 
     #[tokio::test]

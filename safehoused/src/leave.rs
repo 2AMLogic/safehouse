@@ -796,7 +796,7 @@ mod tests {
         use matrix_sdk::ruma::room_id;
         use matrix_sdk_base::crypto::store::types::RoomPendingKeyBundleDetails;
 
-        let dir = crate::test_support::tempdir("safehoused-invite-marker-test");
+        let dir = crate::test_support::Scratch::new("safehoused-invite-marker-test");
         let (left, kept) = (room_id!("!left:x"), room_id!("!kept:x"));
         let marker = |room_id: &RoomId| RoomPendingKeyBundleDetails {
             room_id: room_id.to_owned(),
@@ -804,7 +804,7 @@ mod tests {
             inviter: user_id!("@ops:x").to_owned(),
         };
         // The handle the SDK's client holds.
-        let sdk = SqliteCryptoStore::open(&dir, Some("store passphrase"))
+        let sdk = SqliteCryptoStore::open(dir.path(), Some("store passphrase"))
             .await
             .expect("store");
         sdk.save_changes(Changes {
@@ -825,7 +825,6 @@ mod tests {
         markers.delete(left).await.expect("delete");
         assert_eq!(inviter(left).await, None, "the SDK's handle sees it gone");
         assert!(inviter(kept).await.is_some(), "and only that room's");
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

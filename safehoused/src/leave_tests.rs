@@ -50,12 +50,12 @@ async fn invite_marker(client: &Client) -> Option<String> {
 
 /// A daemon in [`ROOM`] and in [`OTHER_ROOM`], the room [`ROOM`] was upgraded
 /// to, with its homeserver and state directory.
-async fn in_an_upgraded_room() -> (Homeserver, PathBuf, Daemon) {
+async fn in_an_upgraded_room() -> (Homeserver, Scratch, Daemon) {
     let hs = Homeserver::start().await;
-    let dir = test_support::tempdir("safehoused-leave-test");
+    let dir = Scratch::new("safehoused-leave-test");
     hs.post(human("$one", None, "hello"));
     hs.log.lock().unwrap().beside = Some(created_to_replace_fleet());
-    let daemon = Daemon::start(&hs, &dir).await;
+    let daemon = Daemon::start(&hs, dir.path()).await;
     let replaced = daemon
         .client
         .get_room(other_room())
@@ -72,10 +72,10 @@ async fn in_an_upgraded_room() -> (Homeserver, PathBuf, Daemon) {
 
 /// A daemon in [`ROOM`], with its homeserver and state directory, that has
 /// just accepted `inviter`'s invite to [`OTHER_ROOM`].
-async fn invited_to_the_other_room(inviter: &str) -> (Homeserver, PathBuf, Daemon) {
+async fn invited_to_the_other_room(inviter: &str) -> (Homeserver, Scratch, Daemon) {
     let hs = Homeserver::start().await;
-    let dir = test_support::tempdir("safehoused-leave-test");
-    let mut daemon = Daemon::start(&hs, &dir).await;
+    let dir = Scratch::new("safehoused-leave-test");
+    let mut daemon = Daemon::start(&hs, dir.path()).await;
     daemon.sync_until_caught_up(&hs).await;
     daemon
         .accept_invite_to_the_other_room(&hs, inviter, 1)
@@ -136,13 +136,14 @@ struct Agent {
     server: tokio::task::JoinHandle<Result<()>>,
     /// Dropped with the agent, which ends its connection's task.
     _stop: tokio::sync::watch::Sender<()>,
-    socket_dir: PathBuf,
+    /// Removed with the agent.
+    _socket_dir: Scratch,
 }
 
 impl Agent {
     async fn connect(daemon: &Daemon) -> Self {
         // A long TMPDIR can exceed the Unix socket address limit.
-        let socket_dir = test_support::tempdir_in(Path::new("/tmp"), "leave");
+        let socket_dir = Scratch::new_in(Path::new("/tmp"), "leave");
         let socket = socket_dir.join("sock");
         let (stop_sender, stop) = tokio::sync::watch::channel(());
         let server = tokio::spawn(rpc::serve(
@@ -164,7 +165,7 @@ impl Agent {
             stream: BufReader::new(stream),
             server,
             _stop: stop_sender,
-            socket_dir,
+            _socket_dir: socket_dir,
         };
         let hello = agent
             .ask(json!({"op": "hello", "persona": "writer_agent"}))
@@ -203,7 +204,6 @@ impl Agent {
 impl Drop for Agent {
     fn drop(&mut self) {
         self.server.abort();
-        let _ = std::fs::remove_dir_all(&self.socket_dir);
     }
 }
 
@@ -254,11 +254,10 @@ async fn leave_takes_the_daemon_out_of_the_named_room_only(
     drop(agent);
     drop(daemon);
     assert_eq!(
-        memberships(&reopened(&hs, &dir).await),
+        memberships(&reopened(&hs, dir.path()).await),
         only_the_older_room,
         "and the store holds the same once reopened"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]
@@ -319,11 +318,10 @@ async fn a_leave_refused_for_another_reason_fails_and_changes_nothing() {
     drop(agent);
     drop(daemon);
     assert_eq!(
-        memberships(&reopened(&hs, &dir).await),
+        memberships(&reopened(&hs, dir.path()).await),
         in_both_rooms,
         "and the store holds the same once reopened"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// #760: boot cleanup of a room the homeserver no longer lists is local. It
@@ -335,18 +333,17 @@ async fn boot_cleanup_of_an_upgraded_room_keeps_the_daemon_in_the_older_room() {
     drop(daemon);
     hs.leave_elsewhere(OTHER_ROOM);
 
-    let daemon = Daemon::start(&hs, &dir).await;
+    let daemon = Daemon::start(&hs, dir.path()).await;
 
     assert_eq!(hs.exits(), [], "no leave and no forget");
     let left_the_other_room = (Some(RoomState::Joined), Some(RoomState::Left));
     assert_eq!(memberships(&daemon.client), left_the_other_room);
     drop(daemon);
     assert_eq!(
-        memberships(&reopened(&hs, &dir).await),
+        memberships(&reopened(&hs, dir.path()).await),
         left_the_other_room,
         "and the store holds the same once reopened"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// #760: leaving a room ends the SDK's willingness to take that room's older
@@ -362,7 +359,7 @@ async fn leaving_a_room_clears_the_record_of_who_invited_the_daemon_to_it() {
     assert_eq!(reply["ok"], true, "{reply}");
     assert_eq!(invite_marker(&daemon.client).await, None, "after leaving");
     assert_eq!(
-        invite_marker(&reopened(&hs, &dir).await).await,
+        invite_marker(&reopened(&hs, dir.path()).await).await,
         None,
         "and in the store as another client opens it"
     );
@@ -388,11 +385,10 @@ async fn leaving_a_room_clears_the_record_of_who_invited_the_daemon_to_it() {
     drop(agent);
     drop(daemon);
     assert_eq!(
-        invite_marker(&reopened(&hs, &dir).await).await.as_deref(),
+        invite_marker(&reopened(&hs, dir.path()).await).await.as_deref(),
         Some(HUMAN),
         "the new inviter, in the store once reopened"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// #760: boot cleanup ends it too.
@@ -402,17 +398,16 @@ async fn boot_cleanup_clears_the_record_of_who_invited_the_daemon_to_the_room() 
     drop(daemon);
     hs.leave_elsewhere(OTHER_ROOM);
 
-    let daemon = Daemon::start(&hs, &dir).await;
+    let daemon = Daemon::start(&hs, dir.path()).await;
 
     assert_eq!(hs.exits(), [], "no leave and no forget");
     let left_the_other_room = (Some(RoomState::Joined), Some(RoomState::Left));
     assert_eq!(memberships(&daemon.client), left_the_other_room);
     assert_eq!(invite_marker(&daemon.client).await, None);
     drop(daemon);
-    let store = reopened(&hs, &dir).await;
+    let store = reopened(&hs, dir.path()).await;
     assert_eq!(memberships(&store), left_the_other_room);
     assert_eq!(invite_marker(&store).await, None, "once reopened");
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// #760: a room is marked left only once its marker is gone. A daemon that
@@ -455,7 +450,6 @@ async fn a_room_whose_invite_marker_cannot_be_cleared_stays_joined_in_the_store(
         Some(INVITER)
     );
     drop(daemon);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// #760: one `/leave` goes out however the server refuses it. The client here
@@ -467,7 +461,7 @@ async fn a_refused_leave_is_not_sent_again() {
     drop(daemon);
     // What `boot`'s client has: it sets no request configuration.
     let (client, markers) =
-        open_store_with(&hs, &dir, matrix_sdk::config::RequestConfig::new()).await;
+        open_store_with(&hs, dir.path(), matrix_sdk::config::RequestConfig::new()).await;
     let room = client.get_room(other_room()).expect("the room");
     let in_both_rooms = (Some(RoomState::Joined), Some(RoomState::Joined));
 
@@ -488,11 +482,10 @@ async fn a_refused_leave_is_not_sent_again() {
     }
     drop((room, client));
     assert_eq!(
-        memberships(&reopened(&hs, &dir).await),
+        memberships(&reopened(&hs, dir.path()).await),
         in_both_rooms,
         "and the store holds the same once reopened"
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// #760: a leave that overlaps the accepting of an invite to the same room
@@ -502,8 +495,8 @@ async fn a_refused_leave_is_not_sent_again() {
 #[tokio::test]
 async fn a_leave_during_a_join_clears_the_record_of_who_invited_the_daemon() {
     let hs = Homeserver::start().await;
-    let dir = test_support::tempdir("safehoused-leave-test");
-    let mut daemon = Daemon::start(&hs, &dir).await;
+    let dir = Scratch::new("safehoused-leave-test");
+    let mut daemon = Daemon::start(&hs, dir.path()).await;
     daemon.sync_until_caught_up(&hs).await;
     let client = daemon.client.clone();
     let registry = daemon.contexts.registry.clone();
@@ -550,10 +543,9 @@ async fn a_leave_during_a_join_clears_the_record_of_who_invited_the_daemon() {
         ]
     );
     drop((client, daemon));
-    let store = reopened(&hs, &dir).await;
+    let store = reopened(&hs, dir.path()).await;
     assert_eq!(invite_marker(&store).await, None, "once reopened");
     assert_eq!(memberships(&store).1, None, "once reopened");
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Sync stores a fresh invitation before the server answers the old
@@ -561,7 +553,7 @@ async fn a_leave_during_a_join_clears_the_record_of_who_invited_the_daemon() {
 async fn invite_during_exit(
     held: &'static str,
     refuse_join: bool,
-) -> (Homeserver, PathBuf, Daemon) {
+) -> (Homeserver, Scratch, Daemon) {
     let (hs, dir, mut daemon) = invited_to_the_other_room(INVITER).await;
     let mut agent = Agent::connect(&daemon).await;
     let client = daemon.client.clone();
@@ -613,8 +605,7 @@ async fn check_inviter_after_exit(held: &'static str) {
     daemon.sync_until_caught_up(&hs).await;
     assert_new_inviter(&daemon.client).await;
     drop(daemon);
-    assert_new_inviter(&reopened(&hs, &dir).await).await;
-    let _ = std::fs::remove_dir_all(dir);
+    assert_new_inviter(&reopened(&hs, dir.path()).await).await;
 }
 
 #[tokio::test]
@@ -636,7 +627,7 @@ async fn an_invite_during_forget_survives_a_failed_join_and_is_retried_at_boot()
     assert_eq!(invite_marker(&daemon.client).await, None);
     drop(daemon);
 
-    let store = reopened(&hs, &dir).await;
+    let store = reopened(&hs, dir.path()).await;
     let room = store
         .get_room(other_room())
         .expect("pending invite on disk");
@@ -646,11 +637,10 @@ async fn an_invite_during_forget_survives_a_failed_join_and_is_retried_at_boot()
     drop((room, store));
 
     hs.allow_joins();
-    let daemon = Daemon::start(&hs, &dir).await;
+    let daemon = Daemon::start(&hs, dir.path()).await;
     assert_eq!(hs.joins(), [OTHER_ROOM, OTHER_ROOM, OTHER_ROOM]);
     assert_new_inviter(&daemon.client).await;
     drop(daemon);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A restart must release the old registry and its crypto store even
