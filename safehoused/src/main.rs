@@ -1353,11 +1353,17 @@ fn replay_thread_events(
     }
 }
 
+/// Whether the homeserver marked a full event as redacted, with
+/// `unsigned.redacted_because`. The key's presence is the marker, whatever
+/// its value: null counts. A missing or malformed `unsigned` has no marker.
+fn has_redaction_marker(event: &Value) -> bool {
+    event["unsigned"].get("redacted_because").is_some()
+}
+
 /// Whether a history event has been redacted: the homeserver says so in
 /// `unsigned.redacted_because`, and either way nothing of its content is left.
 fn is_redacted(event: &Value) -> bool {
-    event["unsigned"].get("redacted_because").is_some()
-        || event["content"].as_object().is_none_or(|c| c.is_empty())
+    has_redaction_marker(event) || event["content"].as_object().is_none_or(|c| c.is_empty())
 }
 
 /// Cold/warm/recovery boot. The sequence Q-J verified live: build client on an
@@ -3242,6 +3248,31 @@ mod replay_tests {
             "sender": "@robb:example.org", "content": {},
         }});
         event
+    }
+
+    /// The marker is the key's presence. Nothing else, emptied content
+    /// included, stands in for it, and a malformed event has none.
+    #[test]
+    fn redaction_marker_is_the_presence_of_its_key() {
+        for unsigned in [
+            json!({"redacted_because": {"type": "m.room.redaction"}}),
+            json!({"redacted_because": null}),
+        ] {
+            let event = json!({"content": {"body": "kept"}, "unsigned": unsigned});
+            assert!(has_redaction_marker(&event), "{event}");
+        }
+        for event in [
+            json!({"content": {}}),
+            json!({"content": {}, "unsigned": {"age": 5}}),
+            json!({"unsigned": null}),
+            json!({"unsigned": "redacted_because"}),
+            json!({"unsigned": ["redacted_because"]}),
+            json!({"redacted_because": {}}),
+            json!("unsigned"),
+            json!(null),
+        ] {
+            assert!(!has_redaction_marker(&event), "{event}");
+        }
     }
 
     fn recorded(entries: &[(&str, &str, &str)]) -> HashMap<String, mailbox::ThreadTarget> {

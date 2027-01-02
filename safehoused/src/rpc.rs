@@ -1805,10 +1805,7 @@ fn read_page(events: impl IntoIterator<Item = Value>) -> (Vec<Value>, u64) {
         match event.get("type").and_then(Value::as_str) {
             Some("m.room.message") => messages.push(event),
             Some("m.room.encrypted") => {
-                let unredacted = event
-                    .get("unsigned")
-                    .and_then(|u| u.get("redacted_because"))
-                    .is_none();
+                let unredacted = !crate::has_redaction_marker(&event);
                 let annotation = event
                     .get("content")
                     .and_then(|c| c.get("m.relates_to"))
@@ -2339,11 +2336,7 @@ impl ReactionScan {
             }
         }
 
-        if event
-            .get("unsigned")
-            .and_then(|u| u.get("redacted_because"))
-            .is_some()
-        {
+        if crate::has_redaction_marker(&event) {
             return;
         }
         let Some(event_id) = take_string(&mut event, "event_id") else {
