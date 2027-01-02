@@ -17,10 +17,9 @@ Done and on `main`:
   self cross-signing, envelope v1 (`protocol/envelope-v1.md`), the unix-socket RPC, the keyless
   `safehouse-mcp` shim, and the per-persona durable mailbox. Evidence:
   `research/2026-07-26-qj-integration-test.md`.
-- **Sixteen socket ops** advertised in `OPS` (`safehoused/src/rpc.rs`): `hello`, `status`, `send`,
-  `send_image`, `fetch_media`, `react`, `redact`, `reactions`, `create_room`, `invite`, `leave`,
-  `add_to_space`, `list_rooms`, `members`, `read`, `check`. The newest are `members` (#250, PR #251)
-  and `reactions` plus an `undecryptable` count on `read` (#252, PR #253).
+- **Socket ops.** The daemon advertises the `OPS` list from
+  [`safehoused/src/rpc.rs`](../safehoused/src/rpc.rs) in its `hello` and `status` replies. See the
+  [README table](../README.md#socket-ops) for request fields and CLI coverage.
 - **Posting images** (#395). `safehouse-mcp send-image --file PATH` and `safehouse_send_image`
   accept regular PNG, JPEG, GIF and WebP files up to 10 MiB. The shim checks the file signature and
   scans the caption for credentials. The daemon requires an encrypted room. `to` affects only
@@ -49,11 +48,9 @@ Direction, each with the question to answer first.
 - **Access-token auth instead of a password** (Ask 1b on #215). Question: can the headless
   cross-signing bootstrap (D10), which uses `AuthData::Password` at cold start, work from a token? A
   spike against a disposable homeserver comes first.
-- **CLI and MCP coverage of the newer ops.** `safehouse-mcp` has subcommands for `read`, `send`, `send-image`,
-  `check`, `list-rooms`, `status`, `invite`, `leave`, `members` and `fetch-media`, and `fetch_media`
-  is the `safehouse_fetch_media` tool (#366); `react`, `redact` and `reactions` are
-  reachable only over the socket. Question: which of these should the shim expose, and with which
-  guards?
+- **CLI and MCP coverage.** The CLI column in the [socket ops table](../README.md#socket-ops)
+  shows which ops have a `safehouse-mcp` subcommand. Which additional ops should the shim expose
+  as subcommands or MCP tools, and what safeguards should they require?
 - **Push wake through Claude Code Channels** (a v1 item in `next-agent.md`, D16). Question: has the
   Channels protocol contract stabilised enough to build an optional waker on?
 - **Wire the first real agent and retire the copy-paste relay** (step 6 of `next-agent.md`; the

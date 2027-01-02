@@ -878,6 +878,18 @@ fn relation_target(content: &Value, rel_type: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// The event a native Matrix edit (`m.relates_to.rel_type == "m.replace"`)
+/// names as the one it replaces, whatever else the edit carries. Used to
+/// suppress a pending completion whose source message a human/agent edited
+/// inside the delay window — the same "undo" Element already gives them,
+/// reused rather than inventing a bespoke retract envelope.
+///
+/// The id is the edit sender's claim. Matrix honours an edit only from the
+/// sender of the original; nothing here checks that.
+pub fn edit_target(content: &Value) -> Option<String> {
+    relation_target(content, "m.replace")
+}
+
 /// The event a human's native Matrix edit replaces (§5.4): the target of an
 /// `m.replace` relation on an event that carries no envelope. `None` for
 /// every other event, an edit that does carry an envelope included: no
@@ -889,7 +901,7 @@ pub fn correction_target(content: &Value) -> Option<String> {
     if content.get(ENVELOPE_KEY).is_some() {
         return None;
     }
-    relation_target(content, "m.replace")
+    edit_target(content)
 }
 
 /// Read a human's edit as the message it turns its target into (§5.4), in
@@ -911,9 +923,8 @@ pub fn correction_target(content: &Value) -> Option<String> {
 /// content whole. It is still an edit, and its target is still returned.
 ///
 /// `m.new_content` itself stays in `content` as it was sent, and only those
-/// four values are copied out of it. The voice queue downloads an edited note
-/// from the corrected content, and the SDK does not read an `m.replace` as a
-/// message without its replacement.
+/// four values are copied out of it. An edited voice note keeps its outer
+/// message type and media source.
 pub fn apply_correction(content: &mut Value) -> Option<String> {
     let target = correction_target(content)?;
     if replacement(content, "body").is_some_and(Value::is_string) {
@@ -2756,6 +2767,48 @@ mod tests {
     fn thread_root_from_content_none_when_absent() {
         let content = json!({ "body": "no relation here" });
         assert!(thread_root_from_content(&content).is_none());
+    }
+
+    #[test]
+    fn edit_target_extracts_replace_relation() {
+        let content = json!({
+            "body": "* edited",
+            "m.relates_to": { "rel_type": "m.replace", "event_id": "$orig" },
+        });
+        assert_eq!(edit_target(&content).as_deref(), Some("$orig"));
+    }
+
+    #[test]
+    fn edit_target_ignores_non_replace_relations() {
+        let thread = json!({
+            "m.relates_to": { "rel_type": "m.thread", "event_id": "$root" },
+        });
+        assert!(edit_target(&thread).is_none());
+        assert!(edit_target(&json!({ "body": "no relation" })).is_none());
+    }
+
+    /// An edit that carries an envelope is still an edit to the feed: only
+    /// the mailbox correction, which the envelope overrides, is not made.
+    #[test]
+    fn edit_target_sees_an_edit_however_it_is_addressed() {
+        let mut enveloped = element_edit("$orig", "ignored");
+        enveloped[ENVELOPE_KEY] =
+            serde_json::to_value(env("writer_agent", "*", "chat", "hi")).unwrap();
+        assert_eq!(edit_target(&enveloped).as_deref(), Some("$orig"));
+        assert!(correction_target(&enveloped).is_none());
+        assert_eq!(
+            correction_target(&element_edit("$orig", "fixed")).as_deref(),
+            Some("$orig")
+        );
+        // Not edits at all: a replacement that names no event, and one whose
+        // target is not a string.
+        for content in [
+            json!({ "m.relates_to": { "rel_type": "m.replace" } }),
+            json!({ "m.relates_to": { "rel_type": "m.replace", "event_id": 42 } }),
+        ] {
+            assert!(edit_target(&content).is_none(), "{content}");
+            assert!(correction_target(&content).is_none(), "{content}");
+        }
     }
 
     #[test]

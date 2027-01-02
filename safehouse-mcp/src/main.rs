@@ -57,6 +57,8 @@ mod counting_alloc;
 #[cfg(test)]
 #[path = "../tests/common/media_fixture.rs"]
 mod media_fixture;
+#[cfg(test)]
+mod media_reply;
 
 use std::{
     env,
@@ -84,6 +86,11 @@ use tests::daemon_env;
 /// refusing the send, so a shim that lags the daemon costs fidelity — never a
 /// message. The authoritative list is whatever `hello`/`status` report as
 /// `known_types`.
+///
+/// It is written once, here (#677): `send --type` is checked against it, and
+/// the usage text and the `safehouse_send` schema offer it as it stands. A
+/// `safehouse_send` call is not checked against it (`handle_tool_call`
+/// forwards `type` as given), so a client can still send a newer type.
 const KNOWN_MESSAGE_TYPES: [&str; 5] = ["chat", "task", "handoff", "ack", "digest"];
 
 fn main() -> Result<()> {
@@ -174,6 +181,15 @@ impl Response {
             after_delivery: AfterDelivery::None,
         }
     }
+
+    /// A daemon reply, with the token [`daemon_call`] returned for it. Only a
+    /// deferred `check` has one, acknowledged once the reply is delivered (#364).
+    fn with_ack(value: Value, token: Option<String>) -> Self {
+        Self {
+            value,
+            after_delivery: token.map_or(AfterDelivery::None, AfterDelivery::Acknowledge),
+        }
+    }
 }
 
 impl AfterDelivery {
@@ -262,112 +278,48 @@ fn serve_stdio(input: impl BufRead, output: &mut impl Write, temp_dir: &Path) ->
 
 /// Usage note for humans who ran the binary directly. Written to stderr on
 /// the TTY-hang guard / unknown-subcommand error, stdout for `--help`.
+///
+/// One `writeln!`, so the text below reads as it prints and a stream that
+/// fails is not written to again. Best effort: the caller has already chosen
+/// the stream and the exit code.
 fn print_usage(out: &mut impl Write) {
     let _ = writeln!(
         out,
-        "safehouse-mcp {} — stdio MCP server, meant to be launched by an MCP client.",
-        env!("CARGO_PKG_VERSION")
-    );
-    let _ = writeln!(
-        out,
-        "Set SAFEHOUSED_SOCKET / SAFEHOUSE_PERSONA and connect via JSON-RPC MCP framing on stdin."
-    );
-    let _ = writeln!(out);
-    let _ = writeln!(
-        out,
-        "Or run a one-shot operator command against the same socket (SAFEHOUSED_SOCKET /"
-    );
-    let _ = writeln!(
-        out,
-        "SAFEHOUSE_PERSONA required for every command but status — see README \"Scripting the socket\"):"
-    );
-    let _ = writeln!(
-        out,
-        "  safehouse-mcp read [--room <id|name|alias>] [--limit N]"
-    );
-    let _ = writeln!(
-        out,
-        "  safehouse-mcp send --to <persona|*> --body <text> [--type chat|task|handoff|ack|digest]"
-    );
-    let _ = writeln!(
-        out,
-        "                      [--task-id ID] [--thread-root <$event>] [--room <id|name|alias>] [--wake] [--speak|--no-speak]"
-    );
-    let _ = writeln!(
-        out,
-        "  safehouse-mcp send-image --file PATH [--room <id|name|alias>] [--caption <text>] [--to <target>] [--reply-to <$event>]"
-    );
-    let _ = writeln!(
-        out,
-        "  safehouse-mcp check [--limit N] [--consume]   # defaults to peek: never advances the cursor"
-    );
-    let _ = writeln!(out, "  safehouse-mcp list-rooms");
-    let _ = writeln!(
-        out,
-        "  safehouse-mcp status   # last_event_received/last_sync_completed/retry state — a one-line liveness check"
-    );
-    let _ = writeln!(
-        out,
-        "                          # needs no SAFEHOUSE_PERSONA: works as soon as SAFEHOUSED_SOCKET is set"
-    );
-    let _ = writeln!(
-        out,
-        "  safehouse-mcp invite --room <id|name|alias> --user <@bot:server>   # onboard a new fleet host (#94)"
-    );
-    let _ = writeln!(
-        out,
-        "  safehouse-mcp leave --room <id|name|alias> [--reason <text>]   # leave AND forget a room (#201)"
-    );
-    let _ = writeln!(
-        out,
-        "  safehouse-mcp members [--room <id|name|alias>]   # who is in a room: joined and invited (#250)"
-    );
-    let _ = writeln!(
-        out,
-        "  safehouse-mcp fetch-media --event-id <$event> [--room <id|name|alias>] [--output <path>]"
-    );
-    let _ = writeln!(
-        out,
-        "                          # opens one attachment: saved to a private file, its path printed (#366)"
-    );
-    let _ = writeln!(out);
-    let _ = writeln!(
-        out,
-        "Each daemon call has one deadline: {}s for status, {}s for send and send-image, {}s otherwise.",
-        deadline::STATUS.as_secs(),
-        deadline::SEND.as_secs(),
-        deadline::OTHER.as_secs()
-    );
-    let _ = writeln!(
-        out,
-        "  ${} overrides all three (seconds, a positive number)",
-        deadline::ENV_VAR
-    );
-    let _ = writeln!(out);
-    let _ = writeln!(out, "Guards (see README \"Shim-side guards\"):");
-    let _ = writeln!(
-        out,
-        "  read/check output is fenced as UNTRUSTED room content (markers on stderr; stdout stays JSON)"
-    );
-    let _ = writeln!(
-        out,
-        "  fetch-media never prints attachment bytes: the file is 0600 in a new 0700 directory under"
-    );
-    let _ = writeln!(
-        out,
-        "    $TMPDIR (default /tmp), and --output never overwrites an existing file"
-    );
-    let _ = writeln!(
-        out,
-        "  send and send-image refuse credential-shaped bodies and captions before connecting"
-    );
-    let _ = writeln!(
-        out,
-        "  invention firewall: refuses to run from a repo listed in $SAFEHOUSE_FIREWALL"
-    );
-    let _ = writeln!(
-        out,
-        "    (default ~/.config/safehouse/firewall; lines: `path <dir>` / `remote <substring>`)"
+        "safehouse-mcp {version} — stdio MCP server, meant to be launched by an MCP client.
+Set SAFEHOUSED_SOCKET / SAFEHOUSE_PERSONA and connect via JSON-RPC MCP framing on stdin.
+
+Or run a one-shot operator command against the same socket (SAFEHOUSED_SOCKET /
+SAFEHOUSE_PERSONA required for every command but status — see README \"Scripting the socket\"):
+  safehouse-mcp read [--room <id|name|alias>] [--limit N]
+  safehouse-mcp send --to <persona|*> --body <text> [--type {types}]
+                      [--task-id ID] [--thread-root <$event>] [--room <id|name|alias>] [--wake] [--speak|--no-speak]
+  safehouse-mcp send-image --file PATH [--room <id|name|alias>] [--caption <text>] [--to <target>] [--reply-to <$event>]
+  safehouse-mcp check [--limit N] [--consume]   # defaults to peek: never advances the cursor
+  safehouse-mcp list-rooms
+  safehouse-mcp status   # last_event_received/last_sync_completed/retry state — a one-line liveness check
+                          # needs no SAFEHOUSE_PERSONA: works as soon as SAFEHOUSED_SOCKET is set
+  safehouse-mcp invite --room <id|name|alias> --user <@bot:server>   # onboard a new fleet host (#94)
+  safehouse-mcp leave --room <id|name|alias> [--reason <text>]   # leave AND forget a room (#201)
+  safehouse-mcp members [--room <id|name|alias>]   # who is in a room: joined and invited (#250)
+  safehouse-mcp fetch-media --event-id <$event> [--room <id|name|alias>] [--output <path>]
+                          # opens one attachment: saved to a private file, its path printed (#366)
+
+Each daemon call has one deadline: {status}s for status, {send}s for send and send-image, {other}s otherwise.
+  ${env_var} overrides all three (seconds, a positive number)
+
+Guards (see README \"Shim-side guards\"):
+  read/check output is fenced as UNTRUSTED room content (markers on stderr; stdout stays JSON)
+  fetch-media never prints attachment bytes: the file is 0600 in a new 0700 directory under
+    $TMPDIR (default /tmp), and --output never overwrites an existing file
+  send and send-image refuse credential-shaped bodies and captions before connecting
+  invention firewall: refuses to run from a repo listed in $SAFEHOUSE_FIREWALL
+    (default ~/.config/safehouse/firewall; lines: `path <dir>` / `remote <substring>`)",
+        version = env!("CARGO_PKG_VERSION"),
+        types = KNOWN_MESSAGE_TYPES.join("|"),
+        status = deadline::STATUS.as_secs(),
+        send = deadline::SEND.as_secs(),
+        other = deadline::OTHER.as_secs(),
+        env_var = deadline::ENV_VAR,
     );
 }
 
@@ -754,10 +706,7 @@ fn run_cli_to(
     let response = if op_name == "fetch_media" {
         media::cli_reply(reply, output.as_deref(), temp_dir)?
     } else {
-        Response {
-            value: guard::annotate_reply(&op_name, reply),
-            after_delivery: token.map_or(AfterDelivery::None, AfterDelivery::Acknowledge),
-        }
+        Response::with_ack(guard::annotate_reply(&op_name, reply), token)
     };
     let text = serde_json::to_string_pretty(&response.value)?;
     let fence = guard::returns_room_content(&op_name).then(|| guard::fence_for(&text));
@@ -852,10 +801,7 @@ fn handle_tool_call(mut msg: Value, temp_dir: &Path) -> Result<Response> {
         .to_owned();
     match daemon_call(op) {
         Ok((reply, _)) if op_name == "fetch_media" => media::tool_result(reply, temp_dir),
-        Ok((reply, token)) => Ok(Response {
-            value: tool_result(&op_name, reply)?,
-            after_delivery: token.map_or(AfterDelivery::None, AfterDelivery::Acknowledge),
-        }),
+        Ok((reply, token)) => Ok(Response::with_ack(tool_result(&op_name, reply)?, token)),
         Err(err) => Ok(tool_error(err)),
     }
 }
@@ -884,7 +830,7 @@ fn tool_result(op_name: &str, reply: Value) -> Result<Value> {
     let text = serde_json::to_string_pretty(&guard::annotate_reply(op_name, reply))?;
     // MCP carries the read/check fence in the tool text (#181).
     let text = if guard::returns_room_content(op_name) {
-        guard::fenced(&text)
+        guard::fenced(text)
     } else {
         text
     };
@@ -1065,7 +1011,7 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "to": {"type": "string", "description": "Target persona, Matrix user id, or \"*\""},
                     "body": {"type": "string", "description": "Message content (plain text)"},
-                    "type": {"type": "string", "enum": ["chat", "task", "handoff", "ack", "digest"], "description": "Message type (default chat)"},
+                    "type": {"type": "string", "enum": KNOWN_MESSAGE_TYPES, "description": "Message type (default chat)"},
                     "task_id": {"type": "string", "description": "Stable task identifier, [A-Za-z0-9_]"},
                     "thread_root": {"type": "string", "description": "Matrix event id of a thread root; threads this message under it regardless of task_id. Use a received message's `matrix.thread_root` to answer inside a human-started thread"},
                     "room": {"type": "string", "description": "Room id, name, or alias; optional when only one room is joined. An ambiguous name/alias (matching more than one joined room) is an error, never a guess"},
@@ -1579,6 +1525,50 @@ mod tests {
         let err = send("task", "not-a-real-type").unwrap_err().to_string();
         assert!(err.contains("--type must be one of"), "{err}");
         assert!(err.contains("\"not-a-real-type\""), "{err}");
+    }
+
+    // ---- one list of message types (#677) ----------------------------------
+
+    /// The usage text offers `send --type` the list the CLI checks it
+    /// against, and the CLI takes each type the text offers.
+    #[test]
+    fn the_help_offers_the_known_message_types() {
+        let mut help = Vec::new();
+        print_usage(&mut help);
+        let help = String::from_utf8(help).unwrap();
+        let (_, rest) = help.split_once("[--type ").expect("the help shows --type");
+        let (choices, _) = rest.split_once(']').unwrap();
+        let choices: Vec<&str> = choices.split('|').collect();
+        assert_eq!(choices, KNOWN_MESSAGE_TYPES, "{help}");
+        for kind in choices {
+            let op = cli_op("send", &["--to", "x", "--body", "hi", "--type", kind]).unwrap();
+            assert_eq!(op["type"], kind);
+        }
+    }
+
+    /// An MCP client is offered the same list: the `enum` of `safehouse_send`'s
+    /// `type`, read from the reply to `tools/list` as a client reads it.
+    #[test]
+    fn the_tools_list_reply_offers_the_known_message_types() {
+        let frame = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).to_string();
+        let mut out = Vec::new();
+        serve_stdio(frame.as_bytes(), &mut out, &env::temp_dir()).unwrap();
+        let reply: Value = serde_json::from_slice(&out).unwrap();
+        let tools = reply["result"]["tools"].as_array().unwrap();
+        let send = tools.iter().find(|tool| tool["name"] == "safehouse_send");
+        let send = send.expect("tools/list names safehouse_send");
+        assert_eq!(
+            send["inputSchema"]["properties"]["type"]["enum"],
+            json!(KNOWN_MESSAGE_TYPES)
+        );
+        // The description is prose, written by hand. It explains each type.
+        let description = send["description"].as_str().unwrap();
+        for kind in KNOWN_MESSAGE_TYPES {
+            assert!(
+                description.contains(&format!("{kind} (")),
+                "safehouse_send's description should explain {kind:?}: {description}"
+            );
+        }
     }
 
     #[test]
@@ -2546,7 +2536,7 @@ mod tests {
             "ok": false, "error": "linking the room to its space failed",
             "room_id": "!new:x", "parent_space": "!space:x",
         });
-        let image = media_reply("image/png", "shot.png", &png);
+        let image = media_reply("$shot:example.org", "image/png", "shot.png", &png);
         let replies = json!({
             "hello": {"ok": true, "ops": []},
             "read": history,
@@ -2897,6 +2887,20 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_empty_consuming_check_has_nothing_to_acknowledge() {
+        let mut env = SocketEnv::new("ack-empty", Some("writer_agent"));
+        let daemon = FakeMailbox::start(&mut env, true, &[]);
+        let mut out = Vec::new();
+
+        mcp_check(json!({}), &mut out).unwrap();
+        let reply: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(reply["result"]["isError"], false);
+        assert!(cli_check(&["--consume"], &mut Vec::new()).unwrap());
+
+        assert_eq!(daemon.ops(), ["check", "check"]);
+    }
+
     /// Mail that arrives after the read is not covered by the `ack`.
     #[test]
     fn mail_arriving_before_the_acknowledgement_stays_unread() {
@@ -3113,24 +3117,8 @@ mod tests {
     // ---- opening an attachment (#366) ---------------------------------------
 
     use crate::media_fixture::fresh_base;
-    use base64::Engine as _;
+    use crate::media_reply::{b64, media_reply};
     use std::os::unix::fs::PermissionsExt;
-
-    fn b64(bytes: &[u8]) -> String {
-        base64::engine::general_purpose::STANDARD.encode(bytes)
-    }
-
-    /// A `fetch_media` reply in the shape the daemon sends.
-    fn media_reply(content_type: &str, name: &str, bytes: &[u8]) -> Value {
-        json!({
-            "ok": true,
-            "event_id": "$shot:example.org",
-            "content_type": content_type,
-            "name": name,
-            "size": bytes.len(),
-            "data_base64": b64(bytes),
-        })
-    }
 
     fn fetch_media_call(arguments: Value) -> Value {
         handle_tool_call(
@@ -3330,7 +3318,7 @@ mod tests {
         let png = b"\x89PNG\r\n\x1a\n\x00\x01".as_slice();
         let requests = env.serve_once(vec![
             json!({"ok": true, "ops": ["fetch_media"]}),
-            media_reply("image/png", "../../shot.png", png),
+            media_reply("$shot:example.org", "image/png", "../../shot.png", png),
         ]);
 
         let result = fetch_media_call(json!({"event_id": "$shot:example.org", "room": "ops"}));
@@ -3366,7 +3354,7 @@ mod tests {
         let mut env = SocketEnv::new("fetch-room", Some("reader_agent"));
         let requests = env.serve_once(vec![
             json!({"ok": true, "ops": ["fetch_media"]}),
-            media_reply("text/plain", "notes.txt", b"notes"),
+            media_reply("$shot:example.org", "text/plain", "notes.txt", b"notes"),
         ]);
         let invalid = [json!(42), Value::Null, json!(false), json!([]), json!({})];
         let mut frames = Vec::new();
@@ -3404,8 +3392,14 @@ mod tests {
     fn undelivered_fetch_media_removes_automatic_files() {
         let scratch = fresh_base();
         let frame = fetch_media_frame(1, json!({"event_id": "$shot:example.org"}));
-        let pdf = media_reply("application/pdf", "report.pdf", b"%PDF-1.7");
+        let pdf = media_reply(
+            "$shot:example.org",
+            "application/pdf",
+            "report.pdf",
+            b"%PDF-1.7",
+        );
         let long = media_reply(
+            "$shot:example.org",
             "text/plain",
             "log.txt",
             &vec![b'x'; media::INLINE_TEXT_MAX + 1],
@@ -3442,7 +3436,12 @@ mod tests {
         let mut env = SocketEnv::new("fetch-text", Some("reader_agent"));
         let requests = env.serve_once(vec![
             json!({"ok": true, "ops": ["fetch_media"]}),
-            media_reply("text/plain", "notes.txt", b"line one\nline two\n"),
+            media_reply(
+                "$shot:example.org",
+                "text/plain",
+                "notes.txt",
+                b"line one\nline two\n",
+            ),
         ]);
 
         let result = fetch_media_call(json!({"event_id": "$n:example.org"}));
@@ -3472,7 +3471,12 @@ mod tests {
         let pdf = b"%PDF-1.7 stub".as_slice();
         let requests = env.serve_once(vec![
             json!({"ok": true, "ops": ["fetch_media"]}),
-            media_reply("application/pdf", "../../report.pdf", pdf),
+            media_reply(
+                "$shot:example.org",
+                "application/pdf",
+                "../../report.pdf",
+                pdf,
+            ),
         ]);
         let scratch = fresh_base();
         let output = scratch.path().join("report.pdf");
@@ -3520,7 +3524,12 @@ mod tests {
     /// leaves no file behind.
     #[test]
     fn fetch_media_failures_are_reported_and_write_no_file() {
-        let good = media_reply("image/png", "p.png", b"\x89PNG\r\n\x1a\n");
+        let good = media_reply(
+            "$shot:example.org",
+            "image/png",
+            "p.png",
+            b"\x89PNG\r\n\x1a\n",
+        );
         let mut bad_base64 = good.clone();
         bad_base64["data_base64"] = json!("not base64!");
         let mut wrong_size = good.clone();
@@ -3662,7 +3671,7 @@ mod tests {
             .collect();
         let requests = env.serve_once(vec![
             json!({"ok": true, "ops": ["fetch_media"]}),
-            media_reply("image/png", "shot.png", &png),
+            media_reply("$shot:example.org", "image/png", "shot.png", &png),
         ]);
 
         let frame = fetch_media_frame(7, json!({"event_id": "$shot:example.org"}));
@@ -3707,7 +3716,7 @@ mod tests {
         // A daemon that accepts every op.
         let requests = env.serve(|request| match request["op"].as_str().unwrap() {
             "hello" => json!({"ok": true, "ops": []}),
-            "fetch_media" => media_reply("text/plain", "notes.txt", b"notes"),
+            "fetch_media" => media_reply("$shot:example.org", "text/plain", "notes.txt", b"notes"),
             _ => json!({"ok": true}),
         });
         let scratch = tempfile::tempdir().unwrap();
