@@ -575,6 +575,9 @@ therefore carries one more field beside them:
   it: a client that only peeks keeps being told, and a client that consumes must act on the count the
   first time it sees it. A consuming check with nothing new to return advances nothing and clears
   nothing.
+- **A check that fails changes nothing** (#601). An `ok: false` reply means the cursor did not move
+  and the count was not cleared: the mail is still unread and the count still stands for the next
+  check.
 - **An `ack` clears only what its reply reported** (§7e). Evictions after that reply are still
   reported by the next `check`.
 - **The count is recorded atomically with the eviction**, per persona, and survives a daemon restart.

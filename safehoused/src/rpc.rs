@@ -13,7 +13,8 @@ mod socket;
 pub(crate) use socket::BoundListener;
 
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet},
+    hash::RandomState,
     io::{self, Write as _},
     path::{Path, PathBuf},
     sync::Arc,
@@ -22,6 +23,7 @@ use std::{
 
 use anyhow::{Context, Result};
 use futures_util::StreamExt;
+use hashlink::LinkedHashMap;
 use matrix_sdk::{
     attachment::{AttachmentConfig, AttachmentInfo, BaseAudioInfo, BaseImageInfo},
     deserialized_responses::SyncOrStrippedState,
@@ -250,36 +252,16 @@ pub struct ThreadState {
     recipients: HashMap<String, RoomRecipients>,
 }
 
-/// One room's share of [`ThreadState::recipients`]: at most
-/// [`RECIPIENTS_PER_ROOM`] events, oldest forgotten first. Per room, so a
-/// busy room cannot push a quiet one's entries out.
-#[derive(Default)]
-struct RoomRecipients {
-    /// event id -> the envelope `to` it resolved to when first observed.
-    to: HashMap<String, String>,
-    /// The same event ids, oldest first.
-    order: VecDeque<String>,
-}
-
-impl RoomRecipients {
-    /// Record `event_id`'s destination unless one is on record already. An
-    /// event is observed more than once (a send and its sync round trip, a
-    /// replayed event seen again live); what it resolved to the first time
-    /// is where it was delivered, and later thread activity must not move
-    /// it.
-    fn record(&mut self, event_id: &str, to: &str) {
-        if self.to.contains_key(event_id) {
-            return;
-        }
-        if self.order.len() >= RECIPIENTS_PER_ROOM {
-            if let Some(oldest) = self.order.pop_front() {
-                self.to.remove(&oldest);
-            }
-        }
-        self.to.insert(event_id.to_owned(), to.to_owned());
-        self.order.push_back(event_id.to_owned());
-    }
-}
+/// One room's share of [`ThreadState::recipients`]: event id -> the envelope
+/// `to` it resolved to when first observed. At most [`RECIPIENTS_PER_ROOM`]
+/// events, oldest forgotten first. Per room, so a busy room cannot push a
+/// quiet one's entries out.
+///
+/// Insertion-ordered, so each event id is stored once and the map's own
+/// front is the entry to forget (#581). Hashed with std's `RandomState`, as
+/// the `HashMap` this replaces was, rather than hashlink's default: event
+/// ids arrive from other servers.
+type RoomRecipients = LinkedHashMap<String, String, RandomState>;
 
 impl ThreadState {
     /// The thread root already recorded for `task_id` in `room_id`, if any.
@@ -316,16 +298,30 @@ impl ThreadState {
     /// said. `None` once the entry has aged out, or if this daemon never
     /// observed the event.
     pub fn recipient_of(&self, room_id: &str, event_id: &str) -> Option<String> {
-        self.recipients.get(room_id)?.to.get(event_id).cloned()
+        // A plain `get`: looking an event up must not refresh its place in
+        // the order it will be forgotten in.
+        self.recipients.get(room_id)?.get(event_id).cloned()
     }
 
     /// Preserve a known delivery for later edits without observing the
     /// event's thread, task or media state (e.g. for undecryptable history).
+    ///
+    /// Records `event_id`'s destination unless one is on record already. An
+    /// event is observed more than once (a send and its sync round trip, a
+    /// replayed event seen again live); what it resolved to the first time
+    /// is where it was delivered, and later thread activity must not move
+    /// it.
     pub fn record_recipient(&mut self, room_id: &str, event_id: &str, recipient: &str) {
-        self.recipients
-            .entry(room_id.to_owned())
-            .or_default()
-            .record(event_id, recipient);
+        let room = self.recipients.entry(room_id.to_owned()).or_default();
+        // Not `insert`: on a repeat that would replace the first destination
+        // and move the event to the back, past everything observed since.
+        if room.contains_key(event_id) {
+            return;
+        }
+        if room.len() >= RECIPIENTS_PER_ROOM {
+            room.pop_front();
+        }
+        room.insert(event_id.to_owned(), recipient.to_owned());
     }
 
     /// Where a human message that names no `@persona` goes, for
@@ -2747,6 +2743,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::test_support::{model_runs, offline_client};
 
     #[tokio::test]
     async fn installer_report_names_bound_socket_byte_for_byte() {
@@ -2765,16 +2762,6 @@ mod tests {
         );
         UnixStream::connect(&path).await.unwrap();
         std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    /// A `Client` that performs no network I/O: `homeserver_url` skips
-    /// server-name discovery, and `build()` does not log in or sync.
-    async fn offline_client() -> Client {
-        Client::builder()
-            .homeserver_url("http://127.0.0.1:1")
-            .build()
-            .await
-            .expect("building a client does not require network access")
     }
 
     /// Spawn `handle_conn` on one end of a socket pair, returning the other
@@ -3325,10 +3312,10 @@ mod tests {
     // ---- `invite` op request-parsing (issue #39) --------------------------
     //
     // `resolve_room` needs a live homeserver's joined rooms, which the
-    // offline test client never has (see `offline_client` above) — so these
-    // exercise the parts of the op that fail *before* room resolution
-    // (missing/malformed `user`) plus the room-resolution failure itself
-    // (unknown room), matching the issue's test plan.
+    // offline test client never has (see `test_support::offline_client`) —
+    // so these exercise the parts of the op that fail *before* room
+    // resolution (missing/malformed `user`) plus the room-resolution failure
+    // itself (unknown room), matching the issue's test plan.
 
     #[tokio::test]
     async fn invite_requires_user_field() {
@@ -4636,6 +4623,47 @@ mod tests {
         assert!(threads.recipient_of(OTHER_ROOM, "$quiet").is_some());
     }
 
+    #[test]
+    fn thread_state_forgets_recipients_in_the_order_they_were_first_seen() {
+        let mut threads = ThreadState::default();
+        let research = thread_env("research_agent", None);
+        // The oldest event in the busy room is a broadcast, and a quiet room
+        // holds an event of the same id.
+        threads.observe(TEST_ROOM, "$0", "$0", &thread_env("*", None));
+        threads.observe(OTHER_ROOM, "$0", "$0", &research);
+        for n in 1..RECIPIENTS_PER_ROOM {
+            let id = format!("${n}");
+            threads.observe(TEST_ROOM, &id, &id, &research);
+        }
+
+        // At the bound, with nothing forgotten yet: the oldest is replayed
+        // resolving to someone else, and the next-oldest is looked up. The
+        // replay changes nothing, and neither one is any newer for it.
+        threads.observe(TEST_ROOM, "$0", "$0", &thread_env("writer_agent", None));
+        assert_eq!(threads.recipient_of(TEST_ROOM, "$0").as_deref(), Some("*"));
+        assert_eq!(
+            threads.recipient_of(TEST_ROOM, "$1").as_deref(),
+            Some("research_agent")
+        );
+
+        // So the next two events forget those two, oldest first.
+        threads.observe(TEST_ROOM, "$new-a", "$new-a", &research);
+        assert!(threads.recipient_of(TEST_ROOM, "$0").is_none());
+        assert!(threads.recipient_of(TEST_ROOM, "$1").is_some());
+        threads.observe(TEST_ROOM, "$new-b", "$new-b", &research);
+        assert!(threads.recipient_of(TEST_ROOM, "$1").is_none());
+        assert!(threads.recipient_of(TEST_ROOM, "$2").is_some());
+        assert!(threads.recipient_of(TEST_ROOM, "$new-a").is_some());
+        assert!(threads.recipient_of(TEST_ROOM, "$new-b").is_some());
+
+        // The quiet room's event of the same id was never the busy room's to
+        // forget.
+        assert_eq!(
+            threads.recipient_of(OTHER_ROOM, "$0").as_deref(),
+            Some("research_agent")
+        );
+    }
+
     #[tokio::test]
     async fn mailbox_deliver_broadcast_skips_only_the_authoring_persona_on_own_events() {
         let registry = Registry::new(
@@ -5863,6 +5891,68 @@ mod tests {
             .unwrap();
         assert_eq!(reply.evicted_unread, 2);
         assert_eq!(pending().await, 0);
+    }
+
+    /// #601: a consuming `check` that fails replies `ok: false` and has
+    /// marked nothing read. A client shows no mail for that reply, so a
+    /// cursor that had already moved would cost it the page, and the count
+    /// of what the retention cap dropped along with it.
+    #[tokio::test]
+    async fn a_failed_consuming_check_leaves_its_mail_for_the_next_check() {
+        let dir = crate::test_support::Scratch::new("sh-rpc-store-id");
+        let db_path = dir.join("mailbox.sqlite3");
+        let registry = Registry::new(
+            vec!["writer_agent".to_owned()],
+            Mailbox::open(&db_path).unwrap(),
+        );
+        let (server, client_side) = UnixStream::pair().expect("socketpair");
+        let client = offline_client().await;
+        let conn_registry = registry.clone();
+        tokio::spawn(async move {
+            let _ = handle_conn(server, client, conn_registry).await;
+        });
+        let (read_half, mut write) = client_side.into_split();
+        let mut read = BufReader::new(read_half);
+        let hello = json!({"op": "hello", "persona": "writer_agent"});
+        call(&mut write, &mut read, hello).await;
+        for i in 0..5 {
+            deliver(&registry, "writer_agent", &format!("$e{i}")).await;
+        }
+        let gc = registry.mailbox.gc_with_cap("writer_agent", 3);
+        gc.await.unwrap();
+
+        // A reply with mail carries a token built from the store id. Make
+        // the id unreadable, as it is in a damaged store, from outside the
+        // daemon's own connection.
+        let store = rusqlite::Connection::open(&db_path).unwrap();
+        let id: String = store
+            .query_row("SELECT value FROM store_identity", [], |row| row.get(0))
+            .unwrap();
+        store
+            .execute("UPDATE store_identity SET value = x'00'", [])
+            .unwrap();
+        // Three unread rows, one to a page: a cursor that moved with each
+        // failure would leave the fourth check an empty mailbox to report.
+        for attempt in 1..=4 {
+            let check = json!({"op": "check", "limit": 1});
+            let reply = call(&mut write, &mut read, check).await;
+            assert_eq!(reply["ok"], false, "attempt {attempt}: {reply}");
+            assert!(
+                reply["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("reading mailbox store identity"),
+                "attempt {attempt}: {reply}"
+            );
+        }
+        store
+            .execute("UPDATE store_identity SET value = ?1", [id])
+            .unwrap();
+
+        let reply = call(&mut write, &mut read, json!({"op": "check"})).await;
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(event_ids(&reply), ["$e2", "$e3", "$e4"]);
+        assert_eq!(reply["evicted_unread"], 2, "{reply}");
     }
 
     #[test]
@@ -9700,8 +9790,7 @@ mod tests {
         // The loop-back half: a voice reply reaching `read` (this daemon's
         // own after a restart, or a peer's) must not be handed to the
         // transcriber as if a human had spoken it.
-        let dir = crate::test_support::tempdir("safehoused-read-tts");
-        let (registry, _voice, mut rx) = voice_registry(&dir.join("runs"), 2).await;
+        let (registry, _voice, mut rx) = voice_registry(None).await;
         let mut reply = voice_event("$reply");
         reply["content"][tts::TTS_KEY] =
             json!({"v": 1, "from": "writer_agent", "source_event_id": "$text"});
@@ -9730,37 +9819,22 @@ mod tests {
             .unwrap();
         assert_eq!(rows[0]["routing"], "unresolved");
         assert_eq!(rx.try_recv().unwrap().event_id, "$human");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // --- #231: voice-note transcripts in `read` ----------------------------
 
     /// A registry whose `read` sees a transcript store and a transcriber that
-    /// logs each model run to `runs` (one line per run) and echoes stdin.
+    /// echoes stdin, queueing at most two notes per read
+    /// (`test_support::read_voice_notes`). Given `runs`, the transcriber logs
+    /// each model run there, one line per run, for `model_runs` to count.
     async fn voice_registry(
-        runs: &std::path::Path,
-        backfill_per_read: usize,
+        runs: Option<&std::path::Path>,
     ) -> (
         Arc<Registry>,
         Arc<VoiceNotes>,
         tokio::sync::mpsc::Receiver<crate::transcripts::BackfillJob>,
     ) {
-        let script = format!("echo run >>{}; cat", runs.display());
-        let transcriber =
-            crate::transcribe::Transcriber::open(crate::transcribe::TranscribeConfig {
-                command: vec!["/bin/sh".into(), "-c".into(), script],
-                max_seconds: 600,
-                timeout_seconds: 10,
-                max_bytes: crate::transcribe::DEFAULT_MAX_BYTES,
-                post_transcript: false,
-                backfill_per_read,
-            })
-            .unwrap();
-        let store = crate::transcripts::TranscriptStore::with_cipher(
-            offline_client().await,
-            matrix_sdk_store_encryption::StoreCipher::new().unwrap(),
-        );
-        let (voice, rx) = VoiceNotes::new(transcriber, store);
+        let (voice, rx) = crate::test_support::read_voice_notes(runs).await;
         let registry = Registry::new(vec!["writer".into()], Mailbox::open_in_memory().unwrap());
         registry.set_voice_notes(voice.clone());
         (registry, voice, rx)
@@ -9795,16 +9869,9 @@ mod tests {
             .expect("row has an envelope body")
     }
 
-    fn model_runs(runs: &std::path::Path) -> usize {
-        std::fs::read_to_string(runs)
-            .map(|s| s.lines().count())
-            .unwrap_or(0)
-    }
-
     #[tokio::test]
     async fn read_returns_the_live_transcript_for_an_audio_row() {
-        let dir = crate::test_support::tempdir("safehoused-read-voice");
-        let (registry, voice, mut rx) = voice_registry(&dir.join("runs"), 2).await;
+        let (registry, voice, mut rx) = voice_registry(None).await;
         // What `on_message` stores after a live transcription.
         voice
             .persist(
@@ -9827,13 +9894,11 @@ mod tests {
         // The attachment is still described from the original event.
         assert!(rows[0].get("attachment").is_some(), "{}", rows[0]);
         assert!(rx.try_recv().is_err(), "a stored note is not queued");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
     async fn read_threaded_voice_note_gets_transcript_and_thread_root() {
-        let dir = crate::test_support::tempdir("safehoused-read-voice-thread");
-        let (registry, voice, _rx) = voice_registry(&dir.join("runs"), 2).await;
+        let (registry, voice, _rx) = voice_registry(None).await;
         voice
             .persist(
                 "$tv",
@@ -9855,13 +9920,11 @@ mod tests {
         assert!(rows[0].get("attachment").is_some(), "{}", rows[0]);
         // A main-timeline voice note has no thread_root key at all.
         assert!(rows[1].get("thread_root").is_none(), "{}", rows[1]);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
     async fn read_returns_the_stored_final_failure_note() {
-        let dir = crate::test_support::tempdir("safehoused-read-voice");
-        let (registry, voice, _rx) = voice_registry(&dir.join("runs"), 2).await;
+        let (registry, voice, _rx) = voice_registry(None).await;
         let body = "🎙 (voice note, 0:42 — transcription failed: x) voice-message-recording.ogg";
         voice
             .persist(
@@ -9877,14 +9940,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(body_of(&rows[0]), body);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
     async fn read_backfills_old_notes_bounded_then_never_again() {
         let dir = crate::test_support::tempdir("safehoused-read-voice");
         let runs = dir.join("runs");
-        let (registry, voice, mut rx) = voice_registry(&runs, 2).await;
+        let (registry, voice, mut rx) = voice_registry(Some(&runs)).await;
         let events: Vec<Value> = (0..5).map(|i| voice_event(&format!("$old{i}"))).collect();
 
         // First read: every row keeps its file name, and only the two newest
@@ -9965,8 +10027,7 @@ mod tests {
 
     #[tokio::test]
     async fn read_leaves_non_audio_rows_unchanged() {
-        let dir = crate::test_support::tempdir("safehoused-read-voice");
-        let (registry, _voice, mut rx) = voice_registry(&dir.join("runs"), 2).await;
+        let (registry, _voice, mut rx) = voice_registry(None).await;
         let text = message_event("$t", json!({ "msgtype": "m.text", "body": "hello" }));
         let with_voice = read_messages(TEST_ROOM, vec![text.clone()], "", &registry)
             .await
@@ -9978,7 +10039,6 @@ mod tests {
         assert_eq!(with_voice, without_voice);
         assert_eq!(body_of(&with_voice[0]), "hello");
         assert!(rx.try_recv().is_err());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
