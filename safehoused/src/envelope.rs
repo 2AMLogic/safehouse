@@ -865,22 +865,20 @@ pub fn to_event_content(env: &Envelope, relates_to: Option<Value>) -> Value {
 /// If `content` carries an `m.relates_to` with `rel_type: m.thread`, return
 /// the referenced thread-root event id. `None` means this event either isn't
 /// part of a thread, or — per §2 — is itself the first message of one (its
-/// own event id becomes the root once observed).
-pub fn thread_root_from_content(content: &Value) -> Option<String> {
+/// own event id becomes the root once observed). The id is borrowed from
+/// `content`.
+pub fn thread_root_from_content(content: &Value) -> Option<&str> {
     relation_target(content, "m.thread")
 }
 
 /// The event `content`'s `m.relates_to` names, when its `rel_type` is
 /// `rel_type`.
-fn relation_target(content: &Value, rel_type: &str) -> Option<String> {
+fn relation_target<'a>(content: &'a Value, rel_type: &str) -> Option<&'a str> {
     let relates_to = content.get("m.relates_to")?;
     if relates_to.get("rel_type").and_then(Value::as_str) != Some(rel_type) {
         return None;
     }
-    relates_to
-        .get("event_id")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
+    relates_to.get("event_id").and_then(Value::as_str)
 }
 
 /// The event a native Matrix edit (`m.relates_to.rel_type == "m.replace"`)
@@ -892,7 +890,7 @@ fn relation_target(content: &Value, rel_type: &str) -> Option<String> {
 /// The id is the edit sender's claim. Matrix honours an edit only from the
 /// sender of the original; nothing here checks that.
 pub fn edit_target(content: &Value) -> Option<String> {
-    relation_target(content, "m.replace")
+    relation_target(content, "m.replace").map(str::to_owned)
 }
 
 /// The event a human's native Matrix edit replaces (§5.4): the target of an
@@ -1066,7 +1064,7 @@ pub fn matrix_meta_from_content(content: &Value) -> MatrixMeta {
         mentions,
         formatted_body,
         in_reply_to,
-        thread_root: thread_root_from_content(content),
+        thread_root: thread_root_from_content(content).map(str::to_owned),
         replaces: correction_target(content),
         sender_display_name: None,
         joined_members: None,
@@ -2766,7 +2764,7 @@ mod tests {
             "body": "confirm the source list",
             "m.relates_to": thread_relation("$root", "$latest"),
         });
-        assert_eq!(thread_root_from_content(&content).as_deref(), Some("$root"));
+        assert_eq!(thread_root_from_content(&content), Some("$root"));
     }
 
     #[test]

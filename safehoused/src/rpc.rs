@@ -1706,8 +1706,7 @@ pub(super) async fn read_messages(
         // #224: a top-level `thread_root` is emitted only when the event
         // carries an `m.thread` relation with a string root id, so a thread
         // root / main-timeline event never looks threaded.
-        let relation_root = envelope::thread_root_from_content(&content);
-        if let Some(root) = &relation_root {
+        if let Some(root) = envelope::thread_root_from_content(&content) {
             obj.insert("thread_root".into(), json!(root));
         }
         // #308: a top-level `replaces` names the event a human's edit
