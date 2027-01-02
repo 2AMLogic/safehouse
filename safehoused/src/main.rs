@@ -4563,6 +4563,7 @@ mod catch_up_tests {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
     use super::*;
+    use crate::test_support::Scratch;
 
     include!("voice_queue_tests.rs");
 
@@ -5304,9 +5305,9 @@ mod catch_up_tests {
     /// delivered, once.
     async fn late_key(restart: bool) {
         let hs = Homeserver::start().await;
-        let dir = test_support::tempdir("safehoused-late-key");
+        let dir = Scratch::new("safehoused-late-key");
         hs.post(human("$old", None, "before startup"));
-        let mut daemon = Daemon::start(&hs, &dir).await;
+        let mut daemon = Daemon::start(&hs, dir.path()).await;
         let key = dir.join("key");
         hs.post(encrypted(
             &human("$late", None, "@writer_agent are you there?"),
@@ -5318,7 +5319,7 @@ mod catch_up_tests {
 
         if restart {
             drop(daemon);
-            daemon = Daemon::start(&hs, &dir).await;
+            daemon = Daemon::start(&hs, dir.path()).await;
             assert_eq!(daemon.waiting(), 1);
         }
         daemon.receive_key(&key).await;
@@ -5340,7 +5341,6 @@ mod catch_up_tests {
             [mail("$last", "writer_agent", "bye")]
         );
         drop(daemon);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
@@ -5358,9 +5358,9 @@ mod catch_up_tests {
     #[tokio::test]
     async fn a_kept_message_routed_again_after_its_key_arrived_is_delivered_once() {
         let hs = Homeserver::start().await;
-        let dir = test_support::tempdir("safehoused-late-key-rerouted");
+        let dir = Scratch::new("safehoused-late-key-rerouted");
         hs.post(human("$old", None, "before startup"));
-        let mut daemon = Daemon::start(&hs, &dir).await;
+        let mut daemon = Daemon::start(&hs, dir.path()).await;
         let key = dir.join("key");
         hs.post(encrypted(&human("$late", None, "@writer_agent hi"), &key));
         daemon.sync_until_caught_up(&hs).await;
@@ -5375,22 +5375,21 @@ mod catch_up_tests {
             .unwrap();
         drop(daemon);
 
-        let daemon = Daemon::start(&hs, &dir).await;
+        let daemon = Daemon::start(&hs, dir.path()).await;
         assert_eq!(
             daemon.check("writer_agent").await,
             [mail("$late", "writer_agent", "hi")]
         );
         assert_eq!(daemon.waiting(), 0);
         drop(daemon);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
     async fn a_redacted_message_is_not_delivered_when_its_key_arrives() {
         let hs = Homeserver::start().await;
-        let dir = test_support::tempdir("safehoused-late-key-redacted");
+        let dir = Scratch::new("safehoused-late-key-redacted");
         hs.post(human("$old", None, "before startup"));
-        let mut daemon = Daemon::start(&hs, &dir).await;
+        let mut daemon = Daemon::start(&hs, dir.path()).await;
         let key = dir.join("key");
         hs.post(encrypted(&human("$oops", None, "@writer_agent oops"), &key));
         daemon.sync_until_caught_up(&hs).await;
@@ -5412,7 +5411,6 @@ mod catch_up_tests {
             .collect();
         assert_eq!(ids, ["$redaction", "$next"]);
         drop(daemon);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     fn conflicting_redaction() -> Value {
@@ -5473,10 +5471,10 @@ mod catch_up_tests {
     #[tokio::test]
     async fn redaction_prefers_content_target_on_dispatch_and_replay() {
         let hs = Homeserver::start().await;
-        let dir = test_support::tempdir("safehoused-redaction-replay");
+        let dir = Scratch::new("safehoused-redaction-replay");
         hs.post(human("$old", None, "before startup"));
-        let egress = pending_completions(&dir, "live.sqlite3").await;
-        let mut daemon = Daemon::start_with_egress(&hs, &dir, Some(egress)).await;
+        let egress = pending_completions(dir.path(), "live.sqlite3").await;
+        let mut daemon = Daemon::start_with_egress(&hs, dir.path(), Some(egress)).await;
         let nested = encrypted(&human("$nested", None, "nested"), &dir.join("nested"));
         hs.post(encrypted(&human("$top", None, "top"), &dir.join("top")));
         hs.post(nested.clone());
@@ -5502,21 +5500,20 @@ mod catch_up_tests {
             .await
             .unwrap();
         drop(daemon);
-        let egress = pending_completions(&dir, "replay.sqlite3").await;
-        let daemon = Daemon::start_with_egress(&hs, &dir, Some(egress)).await;
+        let egress = pending_completions(dir.path(), "replay.sqlite3").await;
+        let daemon = Daemon::start_with_egress(&hs, dir.path(), Some(egress)).await;
         assert_only_top_level_target_remains(&daemon).await;
         assert!(daemon.check("writer_agent").await.is_empty());
         assert_eq!(daemon.check("reviewer_agent").await, mail);
         drop(daemon);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     async fn busy_room(restart: bool) {
         let hs = Homeserver::start().await;
         hs.log.lock().unwrap().history_page_size = Some(4);
-        let dir = test_support::tempdir("safehoused-limited-sync");
+        let dir = Scratch::new("safehoused-limited-sync");
         hs.post(handoff("$old", "reviewer_agent", "before startup"));
-        let mut daemon = Daemon::start(&hs, &dir).await;
+        let mut daemon = Daemon::start(&hs, dir.path()).await;
         hs.post(human("$root", None, "@reviewer_agent review this"));
         daemon.sync_until_caught_up(&hs).await;
         assert_eq!(daemon.check("reviewer_agent").await.len(), 1);
@@ -5545,7 +5542,7 @@ mod catch_up_tests {
             drop(daemon);
             // The resumed sync carries an invite alongside the limited timeline.
             hs.invite(INVITED_ROOM, INVITER);
-            daemon = Daemon::start(&hs, &dir).await;
+            daemon = Daemon::start(&hs, dir.path()).await;
             assert_eq!(hs.joins(), [INVITED_ROOM]);
         } else {
             hs.log.lock().unwrap().fail_next_sync = Some(503);
@@ -5565,7 +5562,6 @@ mod catch_up_tests {
         assert!(daemon.check("reviewer_agent").await.is_empty());
         assert_eq!(daemon.contexts.registry.status()["unfilled_sync_gaps"], 0);
         drop(daemon);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
@@ -5583,8 +5579,8 @@ mod catch_up_tests {
     async fn status_reports_a_failed_sync_until_the_next_one_completes() {
         let hs = Homeserver::start().await;
         hs.log.lock().unwrap().before_join = true;
-        let dir = test_support::tempdir("safehoused-sync-retry-status");
-        let mut daemon = Daemon::start(&hs, &dir).await;
+        let dir = Scratch::new("safehoused-sync-retry-status");
+        let mut daemon = Daemon::start(&hs, dir.path()).await;
         // The pending event lets the retry return immediately. Before the daemon
         // joins, the token advances but the response contains no rooms.
         hs.post(handoff("$hidden", "writer_agent", "before joining"));
@@ -5620,15 +5616,14 @@ mod catch_up_tests {
         assert!(recovered["last_sync_completed_secs_ago"].is_number());
         assert!(daemon.check("writer_agent").await.is_empty());
         drop(daemon);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// #52: a rejected token is not retried, and so never shows as a retry.
     #[tokio::test]
     async fn a_rejected_token_ends_the_sync_loop_without_a_retry() {
         let hs = Homeserver::start().await;
-        let dir = test_support::tempdir("safehoused-sync-fatal");
-        let mut daemon = Daemon::start(&hs, &dir).await;
+        let dir = Scratch::new("safehoused-sync-fatal");
+        let mut daemon = Daemon::start(&hs, dir.path()).await;
         hs.log.lock().unwrap().fail_next_sync = Some(401);
         let sync = resilient_sync(&daemon.client, &daemon.contexts, &mut daemon.rooms);
         let err = tokio::time::timeout(Duration::from_secs(30), sync)
@@ -5640,14 +5635,13 @@ mod catch_up_tests {
         assert_eq!(status["connected"], true);
         assert!(status["retry_attempt"].is_null());
         drop(daemon);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
     async fn upgrade_with_no_marker_keeps_incremental_mail_and_reports_a_gap() {
         let hs = Homeserver::start().await;
-        let dir = test_support::tempdir("safehoused-marker-upgrade");
-        let mut daemon = Daemon::start(&hs, &dir).await;
+        let dir = Scratch::new("safehoused-marker-upgrade");
+        let mut daemon = Daemon::start(&hs, dir.path()).await;
         hs.post(handoff("$consumed", "writer_agent", "old"));
         daemon.sync_until_caught_up(&hs).await;
         assert_eq!(daemon.check("writer_agent").await.len(), 1);
@@ -5661,22 +5655,21 @@ mod catch_up_tests {
         for i in 0..25 {
             hs.post(handoff(&format!("$upgrade{i}"), "writer_agent", "new"));
         }
-        let daemon = Daemon::start(&hs, &dir).await;
+        let daemon = Daemon::start(&hs, dir.path()).await;
         let expected: Vec<_> = (15..25)
             .map(|i| mail(&format!("$upgrade{i}"), "writer_agent", "new"))
             .collect();
         assert_eq!(daemon.check("writer_agent").await, expected);
         assert_eq!(daemon.contexts.registry.status()["unfilled_sync_gaps"], 1);
         drop(daemon);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
     async fn incomplete_gaps_count_once_and_still_deliver_the_response() {
         let hs = Homeserver::start().await;
-        let dir = test_support::tempdir("safehoused-unfilled-gap");
+        let dir = Scratch::new("safehoused-unfilled-gap");
         hs.post(handoff("$baseline", "writer_agent", "old"));
-        let mut daemon = Daemon::start(&hs, &dir).await;
+        let mut daemon = Daemon::start(&hs, dir.path()).await;
         for gap in 1..=2 {
             {
                 let mut log = hs.log.lock().unwrap();
@@ -5718,15 +5711,14 @@ mod catch_up_tests {
         assert_eq!(daemon.check("writer_agent").await, later);
         assert_eq!(daemon.contexts.registry.status()["unfilled_sync_gaps"], 2);
         drop(daemon);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
     async fn first_join_skips_history_then_delivers_new_mail() {
         let hs = Homeserver::start().await;
         hs.log.lock().unwrap().before_join = true;
-        let dir = test_support::tempdir("safehoused-first-join");
-        let mut daemon = Daemon::start(&hs, &dir).await;
+        let dir = Scratch::new("safehoused-first-join");
+        let mut daemon = Daemon::start(&hs, dir.path()).await;
         for i in 0..25 {
             hs.post(handoff(&format!("$old{i}"), "writer_agent", "history"));
         }
@@ -5741,7 +5733,6 @@ mod catch_up_tests {
         );
         assert_eq!(daemon.contexts.registry.status()["unfilled_sync_gaps"], 0);
         drop(daemon);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// The daemon's own membership changing, as a timeline carries it.
@@ -5762,8 +5753,8 @@ mod catch_up_tests {
     async fn joined_while_running(after_join: usize) {
         let hs = Homeserver::start().await;
         hs.log.lock().unwrap().before_join = true;
-        let dir = test_support::tempdir("safehoused-join-while-running");
-        let mut daemon = Daemon::start(&hs, &dir).await;
+        let dir = Scratch::new("safehoused-join-while-running");
+        let mut daemon = Daemon::start(&hs, dir.path()).await;
         hs.post(human("$root", None, "@reviewer_agent review this"));
         hs.post(membership("$joined", "join", Some("invite")));
         let mut expected = Vec::new();
@@ -5785,7 +5776,6 @@ mod catch_up_tests {
         assert!(daemon.check("writer_agent").await.is_empty());
         assert_eq!(daemon.contexts.registry.status()["unfilled_sync_gaps"], 0);
         drop(daemon);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
@@ -5802,8 +5792,8 @@ mod catch_up_tests {
     /// visible history still holds it.
     async fn rejoined_between_syncs(history_fails: bool) {
         let hs = Homeserver::start().await;
-        let dir = test_support::tempdir("safehoused-rejoin");
-        let mut daemon = Daemon::start(&hs, &dir).await;
+        let dir = Scratch::new("safehoused-rejoin");
+        let mut daemon = Daemon::start(&hs, dir.path()).await;
         hs.post(handoff("$seen", "writer_agent", "before leaving"));
         daemon.sync_until_caught_up(&hs).await;
         assert_eq!(daemon.check("writer_agent").await.len(), 1);
@@ -5824,7 +5814,6 @@ mod catch_up_tests {
             u64::from(history_fails)
         );
         drop(daemon);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
@@ -5866,8 +5855,8 @@ mod catch_up_tests {
     /// while it was away still says whom a thread addresses (§5.2).
     async fn left_and_rejoined_within_a_response(restart: bool) {
         let hs = Homeserver::start().await;
-        let dir = test_support::tempdir("safehoused-absence-in-a-response");
-        let mut daemon = Daemon::start(&hs, &dir).await;
+        let dir = Scratch::new("safehoused-absence-in-a-response");
+        let mut daemon = Daemon::start(&hs, dir.path()).await;
         hs.post(handoff("$seen", "writer_agent", "before"));
         daemon.sync_until_caught_up(&hs).await;
         assert_eq!(daemon.check("writer_agent").await.len(), 1);
@@ -5878,7 +5867,7 @@ mod catch_up_tests {
         if restart {
             // Nothing has synced since the posts: the warm boot routes them.
             drop(daemon);
-            daemon = Daemon::start(&hs, &dir).await;
+            daemon = Daemon::start(&hs, dir.path()).await;
         } else {
             daemon.sync_until_caught_up(&hs).await;
         }
@@ -5892,7 +5881,6 @@ mod catch_up_tests {
         );
         assert_eq!(daemon.contexts.registry.status()["unfilled_sync_gaps"], 0);
         drop(daemon);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
@@ -5910,7 +5898,7 @@ mod catch_up_tests {
     #[tokio::test]
     async fn routing_positions_are_committed_once_in_order() {
         let hs = Homeserver::start().await;
-        let dir = test_support::tempdir("safehoused-position-order");
+        let dir = Scratch::new("safehoused-position-order");
         let path = dir.join("mailbox.sqlite3");
         Mailbox::open(&path).unwrap();
         let db = rusqlite::Connection::open(path).unwrap();
@@ -5923,7 +5911,7 @@ mod catch_up_tests {
 
         hs.post(human("$old", None, "history"));
         hs.post(human("$baseline", None, "history"));
-        let mut daemon = Daemon::start(&hs, &dir).await;
+        let mut daemon = Daemon::start(&hs, dir.path()).await;
         hs.post(human("$single", None, "live"));
         daemon.sync_until_caught_up(&hs).await;
         for id in ["$a", "$b", "$c"] {
@@ -5932,7 +5920,7 @@ mod catch_up_tests {
         daemon.sync_until_caught_up(&hs).await;
         drop(daemon);
         hs.post(human("$warm", None, "while down"));
-        let daemon = Daemon::start(&hs, &dir).await;
+        let daemon = Daemon::start(&hs, dir.path()).await;
 
         let positions: Vec<String> = db
             .prepare("SELECT event_id FROM positions ORDER BY rowid")
@@ -5947,7 +5935,6 @@ mod catch_up_tests {
         );
         drop(daemon);
         drop(db);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// A position the database refuses is that room's problem: the response
@@ -5955,8 +5942,8 @@ mod catch_up_tests {
     #[tokio::test]
     async fn a_failed_position_write_is_reported_and_does_not_stop_routing() {
         let hs = Homeserver::start().await;
-        let dir = test_support::tempdir("safehoused-position-write");
-        let mut daemon = Daemon::start(&hs, &dir).await;
+        let dir = Scratch::new("safehoused-position-write");
+        let mut daemon = Daemon::start(&hs, dir.path()).await;
         hs.post(handoff("$first", "writer_agent", "one"));
         daemon.sync_until_caught_up(&hs).await;
         assert_eq!(daemon.check("writer_agent").await.len(), 1);
@@ -5998,7 +5985,6 @@ mod catch_up_tests {
         assert_eq!(daemon.contexts.registry.status()["unfilled_sync_gaps"], 2);
         drop(db);
         drop(daemon);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// #538: the mailbox cleanup shares each delivery's transaction, and here
@@ -6010,8 +5996,8 @@ mod catch_up_tests {
         event: Value,
     ) -> Vec<Vec<(String, String, String, Option<String>)>> {
         let hs = Homeserver::start().await;
-        let dir = test_support::tempdir("safehoused-cleanup-fault");
-        let mut daemon = Daemon::start(&hs, &dir).await;
+        let dir = Scratch::new("safehoused-cleanup-fault");
+        let mut daemon = Daemon::start(&hs, dir.path()).await;
         // Read mail, for each persona's next delivery to collect.
         hs.post(handoff("$read", "*", "read"));
         daemon.sync_until_caught_up(&hs).await;
@@ -6034,7 +6020,7 @@ mod catch_up_tests {
         db.execute_batch("DROP TRIGGER refuse").unwrap();
         drop(daemon);
 
-        let mut daemon = Daemon::start(&hs, &dir).await;
+        let mut daemon = Daemon::start(&hs, dir.path()).await;
         hs.post(handoff("$after", "*", "after"));
         daemon.sync_until_caught_up(&hs).await;
         assert_eq!(stored("$read"), 0, "a later delivery did not clean up");
@@ -6044,7 +6030,6 @@ mod catch_up_tests {
         }
         drop(db);
         drop(daemon);
-        let _ = std::fs::remove_dir_all(dir);
         unread
     }
 
@@ -6089,8 +6074,8 @@ mod catch_up_tests {
     /// `limited`, and the SDK has already saved the position after it.
     async fn stopped_mid_response(room_omitted: bool) {
         let hs = Homeserver::start().await;
-        let dir = test_support::tempdir("safehoused-stop-mid-response");
-        let mut daemon = Daemon::start(&hs, &dir).await;
+        let dir = Scratch::new("safehoused-stop-mid-response");
+        let mut daemon = Daemon::start(&hs, dir.path()).await;
         hs.post(handoff("$seen", "writer_agent", "before"));
         daemon.sync_until_caught_up(&hs).await;
         assert_eq!(daemon.check("writer_agent").await.len(), 1);
@@ -6110,13 +6095,12 @@ mod catch_up_tests {
             hs.post(handoff("$down", "writer_agent", "sent while down"));
             expected.push("$down");
         }
-        let mut daemon = Daemon::start(&hs, &dir).await;
+        let mut daemon = Daemon::start(&hs, dir.path()).await;
         daemon.sync_until_caught_up(&hs).await;
         assert_eq!(event_ids(&daemon.check("writer_agent").await), expected);
         assert_eq!(event_ids(&daemon.check("reviewer_agent").await), ["$two"]);
         assert_eq!(daemon.contexts.registry.status()["unfilled_sync_gaps"], 0);
         drop(daemon);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
@@ -6134,7 +6118,7 @@ mod catch_up_tests {
     #[tokio::test]
     async fn a_stop_after_backfill_resumes_at_the_first_sync_event() {
         let hs = Homeserver::start().await;
-        let dir = test_support::Scratch::new("safehoused-stop-after-backfill");
+        let dir = Scratch::new("safehoused-stop-after-backfill");
         hs.post(human("$baseline", None, "history"));
         let mut daemon = Daemon::start(&hs, dir.path()).await;
 
@@ -6169,8 +6153,8 @@ mod catch_up_tests {
     #[tokio::test]
     async fn a_stop_between_two_rooms_recovers_the_second() {
         let hs = Homeserver::start().await;
-        let dir = test_support::tempdir("safehoused-stop-between-rooms");
-        let mut daemon = Daemon::start(&hs, &dir).await;
+        let dir = Scratch::new("safehoused-stop-between-rooms");
+        let mut daemon = Daemon::start(&hs, dir.path()).await;
         hs.log.lock().unwrap().beside = Some(handoff("$other0", "writer_agent", "other"));
         hs.post(handoff("$seen", "writer_agent", "before"));
         daemon.sync_until_caught_up(&hs).await;
@@ -6190,11 +6174,10 @@ mod catch_up_tests {
         drop(daemon);
 
         hs.log.lock().unwrap().omit_quiet_room = true;
-        let daemon = Daemon::start(&hs, &dir).await;
+        let daemon = Daemon::start(&hs, dir.path()).await;
         assert_eq!(event_ids(&daemon.check("writer_agent").await), ["$other1"]);
         assert_eq!(daemon.contexts.registry.status()["unfilled_sync_gaps"], 0);
         drop(daemon);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// The event in flight at a stop is routed again, possibly after its
@@ -6202,8 +6185,8 @@ mod catch_up_tests {
     #[tokio::test]
     async fn a_redelivery_after_a_stop_does_not_refile_consumed_mail() {
         let hs = Homeserver::start().await;
-        let dir = test_support::tempdir("safehoused-stop-consumed");
-        let mut daemon = Daemon::start(&hs, &dir).await;
+        let dir = Scratch::new("safehoused-stop-consumed");
+        let mut daemon = Daemon::start(&hs, dir.path()).await;
         hs.post(handoff("$seen", "writer_agent", "before"));
         daemon.sync_until_caught_up(&hs).await;
         hs.post(stopper("$consumed"));
@@ -6238,25 +6221,23 @@ mod catch_up_tests {
         assert_eq!(rows, 0, "the consumed row is gone");
         drop(daemon);
 
-        let daemon = Daemon::start(&hs, &dir).await;
+        let daemon = Daemon::start(&hs, dir.path()).await;
         assert!(!event_ids(&daemon.check("writer_agent").await).contains(&"$consumed"));
         drop(daemon);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     async fn clean_restart(room_omitted: bool) {
         let hs = Homeserver::start().await;
-        let dir = test_support::tempdir("safehoused-clean-restart");
-        let mut daemon = Daemon::start(&hs, &dir).await;
+        let dir = Scratch::new("safehoused-clean-restart");
+        let mut daemon = Daemon::start(&hs, dir.path()).await;
         hs.post(handoff("$one", "writer_agent", "one"));
         daemon.sync_until_caught_up(&hs).await;
         drop(daemon);
         hs.log.lock().unwrap().omit_quiet_room = room_omitted;
-        let daemon = Daemon::start(&hs, &dir).await;
+        let daemon = Daemon::start(&hs, dir.path()).await;
         assert_eq!(event_ids(&daemon.check("writer_agent").await), ["$one"]);
         assert_eq!(daemon.contexts.registry.status()["unfilled_sync_gaps"], 0);
         drop(daemon);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
@@ -6268,8 +6249,8 @@ mod catch_up_tests {
     #[tokio::test]
     async fn a_position_history_no_longer_reaches_is_counted_at_boot() {
         let hs = Homeserver::start().await;
-        let dir = test_support::tempdir("safehoused-unreachable-position");
-        let mut daemon = Daemon::start(&hs, &dir).await;
+        let dir = Scratch::new("safehoused-unreachable-position");
+        let mut daemon = Daemon::start(&hs, dir.path()).await;
         hs.post(handoff("$one", "writer_agent", "one"));
         daemon.sync_until_caught_up(&hs).await;
         assert_eq!(daemon.check("writer_agent").await.len(), 1);
@@ -6278,11 +6259,10 @@ mod catch_up_tests {
             .unwrap()
             .execute("UPDATE routing_positions SET event_id = '$nowhere'", [])
             .unwrap();
-        let daemon = Daemon::start(&hs, &dir).await;
+        let daemon = Daemon::start(&hs, dir.path()).await;
         assert!(daemon.check("writer_agent").await.is_empty());
         assert_eq!(daemon.contexts.registry.status()["unfilled_sync_gaps"], 1);
         drop(daemon);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// The issue's scenario: a saved sync position, a previously consumed
@@ -6291,7 +6271,7 @@ mod catch_up_tests {
     #[tokio::test]
     async fn a_handoff_sent_while_the_daemon_was_down_is_delivered_exactly_once() {
         let hs = Homeserver::start().await;
-        let dir = test_support::tempdir("safehoused-catch-up-test");
+        let dir = Scratch::new("safehoused-catch-up-test");
 
         // First run. Nothing is saved yet, so its first sync is a page of
         // room history, not a catch-up: none of it is mail.
@@ -6300,7 +6280,7 @@ mod catch_up_tests {
             "reviewer_agent",
             "older than this store",
         ));
-        let mut daemon = Daemon::start(&hs, &dir).await;
+        let mut daemon = Daemon::start(&hs, dir.path()).await;
         hs.post(handoff("$consumed", "reviewer_agent", "first handoff"));
         daemon.sync_until_caught_up(&hs).await;
         assert_eq!(
@@ -6314,7 +6294,7 @@ mod catch_up_tests {
         hs.post(handoff("$handoff", "reviewer_agent", "second handoff"));
         let synced_before_restart = hs.syncs().len();
 
-        let mut daemon = Daemon::start(&hs, &dir).await;
+        let mut daemon = Daemon::start(&hs, dir.path()).await;
         daemon.sync_until_caught_up(&hs).await;
         assert_eq!(
             hs.syncs()[synced_before_restart..],
@@ -6341,7 +6321,6 @@ mod catch_up_tests {
             "a direct handoff reaches only its recipient"
         );
         drop(daemon);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// #486: `boot` waits on its first sync with no socket open, so a restart
@@ -6352,9 +6331,9 @@ mod catch_up_tests {
     async fn only_a_restart_asks_the_homeserver_not_to_hold_its_first_sync() {
         let long_poll = Duration::from_secs(30);
         let hs = Homeserver::start().await;
-        let dir = test_support::tempdir("safehoused-quiet-restart");
+        let dir = Scratch::new("safehoused-quiet-restart");
 
-        let mut daemon = Daemon::start(&hs, &dir).await;
+        let mut daemon = Daemon::start(&hs, dir.path()).await;
         hs.post(handoff("$one", "writer_agent", "one"));
         daemon.sync_until_caught_up(&hs).await;
         drop(daemon);
@@ -6367,7 +6346,7 @@ mod catch_up_tests {
 
         // Nothing arrives while the daemon is down.
         let synced_before_restart = hs.syncs().len();
-        let mut daemon = Daemon::start(&hs, &dir).await;
+        let mut daemon = Daemon::start(&hs, dir.path()).await;
         assert_eq!(
             hs.syncs()[synced_before_restart..],
             [Some("s1".to_owned())],
@@ -6393,7 +6372,6 @@ mod catch_up_tests {
             "and the quiet restart refiled nothing"
         );
         drop(daemon);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// #440: a live event is pushed to every connected socket as the one line
@@ -6402,10 +6380,10 @@ mod catch_up_tests {
     #[tokio::test]
     async fn live_handoffs_are_pushed_one_line_each_to_every_socket_and_still_filed() {
         let hs = Homeserver::start().await;
-        let dir = test_support::tempdir("safehoused-live-push");
-        let mut daemon = Daemon::start(&hs, &dir).await;
+        let dir = Scratch::new("safehoused-live-push");
+        let mut daemon = Daemon::start(&hs, dir.path()).await;
         // A long TMPDIR can exceed the Unix socket address limit.
-        let socket_dir = test_support::tempdir_in(Path::new("/tmp"), "push");
+        let socket_dir = Scratch::new_in(Path::new("/tmp"), "push");
         let socket = socket_dir.join("sock");
         let (_stop, stop) = tokio::sync::watch::channel(());
         let rpc = tokio::spawn(rpc::serve(
@@ -6484,8 +6462,6 @@ mod catch_up_tests {
         );
         rpc.abort();
         drop(daemon);
-        let _ = std::fs::remove_dir_all(&dir);
-        let _ = std::fs::remove_dir_all(&socket_dir);
     }
 
     /// The batch is routed like a live sync response, not merely filed:
@@ -6502,9 +6478,9 @@ mod catch_up_tests {
     #[tokio::test]
     async fn catch_up_events_keep_their_order_and_thread_routing() {
         let hs = Homeserver::start().await;
-        let dir = test_support::tempdir("safehoused-catch-up-test");
+        let dir = Scratch::new("safehoused-catch-up-test");
 
-        let mut daemon = Daemon::start(&hs, &dir).await;
+        let mut daemon = Daemon::start(&hs, dir.path()).await;
         hs.post(human("$root", None, "@reviewer_agent please review"));
         daemon.sync_until_caught_up(&hs).await;
         assert_eq!(
@@ -6540,7 +6516,7 @@ mod catch_up_tests {
             }));
         }
 
-        let mut daemon = Daemon::start(&hs, &dir).await;
+        let mut daemon = Daemon::start(&hs, dir.path()).await;
         daemon.sync_until_caught_up(&hs).await;
         let pending = daemon
             .contexts
@@ -6581,19 +6557,18 @@ mod catch_up_tests {
             ]
         );
         drop(daemon);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A daemon on a room whose whole history is `ids`, oldest first, served
     /// two events to a `/messages` page.
-    async fn daemon_with_history(name: &str, ids: &[&str]) -> (Homeserver, PathBuf, Daemon) {
+    async fn daemon_with_history(name: &str, ids: &[&str]) -> (Homeserver, Scratch, Daemon) {
         let hs = Homeserver::start().await;
         hs.log.lock().unwrap().history_page_size = Some(2);
-        let dir = test_support::tempdir(name);
+        let dir = Scratch::new(name);
         for id in ids {
             hs.post(human(id, None, "history"));
         }
-        let daemon = Daemon::start(&hs, &dir).await;
+        let daemon = Daemon::start(&hs, dir.path()).await;
         (hs, dir, daemon)
     }
 
@@ -6623,7 +6598,7 @@ mod catch_up_tests {
     /// begin on one and end on the other.
     #[tokio::test]
     async fn replay_stops_where_the_catch_up_batch_begins() {
-        let (_hs, dir, daemon) =
+        let (_hs, _dir, daemon) =
             daemon_with_history("safehoused-replay-cutoff", &["$a", "$b", "$c", "$d"]).await;
         let replayed = |pending| daemon.replayed(THREAD_REPLAY_MAX_EVENTS, pending);
 
@@ -6637,7 +6612,6 @@ mod catch_up_tests {
         // `$c` is newer than the batch's first event though not part of it.
         assert_eq!(replayed(&["$d", "$b"]).await, ["$a"]);
         drop(daemon);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// #724: an event the cutoff drops still counts toward the replay window.
@@ -6645,7 +6619,7 @@ mod catch_up_tests {
     /// number, and rebuild thread state from history older than the window.
     #[tokio::test]
     async fn replay_window_counts_the_events_the_cutoff_drops() {
-        let (hs, dir, daemon) = daemon_with_history(
+        let (hs, _dir, daemon) = daemon_with_history(
             "safehoused-replay-window",
             &["$a", "$b", "$c", "$d", "$e", "$f"],
         )
@@ -6668,7 +6642,6 @@ mod catch_up_tests {
             assert_eq!(requests(), 2, "{pending:?}");
         }
         drop(daemon);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// #724: trimming page by page keeps what truncating the whole history at
@@ -6677,7 +6650,7 @@ mod catch_up_tests {
     #[tokio::test]
     async fn replay_cutoff_does_not_depend_on_where_the_pages_break() {
         let ids = ["$a", "$b", "$c", "$d", "$e", "$f"];
-        let (hs, dir, daemon) = daemon_with_history("safehoused-replay-pages", &ids).await;
+        let (hs, _dir, daemon) = daemon_with_history("safehoused-replay-pages", &ids).await;
         for page_size in [1, 2, 3, 6] {
             hs.log.lock().unwrap().history_page_size = Some(page_size);
             for set in 0..1 << ids.len() {
@@ -6697,13 +6670,12 @@ mod catch_up_tests {
             }
         }
         drop(daemon);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
     async fn cold_start_replay_broadcasts_an_edit_of_a_reply_without_a_delivery_record() {
         let hs = Homeserver::start().await;
-        let dir = test_support::tempdir("safehoused-catch-up-test");
+        let dir = Scratch::new("safehoused-catch-up-test");
         hs.post(handoff("$root", "reviewer_agent", "review the draft"));
         for i in 0..8 {
             hs.post(human(&format!("$chat{i}"), None, "ordinary chat"));
@@ -6713,7 +6685,7 @@ mod catch_up_tests {
 
         // The root is before the initial sync timeline. The reply and the
         // later handoff are in that timeline, which is replayed without mail.
-        let mut daemon = Daemon::start(&hs, &dir).await;
+        let mut daemon = Daemon::start(&hs, dir.path()).await;
         let registry = &daemon.contexts.registry;
         {
             let threads = registry.threads.lock().await;
@@ -6744,7 +6716,6 @@ mod catch_up_tests {
         assert_eq!(rows[0]["envelope"]["to"], "*");
         assert_eq!(rows[0]["replaces"], "$early");
         drop(daemon);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -6764,8 +6735,8 @@ mod catch_up_tests {
 
     async fn check_cold_sync_recovers_a_recipient(encrypted: bool, newer_events: usize) {
         let hs = Homeserver::start().await;
-        let dir = test_support::tempdir("safehoused-catch-up-test");
-        let mut daemon = Daemon::start(&hs, &dir).await;
+        let dir = Scratch::new("safehoused-catch-up-test");
+        let mut daemon = Daemon::start(&hs, dir.path()).await;
         hs.post(human("$original", None, "@writer_agent check the draft"));
         hs.post(human(
             "$handoff",
@@ -6806,7 +6777,7 @@ mod catch_up_tests {
         // Keep the mailbox, including its cursors, but start a new SDK store.
         // All pre-start messages are observed as history.
         std::fs::rename(dir.join("store"), dir.join("previous-store")).unwrap();
-        let mut daemon = Daemon::start(&hs, &dir).await;
+        let mut daemon = Daemon::start(&hs, dir.path()).await;
         let recorded = daemon
             .contexts
             .registry
@@ -6848,7 +6819,6 @@ mod catch_up_tests {
         assert_eq!(rows[0]["envelope"], json!(entry.envelope));
         assert_eq!(rows[0]["replaces"], "$original");
         drop(daemon);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -6864,8 +6834,8 @@ mod catch_up_tests {
     async fn check_edits_after_redacted_handoff(encrypted: bool) {
         let hs = Homeserver::start().await;
         hs.log.lock().unwrap().encrypted_redactions = encrypted;
-        let dir = test_support::tempdir("safehoused-catch-up-test");
-        let mut daemon = Daemon::start(&hs, &dir).await;
+        let dir = Scratch::new("safehoused-catch-up-test");
+        let mut daemon = Daemon::start(&hs, dir.path()).await;
         hs.post(human("$root", None, "@reviewer_agent review the draft"));
         hs.post(human("$handoff", Some("$root"), "@writer_agent your turn"));
         hs.post(human("$early", Some("$root"), "first draft"));
@@ -6918,7 +6888,7 @@ mod catch_up_tests {
         });
         hs.post(early_edit.clone());
 
-        let mut daemon = Daemon::start(&hs, &dir).await;
+        let mut daemon = Daemon::start(&hs, dir.path()).await;
         daemon.sync_until_caught_up(&hs).await;
         let reviewer = daemon
             .contexts
@@ -6979,7 +6949,6 @@ mod catch_up_tests {
             assert_eq!(rows[0]["replaces"], original);
         }
         drop(daemon);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -6994,8 +6963,8 @@ mod catch_up_tests {
 
     async fn check_broadcast_edit_after_adding_a_persona(collect_original: bool) {
         let hs = Homeserver::start().await;
-        let dir = test_support::tempdir("safehoused-catch-up-test");
-        let mut daemon = Daemon::start(&hs, &dir).await;
+        let dir = Scratch::new("safehoused-catch-up-test");
+        let mut daemon = Daemon::start(&hs, dir.path()).await;
         let body = "@editor_agent look at the list";
         hs.post(human("$original", None, body));
         daemon.sync_until_caught_up(&hs).await;
@@ -7029,7 +6998,8 @@ mod catch_up_tests {
 
         let mut configured = personas();
         configured.push("editor_agent".to_owned());
-        let mut daemon = Daemon::start_with(&hs, &dir, configured.clone(), None, None, None).await;
+        let mut daemon =
+            Daemon::start_with(&hs, dir.path(), configured.clone(), None, None, None).await;
         let edit = json!({
             "type": "m.room.message", "event_id": "$edit", "sender": HUMAN,
             "origin_server_ts": 5,
@@ -7078,14 +7048,13 @@ mod catch_up_tests {
             Some("editor_agent")
         );
         drop(daemon);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
     async fn an_edit_after_unreadable_startup_history_preserves_the_broadcast() {
         let hs = Homeserver::start().await;
-        let dir = test_support::tempdir("safehoused-catch-up-test");
-        let mut daemon = Daemon::start(&hs, &dir).await;
+        let dir = Scratch::new("safehoused-catch-up-test");
+        let mut daemon = Daemon::start(&hs, dir.path()).await;
         hs.post(handoff("$root", "writer_agent", "start the draft"));
         daemon.sync_until_caught_up(&hs).await;
         assert_eq!(
@@ -7095,7 +7064,7 @@ mod catch_up_tests {
         drop(daemon);
 
         hs.log.lock().unwrap().fail_history = true;
-        let mut daemon = Daemon::start(&hs, &dir).await;
+        let mut daemon = Daemon::start(&hs, dir.path()).await;
         hs.post(human("$original", Some("$root"), "use 2024"));
         daemon.sync_until_caught_up(&hs).await;
         for persona in personas() {
@@ -7125,7 +7094,7 @@ mod catch_up_tests {
         drop(daemon);
 
         hs.log.lock().unwrap().fail_history = false;
-        let mut daemon = Daemon::start(&hs, &dir).await;
+        let mut daemon = Daemon::start(&hs, dir.path()).await;
         let mut edit = human("$edit", None, "use 2025");
         edit["content"] = test_support::element_edit("$original", "use 2025");
         hs.post(edit.clone());
@@ -7156,7 +7125,6 @@ mod catch_up_tests {
             );
         }
         drop(daemon);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -7171,8 +7139,8 @@ mod catch_up_tests {
 
     async fn check_edits_after_two_restarts(root: Value) {
         let hs = Homeserver::start().await;
-        let dir = test_support::tempdir("safehoused-catch-up-test");
-        let mut daemon = Daemon::start(&hs, &dir).await;
+        let dir = Scratch::new("safehoused-catch-up-test");
+        let mut daemon = Daemon::start(&hs, dir.path()).await;
         hs.post(root);
         hs.post(human("$handoff", Some("$root"), "@editor_agent take over"));
         hs.post(human("$before", Some("$root"), "first draft"));
@@ -7194,7 +7162,8 @@ mod catch_up_tests {
         // Replaying the same handoff now directs ordinary replies to the editor.
         let mut configured = personas();
         configured.push("editor_agent".to_owned());
-        let mut daemon = Daemon::start_with(&hs, &dir, configured.clone(), None, None, None).await;
+        let mut daemon =
+            Daemon::start_with(&hs, dir.path(), configured.clone(), None, None, None).await;
         for (id, body) in [("$original", "use 2024"), ("$retained", "first appendix")] {
             hs.post(human(id, Some("$root"), body));
             daemon.sync_until_caught_up(&hs).await;
@@ -7219,7 +7188,8 @@ mod catch_up_tests {
         assert_eq!(saved["$retained"].persona, "editor_agent");
         drop(daemon);
 
-        let mut daemon = Daemon::start_with(&hs, &dir, configured.clone(), None, None, None).await;
+        let mut daemon =
+            Daemon::start_with(&hs, dir.path(), configured.clone(), None, None, None).await;
         for (id, original, body, to) in [
             ("$edit", "$original", "use 2025", "*"),
             (
@@ -7264,14 +7234,13 @@ mod catch_up_tests {
             }
         }
         drop(daemon);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
     async fn a_saved_reply_recipient_does_not_override_the_replayed_thread_handoff() {
         let hs = Homeserver::start().await;
-        let dir = test_support::tempdir("safehoused-catch-up-test");
-        let mut daemon = Daemon::start(&hs, &dir).await;
+        let dir = Scratch::new("safehoused-catch-up-test");
+        let mut daemon = Daemon::start(&hs, dir.path()).await;
         hs.post(human("$root", None, "@writer_agent start the draft"));
         hs.post(human("$handoff", Some("$root"), "@editor_agent take over"));
         hs.post(human("$first", Some("$root"), "first reply"));
@@ -7300,7 +7269,8 @@ mod catch_up_tests {
         }));
         let mut configured = personas();
         configured.push("editor_agent".to_owned());
-        let mut daemon = Daemon::start_with(&hs, &dir, configured.clone(), None, None, None).await;
+        let mut daemon =
+            Daemon::start_with(&hs, dir.path(), configured.clone(), None, None, None).await;
         for persona in &configured {
             let notifications = daemon.check(persona).await;
             assert_eq!(notifications.len(), 1);
@@ -7326,7 +7296,6 @@ mod catch_up_tests {
         assert!(daemon.check("writer_agent").await.is_empty());
         assert!(daemon.check("reviewer_agent").await.is_empty());
         drop(daemon);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The single `read` row for `event`, as the `read` op builds it.
@@ -7347,8 +7316,8 @@ mod catch_up_tests {
     #[tokio::test]
     async fn a_thread_reply_keeps_its_recipient_when_read_after_a_handoff() {
         let hs = Homeserver::start().await;
-        let dir = test_support::tempdir("safehoused-catch-up-test");
-        let mut daemon = Daemon::start(&hs, &dir).await;
+        let dir = Scratch::new("safehoused-catch-up-test");
+        let mut daemon = Daemon::start(&hs, dir.path()).await;
         hs.post(human("$root", None, "@writer_agent check the sources"));
         hs.post(human("$early", Some("$root"), "please check the figures"));
         daemon.sync_until_caught_up(&hs).await;
@@ -7398,7 +7367,7 @@ mod catch_up_tests {
         // After a restart, with the reply's delivery still retained, the
         // same page still names the writer.
         drop(daemon);
-        let mut daemon = Daemon::start(&hs, &dir).await;
+        let mut daemon = Daemon::start(&hs, dir.path()).await;
         let row = read_one(&daemon, &early).await;
         assert_eq!(row["event_id"], "$early");
         assert_eq!(row["envelope"]["to"], "writer_agent");
@@ -7418,7 +7387,7 @@ mod catch_up_tests {
             );
         }
         drop(daemon);
-        let daemon = Daemon::start(&hs, &dir).await;
+        let daemon = Daemon::start(&hs, dir.path()).await;
         assert_eq!(
             daemon
                 .contexts
@@ -7441,7 +7410,6 @@ mod catch_up_tests {
         assert_eq!(row["envelope"]["to"], "reviewer_agent");
         assert!(row.get("routing").is_none(), "{row}");
         drop(daemon);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The egress publisher starts only once the batch has been routed. A
@@ -7451,7 +7419,7 @@ mod catch_up_tests {
     #[tokio::test]
     async fn a_completion_retracted_during_the_downtime_is_never_published() {
         let hs = Homeserver::start().await;
-        let dir = test_support::tempdir("safehoused-catch-up-test");
+        let dir = Scratch::new("safehoused-catch-up-test");
         let sink = dir.join("sink.jsonl");
         let open_egress = || {
             let config = EgressConfig {
@@ -7476,7 +7444,7 @@ mod catch_up_tests {
         };
 
         // A first run, so the restart below resumes from a saved position.
-        let mut daemon = Daemon::start(&hs, &dir).await;
+        let mut daemon = Daemon::start(&hs, dir.path()).await;
         daemon.sync_until_caught_up(&hs).await;
         drop(daemon);
 
@@ -7505,7 +7473,7 @@ mod catch_up_tests {
         // the batch — and the retraction in it — is routed.
         hs.delay_history(Duration::from_millis(1500));
 
-        let daemon = Daemon::start_with_egress(&hs, &dir, Some(open_egress())).await;
+        let daemon = Daemon::start_with_egress(&hs, dir.path(), Some(open_egress())).await;
         assert_eq!(
             published(),
             [] as [&str; 0],
@@ -7533,7 +7501,6 @@ mod catch_up_tests {
             )]
         );
         drop(daemon);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// #438: with the default empty `personas` allowlist no event has a
@@ -7543,7 +7510,7 @@ mod catch_up_tests {
     #[tokio::test]
     async fn an_empty_allowlist_still_feeds_and_acknowledges() {
         let hs = Homeserver::start().await;
-        let dir = test_support::tempdir("safehoused-empty-allowlist");
+        let dir = Scratch::new("safehoused-empty-allowlist");
         let sink = dir.join("sink.jsonl");
         let config = EgressConfig {
             rooms: vec![ROOM.to_owned()],
@@ -7554,7 +7521,8 @@ mod catch_up_tests {
             sink_url_file: None,
         };
         let egress = Egress::open(config, &dir.join("egress.sqlite3")).expect("egress");
-        let mut daemon = Daemon::start_with(&hs, &dir, Vec::new(), Some(egress), None, None).await;
+        let mut daemon =
+            Daemon::start_with(&hs, dir.path(), Vec::new(), Some(egress), None, None).await;
 
         let mut completion = handoff("$done", "*", "done");
         let mut meta = test_support::completion_meta();
@@ -7587,7 +7555,6 @@ mod catch_up_tests {
             .unwrap();
         assert_eq!(filed, 0, "there is no persona to file for");
         drop(daemon);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// #479: the decoder reads the event it is handed rather than a clone of
@@ -7603,7 +7570,7 @@ mod catch_up_tests {
         use std::collections::BTreeMap;
 
         let hs = Homeserver::start().await;
-        let dir = test_support::tempdir("safehoused-completion-feed");
+        let dir = Scratch::new("safehoused-completion-feed");
         let sink = dir.join("sink.jsonl");
         let open_egress = || {
             let config = EgressConfig {
@@ -7695,7 +7662,7 @@ mod catch_up_tests {
                 .collect()
         };
 
-        let mut daemon = Daemon::start_with_egress(&hs, &dir, Some(open_egress())).await;
+        let mut daemon = Daemon::start_with_egress(&hs, dir.path(), Some(open_egress())).await;
         hs.log.lock().unwrap().beside = Some(elsewhere.clone());
         for event in [&done, &invalid, &private] {
             hs.post(event.clone());
@@ -7729,7 +7696,7 @@ mod catch_up_tests {
 
         // A restart replays the room's threads through the same decoder. The
         // mail is still whole and unread, and nothing is fed a second time.
-        let daemon = Daemon::start_with_egress(&hs, &dir, Some(open_egress())).await;
+        let daemon = Daemon::start_with_egress(&hs, dir.path(), Some(open_egress())).await;
         for persona in ["writer_agent", "reviewer_agent"] {
             assert_eq!(mailbox(&daemon, persona).await, filed, "{persona}");
         }
@@ -7737,7 +7704,6 @@ mod catch_up_tests {
         assert_eq!(queued(), [("$done".to_owned(), true)]);
         assert_eq!(fed(), lines);
         drop(daemon);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// #326, cold start. `scripts/provision-host.sh` sends the fleet-room
@@ -7747,10 +7713,10 @@ mod catch_up_tests {
     #[tokio::test]
     async fn an_invite_in_the_first_sync_of_a_cold_start_is_joined_before_the_sync_loop() {
         let hs = Homeserver::start().await;
-        let dir = test_support::tempdir("safehoused-pending-invite-test");
+        let dir = Scratch::new("safehoused-pending-invite-test");
 
         hs.invite(INVITED_ROOM, INVITER);
-        let mut daemon = Daemon::start(&hs, &dir).await;
+        let mut daemon = Daemon::start(&hs, dir.path()).await;
         assert_eq!(
             hs.joins(),
             [INVITED_ROOM],
@@ -7761,7 +7727,7 @@ mod catch_up_tests {
         drop(daemon);
 
         // The next boot finds the room joined in the store, not invited.
-        let mut daemon = Daemon::start(&hs, &dir).await;
+        let mut daemon = Daemon::start(&hs, dir.path()).await;
         daemon.sync_until_caught_up(&hs).await;
         assert_eq!(
             hs.joins(),
@@ -7769,7 +7735,6 @@ mod catch_up_tests {
             "not joined again at the next boot"
         );
         drop(daemon);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// #326, warm start: the invite is in the first response after the
@@ -7777,9 +7742,9 @@ mod catch_up_tests {
     #[tokio::test]
     async fn an_invite_sent_while_the_daemon_was_stopped_is_joined_before_the_sync_loop() {
         let hs = Homeserver::start().await;
-        let dir = test_support::tempdir("safehoused-pending-invite-test");
+        let dir = Scratch::new("safehoused-pending-invite-test");
 
-        let mut daemon = Daemon::start(&hs, &dir).await;
+        let mut daemon = Daemon::start(&hs, dir.path()).await;
         daemon.sync_until_caught_up(&hs).await;
         drop(daemon);
 
@@ -7787,7 +7752,7 @@ mod catch_up_tests {
         hs.invite(INVITED_ROOM, INVITER);
         let synced_before_restart = hs.syncs().len();
 
-        let mut daemon = Daemon::start(&hs, &dir).await;
+        let mut daemon = Daemon::start(&hs, dir.path()).await;
         assert_eq!(
             hs.joins(),
             [INVITED_ROOM],
@@ -7808,7 +7773,6 @@ mod catch_up_tests {
         );
         assert_eq!(hs.joins(), [INVITED_ROOM], "joined once");
         drop(daemon);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// #326: `invite_allowlist` is enforced for a stored invite exactly as
@@ -7817,10 +7781,10 @@ mod catch_up_tests {
     #[tokio::test]
     async fn an_invite_from_outside_the_allowlist_is_declined_at_boot_and_live() {
         let hs = Homeserver::start().await;
-        let dir = test_support::tempdir("safehoused-pending-invite-test");
+        let dir = Scratch::new("safehoused-pending-invite-test");
 
         hs.invite(INVITED_ROOM, STRANGER);
-        let mut daemon = Daemon::start_with_invite_allowlist(&hs, &dir, vec![INVITER]).await;
+        let mut daemon = Daemon::start_with_invite_allowlist(&hs, dir.path(), vec![INVITER]).await;
         assert_eq!(
             hs.joins(),
             [] as [String; 0],
@@ -7836,7 +7800,8 @@ mod catch_up_tests {
         );
         drop(daemon);
 
-        let daemon = Daemon::start_with_invite_allowlist(&hs, &dir, vec![INVITER, STRANGER]).await;
+        let daemon =
+            Daemon::start_with_invite_allowlist(&hs, dir.path(), vec![INVITER, STRANGER]).await;
         let mut joins = hs.joins();
         joins.sort();
         assert_eq!(
@@ -7845,7 +7810,6 @@ mod catch_up_tests {
             "both invites were still pending, and the next start joins them"
         );
         drop(daemon);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// #326: an invite that arrives in a later response is still joined by
@@ -7853,9 +7817,9 @@ mod catch_up_tests {
     #[tokio::test]
     async fn an_invite_that_arrives_in_a_later_response_is_joined_once() {
         let hs = Homeserver::start().await;
-        let dir = test_support::tempdir("safehoused-pending-invite-test");
+        let dir = Scratch::new("safehoused-pending-invite-test");
 
-        let mut daemon = Daemon::start(&hs, &dir).await;
+        let mut daemon = Daemon::start(&hs, dir.path()).await;
         daemon.sync_until_caught_up(&hs).await;
 
         hs.invite(INVITED_ROOM, INVITER);
@@ -7864,7 +7828,7 @@ mod catch_up_tests {
         assert_eq!(hs.joins(), [INVITED_ROOM], "joined by the live handler");
         drop(daemon);
 
-        let mut daemon = Daemon::start(&hs, &dir).await;
+        let mut daemon = Daemon::start(&hs, dir.path()).await;
         daemon.sync_until_caught_up(&hs).await;
         assert_eq!(
             hs.joins(),
@@ -7872,7 +7836,6 @@ mod catch_up_tests {
             "not joined again at the next boot"
         );
         drop(daemon);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// #326: a join that failed on an earlier run is not retried while the
@@ -7880,11 +7843,11 @@ mod catch_up_tests {
     #[tokio::test]
     async fn an_invite_whose_join_failed_is_joined_again_at_the_next_start() {
         let hs = Homeserver::start().await;
-        let dir = test_support::tempdir("safehoused-pending-invite-test");
+        let dir = Scratch::new("safehoused-pending-invite-test");
 
         hs.invite(INVITED_ROOM, INVITER);
         hs.refuse_joins();
-        let mut daemon = Daemon::start(&hs, &dir).await;
+        let mut daemon = Daemon::start(&hs, dir.path()).await;
         assert_eq!(hs.joins(), [INVITED_ROOM], "the first start tried");
         daemon.sync_until_caught_up(&hs).await;
         assert_eq!(
@@ -7895,13 +7858,12 @@ mod catch_up_tests {
         drop(daemon);
 
         hs.allow_joins();
-        let daemon = Daemon::start(&hs, &dir).await;
+        let daemon = Daemon::start(&hs, dir.path()).await;
         assert_eq!(
             hs.joins(),
             [INVITED_ROOM, INVITED_ROOM],
             "the next start tried again, and joined"
         );
         drop(daemon);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
