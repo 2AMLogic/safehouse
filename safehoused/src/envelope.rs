@@ -107,6 +107,30 @@ pub struct Envelope {
     pub extra: Map<String, Value>,
 }
 
+impl Envelope {
+    /// Build a human message or daemon notice with only the required fields.
+    /// Agent sends in `rpc.rs` set every field explicitly, including the stamped sender.
+    pub fn new(
+        from: impl Into<String>,
+        to: impl Into<String>,
+        kind: impl Into<String>,
+        body: impl Into<String>,
+    ) -> Self {
+        Self {
+            v: SUPPORTED_VERSION,
+            from: from.into(),
+            to: to.into(),
+            kind: kind.into(),
+            task_id: None,
+            body: body.into(),
+            wake: None,
+            meta: None,
+            in_reply_to: None,
+            extra: Map::new(),
+        }
+    }
+}
+
 /// The strict `completion-v1` payload carried in [`Envelope::meta`] when
 /// `type == "completion"` (envelope-v1.md §4a). This is the public-feed shape
 /// #30 will publish; a `meta` that does not parse against it is never
@@ -1151,23 +1175,9 @@ fn synthesize_for_human(
         if !token.is_empty() {
             let normalized = token.replace('-', "_");
             if personas.iter().any(|p| p == &normalized) {
-                let stripped = rest[token.len()..]
-                    .trim_start_matches([':', ','])
-                    .trim()
-                    .to_owned();
+                let stripped = rest[token.len()..].trim_start_matches([':', ',']).trim();
                 return (
-                    Envelope {
-                        v: 1,
-                        from: sender.to_owned(),
-                        to: normalized,
-                        kind: "chat".to_owned(),
-                        task_id: None,
-                        body: stripped,
-                        wake: None,
-                        meta: None,
-                        in_reply_to: None,
-                        extra: Map::new(),
-                    },
+                    Envelope::new(sender, normalized, "chat", stripped),
                     None,
                     Addressing::HumanExplicit,
                 );
@@ -1189,18 +1199,7 @@ fn synthesize_for_human(
     // is the token only has to be typed once per task.
     if let Some(agent) = thread_agent {
         return (
-            Envelope {
-                v: 1,
-                from: sender.to_owned(),
-                to: agent.to_owned(),
-                kind: "chat".to_owned(),
-                task_id: None,
-                body: body.to_owned(),
-                wake: None,
-                meta: None,
-                in_reply_to: None,
-                extra: Map::new(),
-            },
+            Envelope::new(sender, agent, "chat", body),
             None,
             Addressing::HumanImplicit,
         );
@@ -1210,18 +1209,7 @@ fn synthesize_for_human(
 }
 
 fn broadcast(sender: &str, body: &str) -> Envelope {
-    Envelope {
-        v: 1,
-        from: sender.to_owned(),
-        to: "*".to_owned(),
-        kind: "chat".to_owned(),
-        task_id: None,
-        body: body.to_owned(),
-        wake: None,
-        meta: None,
-        in_reply_to: None,
-        extra: Map::new(),
-    }
+    Envelope::new(sender, "*", "chat", body)
 }
 
 /// §5.1: the visible ack the daemon posts when a human's leading `@token`
@@ -1237,18 +1225,12 @@ pub fn unknown_persona_ack(to: &str, token: &str, personas: &[String]) -> Envelo
             .collect::<Vec<_>>()
             .join(", ")
     };
-    Envelope {
-        v: 1,
-        from: DAEMON_PERSONA.to_owned(),
-        to: to.to_owned(),
-        kind: "ack".to_owned(),
-        task_id: None,
-        body: format!("Unknown persona \"@{token}\" — known personas: {known}"),
-        wake: None,
-        meta: None,
-        in_reply_to: None,
-        extra: Map::new(),
-    }
+    Envelope::new(
+        DAEMON_PERSONA,
+        to,
+        "ack",
+        format!("Unknown persona \"@{token}\" — known personas: {known}"),
+    )
 }
 
 fn html_escape(s: &str) -> String {
