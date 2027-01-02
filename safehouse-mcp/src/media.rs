@@ -321,7 +321,7 @@ fn save_to(output: &Path, bytes: &[u8], temp_dir: &Path) -> Result<String> {
 /// image's base64 and a refusal's fields are then moved into the result
 /// rather than copied.
 pub fn tool_result(reply: Value, dir: &Path) -> Result<Response> {
-    if !succeeded(&reply) {
+    if !crate::succeeded(&reply) {
         let diagnostic = serde_json::to_string_pretty(&refusal(reply))?;
         return Ok(Response::plain(tool_text(guard::fenced(&diagnostic), true)));
     }
@@ -406,7 +406,7 @@ fn text_result(text: String, after_delivery: AfterDelivery) -> Response {
 /// bytes. A daemon refusal retains its diagnostic and gains a room-content
 /// notice. Local validation and storage failures return an `Err`.
 pub fn cli_reply(reply: Value, output: Option<&Path>, dir: &Path) -> Result<Response> {
-    if !succeeded(&reply) {
+    if !crate::succeeded(&reply) {
         return Ok(Response::plain(refusal(reply)));
     }
     let attachment = Attachment::from_reply(&reply)?;
@@ -463,10 +463,6 @@ fn refusal(reply: Value) -> Value {
     fields.remove("data_base64");
     fields.insert("untrusted_content".into(), json!(REFUSAL_NOTICE));
     Value::Object(fields)
-}
-
-fn succeeded(reply: &Value) -> bool {
-    reply.get("ok").and_then(Value::as_bool) == Some(true)
 }
 
 #[cfg(test)]

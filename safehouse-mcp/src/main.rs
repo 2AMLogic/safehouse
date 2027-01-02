@@ -682,6 +682,10 @@ fn build_cli_op(sub: &str, fields: Result<Fields>) -> Result<Option<CliCommand>>
     Ok(Some(CliCommand { op, output }))
 }
 
+fn succeeded(reply: &Value) -> bool {
+    reply.get("ok").and_then(Value::as_bool) == Some(true)
+}
+
 /// #364: tells the daemon that a `check` reply has been written out, so its
 /// entries are read. Call only after a successful flush. The daemon commits
 /// before it answers, so an `ack` whose reply is lost has an unknown outcome
@@ -690,7 +694,7 @@ fn build_cli_op(sub: &str, fields: Result<Fields>) -> Result<Option<CliCommand>>
 /// effort at that: a stderr nobody reads must not take the server down.
 fn acknowledge(token: String) {
     let err = match daemon_call(json!({"op": "ack", "token": token})) {
-        Ok((reply, _)) if reply.get("ok") == Some(&Value::Bool(true)) => return,
+        Ok((reply, _)) if succeeded(&reply) => return,
         Ok((reply, _)) => anyhow::anyhow!(
             "daemon refused: {}",
             reply["error"].as_str().unwrap_or("unknown error")
@@ -750,7 +754,7 @@ fn run_cli_to(
         .to_owned();
     let (reply, token) = daemon_call(op).with_context(|| format!("safehouse-mcp {sub}"))?;
 
-    let ok = reply.get("ok").and_then(Value::as_bool).unwrap_or(false);
+    let ok = succeeded(&reply);
     let response = if op_name == "fetch_media" {
         media::cli_reply(reply, output.as_deref(), temp_dir)?
     } else {
@@ -880,7 +884,7 @@ fn tool_error(err: anyhow::Error) -> Response {
 ///
 /// `fetch_media` uses [`media::tool_result`] instead (#366).
 fn tool_result(op_name: &str, reply: Value) -> Result<Value> {
-    let ok = reply.get("ok").and_then(Value::as_bool).unwrap_or(false);
+    let ok = succeeded(&reply);
     let text = serde_json::to_string_pretty(&guard::annotate_reply(op_name, reply))?;
     // MCP carries the read/check fence in the tool text (#181).
     let text = if guard::returns_room_content(op_name) {
@@ -947,7 +951,7 @@ fn daemon_call(mut op: Value) -> Result<(Value, Option<String>)> {
         let reply = send_line(&mut writer, &hello)
             .and_then(|()| read_reply(&mut reader))
             .map_err(|err| deadline.explain(err, &op, &socket, deadline::Phase::Hello))?;
-        if !reply.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+        if !succeeded(&reply) {
             bail!(
                 "daemon rejected persona {persona:?}: {}",
                 reply
@@ -987,7 +991,7 @@ fn daemon_call(mut op: Value) -> Result<(Value, Option<String>)> {
         Some(obj) if is_check => obj.remove("ack_token"),
         _ => None,
     };
-    if !deferred || reply["ok"] != true {
+    if !deferred || !succeeded(&reply) {
         return Ok((reply, None));
     }
     // The caller asked to consume, and will have once it acknowledges.
@@ -1664,6 +1668,23 @@ mod tests {
         for flags in [["--consume", "--peek"], ["--peek", "--consume"]] {
             let op = cli_op("check", &flags).unwrap();
             assert_eq!(op, json!({"op": "check", "peek": false}), "{flags:?}");
+        }
+    }
+
+    #[test]
+    fn only_boolean_true_in_ok_marks_a_daemon_reply_as_successful() {
+        assert!(succeeded(&json!({"ok": true})));
+        for reply in [
+            json!(true),
+            json!({}),
+            json!({"ok": false}),
+            json!({"ok": null}),
+            json!({"ok": 1}),
+            json!({"ok": "true"}),
+            json!({"ok": [true]}),
+            json!({"ok": {"ok": true}}),
+        ] {
+            assert!(!succeeded(&reply), "{reply}");
         }
     }
 
