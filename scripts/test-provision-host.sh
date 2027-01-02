@@ -271,16 +271,9 @@ nothing_sent() {
 
 # --- 1. the invitee comes from the login, not from the homeserver URL ---------
 # The homeserver is reached at http://127.0.0.1:<port> throughout, and its
-# accounts are on example.test.
-label="server name unlike the URL host"
-run_case plain
-minted "$label" safehoused-t
-invited "$label" '@safehoused-t:example.test'
-ran_in "$label" 2
-grep -qF "invited @safehoused-t:example.test to $FLEET_ROOM" "$CASE/stdout" ||
-	{ show; fail "$label: the wrapper did not report the invite"; }
-pass "$label: the account the homeserver created is the one invited"
-
+# accounts are on example.test. The linked run in section 5 covers the default
+# account and the wrapper's report of a sent invite.
+#
 # One run covers the three inputs that shape the invitee: the URL's trailing
 # slash, the port in the admin's server name and the username override.
 label="trailing slash, server name with its own port, PROVISION_NEW_USERNAME override"
@@ -361,7 +354,8 @@ pass "$label: the manual command names the account in full"
 # --- 5. the checkout is the one the script's path leads to ---------------------
 # A logical cd would cancel `link/..` and find the caller's scripts directory
 # (#764). The shared parser and both cargo calls belong to the linked checkout.
-# A relative password file still belongs to the caller.
+# A relative password file still belongs to the caller. This run also checks
+# that the wrapper reports the invite it sent.
 mkdir -p "$T/caller/scripts" "$T/caller/spikes/provision-host" "$T/caller/handoff"
 : >"$T/caller/spikes/provision-host/Cargo.toml"
 ln -s "$ROOT/docs" "$T/caller/link"
@@ -373,7 +367,9 @@ ln -s "$ROOT/docs" "$T/caller/link"
 	minted "$label" safehoused-t "$PWD/handoff/password"
 	invited "$label" '@safehoused-t:example.test'
 	ran_in "$label" 2
-	pass "$label: both cargo calls run in the linked checkout and the caller gets the handoff"
+	grep -qF "invited @safehoused-t:example.test to $FLEET_ROOM" "$CASE/stdout" ||
+		{ show; fail "$label: the wrapper did not report the invite"; }
+	pass "$label: both cargo calls run in the linked checkout, the caller gets the handoff and the invite is reported"
 )
 
 # --- 6. a help flag is never an option's value (issue #711) -------------------
