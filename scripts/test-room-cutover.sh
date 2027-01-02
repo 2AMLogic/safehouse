@@ -15,7 +15,9 @@
 # messages that quote a command in literal backticks; none is meant to expand.
 # shellcheck disable=SC2016
 set -euo pipefail
-HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+unset CDPATH
+HERE=$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+ROOT=${HERE%/*}
 CUTOVER="$HERE/room-cutover.sh"
 T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
@@ -279,7 +281,6 @@ pass "--dry-run previews the rollout and sends nothing"
 # caller's directory (bash's logical cd goes there when it exists), and with
 # CDPATH set the first cd printed into the second lookup, so the run failed
 # before the request. The stub records where it ran.
-ROOT=$(unset CDPATH; cd -P -- "$HERE/.." && pwd)
 mkdir -p "$T/caller/scripts"
 ln -s "$ROOT/docs" "$T/caller/link"
 

@@ -64,12 +64,19 @@ jobs:
           # Keep --workspace to reuse the test binary built above.
           # -p safehoused would drop the rustix process feature enabled by safehouse-mcp.
           cargo test --locked --workspace --bin safehoused rpc::tests::installer_report_names_bound_socket_byte_for_byte -- --exact
-      - name: shellcheck (provisioning wrappers)
-        run: shellcheck scripts/provision-host.sh scripts/test-provision-host.sh scripts/deprovision-host.sh scripts/test-deprovision-host.sh
-      # Hermetic: a stub cargo answers the deactivation, so no Rust toolchain.
+      # -x lets each wrapper's check follow it into the parser it sources.
+      - name: shellcheck (provisioning and teardown wrappers)
+        run: |
+          shellcheck -x scripts/provision-host.sh scripts/deprovision-host.sh scripts/host-args.sh \
+            scripts/test-provision-host.sh scripts/test-deprovision-host.sh
+      # Exercise the suite's own checkout lookup before it runs the wrapper.
       - name: deprovision-host.sh runs its Cargo call in the checkout
+        env:
+          CDPATH: .
         run: scripts/test-deprovision-host.sh
       # The real provisioner and shim, reused from the workspace build above.
+      # Also runs both wrappers against a recording cargo: a help flag in an
+      # option's value position must stop them before anything is sent (#711).
       - name: provision-host.sh invites the account the homeserver created
         run: scripts/test-provision-host.sh
 

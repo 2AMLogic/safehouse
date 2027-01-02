@@ -531,33 +531,42 @@ install_launchd() {
 	local logdir="$HOME/Library/Logs"
 	mkdir -p "$(dirname "$plist")" "$logdir"
 
-	cat >"$plist" <<-PLIST
-		<?xml version="1.0" encoding="UTF-8"?>
-		<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-		<plist version="1.0">
-		<dict>
-		    <key>Label</key>
-		    <string>$SERVICE_LABEL</string>
-		    <key>ProgramArguments</key>
-		    <array>
-		        <string>$BIN</string>
-		        <string>$CONFIG</string>
-		    </array>
-		    <key>RunAtLoad</key>
-		    <true/>
-		    <key>KeepAlive</key>
-		    <true/>
-		    <key>ThrottleInterval</key>
-		    <integer>5</integer>
-		    <key>ProcessType</key>
-		    <string>Background</string>
-		    <key>StandardOutPath</key>
-		    <string>$logdir/safehoused.out.log</string>
-		    <key>StandardErrorPath</key>
-		    <string>$logdir/safehoused.err.log</string>
-		</dict>
-		</plist>
-	PLIST
+	# launchd must start exactly what boot verification just ran: the same
+	# executable, with the same config as its first argument. Those paths are
+	# data, not markup, so nothing is pasted into the XML by the shell. jq takes
+	# each value as an --arg and `@html` escapes it where it is interpolated
+	# (& < > ' "), leaving the template's own tags alone: a home directory named
+	# `R&D` stays well-formed, and one literally named `R&amp;D` is not decoded
+	# into a different directory. The template is one jq string, so its lines
+	# start at the margin: indentation here would end up in the file. The
+	# label's variable is not called $label because jq before 1.7 reserves that
+	# word and fails to compile the template.
+	jq -nr --arg service "$SERVICE_LABEL" --arg bin "$BIN" --arg config "$CONFIG" \
+		--arg logdir "$logdir" '@html "<?xml version=\"1.0\" encoding=\"UTF-8\"?>
+<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">
+<plist version=\"1.0\">
+<dict>
+    <key>Label</key>
+    <string>\($service)</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>\($bin)</string>
+        <string>\($config)</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>ThrottleInterval</key>
+    <integer>5</integer>
+    <key>ProcessType</key>
+    <string>Background</string>
+    <key>StandardOutPath</key>
+    <string>\($logdir)/safehoused.out.log</string>
+    <key>StandardErrorPath</key>
+    <string>\($logdir)/safehoused.err.log</string>
+</dict>
+</plist>"' >"$plist"
 	chmod 644 "$plist"
 
 	# bootout is a no-op if not loaded (stop_service already ran); bootstrap

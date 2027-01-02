@@ -52,6 +52,13 @@
 # never printed by either the binary or this script.
 #
 # Usage:  scripts/provision-host.sh --host <name> [--help]
+#
+# --host takes the next word as its value. -h and --help are refused there:
+# `--host --help` is an error that names both, not a host called "--help", so
+# a call that loses its host name sends nothing. Any other value is kept as
+# given, leading dashes included. scripts/install.sh passes SAFEHOUSE_HOST_LABEL
+# (default: the machine's short hostname) as that value, so neither word can be
+# a host label there either.
 
 set -euo pipefail
 
@@ -82,26 +89,19 @@ usage() {
 	exit 0
 }
 
-HOST=""
-while [ $# -gt 0 ]; do
-	case "$1" in
-	-h | --help) usage ;;
-	--host)
-		HOST=${2:-}
-		[ -n "$HOST" ] || die "--host requires a value"
-		shift 2
-		;;
-	*) die "unknown argument: $1 (try --help)" ;;
-	esac
-done
-[ -n "$HOST" ] || die "--host <name> is required (e.g. --host studio)"
-
 # The checkout is the one this script's own path leads to on the filesystem
 # (#764): a logical cd cancels `link/..` before following the link and so
 # picked the caller's directory, and a set CDPATH made cd print into the lookup.
 # CDPATH is unset rather than blanked: dash takes an empty CDPATH as "." and prints.
 SCRIPT_DIR=$(dirname -- "${BASH_SOURCE[0]}")
 REPO_ROOT=$(unset CDPATH; cd -P -- "$SCRIPT_DIR/.." && pwd)
+
+# The command line is read by the parser shared with deprovision-host.sh
+# (issue #711), which sets HOST. This wrapper has no --user.
+# shellcheck source-path=SCRIPTDIR source=host-args.sh
+. "$SCRIPT_DIR/host-args.sh"
+parse_host_args "--host" "$@"
+[ -n "$HOST" ] || die "--host <name> is required (e.g. --host studio)"
 
 command -v cargo >/dev/null 2>&1 ||
 	die "cargo not found — install Rust from https://rustup.rs and re-run."

@@ -12,9 +12,10 @@
 #
 #   scripts/test-deprovision-host.sh
 set -euo pipefail
-HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+unset CDPATH
+HERE=$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+ROOT=${HERE%/*}
 DEPROVISION="$HERE/deprovision-host.sh"
-ROOT=$(unset CDPATH; cd -P -- "$HERE/.." && pwd)
 T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
 fail() { echo "FAIL: $*" >&2; exit 1; }
@@ -28,16 +29,16 @@ printf '%s\n' "$*" >>"$STUB_DIR/calls"
 pwd -P >>"$STUB_DIR/cwd"
 STUB
 chmod +x "$T/bin/cargo"
-# The caller's directory looks like a checkout too, so a script that ran its
-# Cargo call there would still report success.
+# The caller has a manifest and a scripts directory. The wrapper must find
+# both host-args.sh and the workspace in the linked checkout.
 : >"$T/caller/spikes/provision-host/Cargo.toml"
 ln -s "$ROOT/docs" "$T/caller/link"
 
 # run_case NAME [VAR=value ...] — one run for host `t`, started in DIR and
 # naming the script SCRIPT (the suite's directory and the direct path by
 # default), in an empty environment plus the admin credentials; a later
-# VAR=value is added to it. Leaves the exit status in RC, the streams in OUT
-# and ERR, and what the stub saw in $CASE.
+# VAR=value is added to it. Leaves the exit status in RC, stdout in OUT,
+# and both streams and the stub's records in $CASE.
 DIR=.
 SCRIPT=$DEPROVISION
 run_case() {
