@@ -92,7 +92,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: shellcheck
-        run: shellcheck scripts/room-cutover.sh
+        run: shellcheck scripts/room-cutover.sh scripts/test-room-cutover.sh
       - name: dry run with no arguments previews the marked sample values
         run: |
           out="$(scripts/room-cutover.sh --dry-run)"
@@ -231,6 +231,10 @@ jobs:
             echo "missing expected warning: --invite not given" >&2
             exit 1
           }
+      # Hermetic: a stub cargo answers as the safehouse-mcp shim, so no Rust
+      # toolchain and no daemon socket. A lost reply is not a failed create.
+      - name: rollout commands are printed only for a confirmed create_room reply
+        run: scripts/test-room-cutover.sh
 
   installer-verification:
     name: host installer boot verification (install.sh)

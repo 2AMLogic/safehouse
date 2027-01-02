@@ -430,7 +430,8 @@ client-side fix. Use `scripts/room-cutover.sh` to create a replacement through t
 socket. One `create_room` call requests encryption and invites the publishers and consumers you
 specify. The script prints the new room ID and per-host rollout commands (launchd or systemd and
 the egress allowlist). Run it with `--dry-run` first to preview the commands without touching the
-socket.
+socket. If it stops with `No confirmed room ID`, the room may exist all the same, because a lost
+reply does not undo the request. Check `safehouse-mcp list-rooms` before running it again.
 
 Before rollout, confirm that `safehouse-mcp list-rooms` shows `"encrypted": true` for the new room ID.
 See the [cutover runbook](docs/runbooks/room-cutover.md) for the re-enable order, the dead-room
