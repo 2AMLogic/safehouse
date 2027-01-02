@@ -1,6 +1,8 @@
 //! Exercise both public image senders against a private Unix socket.
 
 mod common;
+#[path = "common/exchange.rs"]
+mod exchange;
 #[cfg(target_os = "linux")]
 #[path = "common/memory.rs"]
 mod memory;
@@ -32,27 +34,7 @@ fn cli(socket: &Path, args: &[&str]) -> (bool, String) {
 
 /// One tool call, after which the server must still answer a ping.
 fn tool(socket: &Path, arguments: Value) -> (bool, String) {
-    let mut child = shim(socket, DEADLINE, &[]).spawn().unwrap();
-    let call = json!({
-        "jsonrpc": "2.0", "id": 7, "method": "tools/call",
-        "params": {"name": "safehouse_send_image", "arguments": arguments}
-    });
-    let ping = json!({"jsonrpc": "2.0", "id": 8, "method": "ping"});
-    writeln!(child.stdin.take().unwrap(), "{call}\n{ping}").unwrap();
-    let output = finish(child);
-    assert!(output.status.success(), "{output:?}");
-    let replies: Vec<Value> = serde_json::Deserializer::from_slice(&output.stdout)
-        .into_iter()
-        .collect::<Result<_, _>>()
-        .unwrap();
-    assert_eq!(replies.len(), 2, "{replies:?}");
-    assert_eq!(replies[0]["id"], 7);
-    assert_eq!(replies[1], json!({"jsonrpc": "2.0", "id": 8, "result": {}}));
-    let result = &replies[0]["result"];
-    (
-        !result["isError"].as_bool().unwrap(),
-        result["content"][0]["text"].as_str().unwrap().into(),
-    )
+    exchange::tool(socket, DEADLINE, "safehouse_send_image", arguments)
 }
 
 fn assert_no_connection(listener: &UnixListener) {
