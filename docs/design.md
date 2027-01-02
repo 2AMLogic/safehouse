@@ -105,7 +105,7 @@ sink, so e.g. a status page can show "agent X finished task Y" without exposing 
 content:
 
 - **Explicit per-room opt-in + type allowlist.** Only rooms listed in `egress.rooms`, and only
-  well-formed `completion` envelopes, are ever eligible (`safehoused/src/egress.rs::is_allowlisted`).
+  well-formed `completion` envelopes, are ever eligible (`safehoused/src/egress.rs::allowlisted_meta`).
   Everything else — every other envelope type, every other room — is never even considered.
 - **Mandatory redaction.** A non-empty `egress.deny_patterns` list is required whenever `egress.rooms`
   is non-empty; every deny pattern is a literal substring stripped from every string in the payload
