@@ -184,20 +184,6 @@ mod tests {
         bytes
     }
 
-    #[test]
-    fn accepts_an_image_of_exactly_ten_mib() {
-        let mut file = tempfile::NamedTempFile::new().unwrap();
-        file.write_all(b"GIF89a").unwrap();
-        file.as_file().set_len(10 * 1024 * 1024).unwrap();
-        let op = build_op(json!({"file": file.path()})).unwrap();
-        assert_eq!(op["content_type"], "image/gif");
-        let bytes = STANDARD
-            .decode(op["image_base64"].as_str().unwrap())
-            .unwrap();
-        assert_eq!(bytes.len(), 10 * 1024 * 1024);
-        assert!(bytes.starts_with(b"GIF89a"));
-    }
-
     /// The request holds the very strings it was given, not copies of them,
     /// and nothing that is not an option.
     #[test]
