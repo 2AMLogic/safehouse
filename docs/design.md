@@ -191,7 +191,9 @@ When configured (`safehoused/src/transcribe.rs`, applied in `on_message` *before
     single-flight slot. The backfill is held off while any note is waiting.
   - *Redactions and edits* stay behind the event they target, so the note is delivered and then the
     redaction or edit. Their egress retraction happens on arrival, a superseded event is not
-    queued for publication, and its transcript is not posted to the room.
+    queued for publication, and its transcript is not posted to the room. Whether an event was
+    superseded is read from the queue once, as it is routed, and only when the answer can change
+    something: a public feed is configured, or a transcript notice is about to be posted (#738).
   - *Leaving (and rejoining)* keeps what arrived while the daemon was in the room, in order. The
     exception: a room forgotten and then a daemon restart before delivery drops its queue, with a
     log line.
