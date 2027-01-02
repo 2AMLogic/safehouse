@@ -218,18 +218,22 @@ pub fn validate_tts_config(cfg: &TtsConfig) -> std::result::Result<&'static str,
 /// override (`Some(true)`/`Some(false)`); `None` follows `when`. Only a
 /// `chat` reply is ever spoken by policy — an explicit `speak: true` is
 /// honored for any type.
+///
+/// `answers_voice` looks up whether the send answers a voice note. It is
+/// called only when the answer decides the outcome: a `chat` with no override
+/// under [`SpeakWhen::VoiceReply`].
 pub fn should_speak(
     when: SpeakWhen,
     speak: Option<bool>,
     is_chat: bool,
-    answers_voice: bool,
+    answers_voice: impl FnOnce() -> bool,
 ) -> bool {
     match speak {
         Some(explicit) => explicit,
         None => match when {
             SpeakWhen::Explicit => false,
             SpeakWhen::Always => is_chat,
-            SpeakWhen::VoiceReply => is_chat && answers_voice,
+            SpeakWhen::VoiceReply => is_chat && answers_voice(),
         },
     }
 }
@@ -621,21 +625,45 @@ mod tests {
     #[test]
     fn voice_reply_speaks_only_for_a_chat_answering_a_voice_note() {
         use SpeakWhen::*;
-        assert!(should_speak(VoiceReply, None, true, true));
-        assert!(!should_speak(VoiceReply, None, true, false));
-        assert!(!should_speak(VoiceReply, None, false, true));
+        assert!(should_speak(VoiceReply, None, true, || true));
+        assert!(!should_speak(VoiceReply, None, true, || false));
+        assert!(!should_speak(VoiceReply, None, false, || true));
     }
 
     #[test]
     fn always_and_explicit_are_scoped_to_chat_unless_the_send_says_otherwise() {
         use SpeakWhen::*;
-        assert!(should_speak(Always, None, true, false));
-        assert!(!should_speak(Always, None, false, false));
-        assert!(!should_speak(Explicit, None, true, true));
+        assert!(should_speak(Always, None, true, || false));
+        assert!(!should_speak(Always, None, false, || false));
+        assert!(!should_speak(Explicit, None, true, || true));
         // The per-send override wins over the policy, both ways, for any type.
-        assert!(should_speak(Explicit, Some(true), false, false));
-        assert!(!should_speak(Always, Some(false), true, true));
-        assert!(!should_speak(VoiceReply, Some(false), true, true));
+        assert!(should_speak(Explicit, Some(true), false, || false));
+        assert!(!should_speak(Always, Some(false), true, || true));
+        assert!(!should_speak(VoiceReply, Some(false), true, || true));
+    }
+
+    #[test]
+    fn voice_history_is_looked_up_only_when_it_decides_the_outcome() {
+        use SpeakWhen::*;
+        for when in [VoiceReply, Explicit, Always] {
+            for speak in [None, Some(true), Some(false)] {
+                for is_chat in [true, false] {
+                    for answers_voice in [true, false] {
+                        let mut lookups = 0;
+                        let spoken = should_speak(when, speak, is_chat, || {
+                            lookups += 1;
+                            answers_voice
+                        });
+                        let case = format!("{when:?} {speak:?} {is_chat} {answers_voice}");
+                        let eligible = when == VoiceReply && speak.is_none() && is_chat;
+                        assert_eq!(lookups, usize::from(eligible), "{case}");
+                        if eligible {
+                            assert_eq!(spoken, answers_voice, "{case}");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -889,17 +917,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_hung_synthesizer_is_killed_at_the_timeout() {
-        let mut config = cfg(&["/bin/sleep", "30"]);
-        config.timeout_seconds = 1;
-        let s = Synthesizer::open(config).unwrap();
-        let begun = std::time::Instant::now();
-        let err = s.synthesize("hi").await.unwrap_err();
-        assert!(err.contains("tts.timeout_seconds"), "{err}");
-        assert!(begun.elapsed() < Duration::from_secs(10));
-    }
-
-    #[tokio::test]
     async fn a_timed_out_synthesizer_is_stopped_with_its_whole_process_group() {
         // `sh -c 'sleep 60 &'` returns at once and leaves the sleep behind
         // unless the group is signalled; a wrapper that *hangs* while
@@ -912,8 +929,11 @@ mod tests {
         let mut config = cfg(&["/bin/sh", "-c", script, "sh", dir.path().to_str().unwrap()]);
         config.timeout_seconds = 1;
         let s = Synthesizer::open(config).unwrap();
+        let begun = std::time::Instant::now();
         let err = s.synthesize("hi").await.unwrap_err();
+        let elapsed = begun.elapsed();
         assert!(err.contains("tts.timeout_seconds"), "{err}");
+        assert!(elapsed < Duration::from_secs(10), "took {elapsed:?}");
 
         let read_pid = |name: &str| -> libc::pid_t {
             std::fs::read_to_string(dir.join(name))

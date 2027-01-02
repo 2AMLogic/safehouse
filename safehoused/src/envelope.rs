@@ -443,12 +443,17 @@ pub fn render_parts(
     };
     let (from, to) = (display(from), display(to.unwrap_or("*")));
     let mut plain = format!("{from} → {to}");
-    let mut html = format!("<b>{} → {}</b>", html_escape(&from), html_escape(&to));
+    let mut html = String::with_capacity(plain.len() + "<b></b>".len());
+    html.push_str("<b>");
+    push_html_escaped(&from, &mut html);
+    html.push_str(" → ");
+    push_html_escaped(&to, &mut html);
+    html.push_str("</b>");
     if kind != "chat" {
         plain.push_str(" · ");
         plain.push_str(kind);
         html.push_str(" · <i>");
-        html.push_str(&html_escape(kind));
+        push_html_escaped(kind, &mut html);
         html.push_str("</i>");
     }
     let Some(body) = body else {
@@ -870,22 +875,32 @@ pub fn to_event_content(env: &Envelope, relates_to: Option<Value>) -> Value {
 /// If `content` carries an `m.relates_to` with `rel_type: m.thread`, return
 /// the referenced thread-root event id. `None` means this event either isn't
 /// part of a thread, or — per §2 — is itself the first message of one (its
-/// own event id becomes the root once observed).
-pub fn thread_root_from_content(content: &Value) -> Option<String> {
+/// own event id becomes the root once observed). The id is borrowed from
+/// `content`.
+pub fn thread_root_from_content(content: &Value) -> Option<&str> {
     relation_target(content, "m.thread")
 }
 
 /// The event `content`'s `m.relates_to` names, when its `rel_type` is
 /// `rel_type`.
-fn relation_target(content: &Value, rel_type: &str) -> Option<String> {
+fn relation_target<'a>(content: &'a Value, rel_type: &str) -> Option<&'a str> {
     let relates_to = content.get("m.relates_to")?;
     if relates_to.get("rel_type").and_then(Value::as_str) != Some(rel_type) {
         return None;
     }
-    relates_to
-        .get("event_id")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
+    relates_to.get("event_id").and_then(Value::as_str)
+}
+
+/// The event a native Matrix edit (`m.relates_to.rel_type == "m.replace"`)
+/// names as the one it replaces, whatever else the edit carries. Used to
+/// suppress a pending completion whose source message a human/agent edited
+/// inside the delay window — the same "undo" Element already gives them,
+/// reused rather than inventing a bespoke retract envelope.
+///
+/// The id is the edit sender's claim. Matrix honours an edit only from the
+/// sender of the original; nothing here checks that.
+pub fn edit_target(content: &Value) -> Option<String> {
+    relation_target(content, "m.replace").map(str::to_owned)
 }
 
 /// The event a human's native Matrix edit replaces (§5.4): the target of an
@@ -899,7 +914,7 @@ pub fn correction_target(content: &Value) -> Option<String> {
     if content.get(ENVELOPE_KEY).is_some() {
         return None;
     }
-    relation_target(content, "m.replace")
+    edit_target(content)
 }
 
 /// Read a human's edit as the message it turns its target into (§5.4), in
@@ -921,9 +936,8 @@ pub fn correction_target(content: &Value) -> Option<String> {
 /// content whole. It is still an edit, and its target is still returned.
 ///
 /// `m.new_content` itself stays in `content` as it was sent, and only those
-/// four values are copied out of it. The voice queue downloads an edited note
-/// from the corrected content, and the SDK does not read an `m.replace` as a
-/// message without its replacement.
+/// four values are copied out of it. An edited voice note keeps its outer
+/// message type and media source.
 pub fn apply_correction(content: &mut Value) -> Option<String> {
     let target = correction_target(content)?;
     if replacement(content, "body").is_some_and(Value::is_string) {
@@ -1060,7 +1074,7 @@ pub fn matrix_meta_from_content(content: &Value) -> MatrixMeta {
         mentions,
         formatted_body,
         in_reply_to,
-        thread_root: thread_root_from_content(content),
+        thread_root: thread_root_from_content(content).map(str::to_owned),
         replaces: correction_target(content),
         sender_display_name: None,
         joined_members: None,
@@ -1244,10 +1258,20 @@ pub fn unknown_persona_ack(to: &str, token: &str, personas: &[String]) -> Envelo
     )
 }
 
-fn html_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
+/// Appends `s` to `html` as the content of a text node. Quotes stay literal,
+/// so this must not be used for an attribute value.
+fn push_html_escaped(s: &str, html: &mut String) {
+    let mut rest = s;
+    while let Some(at) = rest.find(['&', '<', '>']) {
+        html.push_str(&rest[..at]);
+        html.push_str(match rest.as_bytes()[at] {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            _ => "&gt;",
+        });
+        rest = &rest[at + 1..];
+    }
+    html.push_str(rest);
 }
 
 #[cfg(test)]
@@ -2750,7 +2774,7 @@ mod tests {
             "body": "confirm the source list",
             "m.relates_to": thread_relation("$root", "$latest"),
         });
-        assert_eq!(thread_root_from_content(&content).as_deref(), Some("$root"));
+        assert_eq!(thread_root_from_content(&content), Some("$root"));
     }
 
     #[test]
@@ -2766,6 +2790,48 @@ mod tests {
     fn thread_root_from_content_none_when_absent() {
         let content = json!({ "body": "no relation here" });
         assert!(thread_root_from_content(&content).is_none());
+    }
+
+    #[test]
+    fn edit_target_extracts_replace_relation() {
+        let content = json!({
+            "body": "* edited",
+            "m.relates_to": { "rel_type": "m.replace", "event_id": "$orig" },
+        });
+        assert_eq!(edit_target(&content).as_deref(), Some("$orig"));
+    }
+
+    #[test]
+    fn edit_target_ignores_non_replace_relations() {
+        let thread = json!({
+            "m.relates_to": { "rel_type": "m.thread", "event_id": "$root" },
+        });
+        assert!(edit_target(&thread).is_none());
+        assert!(edit_target(&json!({ "body": "no relation" })).is_none());
+    }
+
+    /// An edit that carries an envelope is still an edit to the feed: only
+    /// the mailbox correction, which the envelope overrides, is not made.
+    #[test]
+    fn edit_target_sees_an_edit_however_it_is_addressed() {
+        let mut enveloped = element_edit("$orig", "ignored");
+        enveloped[ENVELOPE_KEY] =
+            serde_json::to_value(env("writer_agent", "*", "chat", "hi")).unwrap();
+        assert_eq!(edit_target(&enveloped).as_deref(), Some("$orig"));
+        assert!(correction_target(&enveloped).is_none());
+        assert_eq!(
+            correction_target(&element_edit("$orig", "fixed")).as_deref(),
+            Some("$orig")
+        );
+        // Not edits at all: a replacement that names no event, and one whose
+        // target is not a string.
+        for content in [
+            json!({ "m.relates_to": { "rel_type": "m.replace" } }),
+            json!({ "m.relates_to": { "rel_type": "m.replace", "event_id": 42 } }),
+        ] {
+            assert!(edit_target(&content).is_none(), "{content}");
+            assert!(correction_target(&content).is_none(), "{content}");
+        }
     }
 
     #[test]
@@ -3592,6 +3658,19 @@ mod tests {
         let (plain, html) = render_parts("writer_agent", Some("@a<b:x"), "chat", None);
         assert_eq!(plain, "writer-agent → @a<b:x");
         assert_eq!(html, "<b>writer-agent → @a&lt;b:x</b>");
+    }
+
+    #[test]
+    fn render_parts_escapes_every_header_field_exactly_once() {
+        // Adjacent specials, one at each end, an existing entity, literal
+        // quotes, and multi-byte text on both sides of a special.
+        let (plain, html) = render_parts("@<&&>é&→:x", Some("@\"a\"&amp;'b'<>"), "<<&>>", None);
+        assert_eq!(plain, "@<&&>é&→:x → @\"a\"&amp;'b'<> · <<&>>");
+        assert_eq!(
+            html,
+            "<b>@&lt;&amp;&amp;&gt;é&amp;→:x → @\"a\"&amp;amp;'b'&lt;&gt;</b> \
+             · <i>&lt;&lt;&amp;&gt;&gt;</i>"
+        );
     }
 
     #[test]

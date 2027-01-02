@@ -291,22 +291,6 @@ fn redact_string(text: &str, deny_patterns: &[String]) -> String {
     out
 }
 
-/// If `content` is a native Matrix edit (`m.relates_to.rel_type == "m.replace"`),
-/// the event id of the *source* event it replaces. Used to suppress a pending
-/// completion whose source message a human/agent edited inside the delay window
-/// — the same "undo" Element already gives them, reused rather than inventing a
-/// bespoke retract envelope.
-pub fn edit_target(content: &Value) -> Option<String> {
-    let relates_to = content.get("m.relates_to")?;
-    if relates_to.get("rel_type").and_then(Value::as_str) != Some("m.replace") {
-        return None;
-    }
-    relates_to
-        .get("event_id")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-}
-
 /// One row that cleared the delay buffer and was published to the sink.
 ///
 /// Only the `(room_id, event_id)` key, which is all the publisher's log line
@@ -1203,26 +1187,6 @@ mod tests {
     fn config_guard_accepts_sink_url_alone() {
         let cfg = http_config(&[], &[], 0, "https://example.com/feed".to_owned());
         assert!(validate_egress_config(&cfg).is_ok());
-    }
-
-    // ---- edit_target -------------------------------------------------------
-
-    #[test]
-    fn edit_target_extracts_replace_relation() {
-        let content = json!({
-            "body": "* edited",
-            "m.relates_to": { "rel_type": "m.replace", "event_id": "$orig" },
-        });
-        assert_eq!(edit_target(&content).as_deref(), Some("$orig"));
-    }
-
-    #[test]
-    fn edit_target_ignores_non_replace_relations() {
-        let thread = json!({
-            "m.relates_to": { "rel_type": "m.thread", "event_id": "$root" },
-        });
-        assert!(edit_target(&thread).is_none());
-        assert!(edit_target(&json!({ "body": "no relation" })).is_none());
     }
 
     // ---- delay buffer: timing + retraction (the core behavior) -------------

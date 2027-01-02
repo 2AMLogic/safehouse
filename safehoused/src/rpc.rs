@@ -503,37 +503,34 @@ impl ThreadState {
 /// and a claim is released from `Drop`, which cannot await.
 #[derive(Default)]
 struct RootClaims {
-    /// `(room_id, task_id)` -> the far end of the claim held by the send
-    /// establishing that root. An entry exists exactly as long as its claim.
-    in_flight: std::sync::Mutex<HashMap<(String, String), watch::Receiver<()>>>,
+    /// `(room_id, task_id)` -> the channel that closes when the send
+    /// establishing that root releases its claim. Nothing is ever sent on it.
+    /// An entry exists exactly as long as its claim.
+    in_flight: std::sync::Mutex<HashMap<(String, String), watch::Sender<()>>>,
 }
 
 impl RootClaims {
     /// Claim the right to establish `task_id`'s root in `room_id`. `Err`
-    /// means another send already holds it: wait for
-    /// [`RootInFlight::released`], then look the root up again.
+    /// means another send already holds it: wait for the receiver's
+    /// `changed()`, which returns once that claim is released, then look the
+    /// root up again.
     ///
     /// Call this while holding the `threads` lock that just showed no root.
     /// The claimant records its root under that same lock before releasing,
     /// so a send that sees neither a root nor a claim really is the first.
-    fn claim(&self, room_id: &str, task_id: &str) -> Result<RootClaim<'_>, RootInFlight> {
+    fn claim(&self, room_id: &str, task_id: &str) -> Result<RootClaim<'_>, watch::Receiver<()>> {
         let key = (room_id.to_owned(), task_id.to_owned());
         let mut in_flight = self.lock();
         if let Some(held) = in_flight.get(&key) {
-            return Err(RootInFlight(held.clone()));
+            return Err(held.subscribe());
         }
-        let (released, held) = watch::channel(());
-        in_flight.insert(key.clone(), held);
-        Ok(RootClaim {
-            claims: self,
-            key,
-            _released: released,
-        })
+        in_flight.insert(key.clone(), watch::Sender::new(()));
+        Ok(RootClaim { claims: self, key })
     }
 
     /// The map is consistent after every operation, so a panic elsewhere
     /// while it was locked leaves nothing to distrust.
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<(String, String), watch::Receiver<()>>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<(String, String), watch::Sender<()>>> {
         self.in_flight
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -546,27 +543,14 @@ impl RootClaims {
 struct RootClaim<'a> {
     claims: &'a RootClaims,
     key: (String, String),
-    /// Dropped with the claim, which is what wakes the waiting sends.
-    _released: watch::Sender<()>,
 }
 
 impl Drop for RootClaim<'_> {
     fn drop(&mut self) {
-        // The entry goes first and `_released` after this body, so a send
-        // woken by the release never finds the finished claim still listed.
-        self.claims.lock().remove(&self.key);
-    }
-}
-
-/// Another send's [`RootClaim`] on the pair this send wants (#299).
-struct RootInFlight(watch::Receiver<()>);
-
-impl RootInFlight {
-    /// Wait until that claim is released, however its send ended.
-    async fn released(mut self) {
-        // A claim never publishes a value, so this ends only when the claim
-        // is dropped, which `changed` reports as an error.
-        while self.0.changed().await.is_ok() {}
+        // Dropping the sender wakes the waiting sends. It is bound so that it
+        // outlives the map lock: a send woken by it finds the entry gone and
+        // the lock free.
+        let _released = self.claims.lock().remove(&self.key);
     }
 }
 
@@ -1057,7 +1041,7 @@ async fn handle_op(
             // task at the same moment still end up in one thread.
             let room_id = room.room_id().as_str();
             let (known_root, relates_to, should_speak, root_claim) = loop {
-                let in_flight = {
+                let mut in_flight = {
                     let threads = registry.threads.lock().await;
                     let (root, relation) = resolve_send_thread(&threads, room_id, &outbound);
                     // No root with a `task_id` means no explicit `thread_root`
@@ -1070,22 +1054,25 @@ async fn handle_op(
                         Ok(claim) => {
                             // A new inbound turn can arrive while Matrix is accepting the text.
                             // Decide speech from the same snapshot as the rich-reply fallback.
-                            let should_speak = match registry.tts.get() {
-                                Some(synth) => tts::should_speak(
-                                    synth.when(),
-                                    outbound.speak,
-                                    env.kind == "chat",
-                                    threads.inbound_was_voice(room_id, root.as_deref(), &env.to),
-                                ),
-                                None => outbound.speak == Some(true),
-                            };
+                            // With no `[tts]`, only an explicit request goes on to
+                            // `speak_reply`, which reports that speech is not configured.
+                            let when = registry
+                                .tts
+                                .get()
+                                .map_or(tts::SpeakWhen::Explicit, |synth| synth.when());
+                            let should_speak =
+                                tts::should_speak(when, outbound.speak, env.kind == "chat", || {
+                                    threads.inbound_was_voice(room_id, root.as_deref(), &env.to)
+                                });
                             break (root, relation, should_speak, claim);
                         }
                         Err(in_flight) => in_flight,
                     }
                 };
                 // The thread-state lock is released; only this send waits.
-                in_flight.released().await;
+                // Closing is the only change a claim's channel ever sees, so
+                // the error is the release, however the other send ended.
+                let _ = in_flight.changed().await;
             };
 
             let content = envelope::to_event_content(env, relates_to);
@@ -1427,7 +1414,7 @@ async fn handle_op(
             // the natural "create Space, then create child into it by name"
             // sequence fails. Wait (bounded) for the state to arrive before
             // acknowledging, so a follow-up op can address the room by `name`.
-            await_room_name_visible(client, room.room_id(), name).await;
+            await_room_name_visible(&room, name).await;
             Ok(reply)
         }
         "invite" => {
@@ -1668,49 +1655,49 @@ async fn handle_op(
 /// is built from its event's `content` in place rather than from a copy of
 /// it. #582: every event given becomes a row. Nothing is filtered here, so a
 /// page goes through `read_page` first. #819: each event is dropped once its
-/// row is built, so none is still held while the mailbox is asked.
+/// row is built, so none is still held while the mailbox is asked. #906: the
+/// row takes the event's slot, so the vector given is the one returned.
 pub(super) async fn read_messages(
     room_id: &str,
-    events: Vec<Value>,
+    mut messages: Vec<Value>,
     own: &str,
     registry: &Registry,
 ) -> Result<Vec<Value>> {
     debug_assert!(
-        events.iter().all(|event| event["type"] == "m.room.message"),
+        messages
+            .iter()
+            .all(|event| event["type"] == "m.room.message"),
         "`read_messages` renders what `read_page` kept"
     );
     // #414: the lookup borrows the page as it is, so a page with no audio on
     // it (most pages) is not copied body by body to find that out. It runs
     // before any content is taken below: a queued job copies what it needs.
     let transcripts = match registry.voice.get() {
-        Some(voice) => voice.bodies_for_read(&events).await,
+        Some(voice) => voice.bodies_for_read(&messages).await,
         None => HashMap::new(),
     };
-    let mut messages = Vec::with_capacity(events.len());
     let mut missing_recipients = Vec::new();
-    for mut parsed in events {
-        let mut content = parsed
-            .get_mut("content")
-            .map(Value::take)
-            .unwrap_or_default();
-        // The event is only read from here on.
-        let parsed = &parsed;
-        let sender = parsed.get("sender").and_then(Value::as_str).unwrap_or("");
+    for (index, slot) in messages.iter_mut().enumerate() {
+        // #906: what the row keeps of its event is moved out of it, null
+        // where the event has no such key.
+        let mut take = |key: &str| slot.get_mut(key).map(Value::take).unwrap_or_default();
+        let mut content = take("content");
+        let event_id = take("event_id");
+        let ts = take("origin_server_ts");
+        let sender = match take("sender") {
+            Value::String(sender) => sender,
+            _ => String::new(),
+        };
         // #308: a human's edit is read as the message it turns its target
         // into, before anything below looks at the body, exactly as live
         // delivery reads it.
         let replaces = envelope::apply_correction(&mut content);
-        let event_id = parsed.get("event_id").and_then(Value::as_str);
-        if let Some(body) = event_id.and_then(|id| transcripts.get(id)) {
+        if let Some(body) = event_id.as_str().and_then(|id| transcripts.get(id)) {
             transcribe::apply_body(&mut content, body);
         }
-        let mut message = json!({
-            "event_id": parsed.get("event_id"),
-            "sender": sender,
-            "own": sender == own,
-            "ts": parsed.get("origin_server_ts"),
-        });
-        let obj = message.as_object_mut().expect("json object literal");
+        let mut obj = serde_json::Map::new();
+        obj.insert("own".into(), json!(sender == own));
+        obj.insert("ts".into(), ts);
         // Described, never fetched: an agent asks for the bytes with
         // `fetch_media` when it needs them.
         if let Some(a) = envelope::attachment_from_content(&content) {
@@ -1719,8 +1706,7 @@ pub(super) async fn read_messages(
         // #224: a top-level `thread_root` is emitted only when the event
         // carries an `m.thread` relation with a string root id, so a thread
         // root / main-timeline event never looks threaded.
-        let relation_root = envelope::thread_root_from_content(&content);
-        if let Some(root) = &relation_root {
+        if let Some(root) = envelope::thread_root_from_content(&content) {
             obj.insert("thread_root".into(), json!(root));
         }
         // #308: a top-level `replaces` names the event a human's edit
@@ -1733,7 +1719,7 @@ pub(super) async fn read_messages(
         }
         // §7.2: never hand an agent a guessed envelope for a version we
         // don't support — mark it so the agent can surface, not act.
-        match envelope::from_event_json(&content, sender, &registry.personas, None) {
+        match envelope::from_event_json(&content, &sender, &registry.personas, None) {
             envelope::Inbound::Envelope {
                 mut env,
                 addressing,
@@ -1746,12 +1732,12 @@ pub(super) async fn read_messages(
                 {
                     // An edit uses its original's recorded route (§5.4).
                     // An ordinary reply uses its own route at delivery (§5.2).
-                    let source_id = replaces.as_deref().or(event_id);
+                    let source_id = replaces.as_deref().or(event_id.as_str());
                     let threads = registry.threads.lock().await;
                     if let Some(to) = source_id.and_then(|id| threads.recipient_of(room_id, id)) {
                         env.to = to;
                     } else if replaces.is_none() {
-                        missing_recipients.push(messages.len());
+                        missing_recipients.push(index);
                     }
                 }
                 obj.insert("envelope".into(), serde_json::to_value(env)?);
@@ -1760,8 +1746,14 @@ pub(super) async fn read_messages(
                 obj.insert("unsupported_version".into(), json!(v));
             }
         }
-        messages.push(message);
+        // Last, since everything above reads them.
+        obj.insert("event_id".into(), event_id);
+        obj.insert("sender".into(), Value::String(sender));
+        *slot = Value::Object(obj);
     }
+    // A repeated event id may need the same transcript again. Once every
+    // row owns its body, free the map before the mailbox wait (#855).
+    drop(transcripts);
 
     // Batch cache misses so the mailbox scans the room's saved thread
     // targets once, keeping those of these events, before checking retained
@@ -2507,25 +2499,38 @@ struct OutboundSend {
 /// homeserver is struggling, where blocking the RPC longer helps nobody.
 const CREATE_ROOM_VISIBILITY_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Poll the store until the just-created `room_id` resolves to `name`, or the
-/// bounded wait expires. Timeout is soft: the room exists either way, only
-/// by-name addressing lags until the next sync — log it and move on.
-async fn await_room_name_visible(client: &Client, room_id: &RoomId, name: &str) {
-    let deadline = tokio::time::Instant::now() + CREATE_ROOM_VISIBILITY_TIMEOUT;
-    loop {
-        if let Some(room) = client.get_room(room_id) {
-            if room.name().as_deref() == Some(name) {
-                return;
-            }
+/// Wait until the just-created `room` has synced and resolves to `name`, or
+/// the bounded wait expires. The SDK announces each change to a room's
+/// details, so nothing is polled.
+///
+/// The SDK reports an empty `m.room.name` as no name at all, so an empty
+/// `name` is matched by an unnamed room (#779); compared as given it could
+/// never match, and the reply sat out the whole limit. The room must have
+/// synced as well, because an unnamed room matches an empty `name` before any
+/// state arrives, and `is_space` would not yet see a new Space.
+///
+/// Timeout is soft: the room exists either way, only by-name addressing lags
+/// until the next sync — log it and move on.
+async fn await_room_name_visible(room: &Room, name: &str) {
+    // Subscribed before the first look, so no change can fall between the two.
+    let mut updates = room.subscribe_info();
+    let named = async {
+        while !(room.is_state_partially_or_fully_synced()
+            && room.name().unwrap_or_default() == name)
+        {
+            // `room` holds what is being watched, so this ends only on a change.
+            updates.next().await;
         }
-        if tokio::time::Instant::now() >= deadline {
-            eprintln!(
-                "safehoused: created room {room_id} still not name-resolvable after \
-                 {CREATE_ROOM_VISIBILITY_TIMEOUT:?} — by-name addressing lags until the next sync"
-            );
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    if timeout(CREATE_ROOM_VISIBILITY_TIMEOUT, named)
+        .await
+        .is_err()
+    {
+        eprintln!(
+            "safehoused: created room {} still not name-resolvable after \
+             {CREATE_ROOM_VISIBILITY_TIMEOUT:?} — by-name addressing lags until the next sync",
+            room.room_id()
+        );
     }
 }
 
@@ -5187,6 +5192,55 @@ mod tests {
         assert_eq!(r["routing"], "unresolved");
     }
 
+    /// #906: each row takes its event's slot in the page's own vector, and
+    /// the event's id, sender and timestamp move into it. What they were is
+    /// what they stay: only a sender that is no string becomes the empty one.
+    #[tokio::test]
+    async fn read_messages_reuses_the_page_and_moves_its_metadata() {
+        let registry = Registry::new(vec![], Mailbox::open_in_memory().unwrap());
+        let content = json!({"msgtype": "m.text", "body": "hi"});
+        let whole = json!({"type": "m.room.message", "content": content, "event_id": "$whole",
+            "sender": "@a:example.org", "origin_server_ts": 1_700_000_000_000_u64});
+        let absent = json!({"type": "m.room.message", "content": content});
+        let null = json!({"type": "m.room.message", "content": content, "event_id": null,
+            "sender": null, "origin_server_ts": null});
+        let odd = json!({"type": "m.room.message", "content": content, "event_id": {"n": [7]},
+            "sender": 7, "origin_server_ts": "late"});
+        let page = vec![whole, absent, null, odd];
+
+        let text_at = |rows: &[Value], key: &str| rows[0][key].as_str().unwrap().as_ptr();
+        let (slots, id, sender) = (
+            page.as_ptr(),
+            text_at(&page, "event_id"),
+            text_at(&page, "sender"),
+        );
+        let rows = read_messages(TEST_ROOM, page, "@a:example.org", &registry)
+            .await
+            .unwrap();
+        assert_eq!(rows.as_ptr(), slots, "the page's vector is the reply's");
+        assert_eq!(text_at(&rows, "event_id"), id, "the id is moved");
+        assert_eq!(text_at(&rows, "sender"), sender, "the sender is moved");
+
+        let row = |id: Value, sender: &str, own: bool, ts: Value| {
+            json!({"event_id": id, "sender": sender, "own": own, "ts": ts,
+                "envelope": {"v": 1, "from": sender, "to": "*", "type": "chat", "body": "hi"}})
+        };
+        assert_eq!(
+            rows,
+            [
+                row(
+                    json!("$whole"),
+                    "@a:example.org",
+                    true,
+                    json!(1_700_000_000_000_u64)
+                ),
+                row(Value::Null, "", false, Value::Null),
+                row(Value::Null, "", false, Value::Null),
+                row(json!({"n": [7]}), "", false, json!("late")),
+            ]
+        );
+    }
+
     /// #561: the saved routes handed back are those of the events named.
     /// With no events there is nothing to recover: the mailbox is not asked,
     /// because to it an empty list means every saved route of the room.
@@ -7319,6 +7373,11 @@ mod tests {
         /// How many `m.space.parent` writes (the second half of a link) to
         /// refuse before accepting one.
         fail_parent_writes: usize,
+        /// #779: how many syncs hand out the room `createRoom` makes before
+        /// one carries its `m.room.name`. `usize::MAX` never sends the name.
+        unnamed_syncs: usize,
+        /// How many syncs have handed that room out without its name so far.
+        unnamed_syncs_served: usize,
         /// Accepted state: `(room, type, state_key)` to `(event id, content)`.
         state: std::collections::BTreeMap<(String, String, String), (String, Value)>,
         next_event: usize,
@@ -7359,12 +7418,21 @@ mod tests {
                 .map(|(_, content)| content)
         }
 
-        /// Every joined room with all of its state, as a sync returns it.
-        /// `next_batch` moves whenever the state does: the SDK discards a
-        /// response whose token it has already seen.
-        fn sync(&self) -> Value {
+        /// Every joined room with all of its state, as a sync returns it,
+        /// less the new room's name while `unnamed_syncs` holds it back.
+        /// `next_batch` moves whenever the state does, and with each sync
+        /// that holds the name back: the SDK discards a response whose token
+        /// it has already seen.
+        fn sync(&mut self) -> Value {
+            let unnamed = self.content(FAKE_CHILD, "m.room.create", "").is_some()
+                && self.unnamed_syncs_served < self.unnamed_syncs;
+            let next_batch = format!("s{}-{}", self.next_event, self.unnamed_syncs_served);
+            self.unnamed_syncs_served += usize::from(unnamed);
             let mut join = serde_json::Map::new();
             for ((room, kind, key), (event_id, content)) in &self.state {
+                if unnamed && room == FAKE_CHILD && kind == "m.room.name" {
+                    continue;
+                }
                 let entry = join.entry(room.clone()).or_insert_with(|| {
                     json!({
                         "state": {"events": []},
@@ -7380,7 +7448,7 @@ mod tests {
                     }));
             }
             json!({
-                "next_batch": format!("s{}", self.next_event),
+                "next_batch": next_batch,
                 "rooms": {"join": join},
             })
         }
@@ -7556,6 +7624,20 @@ mod tests {
         fn space_state(&self, room: &str, kind: &str, key: &str) -> Option<Value> {
             let space = self.space.as_ref().expect("a `with_space` homeserver");
             space.lock().unwrap().content(room, kind, key).cloned()
+        }
+
+        /// #779: how many syncs a `with_space` homeserver has answered with
+        /// the new room but not its name.
+        fn unnamed_syncs_served(&self) -> usize {
+            let space = self.space.as_ref().expect("a `with_space` homeserver");
+            space.lock().unwrap().unnamed_syncs_served
+        }
+
+        /// The new room as the daemon's own client holds it.
+        fn daemon_child_room(&self) -> Room {
+            let client = self.client.lock().unwrap().clone().expect("a client");
+            let child = <&RoomId>::try_from(FAKE_CHILD).expect("room id");
+            client.get_room(child).expect("the daemon knows the room")
         }
 
         async fn serve_one(
@@ -7804,14 +7886,14 @@ mod tests {
                 json!(false),
             ] {
                 req["room"] = room;
-                let reply = ask(&mut write, &mut read, req.clone()).await;
+                let reply = call(&mut write, &mut read, req.clone()).await;
                 assert!(
                     refusal(&reply).contains("`room` must be a string"),
                     "{req}: {reply}"
                 );
             }
             req["room"] = json!(FAKE_OTHER_ROOM);
-            let reply = ask(&mut write, &mut read, req).await;
+            let reply = call(&mut write, &mut read, req).await;
             assert!(
                 refusal(&reply).contains("no joined room matching"),
                 "{reply}"
@@ -7830,7 +7912,7 @@ mod tests {
             ("parent", json!({"op": "create_room", "name": "ops"})),
         ] {
             req[field] = json!({"room_id": FAKE_OTHER_ROOM});
-            let reply = ask(&mut write, &mut read, req).await;
+            let reply = call(&mut write, &mut read, req).await;
             assert!(
                 refusal(&reply).contains(&format!("`{field}` must be a string")),
                 "{reply}"
@@ -7839,7 +7921,7 @@ mod tests {
         assert_no_room_requests(&hs);
 
         // Even with a single Space joined, null means no parent.
-        let reply = ask(
+        let reply = call(
             &mut write,
             &mut read,
             json!({"op": "create_room", "name": "ops", "parent": null}),
@@ -8140,7 +8222,7 @@ mod tests {
             (FAKE_OTHER_ROOM, json!(5), "limit=5"),
             (FAKE_ROOM, json!(101), "limit=100"),
         ] {
-            let reply = ask(
+            let reply = call(
                 &mut write,
                 &mut read,
                 json!({"op": "read", "room": room, "limit": limit}),
@@ -8361,6 +8443,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sync_delivers_addressed_messages_with_malformed_optional_fields() {
+        let mut room = EditRoom::start().await;
+        for (id, mut content) in [
+            (
+                "$bad_id",
+                json!({"msgtype": "m.text", "m.mentions": {"user_ids": ["robb"]}}),
+            ),
+            (
+                "$null_ids",
+                json!({"msgtype": "m.text", "m.mentions": {"user_ids": null}}),
+            ),
+            (
+                "$room",
+                json!({"msgtype": "m.text", "m.mentions": {"room": "true"}}),
+            ),
+            (
+                "$reply",
+                json!({"msgtype": "m.text", "m.relates_to": {"m.in_reply_to": {}}}),
+            ),
+            ("$image", json!({"msgtype": "m.image"})),
+        ] {
+            content["body"] = json!("@research-agent check the figures");
+            room.deliver(id, content).await;
+            let row = room.read_latest().await;
+            assert_eq!(row["event_id"], id);
+            assert_eq!(row["envelope"]["to"], "research_agent");
+            assert_eq!(row["envelope"]["body"], "check the figures");
+
+            let got = room.check("research_agent").await;
+            assert_eq!(got.len(), 1, "{id}: {got:?}");
+            assert_eq!(got[0]["event_id"], id);
+            assert_eq!(got[0]["envelope"], row["envelope"]);
+            assert!(room.check("writer_agent").await.is_empty());
+            if id == "$bad_id" {
+                assert_eq!(got[0]["matrix"]["mentions"], json!(["robb"]));
+            }
+            if id == "$image" {
+                assert_eq!(row["attachment"]["msgtype"], "m.image");
+                assert_eq!(got[0]["matrix"]["attachment"], row["attachment"]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn sync_requires_a_string_msgtype_and_body() {
+        let mut room = EditRoom::start().await;
+        for (id, content) in [
+            ("$no_type", json!({"body": "hi"})),
+            ("$no_body", json!({"msgtype": "m.text"})),
+            ("$bad_type", json!({"msgtype": null, "body": "hi"})),
+            ("$bad_body", json!({"msgtype": "m.text", "body": 42})),
+        ] {
+            room.deliver(id, content).await;
+            assert_eq!(room.read_latest().await["event_id"], id);
+            for persona in ["research_agent", "writer_agent"] {
+                assert!(room.check(persona).await.is_empty(), "{id}: {persona}");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn sync_delivers_edits_with_unusable_replacement_content() {
         let mut room = EditRoom::start().await;
         room.deliver("$orig", text("@research-agent check the figures"))
@@ -8508,7 +8651,7 @@ mod tests {
         for (space, kind) in [(false, "room"), (true, "space")] {
             let hs = FakeHomeserver::with_space(FakeSpaceState::new()).await;
             let (mut write, mut read) = spawn_live_conn(&hs).await;
-            let reply = ask(
+            let reply = call(
                 &mut write,
                 &mut read,
                 json!({"op": "create_room", "name": "ops", "space": space}),
@@ -8674,6 +8817,152 @@ mod tests {
         assert_eq!(creates.len(), 1, "{creates:?}");
     }
 
+    /// #779: the SDK reports an empty `m.room.name` as no name, so the wait
+    /// for `""` to appear could not end before its limit, and then warned
+    /// about a name that was never coming. The reply now follows the room's
+    /// first sync, which also makes a new Space usable as one straight away.
+    #[tokio::test]
+    async fn create_room_with_an_empty_name_replies_once_the_room_has_synced() {
+        for (space, kind) in [(false, "room"), (true, "space")] {
+            let hs = FakeHomeserver::with_space(FakeSpaceState::new()).await;
+            let (mut write, mut read) = spawn_live_conn(&hs).await;
+            let asked = Instant::now();
+            let reply = call(
+                &mut write,
+                &mut read,
+                json!({"op": "create_room", "id": 1, "name": "", "space": space}),
+            )
+            .await;
+            // The warning is logged only by a wait that ran to its limit.
+            let waited = asked.elapsed();
+            assert!(waited < CREATE_ROOM_VISIBILITY_TIMEOUT, "{waited:?}");
+            assert_eq!(
+                reply,
+                json!({
+                    "ok": true,
+                    "id": 1,
+                    "room_id": FAKE_CHILD,
+                    "name": "",
+                    "type": kind,
+                    "parent_space": null,
+                })
+            );
+            let room = hs.daemon_child_room();
+            assert!(room.is_state_partially_or_fully_synced());
+            assert_eq!(room.name(), None);
+            assert_eq!(room.is_space(), space);
+            if space {
+                let linked = call(
+                    &mut write,
+                    &mut read,
+                    json!({"op": "add_to_space", "id": 2, "space": FAKE_CHILD, "room": FAKE_SPACE}),
+                )
+                .await;
+                assert_eq!(
+                    linked,
+                    json!({
+                        "ok": true,
+                        "id": 2,
+                        "space": FAKE_CHILD,
+                        "room": FAKE_SPACE,
+                        "already_linked": false,
+                    })
+                );
+            }
+        }
+    }
+
+    /// #779: a homeserver may sync a new room before its name. Replying as
+    /// soon as the room has synced would bring back #58, where the next op
+    /// cannot find the room by the name this one just reported.
+    #[tokio::test]
+    async fn create_room_waits_for_a_name_that_syncs_after_the_room() {
+        const UNNAMED_SYNCS: usize = 15;
+        let hs = FakeHomeserver::with_space(FakeSpaceState {
+            unnamed_syncs: UNNAMED_SYNCS,
+            ..FakeSpaceState::new()
+        })
+        .await;
+        let (mut write, mut read) = spawn_live_conn(&hs).await;
+
+        let asked = Instant::now();
+        let reply = call(
+            &mut write,
+            &mut read,
+            json!({"op": "create_room", "name": "ops"}),
+        )
+        .await;
+        assert_eq!(reply["ok"], true, "{reply}");
+        // Not before the name: every sync that held it back had gone out.
+        assert_eq!(hs.unnamed_syncs_served(), UNNAMED_SYNCS);
+        assert_eq!(hs.daemon_child_room().name().as_deref(), Some("ops"));
+        // And not because the wait ran out.
+        let waited = asked.elapsed();
+        assert!(waited < CREATE_ROOM_VISIBILITY_TIMEOUT, "{waited:?}");
+
+        let linked = call(
+            &mut write,
+            &mut read,
+            json!({"op": "add_to_space", "id": 2, "space": FAKE_SPACE, "room": "ops"}),
+        )
+        .await;
+        assert_eq!(
+            linked,
+            json!({
+                "ok": true,
+                "id": 2,
+                "space": FAKE_SPACE,
+                "room": FAKE_CHILD,
+                "already_linked": false,
+            })
+        );
+    }
+
+    /// #779: the limit still ends the wait for a name that does not come
+    /// (#58). The room exists, so the reply is a success all the same.
+    ///
+    /// This sits through the limit in real time. Pausing tokio's clock once
+    /// the wait had begun did not skip it: with the sync loop's requests
+    /// still in flight, that version of this test took ten minutes of CPU to
+    /// pass.
+    #[tokio::test]
+    async fn create_room_gives_up_on_a_name_that_never_syncs() {
+        let hs = FakeHomeserver::with_space(FakeSpaceState {
+            unnamed_syncs: usize::MAX,
+            ..FakeSpaceState::new()
+        })
+        .await;
+        let (mut write, mut read) = spawn_live_conn(&hs).await;
+
+        let asked = Instant::now();
+        let create = json!({"op": "create_room", "id": 1, "name": "ops"});
+        let reply = tokio::time::timeout(
+            3 * CREATE_ROOM_VISIBILITY_TIMEOUT,
+            call(&mut write, &mut read, create),
+        )
+        .await
+        .expect("create_room is still waiting after three times its limit");
+        // The whole limit, and so the warning, which only its expiry logs.
+        let waited = asked.elapsed();
+        assert!(waited >= CREATE_ROOM_VISIBILITY_TIMEOUT, "{waited:?}");
+        assert_eq!(
+            reply,
+            json!({
+                "ok": true,
+                "id": 1,
+                "room_id": FAKE_CHILD,
+                "name": "ops",
+                "type": "room",
+                "parent_space": null,
+            })
+        );
+        // The room had synced all along. Only its name was missing.
+        assert!(hs.unnamed_syncs_served() > 1);
+        let room = hs.daemon_child_room();
+        assert!(room.is_state_partially_or_fully_synced());
+        assert_eq!(room.name(), None);
+    }
+
     #[tokio::test]
     async fn advertised_ops_are_all_dispatched() {
         // Every op in `OPS` reaches a real handler: none falls through to
@@ -8753,15 +9042,6 @@ mod tests {
         out
     }
 
-    async fn ask(
-        write: &mut tokio::net::unix::OwnedWriteHalf,
-        read: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
-        req: Value,
-    ) -> Value {
-        send(write, req).await;
-        recv(read).await
-    }
-
     fn refusal(reply: &Value) -> &str {
         assert_eq!(reply["ok"], false, "{reply}");
         assert!(reply.get("data_base64").is_none(), "{reply}");
@@ -8773,7 +9053,7 @@ mod tests {
         let hs = FakeHomeserver::with_files().await;
         let (mut write, mut read) = spawn_live_conn(&hs).await;
         for data in [random_bytes(4096), Vec::new()] {
-            let sent = ask(
+            let sent = call(
                 &mut write,
                 &mut read,
                 json!({"op": "send_file", "file_base64": b64(&data), "filename": "s.tar"}),
@@ -8792,7 +9072,7 @@ mod tests {
                     assert_ne!(files.media.last().unwrap(), &data);
                 }
             }
-            let got = ask(
+            let got = call(
                 &mut write,
                 &mut read,
                 json!({"op": "fetch_file", "room": FAKE_ROOM,
@@ -8811,7 +9091,7 @@ mod tests {
         // uploads above.
         let mut image = b"\x89PNG\r\n\x1a\n".to_vec();
         image.extend(random_bytes(4096));
-        let sent = ask(
+        let sent = call(
             &mut write,
             &mut read,
             json!({"op": "send_image", "id": 9, "content_type": "image/png",
@@ -8826,7 +9106,7 @@ mod tests {
             assert_eq!(files.events.last().unwrap().1, "m.room.encrypted");
             assert_ne!(files.media.last().unwrap(), &image);
         }
-        let got = ask(
+        let got = call(
             &mut write,
             &mut read,
             json!({"op": "fetch_media", "room": FAKE_ROOM, "event_id": sent["event_id"]}),
@@ -8877,7 +9157,7 @@ mod tests {
                 let mut req = upload.clone();
                 let fields = fields.as_object().unwrap().clone();
                 req.as_object_mut().unwrap().extend(fields);
-                let sent = ask(&mut write, &mut read, req.clone()).await;
+                let sent = call(&mut write, &mut read, req.clone()).await;
                 assert_eq!(sent["ok"], true, "{sent}");
                 let events = hs.requests_matching("PUT", "/send/m.room.message/");
                 let event = events.last().expect("the upload's event");
@@ -8943,14 +9223,14 @@ mod tests {
         let mut image = b"\x89PNG\r\n\x1a\n".to_vec();
         image.extend(random_bytes(LEN));
 
-        let file = ask(
+        let file = call(
             &mut write,
             &mut read,
             json!({"op": "send_file", "file_base64": b64(&data), "filename": "s.tar"}),
         )
         .await;
         assert_eq!(file["ok"], true, "{file}");
-        let picture = ask(
+        let picture = call(
             &mut write,
             &mut read,
             json!({"op": "send_image", "content_type": "image/png",
@@ -8987,7 +9267,7 @@ mod tests {
             );
         }
 
-        let after = ask(&mut write, &mut read, json!({"op": "list_rooms", "id": 3})).await;
+        let after = call(&mut write, &mut read, json!({"op": "list_rooms", "id": 3})).await;
         assert_eq!(after["ok"], true, "{after}");
         assert_eq!(after["id"], 3);
     }
@@ -9000,7 +9280,7 @@ mod tests {
         let encoded = b64(data);
         // Put a multibyte character at the 200-character media name limit.
         let name = format!("{}é", "a".repeat(199));
-        let sent = ask(
+        let sent = call(
             &mut write,
             &mut read,
             json!({"op": "send_image", "content_type": "image/png",
@@ -9008,7 +9288,7 @@ mod tests {
         )
         .await;
         assert_eq!(sent["ok"], true, "{sent}");
-        let got = ask(
+        let got = call(
             &mut write,
             &mut read,
             json!({"op": "fetch_media", "id": 7, "event_id": sent["event_id"]}),
@@ -9045,7 +9325,7 @@ mod tests {
                 "event_id \"nope\" is not an event id",
             ),
         ] {
-            let reply = ask(&mut write, &mut read, req).await;
+            let reply = call(&mut write, &mut read, req).await;
             assert_eq!(reply, json!({"ok": false, "id": 1, "error": error}));
         }
         assert!(hs.requests_matching("GET", "/event/").is_empty());
@@ -9073,7 +9353,7 @@ mod tests {
                 json!({"msgtype": "m.text", "body": "hi"}),
             ),
         ]);
-        let reply = ask(
+        let reply = call(
             &mut write,
             &mut read,
             json!({"op": "fetch_media", "id": 2, "event_id": "$over"}),
@@ -9086,7 +9366,7 @@ mod tests {
                 "error": "attachment is 10485761 bytes; fetch_media returns at most 10 MiB",
             })
         );
-        let reply = ask(
+        let reply = call(
             &mut write,
             &mut read,
             json!({"op": "fetch_media", "event_id": "$within"}),
@@ -9096,7 +9376,7 @@ mod tests {
             refusal(&reply).starts_with("deserializing the event"),
             "{reply}"
         );
-        let reply = ask(
+        let reply = call(
             &mut write,
             &mut read,
             json!({"op": "fetch_media", "event_id": "$text"}),
@@ -9111,19 +9391,19 @@ mod tests {
     async fn fetch_file_refuses_a_wrong_hash_and_a_wrong_event() {
         let hs = FakeHomeserver::with_files().await;
         let (mut write, mut read) = spawn_live_conn(&hs).await;
-        let file = ask(
+        let file = call(
             &mut write,
             &mut read,
             json!({"op": "send_file", "file_base64": b64(b"payload")}),
         )
         .await;
-        let text = ask(
+        let text = call(
             &mut write,
             &mut read,
             json!({"op": "send", "to": "*", "body": "hi"}),
         )
         .await;
-        let image = ask(
+        let image = call(
             &mut write,
             &mut read,
             json!({"op": "send_image", "content_type": "image/png",
@@ -9137,7 +9417,7 @@ mod tests {
             (&text["event_id"], zero.as_str(), "`m.file` events only"),
             (&image["event_id"], zero.as_str(), "`m.file` events only"),
         ] {
-            let reply = ask(
+            let reply = call(
                 &mut write,
                 &mut read,
                 json!({"op": "fetch_file", "event_id": event_id, "sha256": sha}),
@@ -9163,7 +9443,7 @@ mod tests {
             ("$react", "not a readable message"),
             ("$plain", "not sent encrypted"),
         ] {
-            let reply = ask(
+            let reply = call(
                 &mut write,
                 &mut read,
                 json!({"op": "fetch_file", "event_id": event_id, "sha256": zero}),
@@ -9186,7 +9466,7 @@ mod tests {
                 json!({"op": "send_file", "room": room, "file_base64": b64(b"x")}),
                 json!({"op": "fetch_file", "room": room, "event_id": "$e", "sha256": sha}),
             ] {
-                let reply = ask(&mut write, &mut read, req).await;
+                let reply = call(&mut write, &mut read, req).await;
                 assert!(refusal(&reply).contains(expected), "{reply}");
             }
         }
@@ -9222,7 +9502,7 @@ mod tests {
                 json!({"op": "react", "room": room, "event_id": FAKE_OTHER_EVENT, "key": "x"}),
             ),
         ] {
-            let reply = ask(&mut write, &mut read, req).await;
+            let reply = call(&mut write, &mut read, req).await;
             assert_eq!(
                 refusal(&reply),
                 format!("{op} refuses unencrypted room {room}")
@@ -9247,7 +9527,7 @@ mod tests {
         let (mut write, mut read) = spawn_live_conn(&hs).await;
         // #484: the two listings are checked whole, arrays included.
         assert_eq!(
-            ask(&mut write, &mut read, json!({"op": "list_rooms"})).await,
+            call(&mut write, &mut read, json!({"op": "list_rooms"})).await,
             json!({
                 "ok": true,
                 "id": null,
@@ -9266,7 +9546,7 @@ mod tests {
             json!({"op": "members"}),
         ] {
             assert_eq!(
-                ask(&mut write, &mut read, req).await,
+                call(&mut write, &mut read, req).await,
                 json!({
                     "ok": true,
                     "id": null,
@@ -9283,14 +9563,14 @@ mod tests {
             json!({"op": "create_room", "name": "child", "parent": FAKE_SPACE}),
             json!({"op": "add_to_space", "space": FAKE_SPACE, "room": FAKE_CHILD}),
         ] {
-            let reply = ask(&mut write, &mut read, req).await;
+            let reply = call(&mut write, &mut read, req).await;
             assert_eq!(reply["ok"], true, "{reply}");
         }
         // The linked room is listed after its Space, and names it as parent
         // once a sync has brought both halves of the link back.
         let listed = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
-                let reply = ask(&mut write, &mut read, json!({"op": "list_rooms"})).await;
+                let reply = call(&mut write, &mut read, json!({"op": "list_rooms"})).await;
                 if !reply["rooms"][1]["parent_space"].is_null() {
                     break reply;
                 }
@@ -9322,7 +9602,7 @@ mod tests {
                 ],
             })
         );
-        let reply = ask(
+        let reply = call(
             &mut write,
             &mut read,
             json!({"op": "leave", "room": FAKE_SPACE}),
@@ -9341,7 +9621,7 @@ mod tests {
             json!({"op": "send", "room": FAKE_ROOM, "to": "*", "body": "hi"}),
             json!({"op": "react", "room": FAKE_ROOM, "event_id": FAKE_OTHER_EVENT, "key": "x"}),
         ] {
-            let reply = ask(&mut write, &mut read, req).await;
+            let reply = call(&mut write, &mut read, req).await;
             assert_eq!(reply["ok"], true, "{reply}");
             assert_eq!(reply["room_id"], FAKE_ROOM, "{reply}");
         }
@@ -9375,7 +9655,7 @@ mod tests {
         ] {
             let mut req = base.clone();
             req[field] = bad;
-            let reply = ask(&mut write, &mut read, req).await;
+            let reply = call(&mut write, &mut read, req).await;
             assert!(
                 refusal(&reply).starts_with(&format!("`{field}` must be ")),
                 "{base} {field}: {reply}"
@@ -9402,7 +9682,7 @@ mod tests {
                 json!({"op": "leave", "room": FAKE_SPACE, "reason": {}}),
             ),
         ] {
-            let reply = ask(&mut write, &mut read, req).await;
+            let reply = call(&mut write, &mut read, req).await;
             assert!(
                 refusal(&reply).starts_with(&format!("`{field}` must be ")),
                 "{field}: {reply}"
@@ -9415,7 +9695,7 @@ mod tests {
     async fn send_accepts_null_and_valid_optional_fields() {
         let hs = FakeHomeserver::start().await;
         let (mut write, mut read) = spawn_live_conn(&hs).await;
-        let reply = ask(
+        let reply = call(
             &mut write,
             &mut read,
             json!({"op": "send", "to": "*", "body": "hi", "type": null,
@@ -9426,7 +9706,7 @@ mod tests {
         assert_eq!(reply["type"], "chat");
         assert!(reply.get("degraded_from").is_none());
 
-        let reply = ask(
+        let reply = call(
             &mut write,
             &mut read,
             json!({"op": "send", "to": "*", "body": "next", "type": "task",
@@ -9455,7 +9735,7 @@ mod tests {
         ] {
             let hs = FakeHomeserver::with_space(FakeSpaceState::new()).await;
             let (mut write, mut read) = spawn_live_conn(&hs).await;
-            let reply = ask(
+            let reply = call(
                 &mut write,
                 &mut read,
                 json!({"op": "create_room", "name": "ops", "space": space, "invite": invite}),
@@ -9481,7 +9761,7 @@ mod tests {
         let mut meta = crate::test_support::completion_meta();
         meta["visibility"] = json!("public");
         meta["x_trace"] = json!({"parent": {"id": 7}, "tags": ["a", "b"]});
-        let reply = ask(
+        let reply = call(
             &mut write,
             &mut read,
             json!({"op": "send", "room": FAKE_ROOM, "from": "admin", "to": "research_agent",
@@ -9513,7 +9793,7 @@ mod tests {
         let hs = FakeHomeserver::with_files().await;
         let (mut write, mut read) = spawn_live_conn(&hs).await;
         let data = vec![0u8; file::MAX_FILE_BYTES + 1];
-        let reply = ask(
+        let reply = call(
             &mut write,
             &mut read,
             json!({"op": "send_file", "file_base64": b64(&data)}),
@@ -9534,13 +9814,13 @@ mod tests {
             b"\x7fELF\x02\x01\x01\x00".to_vec(),
             b"ustar all-ascii archive".to_vec(),
         ] {
-            let sent = ask(
+            let sent = call(
                 &mut write,
                 &mut read,
                 json!({"op": "send_file", "file_base64": b64(&data), "filename": "a.tar"}),
             )
             .await;
-            let reply = ask(
+            let reply = call(
                 &mut write,
                 &mut read,
                 json!({"op": "fetch_media", "event_id": sent["event_id"]}),
@@ -9548,7 +9828,7 @@ mod tests {
             .await;
             assert!(refusal(&reply).contains("isn't served"), "{reply}");
 
-            let history = ask(&mut write, &mut read, json!({"op": "read"})).await;
+            let history = call(&mut write, &mut read, json!({"op": "read"})).await;
             let row = history["messages"]
                 .as_array()
                 .unwrap()
@@ -9602,15 +9882,6 @@ mod tests {
         );
     }
 
-    async fn send_and_recv(
-        write: &mut tokio::net::unix::OwnedWriteHalf,
-        read: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
-        req: Value,
-    ) -> Value {
-        send(write, req).await;
-        recv(read).await
-    }
-
     /// The order of the Matrix requests a speaking send makes, by kind.
     fn send_order(hs: &FakeHomeserver) -> Vec<&'static str> {
         hs.requests
@@ -9638,7 +9909,7 @@ mod tests {
         let registry = tts_registry("cat", tts::SpeakWhen::VoiceReply, 10);
         human_sent(&registry, true).await;
         let (mut write, mut read) = spawn_live_conn_with(&hs, registry).await;
-        let reply = send_and_recv(
+        let reply = call(
             &mut write,
             &mut read,
             json!({
@@ -9696,7 +9967,7 @@ mod tests {
         let registry = tts_registry("cat", tts::SpeakWhen::VoiceReply, 10);
         human_sent(&registry, false).await;
         let (mut write, mut read) = spawn_live_conn_with(&hs, registry).await;
-        let reply = send_and_recv(
+        let reply = call(
             &mut write,
             &mut read,
             json!({"op": "send", "room": FAKE_ROOM, "to": "@alice:example.org", "body": "ok"}),
@@ -9748,7 +10019,7 @@ mod tests {
         );
         human_sent(&registry, true).await;
         let (mut write, mut read) = spawn_live_conn_with(&hs, registry).await;
-        let reply = send_and_recv(
+        let reply = call(
             &mut write,
             &mut read,
             json!({"op": "send", "room": FAKE_ROOM, "to": "@alice:example.org", "body": "ok"}),
@@ -9770,7 +10041,7 @@ mod tests {
         let registry = tts_registry("cat >/dev/null; sleep 30", tts::SpeakWhen::Always, 1);
         let (mut write, mut read) = spawn_live_conn_with(&hs, registry).await;
         let begun = Instant::now();
-        let reply = send_and_recv(
+        let reply = call(
             &mut write,
             &mut read,
             json!({"op": "send", "room": FAKE_ROOM, "to": "@alice:example.org", "body": "ok"}),
@@ -9810,7 +10081,7 @@ mod tests {
         );
         registry.set_tts(synth);
         let (mut write, mut read) = spawn_live_conn_with(&hs, registry).await;
-        let reply = send_and_recv(
+        let reply = call(
             &mut write,
             &mut read,
             json!({"op": "send", "room": FAKE_ROOM, "to": "@alice:example.org", "body": "ok"}),
@@ -9834,7 +10105,7 @@ mod tests {
     async fn an_explicit_speak_without_tts_configured_still_sends_the_text() {
         let hs = FakeHomeserver::start().await;
         let (mut write, mut read) = spawn_live_conn(&hs).await;
-        let reply = send_and_recv(
+        let reply = call(
             &mut write,
             &mut read,
             json!({"op": "send", "room": FAKE_ROOM, "to": "@alice:example.org", "body": "ok", "speak": true}),
@@ -9850,7 +10121,7 @@ mod tests {
     async fn without_a_speak_request_an_unconfigured_daemon_adds_nothing() {
         let hs = FakeHomeserver::start().await;
         let (mut write, mut read) = spawn_live_conn(&hs).await;
-        let reply = send_and_recv(
+        let reply = call(
             &mut write,
             &mut read,
             json!({"op": "send", "room": FAKE_ROOM, "to": "@alice:example.org", "body": "ok"}),
@@ -9869,7 +10140,7 @@ mod tests {
         let hs = FakeHomeserver::start().await;
         let registry = tts_registry("cat", tts::SpeakWhen::Explicit, 10);
         let (mut write, mut read) = spawn_live_conn_with(&hs, registry).await;
-        let reply = send_and_recv(
+        let reply = call(
             &mut write,
             &mut read,
             json!({"op": "send", "room": FAKE_ROOM, "to": "@alice:example.org", "body": "do it",
@@ -9890,7 +10161,7 @@ mod tests {
         let registry = tts_registry("cat", tts::SpeakWhen::VoiceReply, 10);
         human_sent(&registry, true).await;
         let (mut write, mut read) = spawn_live_conn_with(&hs, registry).await;
-        let reply = send_and_recv(
+        let reply = call(
             &mut write,
             &mut read,
             json!({"op": "send", "room": FAKE_ROOM, "to": "@alice:example.org", "body": "ok", "speak": false}),
@@ -9909,14 +10180,14 @@ mod tests {
         let hs = FakeHomeserver::start().await;
         let registry = tts_registry("cat", tts::SpeakWhen::Always, 10);
         let (mut write, mut read) = spawn_live_conn_with(&hs, registry).await;
-        let reply = send_and_recv(
+        let reply = call(
             &mut write,
             &mut read,
             json!({"op": "send", "room": FAKE_ROOM, "to": "@alice:example.org", "body": "hi"}),
         )
         .await;
         assert_eq!(reply["audio_event_id"], json!(FAKE_AUDIO_ID), "{reply}");
-        let reply = send_and_recv(
+        let reply = call(
             &mut write,
             &mut read,
             json!({"op": "send", "room": FAKE_ROOM, "to": "@alice:example.org", "body": "do it",
@@ -9948,7 +10219,7 @@ mod tests {
             true,
         );
         let (mut write, mut read) = spawn_live_conn_with(&hs, registry).await;
-        let reply = send_and_recv(
+        let reply = call(
             &mut write,
             &mut read,
             json!({"op": "send", "room": FAKE_ROOM, "to": "@alice:example.org", "body": "ok",
@@ -10178,15 +10449,15 @@ mod tests {
         let mut ev = voice_event("$tv");
         ev["content"]["m.relates_to"] = json!({"rel_type": "m.thread", "event_id": "$root",
             "is_falling_back": true, "m.in_reply_to": {"event_id": "$prev"}});
-        let rows = read_messages(TEST_ROOM, vec![ev, voice_event("$plain")], "", &registry)
-            .await
-            .unwrap();
+        let page = vec![ev.clone(), voice_event("$plain"), ev];
+        let rows = read_messages(TEST_ROOM, page, "", &registry).await.unwrap();
         // #232 transcript and #224 thread_root on the same threaded row.
         assert_eq!(body_of(&rows[0]), "🎙 (voice note, 0:42) ship it");
         assert_eq!(rows[0]["thread_root"], "$root");
         assert!(rows[0].get("attachment").is_some(), "{}", rows[0]);
         // A main-timeline voice note has no thread_root key at all.
         assert!(rows[1].get("thread_root").is_none(), "{}", rows[1]);
+        assert_eq!(rows[2], rows[0], "same transcript on a repeated id");
     }
 
     #[tokio::test]
@@ -10327,7 +10598,9 @@ mod tests {
         let Ok(first) = claims.claim(TEST_ROOM, "t") else {
             panic!("nothing else is establishing this root");
         };
-        let Err(second) = claims.claim(TEST_ROOM, "t") else {
+        let (Err(mut second), Err(mut third)) =
+            (claims.claim(TEST_ROOM, "t"), claims.claim(TEST_ROOM, "t"))
+        else {
             panic!("the pair is already claimed");
         };
         // Another room and another task are separate roots.
@@ -10335,7 +10608,7 @@ mod tests {
         let other_task = claims.claim(TEST_ROOM, "u");
         assert!(other_room.is_ok() && other_task.is_ok());
 
-        let mut released = Box::pin(second.released());
+        let mut released = Box::pin(second.changed());
         assert!(
             released.as_mut().now_or_never().is_none(),
             "a send waits for as long as the claim is held"
@@ -10343,7 +10616,11 @@ mod tests {
         // Success, failure and cancellation all end the same way: the send
         // establishing the root drops its claim.
         drop(first);
-        assert!(released.now_or_never().is_some());
+        assert!(matches!(released.now_or_never(), Some(Err(_))));
+        assert!(
+            matches!(third.changed().now_or_never(), Some(Err(_))),
+            "a send that first polls after the release still sees it"
+        );
         assert!(
             claims.claim(TEST_ROOM, "t").is_ok(),
             "once released, the pair can be claimed again"

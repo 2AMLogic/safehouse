@@ -9,9 +9,14 @@ struct Gate {
     dir: test_support::Scratch,
     /// Whether each transcript is also posted to the room as a notice.
     post_transcript: bool,
+    /// The exported transcript store key; see [`Self::cipher`].
+    cipher: Vec<u8>,
 }
 
 impl Gate {
+    /// Seals the exported transcript store key. Any 32 bytes will do.
+    const EXPORT_KEY: [u8; 32] = [0; 32];
+
     /// The directory is the script's `$1` and, from the `cd` on, where its
     /// three markers are; it is never spliced into the text (#688). Pasted in
     /// unquoted, a directory with a space in its path split every filename:
@@ -30,6 +35,9 @@ impl Gate {
         Gate {
             dir: test_support::Scratch::new(name),
             post_transcript: true,
+            cipher: StoreCipher::new()
+                .and_then(|cipher| cipher.export_with_key(&Self::EXPORT_KEY))
+                .expect("transcript store key"),
         }
     }
 
@@ -39,6 +47,14 @@ impl Gate {
             post_transcript: false,
             ..Gate::new(name)
         }
+    }
+
+    /// The transcript store key, the same at every start, so a restarted
+    /// daemon reads what the last one stored. Opening the store with a
+    /// passphrase would run PBKDF2 each time, over a second in a test build
+    /// (#730); a test in `transcripts.rs` covers that reopen from disk.
+    fn cipher(&self) -> StoreCipher {
+        StoreCipher::import_with_key(&Self::EXPORT_KEY, &self.cipher).expect("transcript store key")
     }
 
     /// Where the markers are, and where the daemon's state goes.
@@ -356,7 +372,7 @@ async fn a_note_holds_up_its_own_room_only() {
 /// mailbox got. The job is run as `run_backfill` runs it.
 #[tokio::test]
 async fn a_read_during_a_live_transcription_does_not_transcribe_the_note_again() {
-    let (hs, dir, gate, mut daemon) = voice_daemon("safehoused-voice-read-live").await;
+    let (hs, gate, mut daemon) = voice_daemon("safehoused-voice-read-live").await;
     let audio = note("$note");
     hs.post(audio.clone());
     daemon.sync_until_caught_up(&hs).await;
@@ -410,7 +426,7 @@ async fn a_read_during_a_live_transcription_does_not_transcribe_the_note_again()
     assert_eq!(row["attachment"]["name"], "voice.ogg");
     let queue = daemon.backfill.as_mut().unwrap();
     assert!(queue.try_recv().is_err(), "a delivered note was queued again");
-    finish(daemon, &gate, &dir);
+    gate.finish(daemon);
 }
 
 /// The wait after a failed sync is far longer than the test, so the note can
@@ -766,6 +782,18 @@ async fn notes_waiting_in_two_rooms_are_both_transcribed() {
 }
 
 #[tokio::test]
+async fn a_note_with_a_malformed_mention_is_transcribed_and_delivered() {
+    let (hs, gate, mut daemon) = voice_daemon("safehoused-voice-mention").await;
+    let mut audio = note("$note");
+    audio["content"]["m.mentions"] = json!({"user_ids": ["robb"]});
+    hs.post(audio);
+    gate.release();
+    daemon.sync_until_mail(1).await;
+    assert_eq!(daemon.bodies().await, pairs(&[("$note", HEARD)]));
+    gate.finish(daemon);
+}
+
+#[tokio::test]
 async fn queued_audio_keeps_the_edit_and_rechecks_for_stored_transcripts() {
     let (hs, gate, mut daemon) = voice_daemon("safehoused-voice-edit").await;
     let mut edit = note("$edit");
@@ -822,8 +850,7 @@ async fn queued_audio_keeps_the_edit_and_rechecks_for_stored_transcripts() {
 }
 
 /// An edited note at the size cap is downloaded, where one over it (above)
-/// is not. The download parses the corrected content as a message, which an
-/// edit is only while its `m.new_content` is still in it.
+/// is not. The download uses the outer audio source.
 #[tokio::test]
 async fn an_edited_note_within_the_size_cap_is_transcribed_in_order() {
     let (hs, gate, mut daemon) = voice_daemon("safehoused-voice-edit-heard").await;
@@ -844,6 +871,46 @@ async fn an_edited_note_within_the_size_cap_is_transcribed_in_order() {
         daemon.bodies().await,
         pairs(&[("$edit", HEARD), ("$after", "after")])
     );
+    gate.finish(daemon);
+}
+
+/// #707: the duration cap is exact for a note that waits in the queue. One
+/// 250 ms over it reads 10:00 like one exactly at it, but is delivered as its
+/// file name and the reason, with no download, no transcriber run and no post
+/// to the room. The command here has no placeholder to trim with.
+#[tokio::test]
+async fn a_queued_note_just_over_the_duration_cap_is_not_downloaded() {
+    let (hs, gate, mut daemon) = voice_daemon("safehoused-voice-over-cap").await;
+    let mut over = note("$over");
+    over["content"]["info"] = json!({"duration": 600_250});
+    hs.post(over.clone());
+    // The gate stays shut: a transcriber run would hold the note here.
+    daemon.sync_until_mail(1).await;
+    let skipped = "🎙 (audio, 10:00 — not transcribed: 10:00.250 is longer than the 10:00 \
+                   transcribe.max_seconds cap, and transcribe.command has no \
+                   {max_seconds}/{max_millis} placeholder to trim with) voice.ogg";
+    // History reuses the final skip and keeps the original attachment name.
+    daemon.assert_note_attachment(&over, "voice.ogg").await;
+    assert_eq!(daemon.bodies().await, pairs(&[("$over", skipped)]));
+    let queue = daemon.backfill.as_mut().unwrap();
+    assert!(queue.try_recv().is_err(), "a skipped note was queued again");
+    {
+        let log = hs.log.lock().unwrap();
+        assert_eq!((log.downloads, log.sends), (0, 0));
+    }
+
+    let mut at = note("$at");
+    at["content"]["info"] = json!({"duration": 600_000});
+    hs.post(at);
+    daemon.sync_until_caught_up(&hs).await;
+    assert!(daemon.bodies().await.is_empty());
+    gate.release();
+    daemon.sync_until_mail(1).await;
+    assert_eq!(
+        daemon.bodies().await,
+        pairs(&[("$at", "🎙 (audio, 10:00) words")])
+    );
+    assert_eq!(hs.log.lock().unwrap().downloads, 1);
     gate.finish(daemon);
 }
 
@@ -964,6 +1031,96 @@ async fn what_was_taken_back_while_waiting_reaches_neither_the_feed_nor_the_room
     // completions and the edit. A redaction is not one.
     assert_eq!(daemon.superseded_reads(), 5);
     gate.finish(daemon);
+}
+
+/// A peer daemon's edit of its own completion. Like every daemon message it
+/// carries an envelope, at the top level where the daemon reads it.
+fn enveloped_edit(event_id: &str, target: &str, to: &str, body: &str) -> Value {
+    let mut event = handoff(event_id, to, body);
+    event["content"]["body"] = json!(format!("* {body}"));
+    event["content"]["m.new_content"] = json!({"msgtype": "m.text", "body": body});
+    event["content"]["m.relates_to"] = json!({"rel_type": "m.replace", "event_id": target});
+    event
+}
+
+/// #846: an edit that carries an envelope is an edit to the feed either way
+/// it arrives, and what its envelope says to the agents. Of two pending
+/// completions only the one it does not replace publishes: routed as it
+/// arrives, and waiting behind a note with its retraction already done and
+/// its place in the queue taken against its source. Its body and recipient
+/// reach the mailbox both times.
+async fn an_enveloped_edit_retracts_its_source(behind_a_note: bool) {
+    let hs = Homeserver::start().await;
+    let gate = Gate::new("safehoused-voice-enveloped-edit");
+    let egress = delay_buffer(gate.dir(), "egress.sqlite3", ROOM);
+    hs.post(human("$old", None, "before startup"));
+    let mut daemon = Daemon::start_voice(&hs, &gate, Some(egress)).await;
+    for id in ["$kept", "$edited"] {
+        hs.post(public_completion(id));
+    }
+    if behind_a_note {
+        hs.post(note("$note"));
+    }
+    hs.post(enveloped_edit(
+        "$edit",
+        "$edited",
+        "writer_agent",
+        "not done after all",
+    ));
+    daemon.sync_until_caught_up(&hs).await;
+
+    let feed = daemon.contexts.egress.as_ref().unwrap();
+    if behind_a_note {
+        // The edit waits behind the note, queued against its source, and
+        // has retracted it already.
+        assert_eq!(
+            daemon.queued().await,
+            (
+                Some("$note".to_owned()),
+                ids(&["$note", "$edit"])
+            )
+        );
+        let mailbox = &daemon.contexts.registry.mailbox;
+        assert!(mailbox.deferred_targets(ROOM, "$edited").await.unwrap());
+        assert!(!mailbox.deferred_targets(ROOM, "$kept").await.unwrap());
+    }
+    // Either way, only the completion it does not replace would publish.
+    let published = feed.publish_due(i64::MAX).await.unwrap();
+    assert_eq!(published.len(), 1, "{published:?}");
+    assert_eq!(published[0].event_id, "$kept");
+    assert_eq!(feed_queue(gate.dir()), ["$kept", "$edited"]);
+
+    let mut expected = vec![
+        mail("$kept", "*", "done"),
+        mail("$edited", "*", "done"),
+    ];
+    if behind_a_note {
+        gate.release();
+        daemon.sync_until_drained().await;
+        expected.push(mail("$note", "*", HEARD));
+    }
+    expected.push(mail("$edit", "writer_agent", "not done after all"));
+    assert_eq!(daemon.check("writer_agent").await, expected);
+    let heard_by_the_reviewer: &[&str] = if behind_a_note {
+        &["$kept", "$edited", "$note"]
+    } else {
+        &["$kept", "$edited"]
+    };
+    assert_eq!(
+        event_ids(&daemon.check("reviewer_agent").await),
+        heard_by_the_reviewer
+    );
+    gate.finish(daemon);
+}
+
+#[tokio::test]
+async fn an_enveloped_edit_routed_as_it_arrives_retracts_its_source() {
+    an_enveloped_edit_retracts_its_source(false).await;
+}
+
+#[tokio::test]
+async fn an_enveloped_edit_waiting_behind_a_note_retracts_its_source() {
+    an_enveloped_edit_retracts_its_source(true).await;
 }
 
 #[tokio::test]
