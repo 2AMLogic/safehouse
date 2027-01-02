@@ -337,26 +337,23 @@ grep -qF 'invite failed — invite @safehoused-t:example.test to the fleet room 
 	{ show; fail "$label: the failed invite does not name the account"; }
 pass "$label: the account is still minted and the warning names it"
 
-# A fleet room spelled like one of the shim's help and version flags (issue
-# #648). The shim used to answer the flag and exit 0, so the wrapper reported
-# an invite that was never sent. The stand-in daemon here would accept one.
-n=0
-for room in --version -V --help -h; do
-	n=$((n + 1))
-	label="fleet room '$room'"
-	run_case "flag-$n" SAFEHOUSE_FLEET_ROOM="$room"
-	minted "$label" safehoused-t
-	nothing_sent "$label"
-	grep -qF 'invite failed — invite @safehoused-t:example.test to the fleet room manually' "$CASE/stderr" ||
-		{ show; fail "$label: the wrapper did not warn that the invite failed"; }
-	grep -qF -- "invite: --room cannot take \"$room\" as its value" "$CASE/stderr" ||
-		{ show; fail "$label: the shim's refusal does not name the flag"; }
-	if grep -q 'invited @safehoused-t' "$CASE/stdout"; then
-		show
-		fail "$label: the wrapper reported an invite that was never sent"
-	fi
-	pass "$label: the account is still minted, nothing is sent and the wrapper warns"
-done
+# A fleet room spelled like one of the shim's flags (issue #648). The shim used
+# to answer the flag and exit 0, so the wrapper reported an invite that was
+# never sent. The stand-in daemon here would accept one. One spelling covers the
+# wrapper; safehouse-mcp/tests/arguments.rs gives the shim all four.
+label="fleet room '--version'"
+run_case flag-room SAFEHOUSE_FLEET_ROOM=--version
+minted "$label" safehoused-t
+nothing_sent "$label"
+grep -qF 'invite failed — invite @safehoused-t:example.test to the fleet room manually' "$CASE/stderr" ||
+	{ show; fail "$label: the wrapper did not warn that the invite failed"; }
+grep -qF -- 'invite: --room cannot take "--version" as its value' "$CASE/stderr" ||
+	{ show; fail "$label: the shim's refusal does not name the flag"; }
+if grep -q 'invited @safehoused-t' "$CASE/stdout"; then
+	show
+	fail "$label: the wrapper reported an invite that was never sent"
+fi
+pass "$label: the account is still minted, nothing is sent and the wrapper warns"
 
 label="no invite socket, trailing slash on the URL"
 run_case manual SAFEHOUSE_INVITE_SOCKET= FIXTURE_URL_SUFFIX=/
