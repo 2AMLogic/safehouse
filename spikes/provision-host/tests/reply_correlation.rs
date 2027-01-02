@@ -308,7 +308,9 @@ fn refused_deactivation_never_reports_success() {
 #[test]
 fn acknowledged_deactivation_reports_success() {
     let (mut command, _) = provision("deactivate", &[("$other", DUPLICATE), (OURS, DEACTIVATED)]);
-    let output = command.output().unwrap();
+    // Tokio refuses to size a worker pool at zero, so this run also fails if
+    // the provisioner goes back to starting one (issue #772).
+    let output = command.env("TOKIO_WORKER_THREADS", "0").output().unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(output.status.success(), "{output:?}");
     assert!(stdout.contains("treating as success"), "{stdout}");
