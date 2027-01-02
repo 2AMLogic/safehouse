@@ -2080,7 +2080,7 @@ async fn transcribe_audio_body(
     let transcriber = voice.transcriber();
     let note = transcribe::audio_note_from_content(content)?;
     if let Some(body) = voice.stored(event_id).await {
-        transcribe::apply_body(content, &body);
+        transcribe::apply_body(content, body);
         return None;
     }
     // The queue holds backfill through the store write for a ready note.
@@ -2096,18 +2096,21 @@ async fn transcribe_audio_body(
         }
     };
 
-    transcribe::apply_body(content, outcome.body());
+    // The store borrows the body first, so the event can then take it
+    // without a copy. Nothing reads `content` until this returns.
     voice.persist(event_id, &outcome).await;
 
     match outcome {
-        Transcription::Transcribed { transcript, .. } => {
+        Transcription::Transcribed { body, transcript } => {
+            transcribe::apply_body(content, body);
             println!(
                 "safehoused: transcribed {event_id} ({} in {room_id})",
                 note.filename
             );
             transcriber.post_transcript().then_some(transcript)
         }
-        Transcription::Fallback { reason, kind, .. } => {
+        Transcription::Fallback { body, reason, kind } => {
+            transcribe::apply_body(content, body);
             eprintln!(
                 "safehoused: {event_id} in {room_id} not transcribed ({}): {reason}{}",
                 note.filename,
@@ -4523,6 +4526,46 @@ mod live_transcript_tests {
         assert!(body.contains("max_seconds"), "{body}");
         assert_eq!(voice.stored(VOICE_ID).await.as_deref(), Some(body));
         assert_eq!(content["org.example.extension"], extension);
+    }
+
+    /// #1065: the event takes the outcome's own body, after the store has
+    /// borrowed it, rather than a copy made while the original is still held.
+    #[tokio::test]
+    async fn a_ready_transcript_is_moved_into_the_event() {
+        let scratch = Scratch::new("safehoused-live-moved-body");
+        let runs = scratch.join("runs");
+        let client = offline_client().await;
+        let voice = live_voice_notes(&client, Some(&runs));
+        let transcript = "語".repeat(transcribe::MAX_TRANSCRIPT_CHARS);
+        let body = format!("🎙 (voice note, 0:42) {transcript}");
+        let expected = body.clone();
+        let supplied = body.as_ptr();
+        let mut content = audio_content(41_500);
+        content["format"] = json!("org.matrix.custom.html");
+        content["formatted_body"] = json!("<b>voice-message-recording.ogg</b>");
+
+        let posted = transcribe_audio_body(
+            Some(&voice),
+            &client,
+            VOICE_ID,
+            "!r:example.org",
+            &mut content,
+            Some(Transcription::Transcribed {
+                body,
+                transcript: transcript.clone(),
+            }),
+        )
+        .await;
+
+        let delivered = content["body"].as_str().unwrap();
+        assert_eq!(delivered, expected);
+        assert_eq!(delivered.as_ptr(), supplied, "the body was copied");
+        assert_eq!(voice.stored(VOICE_ID).await, Some(expected));
+        assert_eq!(posted, Some(transcript));
+        assert_eq!(content["filename"], "voice-message-recording.ogg");
+        assert!(content.get("format").is_none());
+        assert!(content.get("formatted_body").is_none());
+        assert_eq!(model_runs(&runs), 0);
     }
 
     #[tokio::test]

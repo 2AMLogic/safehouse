@@ -508,11 +508,11 @@ impl Transcription {
 /// audio event. Without an explicit `filename`, the sender's `body` names the
 /// attachment. Keep that name for both `check` and `read` (#643), and drop
 /// the old HTML caption so it cannot contradict the new envelope body.
-pub fn apply_body(content: &mut Value, body: &str) {
+pub fn apply_body(content: &mut Value, body: String) {
     let Some(map) = content.as_object_mut() else {
         return;
     };
-    let original = map.insert("body".to_owned(), Value::String(body.to_owned()));
+    let original = map.insert("body".to_owned(), Value::String(body));
     map.entry("filename")
         .or_insert(original.unwrap_or_default());
     map.remove("formatted_body");
@@ -2117,7 +2117,7 @@ mod tests {
             })
             .await;
         let mut content = audio_content();
-        apply_body(&mut content, outcome.body());
+        apply_body(&mut content, outcome.body().to_owned());
 
         assert_eq!(content["body"], "🎙 (voice note, 0:42) ship the thing");
         assert_eq!(content["filename"], "Voice message.ogg");
@@ -2140,7 +2140,7 @@ mod tests {
             .transcribe(&voice_note(Some(41_500), None), || fetch_ok(b"audio"))
             .await;
         let mut content = audio_content();
-        apply_body(&mut content, outcome.body());
+        apply_body(&mut content, outcome.body().to_owned());
 
         assert_eq!(content["filename"], "Voice message.ogg");
         let body = content["body"].as_str().unwrap();
@@ -2157,7 +2157,7 @@ mod tests {
 
         let capped = "🎵".repeat(200);
         for (mut audio, expected) in [(content, capped.as_str()), (named, "recording.ogg")] {
-            apply_body(&mut audio, "🎙 (audio) words");
+            apply_body(&mut audio, "🎙 (audio) words".to_owned());
             let attachment = crate::envelope::attachment_from_content(&audio).unwrap();
             assert_eq!(attachment["name"], expected);
         }
