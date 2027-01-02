@@ -625,7 +625,7 @@ install_systemd() {
 
 	# Without lingering the unit stops when the login session ends.
 	if command -v loginctl >/dev/null 2>&1; then
-		if ! loginctl show-user "$(id -un)" -p Linger 2>/dev/null | grep -q 'Linger=yes'; then
+		if [ "$(loginctl show-user "$(id -un)" -p Linger 2>/dev/null)" != 'Linger=yes' ]; then
 			warn "user lingering is off — the daemon stops when you log out."
 			warn "enable persistence with:  sudo loginctl enable-linger $(id -un)"
 		fi
