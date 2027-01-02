@@ -778,30 +778,6 @@ impl Registry {
         }
     }
 
-    /// The durable mailbox write `on_message` makes for one inbound
-    /// envelope — [`Self::mailbox_recipients`] handed to
-    /// [`Mailbox::deliver_with_matrix`] — with no Matrix metadata.
-    #[cfg(test)]
-    pub async fn mailbox_deliver(
-        &self,
-        own_event: bool,
-        room_id: &str,
-        event_id: &str,
-        sender: &str,
-        env: &Envelope,
-    ) -> anyhow::Result<()> {
-        self.mailbox
-            .deliver_with_matrix(
-                &self.mailbox_recipients(own_event, env),
-                room_id,
-                event_id,
-                sender,
-                env,
-                std::future::ready(crate::envelope::MatrixMeta::default()),
-            )
-            .await
-    }
-
     /// The locally-registered personas that should receive `env` in their
     /// durable mailbox, per envelope-v1 §7's resolution rules — a broadcast
     /// (`to: "*"`) fans out to every registered persona; a direct `to:` lands
@@ -4343,67 +4319,51 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn mailbox_deliver_routes_direct_address_to_only_that_persona() {
+    /// Envelope-v1 §7: who an event is filed for. `on_message` hands this
+    /// list to the mailbox.
+    #[test]
+    fn mailbox_recipients_are_the_local_personas_an_event_is_for() {
         let registry = Registry::new(
             vec!["writer_agent".to_owned(), "research_agent".to_owned()],
             Mailbox::open_in_memory().unwrap(),
         );
-        registry
-            .mailbox_deliver(
+        let cases: [(&str, bool, &str, &str, &[&str]); 4] = [
+            (
+                "a direct address reaches only that persona",
                 false,
-                "!room:x",
-                "$1",
                 "@robb:x",
-                &env_to("@robb:x", "research_agent"),
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            registry
-                .mailbox
-                .check("research_agent", true, None)
-                .await
-                .unwrap()
-                .len(),
-            1
-        );
-        assert!(registry
-            .mailbox
-            .check("writer_agent", true, None)
-            .await
-            .unwrap()
-            .is_empty());
-    }
-
-    #[tokio::test]
-    async fn mailbox_deliver_broadcast_reaches_every_local_persona() {
-        let registry = Registry::new(
-            vec!["writer_agent".to_owned(), "research_agent".to_owned()],
-            Mailbox::open_in_memory().unwrap(),
-        );
-        registry
-            .mailbox_deliver(false, "!room:x", "$1", "@robb:x", &env_to("@robb:x", "*"))
-            .await
-            .unwrap();
-        assert_eq!(
-            registry
-                .mailbox
-                .check("writer_agent", true, None)
-                .await
-                .unwrap()
-                .len(),
-            1
-        );
-        assert_eq!(
-            registry
-                .mailbox
-                .check("research_agent", true, None)
-                .await
-                .unwrap()
-                .len(),
-            1
-        );
+                "research_agent",
+                &["research_agent"],
+            ),
+            (
+                "a broadcast reaches every local persona",
+                false,
+                "@robb:x",
+                "*",
+                &["writer_agent", "research_agent"],
+            ),
+            (
+                "an own-event broadcast skips only its author",
+                true,
+                "writer_agent",
+                "*",
+                &["research_agent"],
+            ),
+            (
+                "a persona not hosted here has no mailbox here",
+                false,
+                "remote_agent",
+                "not_a_local_persona",
+                &[],
+            ),
+        ];
+        for (case, own_event, from, to, expected) in cases {
+            assert_eq!(
+                registry.mailbox_recipients(own_event, &env_to(from, to)),
+                expected,
+                "{case}"
+            );
+        }
     }
 
     /// A `task_id` is per room: the same id seen in two rooms gets two roots,
@@ -4726,63 +4686,6 @@ mod tests {
             threads.recipient_of(OTHER_ROOM, "$0").as_deref(),
             Some("research_agent")
         );
-    }
-
-    #[tokio::test]
-    async fn mailbox_deliver_broadcast_skips_only_the_authoring_persona_on_own_events() {
-        let registry = Registry::new(
-            vec!["writer_agent".to_owned(), "research_agent".to_owned()],
-            Mailbox::open_in_memory().unwrap(),
-        );
-        registry
-            .mailbox_deliver(
-                true,
-                "!room:x",
-                "$1",
-                "@safehoused:x",
-                &env_to("writer_agent", "*"),
-            )
-            .await
-            .unwrap();
-        assert!(registry
-            .mailbox
-            .check("writer_agent", true, None)
-            .await
-            .unwrap()
-            .is_empty());
-        assert_eq!(
-            registry
-                .mailbox
-                .check("research_agent", true, None)
-                .await
-                .unwrap()
-                .len(),
-            1
-        );
-    }
-
-    #[tokio::test]
-    async fn mailbox_deliver_ignores_a_persona_not_hosted_locally() {
-        let registry = Registry::new(
-            vec!["writer_agent".to_owned()],
-            Mailbox::open_in_memory().unwrap(),
-        );
-        registry
-            .mailbox_deliver(
-                false,
-                "!room:x",
-                "$1",
-                "@safehoused-hostb:x",
-                &env_to("remote_agent", "not_a_local_persona"),
-            )
-            .await
-            .unwrap();
-        assert!(registry
-            .mailbox
-            .check("writer_agent", true, None)
-            .await
-            .unwrap()
-            .is_empty());
     }
 
     #[test]
@@ -5150,8 +5053,9 @@ mod tests {
             &thread_env("writer_agent", None),
         );
         registry
-            .mailbox_deliver(
-                false,
+            .mailbox
+            .deliver(
+                "research_agent",
                 TEST_ROOM,
                 "$early",
                 "@h:x",
@@ -5198,8 +5102,9 @@ mod tests {
             .await
             .unwrap();
         registry
-            .mailbox_deliver(
-                false,
+            .mailbox
+            .deliver(
+                "research_agent",
                 TEST_ROOM,
                 "$next",
                 "@h:x",
@@ -5317,7 +5222,14 @@ mod tests {
             .await
             .unwrap();
         registry
-            .mailbox_deliver(false, "!room:x", "$2", "@robb:x", &env_to("@robb:x", "*"))
+            .mailbox
+            .deliver(
+                "writer_agent",
+                "!room:x",
+                "$2",
+                "@robb:x",
+                &env_to("@robb:x", "*"),
+            )
             .await
             .unwrap();
         send(
@@ -5355,8 +5267,9 @@ mod tests {
         ];
         for (event_id, matrix) in rows {
             registry
-                .mailbox_deliver(
-                    false,
+                .mailbox
+                .deliver(
+                    "writer_agent",
                     "!room:x",
                     event_id,
                     "@robb:x",
@@ -5620,8 +5533,9 @@ mod tests {
     async fn check_entries_expose_the_documented_redaction_shape() {
         let (mut write, mut read, registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
         registry
-            .mailbox_deliver(
-                false,
+            .mailbox
+            .deliver(
+                "writer_agent",
                 "!room:x",
                 "$msg1",
                 "@robb:x",
@@ -5674,13 +5588,14 @@ mod tests {
     #[tokio::test]
     async fn check_delivers_exactly_what_was_missed_while_disconnected() {
         // The persona was never connected while N messages arrived — they
-        // land straight in the mailbox via `mailbox_deliver`, exactly as
-        // `on_message` does on every inbound event.
+        // are filed straight into the mailbox, as `on_message` files an
+        // inbound event whether or not any agent is connected.
         let (mut write, mut read, registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
         for i in 0..3 {
             registry
-                .mailbox_deliver(
-                    false,
+                .mailbox
+                .deliver(
+                    "writer_agent",
                     "!room:x",
                     &format!("$event{i}"),
                     "@robb:x",
@@ -5712,8 +5627,9 @@ mod tests {
     async fn check_peek_mode_does_not_advance_the_cursor() {
         let (mut write, mut read, registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
         registry
-            .mailbox_deliver(
-                false,
+            .mailbox
+            .deliver(
+                "writer_agent",
                 "!room:x",
                 "$1",
                 "@robb:x",
@@ -5752,8 +5668,9 @@ mod tests {
         let (mut write, mut read, registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
         for i in 0..3 {
             registry
-                .mailbox_deliver(
-                    false,
+                .mailbox
+                .deliver(
+                    "writer_agent",
                     "!room:x",
                     &format!("$event{i}"),
                     "@robb:x",
@@ -5802,8 +5719,9 @@ mod tests {
         let total = crate::mailbox::DEFAULT_CHECK_LIMIT as usize + 10;
         for i in 0..total {
             registry
-                .mailbox_deliver(
-                    false,
+                .mailbox
+                .deliver(
+                    "writer_agent",
                     "!room:x",
                     &format!("$event{i}"),
                     "@robb:x",
@@ -5858,8 +5776,9 @@ mod tests {
         let (mut write, mut read, registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
         for id in ["$first", "$second"] {
             registry
-                .mailbox_deliver(
-                    false,
+                .mailbox
+                .deliver(
+                    "writer_agent",
                     "!room:x",
                     id,
                     "@robb:x",
@@ -5926,8 +5845,9 @@ mod tests {
         let (mut write, mut read, registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
         for i in 0..10 {
             registry
-                .mailbox_deliver(
-                    false,
+                .mailbox
+                .deliver(
+                    "writer_agent",
                     "!room:x",
                     &format!("$event{i}"),
                     "@robb:x",
@@ -5978,8 +5898,9 @@ mod tests {
 
     async fn deliver(registry: &Registry, persona: &str, event_id: &str) {
         registry
-            .mailbox_deliver(
-                false,
+            .mailbox
+            .deliver(
+                persona,
                 "!room:x",
                 event_id,
                 "@robb:x",

@@ -6418,8 +6418,9 @@ mod catch_up_tests {
         daemon
             .contexts
             .registry
-            .mailbox_deliver(
-                false,
+            .mailbox
+            .deliver(
+                "writer_agent",
                 OTHER_ROOM,
                 "$later",
                 PEER,
