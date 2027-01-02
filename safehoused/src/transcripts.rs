@@ -38,10 +38,13 @@
 //!   later `read` queues the note again. To keep a note that never stops
 //!   failing from taking the per-read budget forever, it is retried at most
 //!   [`MAX_BACKFILL_ATTEMPTS`] times per daemon run (a preempted run does not
-//!   count; a restart starts the count again).
+//!   count; a restart starts the count again). The count and the "queued or
+//!   running" flag are one record per note under one lock ([`BackfillState`]), so a
+//!   `read` that overlaps the end of a run cannot queue the note past that
+//!   bound (#589).
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     future::Future,
     sync::{Arc, Mutex},
 };
@@ -164,6 +167,55 @@ pub struct BackfillJob {
     pub content: Value,
 }
 
+/// What the backfill knows about one voice note, this daemon run. Both facts
+/// decide whether a `read` may queue the note, so they are one record: a
+/// `read` reads them together and the worker changes them together (#589).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct BackfillState {
+    /// A job for the note is in the queue or being transcribed, so
+    /// overlapping reads do not queue it twice.
+    pending: bool,
+    /// Runs that failed transiently. A note at [`MAX_BACKFILL_ATTEMPTS`] is
+    /// not queued again.
+    failures: u32,
+}
+
+/// What [`VoiceNotes::admit`] did with one note.
+enum Admission {
+    /// Sent to the worker: one slot of the read's budget is spent.
+    Queued,
+    /// Already queued or running, or out of retries. No slot is spent, so it
+    /// stays free for an older note.
+    Passed,
+    /// The queue had no room (or the worker is gone). The note is not marked
+    /// pending, so a later `read` tries again.
+    Full,
+}
+
+/// What one backfill job means for its note's failure count.
+enum Attempt {
+    /// Nothing ran (a body was stored meanwhile), or a live note cut the run
+    /// short: the count stays as it was.
+    Uncounted,
+    /// A transient failure: one more toward [`MAX_BACKFILL_ATTEMPTS`].
+    Failed,
+    /// A final outcome: the count starts again.
+    Final,
+}
+
+impl Attempt {
+    fn of(outcome: &Transcription) -> Self {
+        match outcome {
+            Transcription::Fallback {
+                kind: FailureKind::Preempted,
+                ..
+            } => Attempt::Uncounted,
+            o if o.is_final() => Attempt::Final,
+            _ => Attempt::Failed,
+        }
+    }
+}
+
 /// The transcription runtime as `on_message` and `read` see it: the
 /// [`Transcriber`], the store, and the backfill queue. Built only when
 /// `[transcribe]` is configured.
@@ -173,12 +225,11 @@ pub struct VoiceNotes {
     /// Bounded to `backfill_per_read` slots (at least one): a `read` that
     /// finds the queue full queues nothing, and a later `read` retries.
     queue: mpsc::Sender<BackfillJob>,
-    /// Event ids queued or being transcribed, so overlapping reads do not
-    /// queue the same note twice.
-    pending: Mutex<HashSet<String>>,
-    /// Transient backfill failures per event id, this daemon run. A note at
-    /// [`MAX_BACKFILL_ATTEMPTS`] is not queued again.
-    attempts: Mutex<HashMap<String, u32>>,
+    /// One record per event id that is queued, being transcribed, or has
+    /// failed transiently. A record that is neither pending nor has a
+    /// failure is removed. Locked only inside [`Self::admit`] and
+    /// [`Self::finish`], neither of which awaits.
+    backfill: Mutex<HashMap<String, BackfillState>>,
 }
 
 impl VoiceNotes {
@@ -193,8 +244,7 @@ impl VoiceNotes {
                 transcriber,
                 store,
                 queue,
-                pending: Mutex::new(HashSet::new()),
-                attempts: Mutex::new(HashMap::new()),
+                backfill: Mutex::new(HashMap::new()),
             }),
             rx,
         )
@@ -270,50 +320,61 @@ impl VoiceNotes {
             if budget == 0 {
                 continue;
             }
-            if self.attempts_exhausted(event_id) {
-                continue;
-            }
-            let mut pending = self.pending.lock().expect("pending set lock");
-            if pending.contains(event_id) {
-                continue;
-            }
-            let job = BackfillJob {
-                event_id: event_id.to_owned(),
-                content: content.clone(),
-            };
-            if self.queue.try_send(job).is_ok() {
-                pending.insert(event_id.to_owned());
-                budget -= 1;
-            } else {
-                // Full: the worker is behind. Stop queueing, but keep looking
-                // up stored bodies for the remaining events.
-                budget = 0;
+            match self.admit(event_id, content) {
+                Admission::Queued => budget -= 1,
+                Admission::Passed => {}
+                // The worker is behind. Stop queueing, but keep looking up
+                // stored bodies for the remaining events.
+                Admission::Full => budget = 0,
             }
         }
         bodies
     }
 
-    /// Record one backfill run's outcome against the note's retry budget.
-    fn count_attempt(&self, event_id: &str, outcome: &Transcription) {
-        let mut attempts = self.attempts.lock().expect("attempts lock");
-        match outcome {
-            Transcription::Fallback {
-                kind: FailureKind::Preempted,
-                ..
-            } => {}
-            o if o.is_final() => {
-                attempts.remove(event_id);
-            }
-            _ => *attempts.entry(event_id.to_owned()).or_default() += 1,
+    /// Queue `event_id` for backfill, unless it is already queued or running
+    /// or has used up its retries. The whole decision is made under the one
+    /// lock [`Self::finish`] takes (#589): a read that overlaps the end of a
+    /// run finds the note either still pending or with that run counted,
+    /// never in between. The send is non-blocking and inside the lock, so
+    /// the worker cannot finish the job before it is marked pending.
+    fn admit(&self, event_id: &str, content: &Value) -> Admission {
+        let mut backfill = self.backfill.lock().expect("backfill lock");
+        if backfill
+            .get(event_id)
+            .is_some_and(|note| note.pending || note.failures >= MAX_BACKFILL_ATTEMPTS)
+        {
+            return Admission::Passed;
         }
+        let job = BackfillJob {
+            event_id: event_id.to_owned(),
+            content: content.clone(),
+        };
+        if self.queue.try_send(job).is_err() {
+            return Admission::Full;
+        }
+        backfill.entry(event_id.to_owned()).or_default().pending = true;
+        Admission::Queued
     }
 
-    fn attempts_exhausted(&self, event_id: &str) -> bool {
-        self.attempts
-            .lock()
-            .expect("attempts lock")
-            .get(event_id)
-            .is_some_and(|n| *n >= MAX_BACKFILL_ATTEMPTS)
+    /// Close a backfill job: clear the note's pending flag and settle its
+    /// failure count in one step, the counterpart of [`Self::admit`]. Called
+    /// after the outcome is stored (or found not storable), so a `read` that
+    /// starts once the note is no longer pending finds its stored body or
+    /// its counted failure.
+    fn finish(&self, event_id: String, attempt: Attempt) {
+        let mut backfill = self.backfill.lock().expect("backfill lock");
+        let mut note = backfill.remove(&event_id).unwrap_or_default();
+        note.pending = false;
+        match attempt {
+            Attempt::Uncounted => {}
+            Attempt::Failed => note.failures += 1,
+            Attempt::Final => note.failures = 0,
+        }
+        // Kept only while it still says something: the map stays as small as
+        // the notes that are in flight or have failed.
+        if note.failures > 0 {
+            backfill.insert(event_id, note);
+        }
     }
 
     /// Transcribe one queued note at backfill priority and store the outcome
@@ -327,6 +388,7 @@ impl VoiceNotes {
         Fut: Future<Output = std::result::Result<Vec<u8>, String>>,
     {
         let BackfillJob { event_id, content } = job;
+        let mut attempt = Attempt::Uncounted;
         if self.stored(&event_id).await.is_none() {
             if let Some(note) = transcribe::audio_note_from_content(&content) {
                 let outcome = self
@@ -348,14 +410,11 @@ impl VoiceNotes {
                         )
                     }
                 }
-                self.count_attempt(&event_id, &outcome);
+                attempt = Attempt::of(&outcome);
                 self.persist(&event_id, &outcome).await;
             }
         }
-        self.pending
-            .lock()
-            .expect("pending set lock")
-            .remove(&event_id);
+        self.finish(event_id, attempt);
     }
 
     /// The backfill worker: one note at a time, for the life of the process.
@@ -380,6 +439,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::test_support::Scratch;
     use crate::transcribe::{TranscribeConfig, DEFAULT_MAX_BYTES};
 
     async fn offline_client() -> Client {
@@ -428,6 +488,11 @@ mod tests {
             "event_id": event_id,
             "content": content,
         })
+    }
+
+    /// The backfill's record of `event_id`, if it keeps one.
+    fn record(voice: &VoiceNotes, event_id: &str) -> Option<BackfillState> {
+        voice.backfill.lock().unwrap().get(event_id).copied()
     }
 
     #[tokio::test]
@@ -674,19 +739,326 @@ mod tests {
 
     #[tokio::test]
     async fn a_note_that_keeps_failing_stops_being_queued() {
-        let (voice, mut rx) = voice_notes(&["/bin/cat"], 2).await;
-        let events = vec![event("$gone", audio("Voice message.ogg"))];
-        for _ in 0..MAX_BACKFILL_ATTEMPTS {
+        // One slot per read, and two notes with nothing stored. `$newest` is
+        // met first, so it gets the slot for as long as it may be queued.
+        let (voice, mut rx) = voice_notes(&["/bin/cat"], 1).await;
+        let events = vec![
+            event("$older", audio("older.ogg")),
+            event("$newest", audio("newest.ogg")),
+        ];
+        let fetched = Mutex::new(Vec::new());
+        let fail = |content: Value| {
+            let name = content["body"].as_str().unwrap().to_owned();
+            fetched.lock().unwrap().push(name);
+            async { Err("M_NOT_FOUND".to_owned()) }
+        };
+
+        for _ in 0..MAX_BACKFILL_ATTEMPTS - 1 {
+            voice.bodies_for_read(&events).await;
+            let job = rx.try_recv().expect("queued");
+            assert_eq!(job.event_id, "$newest");
+            assert!(rx.try_recv().is_err(), "one slot, two notes queued");
+            voice.backfill_one(job, &fail).await;
+        }
+        // The third run is off the queue but has not failed yet.
+        voice.bodies_for_read(&events).await;
+        let third = rx.try_recv().expect("queued a third time");
+        assert_eq!(third.event_id, "$newest");
+
+        // Before the third failure `$newest` is pending: it is passed over
+        // without spending the slot, which goes to the older note (#589).
+        voice.bodies_for_read(&events).await;
+        let job = rx
+            .try_recv()
+            .expect("a pending note kept the slot from the older one");
+        assert_eq!(job.event_id, "$older");
+        assert!(rx.try_recv().is_err(), "a pending note was queued again");
+        voice.backfill_one(job, &fail).await;
+
+        // After it `$newest` is out of retries, and the slot is again the
+        // older note's.
+        voice.backfill_one(third, &fail).await;
+        voice.bodies_for_read(&events).await;
+        let job = rx
+            .try_recv()
+            .expect("an exhausted note kept the slot from the older one");
+        assert_eq!(job.event_id, "$older");
+        assert!(rx.try_recv().is_err(), "retried past the attempt bound");
+        voice.backfill_one(job, &fail).await;
+
+        assert_eq!(
+            *fetched.lock().unwrap(),
+            [
+                "newest.ogg",
+                "newest.ogg",
+                "older.ogg",
+                "newest.ogg",
+                "older.ogg"
+            ]
+        );
+        assert_eq!(voice.stored("$newest").await, None, "still not stored");
+    }
+
+    #[tokio::test]
+    async fn a_preempted_run_keeps_the_failures_already_counted() {
+        let (voice, mut rx) = voice_notes(&["/bin/cat"], 1).await;
+        let events = vec![event("$old", audio("Voice message.ogg"))];
+        let fail = |_: Value| async { Err("M_UNKNOWN: try again".to_owned()) };
+        for _ in 0..MAX_BACKFILL_ATTEMPTS - 1 {
             voice.bodies_for_read(&events).await;
             voice
-                .backfill_one(rx.try_recv().expect("queued"), |_| async {
-                    Err("M_NOT_FOUND".to_owned())
-                })
+                .backfill_one(rx.try_recv().expect("queued"), &fail)
                 .await;
         }
+
+        // The third run is in its download when a live note arrives.
         voice.bodies_for_read(&events).await;
-        assert!(rx.try_recv().is_err(), "retried past the attempt bound");
-        assert_eq!(voice.stored("$gone").await, None, "still not stored");
+        let job = rx.try_recv().expect("queued a third time");
+        let (started, in_fetch) = tokio::sync::oneshot::channel();
+        let backfill = {
+            let voice = voice.clone();
+            tokio::spawn(async move {
+                voice
+                    .backfill_one(job, |_| async move {
+                        let _ = started.send(());
+                        std::future::pending::<std::result::Result<Vec<u8>, String>>().await
+                    })
+                    .await
+            })
+        };
+        in_fetch.await.expect("the backfill run never started");
+        let note = transcribe::audio_note_from_content(&audio("live.ogg")).unwrap();
+        let live = voice
+            .transcriber()
+            .transcribe(&note, || async {
+                // Held until the backfill run has given way to this note.
+                backfill.await.unwrap();
+                Ok(b"fast".to_vec())
+            })
+            .await;
+        assert!(
+            matches!(live, Transcription::Transcribed { .. }),
+            "{live:?}"
+        );
+
+        // The cancelled run is neither a failure nor a fresh start.
+        assert_eq!(
+            record(&voice, "$old"),
+            Some(BackfillState {
+                pending: false,
+                failures: MAX_BACKFILL_ATTEMPTS - 1
+            })
+        );
+        voice.bodies_for_read(&events).await;
+        voice
+            .backfill_one(
+                rx.try_recv().expect("a preempted run used up an attempt"),
+                &fail,
+            )
+            .await;
+        voice.bodies_for_read(&events).await;
+        assert!(
+            rx.try_recv().is_err(),
+            "a preempted run wiped the failures before it"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_note_turned_away_by_a_full_queue_is_queued_by_a_later_read() {
+        let (voice, mut rx) = voice_notes(&["/bin/cat"], 1).await;
+        voice.bodies_for_read(&[event("$a", audio("a.ogg"))]).await;
+        // The one-slot queue is full, so `$b` is not sent. It must not be
+        // marked pending either: no job would ever clear that.
+        let events = vec![event("$b", audio("b.ogg"))];
+        voice.bodies_for_read(&events).await;
+        assert_eq!(record(&voice, "$b"), None);
+        assert_eq!(rx.try_recv().expect("queued").event_id, "$a");
+        assert!(rx.try_recv().is_err(), "the queue holds one job");
+        // With room again it is queued like any other note.
+        voice.bodies_for_read(&events).await;
+        assert_eq!(
+            rx.try_recv().expect("queued once there was room").event_id,
+            "$b"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_body_stored_while_a_job_waits_ends_the_job_without_a_run() {
+        let (voice, mut rx) = voice_notes(&["/bin/cat"], 1).await;
+        let events = vec![event("$late", audio("Voice message.ogg"))];
+        voice.bodies_for_read(&events).await;
+        voice
+            .backfill_one(rx.try_recv().expect("queued"), |_| async {
+                Err("M_UNKNOWN: try again".to_owned())
+            })
+            .await;
+        voice.bodies_for_read(&events).await;
+        let job = rx.try_recv().expect("queued again");
+        // The live path delivers the note and stores its transcript first.
+        let live = Transcription::Transcribed {
+            body: "🎙 (voice note, 0:42) live".to_owned(),
+            transcript: "live".to_owned(),
+        };
+        assert!(voice.persist("$late", &live).await);
+        let fetches = AtomicUsize::new(0);
+        voice
+            .backfill_one(job, |_| {
+                fetches.fetch_add(1, Ordering::SeqCst);
+                async { Ok(b"backfill".to_vec()) }
+            })
+            .await;
+        assert_eq!(fetches.load(Ordering::SeqCst), 0, "ran over a stored body");
+        // The job is closed, and the earlier failure is neither counted
+        // twice nor forgotten.
+        assert_eq!(
+            record(&voice, "$late"),
+            Some(BackfillState {
+                pending: false,
+                failures: 1
+            })
+        );
+        let bodies = voice.bodies_for_read(&events).await;
+        assert_eq!(
+            bodies.get("$late").map(String::as_str),
+            Some("🎙 (voice note, 0:42) live")
+        );
+        assert!(rx.try_recv().is_err(), "a stored note is not queued again");
+    }
+
+    #[tokio::test]
+    async fn a_note_with_a_final_outcome_leaves_no_backfill_record() {
+        let (voice, mut rx) = voice_notes(&["/bin/cat"], 1).await;
+        let events = vec![event("$a", audio("Voice message.ogg"))];
+        voice.bodies_for_read(&events).await;
+        assert_eq!(
+            record(&voice, "$a"),
+            Some(BackfillState {
+                pending: true,
+                failures: 0
+            })
+        );
+        voice
+            .backfill_one(rx.try_recv().expect("queued"), |_| async {
+                Err("M_UNKNOWN: try again".to_owned())
+            })
+            .await;
+        assert_eq!(
+            record(&voice, "$a"),
+            Some(BackfillState {
+                pending: false,
+                failures: 1
+            })
+        );
+        voice.bodies_for_read(&events).await;
+        assert_eq!(
+            record(&voice, "$a"),
+            Some(BackfillState {
+                pending: true,
+                failures: 1
+            })
+        );
+        voice
+            .backfill_one(rx.try_recv().expect("queued again"), |_| async {
+                Ok(b"second time lucky".to_vec())
+            })
+            .await;
+        assert!(
+            voice.backfill.lock().unwrap().is_empty(),
+            "a settled note is still on record"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn overlapping_reads_never_fetch_a_note_a_fourth_time() {
+        // #589, without a scheduling hook: readers keep reading a note while
+        // a worker fails it, the way connection tasks share one `VoiceNotes`
+        // with the backfill worker. The end of every run is met by reads on
+        // both sides of it, and to each of them the third must leave the
+        // note pending or out of retries. A read that finds it neither
+        // queues a fourth run, which the per-note count shows. With the
+        // count and the pending set behind separate locks, 3 to 12 notes in
+        // a hundred got that fourth run here, so 1,000 notes do not miss it.
+        const NOTES: usize = 1_000;
+        const READERS: usize = 8;
+        let page = |i: usize| [event(&format!("${i}"), audio("Voice message.ogg"))];
+        let (voice, mut rx) = voice_notes(&["/bin/cat"], 1).await;
+        // Per note: downloads started, and runs finished. One more of each
+        // for the note that marks the end of the queue, below.
+        let counters = || Arc::new((0..=NOTES).map(|_| AtomicUsize::new(0)).collect::<Vec<_>>());
+        let (fetched, settled) = (counters(), counters());
+
+        let worker = {
+            let (voice, fetched, settled) = (voice.clone(), fetched.clone(), settled.clone());
+            tokio::spawn(async move {
+                while let Some(job) = rx.recv().await {
+                    let i: usize = job.event_id[1..].parse().unwrap();
+                    voice
+                        .backfill_one(job, |_| async {
+                            fetched[i].fetch_add(1, Ordering::SeqCst);
+                            // A failing download of varying length, so runs
+                            // end at different points in the readers' loops.
+                            for _ in 0..i % 4 {
+                                tokio::task::yield_now().await;
+                            }
+                            Err("M_UNKNOWN: try again".to_owned())
+                        })
+                        .await;
+                    settled[i].fetch_add(1, Ordering::SeqCst);
+                }
+            })
+        };
+        let readers: Vec<_> = (0..READERS)
+            .map(|_| {
+                let (voice, settled) = (voice.clone(), settled.clone());
+                tokio::spawn(async move {
+                    for i in 0..NOTES {
+                        let events = page(i);
+                        // Through the note's three failures, and once more
+                        // after the last of them.
+                        loop {
+                            let exhausted =
+                                settled[i].load(Ordering::SeqCst) >= MAX_BACKFILL_ATTEMPTS as usize;
+                            voice.bodies_for_read(&events).await;
+                            tokio::task::yield_now().await;
+                            if exhausted {
+                                break;
+                            }
+                        }
+                    }
+                })
+            })
+            .collect();
+        let reads = async {
+            for reader in readers {
+                reader.await.unwrap();
+            }
+            // The worker takes jobs in order: once it has run a note queued
+            // after the last read above, it has run all those reads queued.
+            let last = page(NOTES);
+            while settled[NOTES].load(Ordering::SeqCst) == 0 {
+                voice.bodies_for_read(&last).await;
+                tokio::task::yield_now().await;
+            }
+        };
+        // A note stuck short of three failures would keep its readers going.
+        tokio::time::timeout(std::time::Duration::from_secs(60), reads)
+            .await
+            .expect("a note was never failed three times");
+        worker.abort();
+
+        let wrong: Vec<(usize, usize)> = fetched[..NOTES]
+            .iter()
+            .map(|n| n.load(Ordering::SeqCst))
+            .enumerate()
+            .filter(|(_, n)| *n != MAX_BACKFILL_ATTEMPTS as usize)
+            .collect();
+        assert!(
+            wrong.is_empty(),
+            "{} of {NOTES} notes were not fetched exactly {MAX_BACKFILL_ATTEMPTS} times; \
+             the first (note, fetches): {:?}",
+            wrong.len(),
+            &wrong[..wrong.len().min(5)]
+        );
     }
 
     #[tokio::test]
@@ -694,20 +1066,16 @@ mod tests {
         // The backfill's transcriber would run for 30s; the live note's own
         // timeout is 5s. The live note is transcribed at once, and the
         // cancelled backfill is left unstored and queued again by a later read.
-        let dir = std::env::temp_dir().join(format!(
-            "safehoused-backfill-preempt-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = Scratch::new("safehoused-backfill-preempt");
         let started = dir.join("started");
-        let script = format!(
-            "if [ \"$(cat)\" = slow ]; then touch {0}; sleep 30; fi; echo live text",
-            started.display()
-        );
+        // `started` is the script's `$1`.
+        let script = "if [ \"$(cat)\" = slow ]; then touch \"$1\"; sleep 30; fi; echo live text";
         let store =
             TranscriptStore::with_cipher(offline_client().await, StoreCipher::new().unwrap());
-        let mut cfg = config(&["/bin/sh", "-c", &script], 2);
+        let mut cfg = config(
+            &["/bin/sh", "-c", script, "sh", started.to_str().unwrap()],
+            2,
+        );
         cfg.timeout_seconds = 5;
         let (voice, mut rx) = VoiceNotes::new(Transcriber::open(cfg).unwrap(), store);
 
@@ -746,6 +1114,5 @@ mod tests {
         assert_eq!(voice.stored("$old").await, None);
         voice.bodies_for_read(&events).await;
         assert!(rx.try_recv().is_ok(), "the preempted note is queued again");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
