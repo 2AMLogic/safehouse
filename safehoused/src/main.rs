@@ -462,22 +462,22 @@ fn load_config() -> Result<(Config, PathBuf)> {
     ))
 }
 
+fn main() -> ExitCode {
+    // Keep both local queries usable even when Tokio can't start worker threads.
+    let mut args = env::args().skip(1);
+    match args.next().as_deref() {
+        // The installer queries a freshly built binary before a config exists.
+        Some("--schema-version") => {
+            println!("{CONFIG_SCHEMA_VERSION}");
+            ExitCode::SUCCESS
+        }
+        Some("--print-config") => print_config(&args.collect::<Vec<_>>()),
+        _ => daemon_main(),
+    }
+}
+
 #[tokio::main]
-async fn main() -> ExitCode {
-    // Handled before any config/homeserver I/O, so `scripts/install.sh` can
-    // query it from a freshly-built binary with no config.toml required yet
-    // (issue #101). Single source of truth for CONFIG_SCHEMA_VERSION — the
-    // shell script never hand-duplicates the number.
-    if env::args().nth(1).as_deref() == Some("--schema-version") {
-        println!("{CONFIG_SCHEMA_VERSION}");
-        return ExitCode::SUCCESS;
-    }
-    // Same precedent (#215): a redaction-safe view of the config, with no
-    // homeserver I/O and no `*_file` reads.
-    if env::args().nth(1).as_deref() == Some("--print-config") {
-        let rest: Vec<String> = env::args().skip(2).collect();
-        return print_config(&rest);
-    }
+async fn daemon_main() -> ExitCode {
     match run().await {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {

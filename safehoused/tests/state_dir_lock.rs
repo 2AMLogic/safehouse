@@ -60,10 +60,9 @@ fn hold(state_dir: &Path) -> File {
     file
 }
 
-/// Run `safehoused <args>` to completion, killing it at [`EXIT_DEADLINE`].
-fn safehoused(args: &[&str]) -> Output {
-    let mut child = Command::new(SAFEHOUSED)
-        .args(args)
+/// Run a safehoused command to completion, killing it at [`EXIT_DEADLINE`].
+fn run(command: &mut Command) -> Output {
+    let mut child = command
         .env_remove("SAFEHOUSED_CONFIG")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -117,7 +116,9 @@ fn a_start_against_a_held_state_dir_exits_before_touching_anything() {
     );
 
     let held = hold(&state_dir);
-    let out = safehoused(&[config.to_str().unwrap()]);
+    let mut daemon = Command::new(SAFEHOUSED);
+    daemon.arg(&config);
+    let out = run(&mut daemon);
     let stderr = String::from_utf8_lossy(&out.stderr);
 
     assert!(
@@ -163,7 +164,7 @@ fn a_start_against_a_held_state_dir_exits_before_touching_anything() {
     drop(held);
     fs::remove_file(&session).unwrap();
     fs::create_dir(state_dir.join("store")).unwrap();
-    let out = safehoused(&[config.to_str().unwrap()]);
+    let out = run(&mut daemon);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         !stderr.contains("already in use") && stderr.contains("session.json is missing"),
@@ -186,13 +187,20 @@ fn print_config_and_schema_version_take_no_lock() {
     // Both are meant to be run next to a live daemon: the installer asks a
     // fresh binary for its schema version, and --print-config is how an
     // operator looks at a running host's config.
-    let out = safehoused(&["--schema-version"]);
+    // Tokio rejects zero workers at startup. Only the query subprocesses
+    // get this setting so they fail if they start the daemon's runtime.
+    let query = |args: &[&str]| {
+        run(Command::new(SAFEHOUSED)
+            .env("TOKIO_WORKER_THREADS", "0")
+            .args(args))
+    };
+    let out = query(&["--schema-version"]);
     assert!(
         out.status.success(),
         "--schema-version: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let out = safehoused(&["--print-config", config.to_str().unwrap()]);
+    let out = query(&["--print-config", config.to_str().unwrap()]);
     assert!(
         out.status.success(),
         "--print-config: {}",
@@ -204,7 +212,7 @@ fn print_config_and_schema_version_take_no_lock() {
     // started in yet.
     let fresh = dir.join("fresh");
     let config = write_config(&dir, &fresh, "http://127.0.0.1:1");
-    let out = safehoused(&["--print-config", config.to_str().unwrap()]);
+    let out = query(&["--print-config", config.to_str().unwrap()]);
     assert!(out.status.success());
     assert!(!fresh.exists(), "--print-config creates no state directory");
 
