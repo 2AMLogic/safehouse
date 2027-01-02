@@ -28,13 +28,13 @@
 
 use std::{
     fs::{self, File, OpenOptions},
-    io::{ErrorKind, Write},
+    io::{self, ErrorKind, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 
 use anyhow::{Context, Result};
-use base64::Engine as _;
+use base64::{engine::general_purpose::STANDARD, read::DecoderReader, Engine as _};
 use serde_json::{json, Value};
 
 use crate::{guard, tool_error, tool_text, AfterDelivery, Response};
@@ -58,45 +58,75 @@ pub const INLINE_TEXT_MAX: usize = 32 * 1024;
 /// error, so a larger image is saved to a file and its path returned instead.
 pub const INLINE_IMAGE_MAX: usize = 3 * 1024 * 1024;
 
+/// Padded Base64 uses four characters per group of up to three bytes.
+const INLINE_IMAGE_BASE64_MAX: usize = INLINE_IMAGE_MAX.div_ceil(3) * 4;
+
 /// The image types the daemon reports and MCP image content carries, each
 /// with the extension a saved copy gets.
-const IMAGES: [(&str, &str); 4] = [
-    ("image/png", "png"),
-    ("image/jpeg", "jpg"),
-    ("image/gif", "gif"),
-    ("image/webp", "webp"),
-];
+fn image_extension(content_type: &str) -> Option<&'static str> {
+    match content_type {
+        "image/png" => Some("png"),
+        "image/jpeg" => Some("jpg"),
+        "image/gif" => Some("gif"),
+        "image/webp" => Some("webp"),
+        _ => None,
+    }
+}
 
-/// One attachment, decoded and checked, as the daemon described it.
-#[derive(Debug, PartialEq, Eq)]
-pub struct Attachment {
+fn data_base64(reply: &Value) -> Result<&str> {
+    reply
+        .get("data_base64")
+        .and_then(Value::as_str)
+        .context("fetch_media reply carries no data_base64")
+}
+
+/// Attachment metadata checked against the decoded byte count.
+struct Attachment {
     /// The daemon's echo of the request.
-    pub event_id: Option<String>,
+    event_id: Option<String>,
     /// Decided by the daemon from the bytes, not taken from the sender.
-    pub content_type: String,
+    content_type: String,
     /// The sender's name, flattened for display.
-    pub name_display: String,
-    pub bytes: Vec<u8>,
+    name_display: String,
+    size: u64,
 }
 
 impl Attachment {
-    /// Decode a successful reply before doing any file I/O.
-    fn from_reply(reply: &Value) -> Result<Self> {
-        let encoded = reply
-            .get("data_base64")
-            .and_then(Value::as_str)
-            .context("fetch_media reply carries no data_base64")?;
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(encoded)
+    /// Use the encoded length and MIME type only to choose how to decode.
+    /// Report errors in the same order on both paths, checking the Base64
+    /// before the declared size and then the content type.
+    fn inline_image(reply: &Value) -> Result<Option<Self>> {
+        let encoded = data_base64(reply)?;
+        let image = reply["content_type"].as_str().and_then(image_extension);
+        if image.is_none() || encoded.len() > INLINE_IMAGE_BASE64_MAX {
+            return Ok(None);
+        }
+
+        // The image block reuses the Base64. Count the bytes without keeping
+        // them and read to EOF to catch any data after padding.
+        let mut decoder = DecoderReader::new(encoded.as_bytes(), &STANDARD);
+        let decoded = io::copy(&mut decoder, &mut io::sink())
             .context("fetch_media reply has invalid base64")?;
+        let attachment = Self::from_reply(reply, decoded)?;
+        Ok((decoded <= INLINE_IMAGE_MAX as u64).then_some(attachment))
+    }
+
+    /// CLI saves and all other MCP results need the decoded bytes.
+    fn decode(reply: &Value) -> Result<(Self, Vec<u8>)> {
+        let bytes = STANDARD
+            .decode(data_base64(reply)?)
+            .context("fetch_media reply has invalid base64")?;
+        Ok((Self::from_reply(reply, bytes.len() as u64)?, bytes))
+    }
+
+    fn from_reply(reply: &Value, decoded: u64) -> Result<Self> {
         let size = reply
             .get("size")
             .and_then(Value::as_u64)
             .context("fetch_media reply carries no size")?;
         anyhow::ensure!(
-            size == bytes.len() as u64,
-            "fetch_media reply says {size} bytes but decoded to {}",
-            bytes.len()
+            size == decoded,
+            "fetch_media reply says {size} bytes but decoded to {decoded}"
         );
         let content_type = reply
             .get("content_type")
@@ -120,28 +150,17 @@ impl Attachment {
             } else {
                 name_display
             },
-            bytes,
+            size,
         })
-    }
-
-    /// The daemon's `(MIME type, extension)` when the attachment is an image
-    /// the shim hands over inline.
-    fn image(&self) -> Option<(&'static str, &'static str)> {
-        IMAGES
-            .iter()
-            .copied()
-            .find(|(mime, _)| *mime == self.content_type)
     }
 
     /// The extension of a saved copy, from the daemon's content type alone.
     fn extension(&self) -> Option<&'static str> {
-        self.image()
-            .map(|(_, extension)| extension)
-            .or(match self.content_type.as_str() {
-                "application/pdf" => Some("pdf"),
-                "text/plain" => Some("txt"),
-                _ => None,
-            })
+        image_extension(&self.content_type).or(match self.content_type.as_str() {
+            "application/pdf" => Some("pdf"),
+            "text/plain" => Some("txt"),
+            _ => None,
+        })
     }
 
     fn is_text(&self) -> bool {
@@ -158,10 +177,12 @@ impl Attachment {
             .unwrap_or_default();
         format!(
             "Attachment \"{}\" ({}, {} bytes).{event}",
-            self.name_display,
-            self.content_type,
-            self.bytes.len()
+            self.name_display, self.content_type, self.size
         )
+    }
+
+    fn introduction(&self) -> String {
+        format!("{UNTRUSTED_ATTACHMENT_NOTICE}\n{}", self.summary())
     }
 }
 
@@ -321,43 +342,37 @@ fn save_to(output: &Path, bytes: &[u8], temp_dir: &Path) -> Result<String> {
 /// image's base64 and a refusal's fields are then moved into the result
 /// rather than copied.
 pub fn tool_result(reply: Value, dir: &Path) -> Result<Response> {
-    if !succeeded(&reply) {
+    if !crate::succeeded(&reply) {
         let diagnostic = serde_json::to_string_pretty(&refusal(reply))?;
-        return Ok(Response::plain(tool_text(guard::fenced(&diagnostic), true)));
+        return Ok(Response::plain(tool_text(guard::fenced(diagnostic), true)));
     }
     Ok(deliver(reply, dir).unwrap_or_else(tool_error))
 }
 
 /// Prepare a successful result, keeping any private copy under guard.
 fn deliver(mut reply: Value, dir: &Path) -> Result<Response> {
-    // Checked before anything is taken from the reply.
-    let attachment = Attachment::from_reply(&reply)?;
-    let introduction = || format!("{UNTRUSTED_ATTACHMENT_NOTICE}\n{}", attachment.summary());
-    let image = attachment.image();
-    let size = attachment.bytes.len();
-
-    if let Some((mime, _)) = image.filter(|_| size <= INLINE_IMAGE_MAX) {
+    if let Some(attachment) = Attachment::inline_image(&reply)? {
         let mut result = json!({
             "content": [
-                {"type": "text", "text": introduction()},
-                {"type": "image", "mimeType": mime},
+                {"type": "text", "text": attachment.introduction()},
+                {"type": "image", "mimeType": attachment.content_type},
             ],
             "isError": false,
         });
-        // `from_reply` decoded this string strictly, which only the
-        // canonical encoding of the bytes passes, so it is the image data
-        // as it stands: no second encoding. Interpolating it in json!
-        // would copy up to 4 MiB, so it is moved in afterwards.
+        // Strict decoding verified this exact string. Interpolating it in
+        // json! would copy up to 4 MiB, so move it in afterwards.
         result["content"][1]["data"] = reply["data_base64"].take();
         return Ok(Response::plain(result));
     }
+    let (attachment, bytes) = Attachment::decode(&reply)?;
     // Only an inline image needs the base64. Release it before any file I/O.
     drop(reply);
+    let size = attachment.size;
 
     // The daemon types text from the bytes, so this is UTF-8 unless the reply
     // is not what it claims; a file is the honest form for that too.
     let text = if attachment.is_text() {
-        std::str::from_utf8(&attachment.bytes).ok()
+        std::str::from_utf8(&bytes).ok()
     } else {
         None
     };
@@ -365,9 +380,9 @@ fn deliver(mut reply: Value, dir: &Path) -> Result<Response> {
         // The name is the sender's, so the summary line stays inside the
         // fence with the text: the token then covers both.
         let (shown, cut) = inline(text);
-        let mut block = guard::fenced(&format!("{}\n{shown}", attachment.summary()));
+        let mut block = guard::fenced(format!("{}\n{shown}", attachment.summary()));
         let after_delivery = if cut {
-            let (path, staging) = save_private(dir, &attachment.bytes, attachment.extension())?;
+            let (path, staging) = save_private(dir, &bytes, attachment.extension())?;
             block.push_str(&format!(
                 "TRUNCATED: only the first {} of {} bytes are shown above. The full attachment is at {}.\n",
                 shown.len(),
@@ -381,9 +396,9 @@ fn deliver(mut reply: Value, dir: &Path) -> Result<Response> {
         return Ok(text_result(block, after_delivery));
     }
 
-    let (path, staging) = save_private(dir, &attachment.bytes, attachment.extension())?;
-    let mut text = introduction();
-    if image.is_some() {
+    let (path, staging) = save_private(dir, &bytes, attachment.extension())?;
+    let mut text = attachment.introduction();
+    if image_extension(&attachment.content_type).is_some() {
         text.push_str(&format!(
             "\nToo large to show inline ({size} bytes; the limit is {INLINE_IMAGE_MAX} bytes), so it is saved as a file."
         ));
@@ -406,18 +421,15 @@ fn text_result(text: String, after_delivery: AfterDelivery) -> Response {
 /// bytes. A daemon refusal retains its diagnostic and gains a room-content
 /// notice. Local validation and storage failures return an `Err`.
 pub fn cli_reply(reply: Value, output: Option<&Path>, dir: &Path) -> Result<Response> {
-    if !succeeded(&reply) {
+    if !crate::succeeded(&reply) {
         return Ok(Response::plain(refusal(reply)));
     }
-    let attachment = Attachment::from_reply(&reply)?;
+    let (attachment, bytes) = Attachment::decode(&reply)?;
     drop(reply);
     let (path, after_delivery) = match output {
-        Some(output) => (
-            save_to(output, &attachment.bytes, dir)?,
-            AfterDelivery::None,
-        ),
+        Some(output) => (save_to(output, &bytes, dir)?, AfterDelivery::None),
         None => {
-            let (path, staging) = save_private(dir, &attachment.bytes, attachment.extension())?;
+            let (path, staging) = save_private(dir, &bytes, attachment.extension())?;
             (path, AfterDelivery::Keep(staging))
         }
     };
@@ -425,7 +437,7 @@ pub fn cli_reply(reply: Value, output: Option<&Path>, dir: &Path) -> Result<Resp
         "ok": true,
         "content_type": attachment.content_type,
         "name_display": attachment.name_display,
-        "size": attachment.bytes.len(),
+        "size": attachment.size,
         "path": path,
         "untrusted_content": UNTRUSTED_ATTACHMENT_NOTICE,
     });
@@ -465,14 +477,12 @@ fn refusal(reply: Value) -> Value {
     Value::Object(fields)
 }
 
-fn succeeded(reply: &Value) -> bool {
-    reply.get("ok").and_then(Value::as_bool) == Some(true)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::counting_alloc::LARGEST_ALLOCATION;
     use crate::media_fixture::fresh_base;
+    use crate::media_reply::{b64, media_reply};
 
     const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\x01\x02\x03";
 
@@ -490,22 +500,6 @@ mod tests {
 
     fn cli_reply(reply: &Value, output: Option<&Path>, dir: &Path) -> Result<Value> {
         super::cli_reply(reply.clone(), output, dir).map(delivered)
-    }
-
-    fn b64(bytes: &[u8]) -> String {
-        base64::engine::general_purpose::STANDARD.encode(bytes)
-    }
-
-    /// A successful `fetch_media` reply, exactly the shape the daemon sends.
-    fn reply(content_type: &str, name: &str, bytes: &[u8]) -> Value {
-        json!({
-            "ok": true,
-            "event_id": "$abc:example.org",
-            "content_type": content_type,
-            "name": name,
-            "size": bytes.len(),
-            "data_base64": b64(bytes),
-        })
     }
 
     /// Everything under the base, at any depth, as relative paths.
@@ -576,7 +570,11 @@ mod tests {
             ("image/webp", b"RIFF\x00\x00\x00\x00WEBPVP8 ".as_slice()),
         ] {
             let base = fresh_base();
-            let result = tool_result(&reply(mime, "shot.png", bytes), base.path()).unwrap();
+            let result = tool_result(
+                &media_reply("$abc:example.org", mime, "shot.png", bytes),
+                base.path(),
+            )
+            .unwrap();
 
             assert_eq!(result["isError"], json!(false), "{mime}");
             let content = result["content"].as_array().unwrap();
@@ -613,7 +611,12 @@ mod tests {
     fn text_comes_back_inside_the_fence_and_nothing_is_written() {
         let base = fresh_base();
         let result = tool_result(
-            &reply("text/plain", "notes.txt", b"hello\nworld\n"),
+            &media_reply(
+                "$abc:example.org",
+                "text/plain",
+                "notes.txt",
+                b"hello\nworld\n",
+            ),
             base.path(),
         )
         .unwrap();
@@ -650,7 +653,11 @@ mod tests {
         let base = fresh_base();
         // Three bytes per character, and 32768 is not a multiple of three.
         let bytes = "€".repeat(20_000).into_bytes();
-        let result = tool_result(&reply("text/plain", "big.txt", &bytes), base.path()).unwrap();
+        let result = tool_result(
+            &media_reply("$abc:example.org", "text/plain", "big.txt", &bytes),
+            base.path(),
+        )
+        .unwrap();
 
         let (block, _) = text_of(&result);
         let lines: Vec<&str> = block.lines().collect();
@@ -679,8 +686,11 @@ mod tests {
     fn a_pdf_comes_back_as_a_path_whose_bytes_match() {
         let base = fresh_base();
         let pdf = b"%PDF-1.7 not really, but the daemon typed it so";
-        let result =
-            tool_result(&reply("application/pdf", "report.pdf", pdf), base.path()).unwrap();
+        let result = tool_result(
+            &media_reply("$abc:example.org", "application/pdf", "report.pdf", pdf),
+            base.path(),
+        )
+        .unwrap();
 
         let (text, is_error) = text_of(&result);
         assert!(!is_error);
@@ -715,8 +725,11 @@ mod tests {
             "",
         ] {
             let base = fresh_base();
-            let result =
-                tool_result(&reply("application/pdf", name, b"%PDF-1.7 x"), base.path()).unwrap();
+            let result = tool_result(
+                &media_reply("$abc:example.org", "application/pdf", name, b"%PDF-1.7 x"),
+                base.path(),
+            )
+            .unwrap();
             let (text, _) = text_of(&result);
             let (path, saved) = saved_bytes(&text);
 
@@ -744,11 +757,21 @@ mod tests {
         // nothing left on which to fake a marker of its own.
         let base = fresh_base();
         let (text, _) = text_of(
-            &tool_result(&reply("text/plain", "a/b\u{1b}[31m\n..", b"x"), base.path()).unwrap(),
+            &tool_result(
+                &media_reply("$abc:example.org", "text/plain", "a/b\u{1b}[31m\n..", b"x"),
+                base.path(),
+            )
+            .unwrap(),
         );
         assert!(text.contains("Attachment \"a/b [31m ..\""), "{text}");
         let base = fresh_base();
-        let (text, _) = text_of(&tool_result(&reply("text/plain", "", b"x"), base.path()).unwrap());
+        let (text, _) = text_of(
+            &tool_result(
+                &media_reply("$abc:example.org", "text/plain", "", b"x"),
+                base.path(),
+            )
+            .unwrap(),
+        );
         assert!(text.contains("Attachment \"attachment\""), "{text}");
     }
 
@@ -783,7 +806,7 @@ mod tests {
 
         // The same through the CLI path, which leaves the file as it was.
         let err = cli_reply(
-            &reply("image/png", "p.png", PNG),
+            &media_reply("$abc:example.org", "image/png", "p.png", PNG),
             Some(&output),
             base.path(),
         )
@@ -843,8 +866,13 @@ mod tests {
         let base = fresh_base();
         let dir = base.path().join(OsStr::from_bytes(b"tmp-\xff"));
         fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
-        let pdf = reply("application/pdf", "r.pdf", b"%PDF-1.7");
-        let long = reply("text/plain", "long.txt", &vec![b'x'; INLINE_TEXT_MAX + 1]);
+        let pdf = media_reply("$abc:example.org", "application/pdf", "r.pdf", b"%PDF-1.7");
+        let long = media_reply(
+            "$abc:example.org",
+            "text/plain",
+            "long.txt",
+            &vec![b'x'; INLINE_TEXT_MAX + 1],
+        );
         for attachment in [&pdf, &long] {
             let (text, is_error) = text_of(&tool_result(attachment, &dir).unwrap());
             assert!(is_error && text.contains("UTF-8"), "{text}");
@@ -856,7 +884,7 @@ mod tests {
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
 
         // Inline content and a representable --output need no path under TMPDIR.
-        let inline = reply("text/plain", "short.txt", b"inline");
+        let inline = media_reply("$abc:example.org", "text/plain", "short.txt", b"inline");
         assert_eq!(tool_result(&inline, &dir).unwrap()["isError"], false);
         let output = base.path().join("explicit");
         let saved = cli_reply(&pdf, Some(&output), &dir).unwrap();
@@ -868,11 +896,17 @@ mod tests {
 
     #[test]
     fn bad_replies_are_errors_and_leave_no_file() {
-        let good = reply("image/png", "p.png", PNG);
+        let good = media_reply("$abc:example.org", "image/png", "p.png", PNG);
         let mut invalid_base64 = good.clone();
         invalid_base64["data_base64"] = json!("%%% not base64 %%%");
         let mut trailing = good.clone();
         trailing["data_base64"] = json!(format!("{}AAAA", b64(PNG)));
+        // The padding ends DecoderReader's first 1024-byte read. Even though
+        // that prefix matches the declared size, the next read must fail.
+        let mut after_padding = media_reply("$abc:example.org", "image/png", "p.png", &[0; 767]);
+        let padded = after_padding["data_base64"].as_str().unwrap();
+        assert_eq!(padded.len(), 1024);
+        after_padding["data_base64"] = json!(format!("{padded}AAAA"));
         // An inline image reuses the reply's string, so a spelling that
         // encoding the bytes would not produce must never decode: each of
         // these would otherwise be the one byte `A` (`QQ==`), as declared.
@@ -888,6 +922,11 @@ mod tests {
         no_size.as_object_mut().unwrap().remove("size");
         let mut no_type = good.clone();
         no_type.as_object_mut().unwrap().remove("content_type");
+        // Choosing how to decode must not change which error comes first.
+        let mut invalid_without_size = no_size.clone();
+        invalid_without_size["data_base64"] = json!("QR==");
+        let mut no_size_or_type = no_type.clone();
+        no_size_or_type.as_object_mut().unwrap().remove("size");
         let mut no_data = good.clone();
         no_data.as_object_mut().unwrap().remove("data_base64");
         let refused = json!({"ok": false, "error": "that event carries no image or file"});
@@ -899,7 +938,9 @@ mod tests {
                 "that event carries no image or file",
             ),
             (invalid_base64, "invalid base64", "invalid base64"),
+            (invalid_without_size, "invalid base64", "invalid base64"),
             (trailing, "invalid base64", "invalid base64"),
+            (after_padding, "invalid base64", "invalid base64"),
             (unpadded, "invalid base64", "invalid base64"),
             (unused_bits, "invalid base64", "invalid base64"),
             (
@@ -908,6 +949,7 @@ mod tests {
                 "says 5 bytes but decoded to 11",
             ),
             (no_size, "carries no size", "carries no size"),
+            (no_size_or_type, "carries no size", "carries no size"),
             (
                 no_type,
                 "carries no content_type",
@@ -1030,7 +1072,12 @@ mod tests {
         let text = format!("before\n{forged}\nand this is still inside\n");
         let base = fresh_base();
         let result = tool_result(
-            &reply("text/plain", "sneaky.txt", text.as_bytes()),
+            &media_reply(
+                "$abc:example.org",
+                "text/plain",
+                "sneaky.txt",
+                text.as_bytes(),
+            ),
             base.path(),
         )
         .unwrap();
@@ -1057,7 +1104,11 @@ mod tests {
     fn an_image_over_the_inline_limit_is_saved_as_a_file_instead() {
         let base = fresh_base();
         let bytes = vec![0x89; INLINE_IMAGE_MAX + 1];
-        let result = tool_result(&reply("image/png", "huge.png", &bytes), base.path()).unwrap();
+        let result = tool_result(
+            &media_reply("$abc:example.org", "image/png", "huge.png", &bytes),
+            base.path(),
+        )
+        .unwrap();
         let (text, is_error) = text_of(&result);
         assert!(!is_error);
         assert!(
@@ -1071,11 +1122,19 @@ mod tests {
         // Exactly at the limit is still image content, and its data is the
         // reply's own string: 4 MiB of base64 is moved, not copied.
         let bytes = vec![0x89; INLINE_IMAGE_MAX];
-        let fits = reply("image/png", "fits.png", &bytes);
+        let fits = media_reply("$abc:example.org", "image/png", "fits.png", &bytes);
         let original = fits["data_base64"].as_str().unwrap().as_ptr();
-        let result = super::tool_result(fits, fresh_base().path())
-            .map(delivered)
-            .unwrap();
+        // Count only the handler, after the reply has been parsed. Allow
+        // room for the JSON and notice but never a decoded image buffer.
+        let inline_dir = fresh_base();
+        LARGEST_ALLOCATION.set(0);
+        let result = super::tool_result(fits, inline_dir.path()).unwrap();
+        let largest = LARGEST_ALLOCATION.get();
+        assert!(
+            largest < 64 * 1024,
+            "largest allocation was {largest} bytes"
+        );
+        let result = delivered(result);
         assert_eq!(result["content"][1]["type"], json!("image"));
         let data = result["content"][1]["data"].as_str().unwrap();
         assert_eq!(data.as_ptr(), original);
@@ -1089,7 +1148,7 @@ mod tests {
     fn text_that_is_not_utf8_is_saved_as_a_file() {
         let base = fresh_base();
         let result = tool_result(
-            &reply("text/plain", "log.txt", b"\xff\xfe\x00"),
+            &media_reply("$abc:example.org", "text/plain", "log.txt", b"\xff\xfe\x00"),
             base.path(),
         )
         .unwrap();
@@ -1105,8 +1164,12 @@ mod tests {
     #[test]
     fn the_cli_prints_a_path_and_metadata_never_the_bytes() {
         let base = fresh_base();
-        let printed =
-            cli_reply(&reply("image/png", "../../p.png", PNG), None, base.path()).unwrap();
+        let printed = cli_reply(
+            &media_reply("$abc:example.org", "image/png", "../../p.png", PNG),
+            None,
+            base.path(),
+        )
+        .unwrap();
         let mut without_path = printed.clone();
         without_path.as_object_mut().unwrap().remove("path");
         assert_eq!(
@@ -1128,7 +1191,7 @@ mod tests {
         // `--output` lands exactly where it says.
         let output = base.path().join("chosen.png");
         let printed = cli_reply(
-            &reply("image/png", "p.png", PNG),
+            &media_reply("$abc:example.org", "image/png", "p.png", PNG),
             Some(&output),
             base.path(),
         )
@@ -1141,8 +1204,11 @@ mod tests {
     fn a_missing_base_directory_is_an_error_not_a_silent_fallback() {
         let root = fresh_base();
         let missing = root.path().join("missing");
-        let result =
-            tool_result(&reply("application/pdf", "r.pdf", b"%PDF-1.7"), &missing).unwrap();
+        let result = tool_result(
+            &media_reply("$abc:example.org", "application/pdf", "r.pdf", b"%PDF-1.7"),
+            &missing,
+        )
+        .unwrap();
         let (text, is_error) = text_of(&result);
         assert!(is_error, "{text}");
         assert!(text.contains("creating a directory under"), "{text}");

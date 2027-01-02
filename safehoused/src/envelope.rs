@@ -3,6 +3,7 @@
 //! The daemon is the only writer of `from` (§6) and the only place rendering
 //! happens (§8). Agents never see Matrix event JSON; they see envelopes.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::sync::{Mutex, OnceLock};
 
@@ -140,23 +141,32 @@ impl Envelope {
 /// #30 will publish; a `meta` that does not parse against it is never
 /// feed-eligible. Field names are `[A-Za-z0-9_]`-safe per §1.3 (`ref` is a
 /// JSON key, not a Rust identifier — hence the `serde(rename)`).
+///
+/// The strings borrow from the `meta` they were read from (#862). They are
+/// `Cow` rather than `&str` so that serde still says "expected a string" when
+/// a field is not one: an agent reads that in the reply to its `send`.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct CompletionMeta {
+pub struct CompletionMeta<'a> {
     /// Schema discriminator — MUST equal [`COMPLETION_SCHEMA`].
-    pub schema: String,
+    #[serde(borrow)]
+    pub schema: Cow<'a, str>,
     /// The persona that performed the work (mirrors the envelope `from`).
-    pub agent: String,
+    #[serde(borrow)]
+    pub agent: Cow<'a, str>,
     /// Repository the work happened in, e.g. `rjwalters/safehouse`.
-    pub repo: String,
+    #[serde(borrow)]
+    pub repo: Cow<'a, str>,
     /// PR/issue URL or number the completion refers to. `ref` in JSON.
-    #[serde(rename = "ref")]
-    pub reference: String,
+    #[serde(rename = "ref", borrow)]
+    pub reference: Cow<'a, str>,
     /// Terminal outcome.
     pub result: CompletionResult,
     /// RFC3339 timestamp the work started.
-    pub started_at: String,
+    #[serde(borrow)]
+    pub started_at: Cow<'a, str>,
     /// RFC3339 timestamp the work completed.
-    pub completed_at: String,
+    #[serde(borrow)]
+    pub completed_at: Cow<'a, str>,
 }
 
 /// The terminal outcome of a `completion` event. Serializes lowercase
@@ -173,10 +183,10 @@ pub enum CompletionResult {
 /// failure. **Never panics.** Callers on the egress path (#30) MUST treat any
 /// `Err` — and a `completion` envelope with no `meta` at all — as
 /// non-feed-eligible and never publish it.
-pub fn validate_completion_meta(meta: &Value) -> Result<CompletionMeta, String> {
-    // Read `meta` where it is (#479). The typed payload owns its fields
-    // either way, and whatever else `meta` carries (`visibility`, extension
-    // fields) is skipped instead of being copied first.
+pub fn validate_completion_meta(meta: &Value) -> Result<CompletionMeta<'_>, String> {
+    // Read `meta` where it is (#479). The typed payload borrows its strings
+    // from it, and whatever else `meta` carries (`visibility`, extension
+    // fields) is skipped.
     let parsed = CompletionMeta::deserialize(meta)
         .map_err(|e| format!("not a valid completion-v1 object: {e}"))?;
     if parsed.schema != COMPLETION_SCHEMA {
@@ -433,12 +443,17 @@ pub fn render_parts(
     };
     let (from, to) = (display(from), display(to.unwrap_or("*")));
     let mut plain = format!("{from} → {to}");
-    let mut html = format!("<b>{} → {}</b>", html_escape(&from), html_escape(&to));
+    let mut html = String::with_capacity(plain.len() + "<b></b>".len());
+    html.push_str("<b>");
+    push_html_escaped(&from, &mut html);
+    html.push_str(" → ");
+    push_html_escaped(&to, &mut html);
+    html.push_str("</b>");
     if kind != "chat" {
         plain.push_str(" · ");
         plain.push_str(kind);
         html.push_str(" · <i>");
-        html.push_str(&html_escape(kind));
+        push_html_escaped(kind, &mut html);
         html.push_str("</i>");
     }
     let Some(body) = body else {
@@ -860,22 +875,32 @@ pub fn to_event_content(env: &Envelope, relates_to: Option<Value>) -> Value {
 /// If `content` carries an `m.relates_to` with `rel_type: m.thread`, return
 /// the referenced thread-root event id. `None` means this event either isn't
 /// part of a thread, or — per §2 — is itself the first message of one (its
-/// own event id becomes the root once observed).
-pub fn thread_root_from_content(content: &Value) -> Option<String> {
+/// own event id becomes the root once observed). The id is borrowed from
+/// `content`.
+pub fn thread_root_from_content(content: &Value) -> Option<&str> {
     relation_target(content, "m.thread")
 }
 
 /// The event `content`'s `m.relates_to` names, when its `rel_type` is
 /// `rel_type`.
-fn relation_target(content: &Value, rel_type: &str) -> Option<String> {
+fn relation_target<'a>(content: &'a Value, rel_type: &str) -> Option<&'a str> {
     let relates_to = content.get("m.relates_to")?;
     if relates_to.get("rel_type").and_then(Value::as_str) != Some(rel_type) {
         return None;
     }
-    relates_to
-        .get("event_id")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
+    relates_to.get("event_id").and_then(Value::as_str)
+}
+
+/// The event a native Matrix edit (`m.relates_to.rel_type == "m.replace"`)
+/// names as the one it replaces, whatever else the edit carries. Used to
+/// suppress a pending completion whose source message a human/agent edited
+/// inside the delay window — the same "undo" Element already gives them,
+/// reused rather than inventing a bespoke retract envelope.
+///
+/// The id is the edit sender's claim. Matrix honours an edit only from the
+/// sender of the original; nothing here checks that.
+pub fn edit_target(content: &Value) -> Option<String> {
+    relation_target(content, "m.replace").map(str::to_owned)
 }
 
 /// The event a human's native Matrix edit replaces (§5.4): the target of an
@@ -889,7 +914,7 @@ pub fn correction_target(content: &Value) -> Option<String> {
     if content.get(ENVELOPE_KEY).is_some() {
         return None;
     }
-    relation_target(content, "m.replace")
+    edit_target(content)
 }
 
 /// Read a human's edit as the message it turns its target into (§5.4), in
@@ -1049,7 +1074,7 @@ pub fn matrix_meta_from_content(content: &Value) -> MatrixMeta {
         mentions,
         formatted_body,
         in_reply_to,
-        thread_root: thread_root_from_content(content),
+        thread_root: thread_root_from_content(content).map(str::to_owned),
         replaces: correction_target(content),
         sender_display_name: None,
         joined_members: None,
@@ -1233,10 +1258,20 @@ pub fn unknown_persona_ack(to: &str, token: &str, personas: &[String]) -> Envelo
     )
 }
 
-fn html_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
+/// Appends `s` to `html` as the content of a text node. Quotes stay literal,
+/// so this must not be used for an attribute value.
+fn push_html_escaped(s: &str, html: &mut String) {
+    let mut rest = s;
+    while let Some(at) = rest.find(['&', '<', '>']) {
+        html.push_str(&rest[..at]);
+        html.push_str(match rest.as_bytes()[at] {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            _ => "&gt;",
+        });
+        rest = &rest[at + 1..];
+    }
+    html.push_str(rest);
 }
 
 #[cfg(test)]
@@ -2739,7 +2774,7 @@ mod tests {
             "body": "confirm the source list",
             "m.relates_to": thread_relation("$root", "$latest"),
         });
-        assert_eq!(thread_root_from_content(&content).as_deref(), Some("$root"));
+        assert_eq!(thread_root_from_content(&content), Some("$root"));
     }
 
     #[test]
@@ -2755,6 +2790,48 @@ mod tests {
     fn thread_root_from_content_none_when_absent() {
         let content = json!({ "body": "no relation here" });
         assert!(thread_root_from_content(&content).is_none());
+    }
+
+    #[test]
+    fn edit_target_extracts_replace_relation() {
+        let content = json!({
+            "body": "* edited",
+            "m.relates_to": { "rel_type": "m.replace", "event_id": "$orig" },
+        });
+        assert_eq!(edit_target(&content).as_deref(), Some("$orig"));
+    }
+
+    #[test]
+    fn edit_target_ignores_non_replace_relations() {
+        let thread = json!({
+            "m.relates_to": { "rel_type": "m.thread", "event_id": "$root" },
+        });
+        assert!(edit_target(&thread).is_none());
+        assert!(edit_target(&json!({ "body": "no relation" })).is_none());
+    }
+
+    /// An edit that carries an envelope is still an edit to the feed: only
+    /// the mailbox correction, which the envelope overrides, is not made.
+    #[test]
+    fn edit_target_sees_an_edit_however_it_is_addressed() {
+        let mut enveloped = element_edit("$orig", "ignored");
+        enveloped[ENVELOPE_KEY] =
+            serde_json::to_value(env("writer_agent", "*", "chat", "hi")).unwrap();
+        assert_eq!(edit_target(&enveloped).as_deref(), Some("$orig"));
+        assert!(correction_target(&enveloped).is_none());
+        assert_eq!(
+            correction_target(&element_edit("$orig", "fixed")).as_deref(),
+            Some("$orig")
+        );
+        // Not edits at all: a replacement that names no event, and one whose
+        // target is not a string.
+        for content in [
+            json!({ "m.relates_to": { "rel_type": "m.replace" } }),
+            json!({ "m.relates_to": { "rel_type": "m.replace", "event_id": 42 } }),
+        ] {
+            assert!(edit_target(&content).is_none(), "{content}");
+            assert!(correction_target(&content).is_none(), "{content}");
+        }
     }
 
     #[test]
@@ -3070,8 +3147,8 @@ mod tests {
     /// serde unchanged (including the `ref` rename and lowercase `result`).
     #[test]
     fn completion_meta_typed_round_trip() {
-        let parsed =
-            validate_completion_meta(&valid_completion_meta()).expect("valid meta must validate");
+        let meta = valid_completion_meta();
+        let parsed = validate_completion_meta(&meta).expect("valid meta must validate");
         assert_eq!(parsed.result, CompletionResult::Success);
         assert_eq!(
             parsed.reference,
@@ -3079,6 +3156,18 @@ mod tests {
         );
         let back = serde_json::to_value(&parsed).expect("serialize");
         assert_eq!(back, valid_completion_meta());
+    }
+
+    /// Accepting a `meta` copies none of it (#862): every caller keeps the
+    /// original and wants only the verdict.
+    #[test]
+    fn validate_completion_meta_allocates_nothing_on_success() {
+        let meta = valid_completion_meta();
+        let before = crate::test_support::allocations();
+        let parsed = validate_completion_meta(&meta);
+        let allocations = crate::test_support::allocations() - before;
+        assert!(parsed.is_ok(), "{parsed:?}");
+        assert_eq!(allocations, 0);
     }
 
     /// Documented rule (§4a): a `completion` envelope with **missing** `meta`
@@ -3569,6 +3658,19 @@ mod tests {
         let (plain, html) = render_parts("writer_agent", Some("@a<b:x"), "chat", None);
         assert_eq!(plain, "writer-agent → @a<b:x");
         assert_eq!(html, "<b>writer-agent → @a&lt;b:x</b>");
+    }
+
+    #[test]
+    fn render_parts_escapes_every_header_field_exactly_once() {
+        // Adjacent specials, one at each end, an existing entity, literal
+        // quotes, and multi-byte text on both sides of a special.
+        let (plain, html) = render_parts("@<&&>é&→:x", Some("@\"a\"&amp;'b'<>"), "<<&>>", None);
+        assert_eq!(plain, "@<&&>é&→:x → @\"a\"&amp;'b'<> · <<&>>");
+        assert_eq!(
+            html,
+            "<b>@&lt;&amp;&amp;&gt;é&amp;→:x → @\"a\"&amp;amp;'b'&lt;&gt;</b> \
+             · <i>&lt;&lt;&amp;&gt;&gt;</i>"
+        );
     }
 
     #[test]

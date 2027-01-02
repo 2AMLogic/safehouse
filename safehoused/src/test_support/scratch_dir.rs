@@ -2,10 +2,11 @@
 //! under the OS temp dir. Re-exported from `test_support`.
 //!
 //! Standard library only, and nothing from the rest of the daemon. The
-//! integration suite `tests/state_dir_lock.rs` is a separate crate, which
-//! cannot reach `crate::test_support`; it compiles this file with `#[path]`
-//! instead, so its setup is the unit fixtures' rather than a second copy with
-//! rules of its own (#745). A `use crate::…` here would break that build.
+//! integration suites `tests/state_dir_lock.rs` and
+//! `tests/first_login_failure.rs` are separate crates, which cannot reach
+//! `crate::test_support`; they compile this file with `#[path]` instead, so
+//! their setup is the unit fixtures' rather than a second copy with rules of
+//! its own (#745, #857). A `use crate::…` here would break those builds.
 
 use std::{
     path::{Path, PathBuf},

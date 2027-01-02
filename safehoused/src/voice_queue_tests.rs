@@ -9,9 +9,14 @@ struct Gate {
     dir: test_support::Scratch,
     /// Whether each transcript is also posted to the room as a notice.
     post_transcript: bool,
+    /// The exported transcript store key; see [`Self::cipher`].
+    cipher: Vec<u8>,
 }
 
 impl Gate {
+    /// Seals the exported transcript store key. Any 32 bytes will do.
+    const EXPORT_KEY: [u8; 32] = [0; 32];
+
     /// The directory is the script's `$1` and, from the `cd` on, where its
     /// three markers are; it is never spliced into the text (#688). Pasted in
     /// unquoted, a directory with a space in its path split every filename:
@@ -30,6 +35,9 @@ impl Gate {
         Gate {
             dir: test_support::Scratch::new(name),
             post_transcript: true,
+            cipher: StoreCipher::new()
+                .and_then(|cipher| cipher.export_with_key(&Self::EXPORT_KEY))
+                .expect("transcript store key"),
         }
     }
 
@@ -39,6 +47,14 @@ impl Gate {
             post_transcript: false,
             ..Gate::new(name)
         }
+    }
+
+    /// The transcript store key, the same at every start, so a restarted
+    /// daemon reads what the last one stored. Opening the store with a
+    /// passphrase would run PBKDF2 each time, over a second in a test build
+    /// (#730); a test in `transcripts.rs` covers that reopen from disk.
+    fn cipher(&self) -> StoreCipher {
+        StoreCipher::import_with_key(&Self::EXPORT_KEY, &self.cipher).expect("transcript store key")
     }
 
     /// Where the markers are, and where the daemon's state goes.
@@ -1015,6 +1031,96 @@ async fn what_was_taken_back_while_waiting_reaches_neither_the_feed_nor_the_room
     // completions and the edit. A redaction is not one.
     assert_eq!(daemon.superseded_reads(), 5);
     gate.finish(daemon);
+}
+
+/// A peer daemon's edit of its own completion. Like every daemon message it
+/// carries an envelope, at the top level where the daemon reads it.
+fn enveloped_edit(event_id: &str, target: &str, to: &str, body: &str) -> Value {
+    let mut event = handoff(event_id, to, body);
+    event["content"]["body"] = json!(format!("* {body}"));
+    event["content"]["m.new_content"] = json!({"msgtype": "m.text", "body": body});
+    event["content"]["m.relates_to"] = json!({"rel_type": "m.replace", "event_id": target});
+    event
+}
+
+/// #846: an edit that carries an envelope is an edit to the feed either way
+/// it arrives, and what its envelope says to the agents. Of two pending
+/// completions only the one it does not replace publishes: routed as it
+/// arrives, and waiting behind a note with its retraction already done and
+/// its place in the queue taken against its source. Its body and recipient
+/// reach the mailbox both times.
+async fn an_enveloped_edit_retracts_its_source(behind_a_note: bool) {
+    let hs = Homeserver::start().await;
+    let gate = Gate::new("safehoused-voice-enveloped-edit");
+    let egress = delay_buffer(gate.dir(), "egress.sqlite3", ROOM);
+    hs.post(human("$old", None, "before startup"));
+    let mut daemon = Daemon::start_voice(&hs, &gate, Some(egress)).await;
+    for id in ["$kept", "$edited"] {
+        hs.post(public_completion(id));
+    }
+    if behind_a_note {
+        hs.post(note("$note"));
+    }
+    hs.post(enveloped_edit(
+        "$edit",
+        "$edited",
+        "writer_agent",
+        "not done after all",
+    ));
+    daemon.sync_until_caught_up(&hs).await;
+
+    let feed = daemon.contexts.egress.as_ref().unwrap();
+    if behind_a_note {
+        // The edit waits behind the note, queued against its source, and
+        // has retracted it already.
+        assert_eq!(
+            daemon.queued().await,
+            (
+                Some("$note".to_owned()),
+                ids(&["$note", "$edit"])
+            )
+        );
+        let mailbox = &daemon.contexts.registry.mailbox;
+        assert!(mailbox.deferred_targets(ROOM, "$edited").await.unwrap());
+        assert!(!mailbox.deferred_targets(ROOM, "$kept").await.unwrap());
+    }
+    // Either way, only the completion it does not replace would publish.
+    let published = feed.publish_due(i64::MAX).await.unwrap();
+    assert_eq!(published.len(), 1, "{published:?}");
+    assert_eq!(published[0].event_id, "$kept");
+    assert_eq!(feed_queue(gate.dir()), ["$kept", "$edited"]);
+
+    let mut expected = vec![
+        mail("$kept", "*", "done"),
+        mail("$edited", "*", "done"),
+    ];
+    if behind_a_note {
+        gate.release();
+        daemon.sync_until_drained().await;
+        expected.push(mail("$note", "*", HEARD));
+    }
+    expected.push(mail("$edit", "writer_agent", "not done after all"));
+    assert_eq!(daemon.check("writer_agent").await, expected);
+    let heard_by_the_reviewer: &[&str] = if behind_a_note {
+        &["$kept", "$edited", "$note"]
+    } else {
+        &["$kept", "$edited"]
+    };
+    assert_eq!(
+        event_ids(&daemon.check("reviewer_agent").await),
+        heard_by_the_reviewer
+    );
+    gate.finish(daemon);
+}
+
+#[tokio::test]
+async fn an_enveloped_edit_routed_as_it_arrives_retracts_its_source() {
+    an_enveloped_edit_retracts_its_source(false).await;
+}
+
+#[tokio::test]
+async fn an_enveloped_edit_waiting_behind_a_note_retracts_its_source() {
+    an_enveloped_edit_retracts_its_source(true).await;
 }
 
 #[tokio::test]

@@ -1,6 +1,6 @@
 //! The unit tests' allocator: the system's, counting for the tests that pin
 //! what a call asks of it or still holds. A binary has one global allocator,
-//! so it is here and not beside either test that reads it.
+//! so it is shared by the tests that read it.
 
 use std::{
     alloc::{GlobalAlloc, Layout, System},
@@ -17,6 +17,8 @@ thread_local! {
     /// The calling thread's allocator requests, so a test can pin how many a
     /// call makes without seeing the tests running beside it.
     pub static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+    /// Largest allocation requested on this thread since the last reset.
+    pub static LARGEST_ALLOCATION: Cell<usize> = const { Cell::new(0) };
     /// Set on the one thread whose bytes [`HELD`] follows.
     static COUNTED: Cell<bool> = const { Cell::new(false) };
 }
@@ -31,6 +33,11 @@ static COUNTING: Mutex<()> = Mutex::new(());
 #[global_allocator]
 static ALLOCATOR: CountingAllocator = CountingAllocator;
 
+fn record_request(size: usize) {
+    ALLOCATIONS.set(ALLOCATIONS.get() + 1);
+    LARGEST_ALLOCATION.set(LARGEST_ALLOCATION.get().max(size));
+}
+
 fn hold(bytes: isize) {
     if COUNTED.get() {
         HELD.fetch_add(bytes, Ordering::Relaxed);
@@ -42,7 +49,7 @@ fn hold(bytes: isize) {
 // allocates nothing and is valid for the whole life of the thread.
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        ALLOCATIONS.set(ALLOCATIONS.get() + 1);
+        record_request(layout.size());
         let ptr = unsafe { System.alloc(layout) };
         if !ptr.is_null() {
             hold(layout.size() as isize);
@@ -56,7 +63,7 @@ unsafe impl GlobalAlloc for CountingAllocator {
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        ALLOCATIONS.set(ALLOCATIONS.get() + 1);
+        record_request(layout.size());
         let ptr = unsafe { System.alloc_zeroed(layout) };
         if !ptr.is_null() {
             hold(layout.size() as isize);
@@ -65,7 +72,7 @@ unsafe impl GlobalAlloc for CountingAllocator {
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        ALLOCATIONS.set(ALLOCATIONS.get() + 1);
+        record_request(new_size);
         let new = unsafe { System.realloc(ptr, layout, new_size) };
         if !new.is_null() {
             hold(new_size as isize - layout.size() as isize);

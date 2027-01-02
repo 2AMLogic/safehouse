@@ -291,22 +291,6 @@ fn redact_string(text: &str, deny_patterns: &[String]) -> String {
     out
 }
 
-/// If `content` is a native Matrix edit (`m.relates_to.rel_type == "m.replace"`),
-/// the event id of the *source* event it replaces. Used to suppress a pending
-/// completion whose source message a human/agent edited inside the delay window
-/// — the same "undo" Element already gives them, reused rather than inventing a
-/// bespoke retract envelope.
-pub fn edit_target(content: &Value) -> Option<String> {
-    let relates_to = content.get("m.relates_to")?;
-    if relates_to.get("rel_type").and_then(Value::as_str) != Some("m.replace") {
-        return None;
-    }
-    relates_to
-        .get("event_id")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-}
-
 /// One row that cleared the delay buffer and was published to the sink.
 ///
 /// Only the `(room_id, event_id)` key, which is all the publisher's log line
@@ -802,7 +786,7 @@ mod tests {
     use super::*;
     use crate::test_support::refused;
     use tokio::{
-        io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+        io::{AsyncReadExt, AsyncWriteExt, BufReader},
         net::TcpListener,
         sync::Mutex as TokioMutex,
     };
@@ -848,11 +832,13 @@ mod tests {
     }
 
     /// A minimal single-purpose HTTP/1.1 server for tests — deliberately not a
-    /// crate dependency (`wiremock`/`httpmock`): a bare `TcpListener` plus a
-    /// hand-rolled request line/header/body reader is enough to assert what
-    /// this feature needs (received JSON bodies, controllable status codes)
-    /// without adding a new dev-dependency for it. Purely test-scope; this
-    /// process still never listens as part of the shipped daemon (D8).
+    /// crate dependency (`wiremock`/`httpmock`): a bare `TcpListener` plus the
+    /// hand-rolled request line/header/body reader every homeserver fixture
+    /// shares (`crate::test_support::read_http_request`, #825) is enough to
+    /// assert what this feature needs (received JSON bodies, controllable
+    /// status codes) without adding a new dev-dependency for it. Purely
+    /// test-scope; this process still never listens as part of the shipped
+    /// daemon (D8).
     ///
     /// Returns the sink URL and a handle to the JSON bodies POSTed to it, in
     /// arrival order. `statuses` is consumed one response per accepted
@@ -891,46 +877,15 @@ mod tests {
         on_request: impl AsyncFnOnce(Value),
     ) {
         let (read_half, mut write_half) = stream.split();
-        let Some((_head, body)) = read_mock_request(read_half).await else {
+        let Some((_head, body)) =
+            crate::test_support::read_http_request(&mut BufReader::new(read_half)).await
+        else {
             return;
         };
         if let Ok(json) = serde_json::from_slice::<Value>(&body) {
             on_request(json).await;
         }
         write_mock_response(&mut write_half, status, None).await;
-    }
-
-    /// Read one HTTP/1.1 request: its head (the request line and each header
-    /// line, as sent) and its body, which is empty for a bodiless request such
-    /// as a `GET`. `None` if the peer went away before sending all of it.
-    async fn read_mock_request(
-        read_half: impl tokio::io::AsyncRead + Unpin,
-    ) -> Option<(String, Vec<u8>)> {
-        let mut reader = BufReader::new(read_half);
-        let mut head = String::new();
-        let mut content_length = 0usize;
-        loop {
-            let mut line = String::new();
-            match reader.read_line(&mut line).await {
-                Ok(0) | Err(_) => return None,
-                Ok(_) => {}
-            }
-            let trimmed = line.trim_end();
-            if trimmed.is_empty() {
-                break;
-            }
-            if let Some((name, value)) = trimmed.split_once(':') {
-                if name.trim().eq_ignore_ascii_case("content-length") {
-                    content_length = value.trim().parse().unwrap_or(0);
-                }
-            }
-            head.push_str(&line);
-        }
-        let mut body = vec![0u8; content_length];
-        if content_length > 0 && reader.read_exact(&mut body).await.is_err() {
-            return None;
-        }
-        Some((head, body))
     }
 
     /// Answer a request with `status`, an empty body and, if given, a
@@ -973,7 +928,9 @@ mod tests {
         tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
                 let (read_half, mut write_half) = stream.split();
-                let Some((head, _body)) = read_mock_request(read_half).await else {
+                let Some((head, _body)) =
+                    crate::test_support::read_http_request(&mut BufReader::new(read_half)).await
+                else {
                     // Still a connection this server was not meant to get.
                     seen_task
                         .lock()
@@ -1203,26 +1160,6 @@ mod tests {
     fn config_guard_accepts_sink_url_alone() {
         let cfg = http_config(&[], &[], 0, "https://example.com/feed".to_owned());
         assert!(validate_egress_config(&cfg).is_ok());
-    }
-
-    // ---- edit_target -------------------------------------------------------
-
-    #[test]
-    fn edit_target_extracts_replace_relation() {
-        let content = json!({
-            "body": "* edited",
-            "m.relates_to": { "rel_type": "m.replace", "event_id": "$orig" },
-        });
-        assert_eq!(edit_target(&content).as_deref(), Some("$orig"));
-    }
-
-    #[test]
-    fn edit_target_ignores_non_replace_relations() {
-        let thread = json!({
-            "m.relates_to": { "rel_type": "m.thread", "event_id": "$root" },
-        });
-        assert!(edit_target(&thread).is_none());
-        assert!(edit_target(&json!({ "body": "no relation" })).is_none());
     }
 
     // ---- delay buffer: timing + retraction (the core behavior) -------------
@@ -1886,6 +1823,40 @@ mod tests {
                 "{msg}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn recording_server_records_a_bodiless_get_and_a_connection_closed_mid_request() {
+        let (url, seen) = spawn_recording_server(200, None).await;
+        let addr = url.trim_start_matches("http://");
+
+        let mut get = tokio::net::TcpStream::connect(addr).await.unwrap();
+        get.write_all(b"GET /landing HTTP/1.1\r\nhost: target\r\n\r\n")
+            .await
+            .unwrap();
+        let mut reply = String::new();
+        get.read_to_string(&mut reply).await.unwrap();
+        assert!(reply.starts_with("HTTP/1.1 200 OK\r\n"), "{reply}");
+
+        let mut closed = tokio::net::TcpStream::connect(addr).await.unwrap();
+        closed
+            .write_all(b"GET /landing HTTP/1.1\r\nhost: target\r\n\r")
+            .await
+            .unwrap();
+        closed.shutdown().await.unwrap();
+        reply.clear();
+        tokio::time::timeout(Duration::from_secs(5), closed.read_to_string(&mut reply))
+            .await
+            .expect("the server closes the incomplete connection")
+            .unwrap();
+        assert!(reply.is_empty(), "{reply}");
+        assert_eq!(
+            *seen.lock().await,
+            [
+                "GET /landing HTTP/1.1\r\nhost: target\r\n",
+                "<closed before a full request>",
+            ]
+        );
     }
 
     #[tokio::test]

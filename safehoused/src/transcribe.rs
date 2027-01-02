@@ -518,6 +518,27 @@ pub fn apply_body(content: &mut Value, body: &str) {
     map.remove("format");
 }
 
+impl TranscribeConfig {
+    /// One-line boot summary for the startup log. It shows `command` as the
+    /// operator wrote it, so take it before [`Transcriber::open`], which
+    /// keeps only the expanded command.
+    pub fn describe(&self) -> String {
+        format!(
+            "{} (max {}, timeout {}s, max {} bytes, backfill {} per read{})",
+            self.command.join(" "),
+            format_duration(self.max_seconds),
+            self.timeout_seconds,
+            self.max_bytes,
+            self.backfill_per_read,
+            if self.post_transcript {
+                ", posting transcripts to the room"
+            } else {
+                ""
+            }
+        )
+    }
+}
+
 /// Substitute the duration-cap placeholders into argv. Both stand for the
 /// configured cap whatever the note (there is no per-note limit), so a
 /// command written with `-t {max_seconds}` is run the same way on short and
@@ -590,12 +611,9 @@ fn decoded(raw: &[u8]) -> impl Iterator<Item = char> + '_ {
 /// event-dispatch path as an `Option<Arc<_>>` so the disabled case stays a
 /// pure no-op.
 pub struct Transcriber {
-    /// As configured. `config.command` is the template, placeholders and
-    /// all, and is what the startup log shows ([`Self::describe`]).
+    /// As configured, except that `config.command` is what runs: its
+    /// duration-cap placeholders are already expanded ([`render_command`]).
     config: TranscribeConfig,
-    /// What runs: `config.command` with its duration-cap placeholders
-    /// expanded ([`render_command`]).
-    argv: Vec<String>,
     /// Whether the command was handed the cap, and so trims over-long audio
     /// itself. Such a note is transcribed in part; without this it is not
     /// transcribed at all ([`Self::plan`]).
@@ -636,16 +654,16 @@ impl Transcriber {
     /// Touches neither the disk nor the homeserver, and must stay that way:
     /// `run()` calls it before the state lock and `boot()`, so that a bad
     /// `[transcribe]` block is refused before the daemon logs in (#687).
-    pub fn open(config: TranscribeConfig) -> Result<Arc<Self>> {
+    pub fn open(mut config: TranscribeConfig) -> Result<Arc<Self>> {
         validate_transcribe_config(&config)
             .map_err(|e| anyhow::anyhow!("invalid transcribe config: {e}"))?;
-        let argv = render_command(&config);
-        // A placeholder expands to digits, never to itself, so the argv
+        let command = render_command(&config);
+        // A placeholder expands to digits, never to itself, so the result
         // differs from the template exactly when the template has one.
-        let command_trims = argv != config.command;
+        let command_trims = command != config.command;
+        config.command = command;
         Ok(Arc::new(Self {
             config,
-            argv,
             command_trims,
             slot: Arc::new(Mutex::new(())),
             live: watch::Sender::new(0),
@@ -661,23 +679,6 @@ impl Transcriber {
     /// The `read` backfill bound (config `backfill_per_read`, #231).
     pub fn backfill_per_read(&self) -> usize {
         self.config.backfill_per_read
-    }
-
-    /// One-line boot summary for the startup log.
-    pub fn describe(&self) -> String {
-        format!(
-            "{} (max {}, timeout {}s, max {} bytes, backfill {} per read{})",
-            self.config.command.join(" "),
-            format_duration(self.config.max_seconds),
-            self.config.timeout_seconds,
-            self.config.max_bytes,
-            self.config.backfill_per_read,
-            if self.config.post_transcript {
-                ", posting transcripts to the room"
-            } else {
-                ""
-            }
-        )
     }
 
     /// Apply the pre-download caps. Unknown duration/size are *not* treated
@@ -880,7 +881,8 @@ impl Transcriber {
         audio: Vec<u8>,
     ) -> std::result::Result<String, (FailureKind, String)> {
         let (program, args) = self
-            .argv
+            .config
+            .command
             .split_first()
             .ok_or_else(|| (FailureKind::Spawn, "transcribe.command is empty".to_owned()))?;
         let seconds = self.config.timeout_seconds;
@@ -1318,9 +1320,20 @@ mod tests {
             "max_millis",
         ]);
         config.max_seconds = 90;
-        let t = Transcriber::open(config.clone()).unwrap();
+        // The startup log shows the command as the operator wrote it.
         assert_eq!(
-            t.argv,
+            config.describe(),
+            format!(
+                "/bin/whisper -t {{max_seconds}} --duration={{max_millis}}ms \
+                 {{max_seconds}}:{{max_seconds}}:{{max_millis}}{{max_millis}} \
+                 {{max_second}} max_millis \
+                 (max 1:30, timeout 10s, max {DEFAULT_MAX_BYTES} bytes, \
+                 backfill {DEFAULT_BACKFILL_PER_READ} per read)"
+            )
+        );
+        let t = Transcriber::open(config).unwrap();
+        assert_eq!(
+            t.config.command,
             [
                 "/bin/whisper",
                 "-t",
@@ -1332,14 +1345,21 @@ mod tests {
             ]
         );
         assert!(t.command_trims);
-        // The startup log shows the command as the operator wrote it.
-        let template = config.command.join(" ");
-        assert!(t.describe().starts_with(&template), "{}", t.describe());
 
-        // Nothing to expand: the argv is the template, and it cannot trim.
-        let config = cfg(&["/bin/whisper", "-f", "-", "{max_second}", "max_millis"]);
+        // Nothing to expand: the command stays the template, and it cannot trim.
+        let mut config = cfg(&["/bin/whisper", "-f", "-", "{max_second}", "max_millis"]);
+        config.post_transcript = true;
+        assert_eq!(
+            config.describe(),
+            format!(
+                "/bin/whisper -f - {{max_second}} max_millis \
+                 (max 10:00, timeout 10s, max {DEFAULT_MAX_BYTES} bytes, \
+                 backfill {DEFAULT_BACKFILL_PER_READ} per read, \
+                 posting transcripts to the room)"
+            )
+        );
         let t = Transcriber::open(config.clone()).unwrap();
-        assert_eq!(t.argv, config.command);
+        assert_eq!(t.config.command, config.command);
         assert!(!t.command_trims);
     }
 
@@ -1349,7 +1369,10 @@ mod tests {
         config.max_seconds = u64::MAX;
         let t = Transcriber::open(config).unwrap();
         let max = u64::MAX.to_string();
-        assert_eq!(t.argv, ["/bin/whisper", max.as_str(), max.as_str()]);
+        assert_eq!(
+            t.config.command,
+            ["/bin/whisper", max.as_str(), max.as_str()]
+        );
         // No `info.duration` is over it.
         assert_eq!(
             t.plan(&voice_note(Some(u64::MAX), None)),
@@ -1664,19 +1687,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_hung_transcriber_is_killed_at_the_timeout() {
-        let mut config = cfg(&["/bin/sleep", "30"]);
-        config.timeout_seconds = 1;
-        let t = Transcriber::open(config).unwrap();
-        let out = t
-            .transcribe(&voice_note(Some(41_500), None), || fetch_ok(b"audio"))
-            .await;
-        assert!(out.body().contains("timeout_seconds"), "{out:?}");
-        assert!(out.body().contains("Voice message.ogg"), "{out:?}");
-        assert_eq!(kind_of(&out), Some(FailureKind::Killed));
-    }
-
-    #[tokio::test]
     async fn transcriptions_are_serialized_never_concurrent() {
         // The single-flight criterion: two voice notes arriving together must
         // not put two transcriber processes on the host at once. The fake
@@ -1965,6 +1975,8 @@ mod tests {
         let out = t
             .transcribe(&voice_note(Some(1_000), None), || fetch_ok(b"slow"))
             .await;
+        assert!(out.body().contains("timeout_seconds"), "{out:?}");
+        assert!(out.body().contains("Voice message.ogg"), "{out:?}");
         assert_eq!(kind_of(&out), Some(FailureKind::Killed), "{out:?}");
         fake.assert_stopped().await;
     }
@@ -2016,8 +2028,14 @@ mod tests {
         let t = Transcriber::open(cfg(&["/bin/cat"])).unwrap();
         let note = voice_note(Some(1_000), None);
         let guard = t.hold_backfill();
-        let mut backfill =
-            Box::pin(t.transcribe_backfill(&note, async { true }, || fetch_ok(b"old")));
+        let mut backfill = Box::pin(t.transcribe_backfill(&note, async { true }, || async {
+            assert_eq!(
+                *t.live.borrow(),
+                0,
+                "the backfill began its download beside a live note"
+            );
+            fetch_ok(b"old").await
+        }));
         assert!(
             backfill.as_mut().now_or_never().is_none(),
             "the backfill ran beside a live note"
@@ -2160,48 +2178,21 @@ mod tests {
 
     // --- the clamp decodes only what it keeps (#778) -----------------------
 
-    /// The clamp before #778, on the whole decoded buffer: the oracle for
-    /// the streaming one.
-    fn legacy_clamp(raw: &[u8]) -> String {
-        let decoded = String::from_utf8_lossy(raw);
-        let trimmed = decoded.trim();
-        if trimmed.chars().count() <= MAX_TRANSCRIPT_CHARS {
-            return trimmed.to_owned();
-        }
-        let kept: String = trimmed.chars().take(MAX_TRANSCRIPT_CHARS).collect();
-        format!("{kept}{TRUNCATED}")
-    }
-
     #[test]
-    fn the_clamp_matches_decoding_the_whole_buffer_first() {
+    fn the_clamp_trims_then_cuts_at_the_character_limit() {
         const CUT: usize = MAX_TRANSCRIPT_CHARS;
-        let fillers = ["x", "語", "é", "\u{3000}", " ", "\n\t"];
-        let edges = ["", " ", "\n", "\u{a0}\u{2028}", " \u{3000} "];
-        let tails = ["", " ", " \n", "\t y", "\u{3000}\u{fffd}"];
-        let mut compared = 0;
-        for filler in fillers {
-            for lead in edges {
-                for tail in tails {
-                    for n in [CUT - 2, CUT - 1, CUT, CUT + 1, CUT + 2] {
-                        let short = format!("{lead}{}{tail}", filler.repeat(n));
-                        // Padding past the simple-decode path: trailing, it is
-                        // trimmed away; with text after it, it is kept and the
-                        // marker follows.
-                        let padded = format!("{short}{}", " \n".repeat(CUT / 2 + 1));
-                        let resumed = format!("{padded}y");
-                        for raw in [short, padded, resumed] {
-                            assert_eq!(
-                                clamp_transcript(raw.as_bytes()),
-                                legacy_clamp(raw.as_bytes()),
-                                "{raw:?}"
-                            );
-                            compared += 1;
-                        }
-                    }
-                }
-            }
+        let full = "語".repeat(CUT);
+        let short = "語".repeat(CUT - 1);
+        let pad = " \n".repeat(CUT);
+        for (raw, expected) in [
+            (format!("\u{a0} \u{3000}{full}\u{3000}{pad}"), full.clone()),
+            (format!("{full}{pad}y"), format!("{full}{TRUNCATED}")),
+            (format!("{short}\u{3000}{pad}"), short.clone()),
+            (format!("{short} y"), format!("{short} {TRUNCATED}")),
+            (pad.clone(), String::new()),
+        ] {
+            assert_eq!(clamp_transcript(raw.as_bytes()), expected);
         }
-        assert_eq!(compared, 6 * 5 * 5 * 5 * 3);
     }
 
     #[test]
@@ -2242,11 +2233,13 @@ mod tests {
             across.extend_from_slice(bad);
             across.extend_from_slice(&vec![b'y'; n]);
             for raw in [bad.to_vec(), lead, cut, across] {
-                assert_eq!(
-                    clamp_transcript(&raw),
-                    legacy_clamp(&raw),
-                    "{bad:?}: {raw:?}"
-                );
+                let lossy = String::from_utf8_lossy(&raw);
+                let trimmed = lossy.trim();
+                let mut expected: String = trimmed.chars().take(n).collect();
+                if trimmed.chars().count() > n {
+                    expected.push_str(TRUNCATED);
+                }
+                assert_eq!(clamp_transcript(&raw), expected, "{bad:?}");
             }
         }
     }

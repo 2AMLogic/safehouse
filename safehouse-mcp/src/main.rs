@@ -57,6 +57,8 @@ mod counting_alloc;
 #[cfg(test)]
 #[path = "../tests/common/media_fixture.rs"]
 mod media_fixture;
+#[cfg(test)]
+mod media_reply;
 
 use std::{
     env,
@@ -102,7 +104,7 @@ fn main() -> Result<()> {
 
     // The command line is read once (#648), and reading it touches nothing.
     // What it asks for is acted on below.
-    let line = parse_args(&raw_args);
+    let line = parse_args(raw_args);
 
     // Answer --help/--version before anything else so they work regardless of
     // whether stdin is a TTY, a pipe, or /dev/null (e.g. in CI).
@@ -132,8 +134,8 @@ fn main() -> Result<()> {
     // bare invocation (no args) falls through unchanged to the stdio MCP
     // server below — see AC "no subcommand preserves existing behavior".
     if let Some(sub) = line.sub {
-        if let Some(command) = build_cli_op(sub, line.fields)? {
-            return run_cli(sub, command);
+        if let Some(command) = build_cli_op(&sub, line.fields)? {
+            return run_cli(&sub, command);
         }
         if !sub.starts_with('-') {
             eprintln!("safehouse-mcp: unknown subcommand {sub:?}");
@@ -179,6 +181,15 @@ impl Response {
             after_delivery: AfterDelivery::None,
         }
     }
+
+    /// A daemon reply, with the token [`daemon_call`] returned for it. Only a
+    /// deferred `check` has one, acknowledged once the reply is delivered (#364).
+    fn with_ack(value: Value, token: Option<String>) -> Self {
+        Self {
+            value,
+            after_delivery: token.map_or(AfterDelivery::None, AfterDelivery::Acknowledge),
+        }
+    }
 }
 
 impl AfterDelivery {
@@ -200,33 +211,40 @@ fn serve_stdio(input: impl BufRead, output: &mut impl Write, temp_dir: &Path) ->
         if line.trim().is_empty() {
             continue;
         }
-        let msg: Value = match serde_json::from_str(&line) {
+        let mut msg: Value = match serde_json::from_str(&line) {
             Ok(v) => v,
             Err(_) => continue,
         };
         // `msg` owns everything it needs, and a tool call can wait on the daemon
         // for a long time: do not hold the raw frame beside it (#822).
         drop(line);
-        let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
         // Only a missing id denotes a notification. Echo an explicit null.
-        let Some(id) = msg.get("id") else { continue };
+        let Some(id) = msg.get_mut("id").map(Value::take) else {
+            continue;
+        };
+        let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
         let image_call = method == "tools/call"
             && matches!(
                 msg["params"]["name"].as_str(),
                 Some("safehouse_send_image" | "safehouse_fetch_media")
             );
-        // Built here because `tools/call` takes the frame.
-        let mut reply = json!({"jsonrpc": "2.0", "id": id});
+        // Echoed values are moved in: json! would copy them.
+        let mut reply = json!({"jsonrpc": "2.0"});
+        reply["id"] = id;
         let result = match method {
-            "initialize" => Ok(Response::plain(json!({
-                "protocolVersion": msg
-                    .pointer("/params/protocolVersion")
-                    .cloned()
-                    .unwrap_or_else(|| json!("2025-06-18")),
-                "capabilities": {"tools": {}},
-                "serverInfo": {"name": "safehouse-mcp", "version": env!("CARGO_PKG_VERSION")},
-            }))),
+            "initialize" => {
+                let mut result = json!({
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "safehouse-mcp", "version": env!("CARGO_PKG_VERSION")},
+                });
+                // The default is only for an absent version. Echo an explicit null.
+                result["protocolVersion"] = msg
+                    .pointer_mut("/params/protocolVersion")
+                    .map(Value::take)
+                    .unwrap_or_else(|| json!("2025-06-18"));
+                Ok(Response::plain(result))
+            }
             "ping" => Ok(Response::plain(json!({}))),
             "tools/list" => {
                 // Moved in like the reply below: json! would copy every definition.
@@ -419,9 +437,9 @@ fn count(flag: &str, raw: &str) -> Result<u64> {
 type Fields = Map<String, Value>;
 
 /// A command line, as [`parse_args`] read it.
-struct Parsed<'a> {
+struct Parsed {
     /// The first word: a subcommand's name, if [`build_cli_op`] knows it.
-    sub: Option<&'a str>,
+    sub: Option<String>,
     /// `--help` or `--version`, if the command line asks for one.
     request: Option<Request>,
     /// What the flags after the first word set, or what is wrong with them.
@@ -446,20 +464,23 @@ struct Parsed<'a> {
 ///
 /// Any other value is taken as given, leading dashes included. Of the other
 /// mistakes, the first from the left is the one reported.
-fn parse_args(args: &[String]) -> Parsed<'_> {
-    let mut args = args.iter().map(String::as_str);
+///
+/// The words are taken, not borrowed, so that a text value (a message body, a
+/// caption) moves into the op as it arrived instead of being copied (#898).
+fn parse_args(args: Vec<String>) -> Parsed {
+    let mut args = args.into_iter();
     let sub = args.next();
-    let sub_name = sub.unwrap_or_default();
-    let mut request = sub.and_then(Request::named);
+    let sub_name = sub.as_deref().unwrap_or_default();
+    let mut request = Request::named(sub_name);
     let mut fields = Fields::new();
     // Kept rather than returned: a later word can still be a request.
     let mut mistake = None;
     while let Some(arg) = args.next() {
-        if let Some(asked) = Request::named(arg) {
+        if let Some(asked) = Request::named(&arg) {
             request.get_or_insert(asked);
             continue;
         }
-        let Some(kind) = flag_kind(sub_name, arg) else {
+        let Some(kind) = flag_kind(sub_name, &arg) else {
             mistake.get_or_insert_with(|| anyhow::anyhow!("{sub_name}: unknown argument {arg:?}"));
             continue;
         };
@@ -471,7 +492,7 @@ fn parse_args(args: &[String]) -> Parsed<'_> {
                     mistake.get_or_insert_with(|| anyhow::anyhow!("{arg} requires a value"));
                     break;
                 };
-                if let Some(asked) = Request::named(given) {
+                if let Some(asked) = Request::named(&given) {
                     let asked = match asked {
                         Request::Help => "help",
                         Request::Version => "the version",
@@ -488,7 +509,7 @@ fn parse_args(args: &[String]) -> Parsed<'_> {
                 }
                 if let Flag::Count(_) = kind {
                     // Every occurrence must be a number, not only the last.
-                    match count(arg, given) {
+                    match count(&arg, &given) {
                         Ok(number) => (field, json!(number)),
                         Err(err) => {
                             mistake.get_or_insert(err);
@@ -496,7 +517,7 @@ fn parse_args(args: &[String]) -> Parsed<'_> {
                         }
                     }
                 } else {
-                    (field, json!(given))
+                    (field, Value::String(given))
                 }
             }
         };
@@ -623,6 +644,10 @@ fn build_cli_op(sub: &str, fields: Result<Fields>) -> Result<Option<CliCommand>>
     Ok(Some(CliCommand { op, output }))
 }
 
+fn succeeded(reply: &Value) -> bool {
+    reply.get("ok").and_then(Value::as_bool) == Some(true)
+}
+
 /// #364: tells the daemon that a `check` reply has been written out, so its
 /// entries are read. Call only after a successful flush. The daemon commits
 /// before it answers, so an `ack` whose reply is lost has an unknown outcome
@@ -631,7 +656,7 @@ fn build_cli_op(sub: &str, fields: Result<Fields>) -> Result<Option<CliCommand>>
 /// effort at that: a stderr nobody reads must not take the server down.
 fn acknowledge(token: String) {
     let err = match daemon_call(json!({"op": "ack", "token": token})) {
-        Ok((reply, _)) if reply.get("ok") == Some(&Value::Bool(true)) => return,
+        Ok((reply, _)) if succeeded(&reply) => return,
         Ok((reply, _)) => anyhow::anyhow!(
             "daemon refused: {}",
             reply["error"].as_str().unwrap_or("unknown error")
@@ -691,14 +716,11 @@ fn run_cli_to(
         .to_owned();
     let (reply, token) = daemon_call(op).with_context(|| format!("safehouse-mcp {sub}"))?;
 
-    let ok = reply.get("ok").and_then(Value::as_bool).unwrap_or(false);
+    let ok = succeeded(&reply);
     let response = if op_name == "fetch_media" {
         media::cli_reply(reply, output.as_deref(), temp_dir)?
     } else {
-        Response {
-            value: guard::annotate_reply(&op_name, reply),
-            after_delivery: token.map_or(AfterDelivery::None, AfterDelivery::Acknowledge),
-        }
+        Response::with_ack(guard::annotate_reply(&op_name, reply), token)
     };
     let text = serde_json::to_string_pretty(&response.value)?;
     let fence = guard::returns_room_content(&op_name).then(|| guard::fence_for(&text));
@@ -793,10 +815,7 @@ fn handle_tool_call(mut msg: Value, temp_dir: &Path) -> Result<Response> {
         .to_owned();
     match daemon_call(op) {
         Ok((reply, _)) if op_name == "fetch_media" => media::tool_result(reply, temp_dir),
-        Ok((reply, token)) => Ok(Response {
-            value: tool_result(&op_name, reply)?,
-            after_delivery: token.map_or(AfterDelivery::None, AfterDelivery::Acknowledge),
-        }),
+        Ok((reply, token)) => Ok(Response::with_ack(tool_result(&op_name, reply)?, token)),
         Err(err) => Ok(tool_error(err)),
     }
 }
@@ -821,11 +840,11 @@ fn tool_error(err: anyhow::Error) -> Response {
 ///
 /// `fetch_media` uses [`media::tool_result`] instead (#366).
 fn tool_result(op_name: &str, reply: Value) -> Result<Value> {
-    let ok = reply.get("ok").and_then(Value::as_bool).unwrap_or(false);
+    let ok = succeeded(&reply);
     let text = serde_json::to_string_pretty(&guard::annotate_reply(op_name, reply))?;
     // MCP carries the read/check fence in the tool text (#181).
     let text = if guard::returns_room_content(op_name) {
-        guard::fenced(&text)
+        guard::fenced(text)
     } else {
         text
     };
@@ -888,7 +907,7 @@ fn daemon_call(mut op: Value) -> Result<(Value, Option<String>)> {
         let reply = send_line(&mut writer, &hello)
             .and_then(|()| read_reply(&mut reader))
             .map_err(|err| deadline.explain(err, &op, &socket, deadline::Phase::Hello))?;
-        if !reply.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+        if !succeeded(&reply) {
             bail!(
                 "daemon rejected persona {persona:?}: {}",
                 reply
@@ -928,7 +947,7 @@ fn daemon_call(mut op: Value) -> Result<(Value, Option<String>)> {
         Some(obj) if is_check => obj.remove("ack_token"),
         _ => None,
     };
-    if !deferred || reply["ok"] != true {
+    if !deferred || !succeeded(&reply) {
         return Ok((reply, None));
     }
     // The caller asked to consume, and will have once it acknowledges.
@@ -1134,12 +1153,32 @@ mod tests {
     /// as `main` does either side of the firewall.
     fn cli_command(sub: &str, flags: &[&str]) -> Result<Option<CliCommand>> {
         let line = args(&[&[sub], flags].concat());
-        build_cli_op(sub, parse_args(&line).fields)
+        build_cli_op(sub, parse_args(line).fields)
     }
 
     /// The op [`cli_command`] builds for a word that is a subcommand.
     fn cli_op(sub: &str, flags: &[&str]) -> Result<Value> {
         cli_command(sub, flags).map(|command| command.expect("a subcommand").op)
+    }
+
+    /// #898: a text value is moved from the command line into the op. Equal
+    /// text would not show a copy, so this compares where the text is stored.
+    #[test]
+    fn a_text_value_reaches_the_op_without_being_copied() {
+        for (sub, flags, field) in [
+            ("send", &["--to", "*", "--body"][..], "body"),
+            ("leave", &["--room", "fleet", "--reason"], "reason"),
+        ] {
+            let mut line = args(&[&[sub], flags].concat());
+            let value = "x".repeat(64 * 1024);
+            let stored_at = value.as_ptr();
+            line.push(value);
+            let command = build_cli_op(sub, parse_args(line).fields).unwrap();
+            let op = command.expect("a subcommand").op;
+            let given = op[field].as_str().unwrap();
+            assert_eq!(given.len(), 64 * 1024, "{sub}");
+            assert_eq!(given.as_ptr(), stored_at, "{sub}: {field} was copied");
+        }
     }
 
     #[test]
@@ -1285,8 +1324,7 @@ mod tests {
     /// What [`parse_args`] makes of a command line: its request, and whether
     /// its flags are in order (`Ok`) or what is wrong with them.
     fn read(line: &[&str]) -> (Option<Request>, Result<(), String>) {
-        let line = args(line);
-        let parsed = parse_args(&line);
+        let parsed = parse_args(args(line));
         let flags = parsed.fields.map(drop).map_err(|err| err.to_string());
         (parsed.request, flags)
     }
@@ -1649,6 +1687,23 @@ mod tests {
         for flags in [["--consume", "--peek"], ["--peek", "--consume"]] {
             let op = cli_op("check", &flags).unwrap();
             assert_eq!(op, json!({"op": "check", "peek": false}), "{flags:?}");
+        }
+    }
+
+    #[test]
+    fn only_boolean_true_in_ok_marks_a_daemon_reply_as_successful() {
+        assert!(succeeded(&json!({"ok": true})));
+        for reply in [
+            json!(true),
+            json!({}),
+            json!({"ok": false}),
+            json!({"ok": null}),
+            json!({"ok": 1}),
+            json!({"ok": "true"}),
+            json!({"ok": [true]}),
+            json!({"ok": {"ok": true}}),
+        ] {
+            assert!(!succeeded(&reply), "{reply}");
         }
     }
 
@@ -2531,7 +2586,7 @@ mod tests {
             "ok": false, "error": "linking the room to its space failed",
             "room_id": "!new:x", "parent_space": "!space:x",
         });
-        let image = media_reply("image/png", "shot.png", &png);
+        let image = media_reply("$shot:example.org", "image/png", "shot.png", &png);
         let replies = json!({
             "hello": {"ok": true, "ops": []},
             "read": history,
@@ -2776,6 +2831,45 @@ mod tests {
         );
     }
 
+    /// The client's version comes back as it was sent, an explicit null
+    /// included. Only a request without one gets the default.
+    #[test]
+    fn initialize_echoes_the_supplied_protocol_version() {
+        let default = json!("2025-06-18");
+        for (params, version) in [
+            (
+                Some(json!({"protocolVersion": "2024-11-05", "capabilities": {}})),
+                json!("2024-11-05"),
+            ),
+            (Some(json!({"protocolVersion": null})), Value::Null),
+            (
+                Some(json!({"protocolVersion": {"draft": [1, 2]}})),
+                json!({"draft": [1, 2]}),
+            ),
+            (Some(json!({"capabilities": {}})), default.clone()),
+            (None, default),
+        ] {
+            let mut frame = json!({"jsonrpc": "2.0", "id": "init", "method": "initialize"});
+            if let Some(params) = params {
+                frame["params"] = params;
+            }
+            let frame = frame.to_string();
+            let mut out = Vec::new();
+            serve_stdio(frame.as_bytes(), &mut out, &env::temp_dir()).unwrap();
+
+            let reply: Value = serde_json::from_slice(&out).unwrap();
+            assert_eq!(
+                reply,
+                json!({"jsonrpc": "2.0", "id": "init", "result": {
+                    "protocolVersion": version,
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "safehouse-mcp", "version": env!("CARGO_PKG_VERSION")},
+                }}),
+                "{frame}"
+            );
+        }
+    }
+
     /// #685: a double-encoded peek must never become a consuming default check.
     #[test]
     fn check_rejects_non_object_arguments_before_hello() {
@@ -2880,6 +2974,20 @@ mod tests {
             assert_eq!(daemon.ops(), ["check", "ack"]);
             assert_eq!(daemon.unread(), json!([]));
         }
+    }
+
+    #[test]
+    fn an_empty_consuming_check_has_nothing_to_acknowledge() {
+        let mut env = SocketEnv::new("ack-empty", Some("writer_agent"));
+        let daemon = FakeMailbox::start(&mut env, true, &[]);
+        let mut out = Vec::new();
+
+        mcp_check(json!({}), &mut out).unwrap();
+        let reply: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(reply["result"]["isError"], false);
+        assert!(cli_check(&["--consume"], &mut Vec::new()).unwrap());
+
+        assert_eq!(daemon.ops(), ["check", "check"]);
     }
 
     /// Mail that arrives after the read is not covered by the `ack`.
@@ -3098,24 +3206,8 @@ mod tests {
     // ---- opening an attachment (#366) ---------------------------------------
 
     use crate::media_fixture::fresh_base;
-    use base64::Engine as _;
+    use crate::media_reply::{b64, media_reply};
     use std::os::unix::fs::PermissionsExt;
-
-    fn b64(bytes: &[u8]) -> String {
-        base64::engine::general_purpose::STANDARD.encode(bytes)
-    }
-
-    /// A `fetch_media` reply in the shape the daemon sends.
-    fn media_reply(content_type: &str, name: &str, bytes: &[u8]) -> Value {
-        json!({
-            "ok": true,
-            "event_id": "$shot:example.org",
-            "content_type": content_type,
-            "name": name,
-            "size": bytes.len(),
-            "data_base64": b64(bytes),
-        })
-    }
 
     fn fetch_media_call(arguments: Value) -> Value {
         handle_tool_call(
@@ -3315,7 +3407,7 @@ mod tests {
         let png = b"\x89PNG\r\n\x1a\n\x00\x01".as_slice();
         let requests = env.serve_once(vec![
             json!({"ok": true, "ops": ["fetch_media"]}),
-            media_reply("image/png", "../../shot.png", png),
+            media_reply("$shot:example.org", "image/png", "../../shot.png", png),
         ]);
 
         let result = fetch_media_call(json!({"event_id": "$shot:example.org", "room": "ops"}));
@@ -3351,7 +3443,7 @@ mod tests {
         let mut env = SocketEnv::new("fetch-room", Some("reader_agent"));
         let requests = env.serve_once(vec![
             json!({"ok": true, "ops": ["fetch_media"]}),
-            media_reply("text/plain", "notes.txt", b"notes"),
+            media_reply("$shot:example.org", "text/plain", "notes.txt", b"notes"),
         ]);
         let invalid = [json!(42), Value::Null, json!(false), json!([]), json!({})];
         let mut frames = Vec::new();
@@ -3389,8 +3481,14 @@ mod tests {
     fn undelivered_fetch_media_removes_automatic_files() {
         let scratch = fresh_base();
         let frame = fetch_media_frame(1, json!({"event_id": "$shot:example.org"}));
-        let pdf = media_reply("application/pdf", "report.pdf", b"%PDF-1.7");
+        let pdf = media_reply(
+            "$shot:example.org",
+            "application/pdf",
+            "report.pdf",
+            b"%PDF-1.7",
+        );
         let long = media_reply(
+            "$shot:example.org",
             "text/plain",
             "log.txt",
             &vec![b'x'; media::INLINE_TEXT_MAX + 1],
@@ -3427,7 +3525,12 @@ mod tests {
         let mut env = SocketEnv::new("fetch-text", Some("reader_agent"));
         let requests = env.serve_once(vec![
             json!({"ok": true, "ops": ["fetch_media"]}),
-            media_reply("text/plain", "notes.txt", b"line one\nline two\n"),
+            media_reply(
+                "$shot:example.org",
+                "text/plain",
+                "notes.txt",
+                b"line one\nline two\n",
+            ),
         ]);
 
         let result = fetch_media_call(json!({"event_id": "$n:example.org"}));
@@ -3457,7 +3560,12 @@ mod tests {
         let pdf = b"%PDF-1.7 stub".as_slice();
         let requests = env.serve_once(vec![
             json!({"ok": true, "ops": ["fetch_media"]}),
-            media_reply("application/pdf", "../../report.pdf", pdf),
+            media_reply(
+                "$shot:example.org",
+                "application/pdf",
+                "../../report.pdf",
+                pdf,
+            ),
         ]);
         let scratch = fresh_base();
         let output = scratch.path().join("report.pdf");
@@ -3505,7 +3613,12 @@ mod tests {
     /// leaves no file behind.
     #[test]
     fn fetch_media_failures_are_reported_and_write_no_file() {
-        let good = media_reply("image/png", "p.png", b"\x89PNG\r\n\x1a\n");
+        let good = media_reply(
+            "$shot:example.org",
+            "image/png",
+            "p.png",
+            b"\x89PNG\r\n\x1a\n",
+        );
         let mut bad_base64 = good.clone();
         bad_base64["data_base64"] = json!("not base64!");
         let mut wrong_size = good.clone();
@@ -3647,7 +3760,7 @@ mod tests {
             .collect();
         let requests = env.serve_once(vec![
             json!({"ok": true, "ops": ["fetch_media"]}),
-            media_reply("image/png", "shot.png", &png),
+            media_reply("$shot:example.org", "image/png", "shot.png", &png),
         ]);
 
         let frame = fetch_media_frame(7, json!({"event_id": "$shot:example.org"}));
@@ -3692,7 +3805,7 @@ mod tests {
         // A daemon that accepts every op.
         let requests = env.serve(|request| match request["op"].as_str().unwrap() {
             "hello" => json!({"ok": true, "ops": []}),
-            "fetch_media" => media_reply("text/plain", "notes.txt", b"notes"),
+            "fetch_media" => media_reply("$shot:example.org", "text/plain", "notes.txt", b"notes"),
             _ => json!({"ok": true}),
         });
         let scratch = tempfile::tempdir().unwrap();

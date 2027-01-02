@@ -107,10 +107,9 @@ recovery_passphrase = "change-me-as-well"
 # touches any mailbox cursor.
 # personas = ["writer_agent", "research_agent", "operator"]
 
-# Unix-domain socket path the daemon listens on for local agent RPC
-# (hello/send/react/redact/create_room/add_to_space/list_rooms/read/check/
-# invite/leave — the full list is `ops` in the hello/status reply — see
-# safehoused/src/rpc.rs). AF_UNIX only, by design — never a TCP listener
+# Unix-domain socket path the daemon listens on for local agent RPC.
+# For the full list of operations, see `ops` in the `hello` and `status` replies
+# (safehoused/src/rpc.rs). AF_UNIX only, by design — never a TCP listener
 # (docs/decisions.md D8). Defaults to "<state_dir>/safehoused.sock" when
 # omitted. For scripts/install.sh, the resulting socket path must be
 # absolute so clients can connect from any working directory. state_dir is
