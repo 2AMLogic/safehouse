@@ -807,9 +807,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn credential_sent_and_delivered_agree() {
-        let dir = env::temp_dir().join(format!("ph-agree-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("pw");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pw");
         let pw = select_password(None, || Ok("0123abcd".into())).unwrap();
         let written = write_password_file(Some(&path), &pw).unwrap();
         let delivered = fs::read_to_string(&written).unwrap();
@@ -818,7 +817,6 @@ mod tests {
         // A retry after a rejection removes the file and may reuse the path.
         fs::remove_file(&written).unwrap();
         write_password_file(Some(&path), &pw).unwrap();
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -954,8 +952,8 @@ mod tests {
 
     #[test]
     fn write_password_file_writes_exclusive_at_0600_and_refuses_existing() {
-        let path = env::temp_dir().join(format!("provision-host-test-{}-a", std::process::id()));
-        let _ = fs::remove_file(&path);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pw");
         let secret = generate_password().unwrap();
         let written = write_password_file(Some(&path), &secret).expect("fresh path must succeed");
         assert_eq!(written, path);
@@ -972,7 +970,6 @@ mod tests {
             "an existing file must be refused, never overwritten"
         );
         assert_eq!(fs::read_to_string(&path).unwrap(), "do not clobber");
-        let _ = fs::remove_file(&path);
     }
 
     #[test]
