@@ -2040,8 +2040,10 @@ async fn transcribe_audio_body(
         transcribe::apply_body(content, &body);
         return None;
     }
-    // A note that had to wait was transcribed already (`deferred.rs`); this
-    // runs the transcriber only if the queue could not take it.
+    // The queue holds backfill through the store write for a ready note.
+    // If it couldn't take the note, keep the same hold here so a waiting
+    // job sees the live outcome when it checks the store (#678).
+    let _until_stored = ready.is_none().then(|| transcriber.hold_backfill());
     let outcome = match ready {
         Some(outcome) => outcome,
         None => {
@@ -4457,20 +4459,36 @@ mod live_transcript_tests {
 
     #[tokio::test]
     async fn a_final_live_failure_is_stored_under_the_event_id() {
+        use futures_util::FutureExt;
+
         let client = offline_client().await;
         let voice = live_voice_notes(&client, None);
         // Twenty minutes, over the 600s cap with no placeholder to trim with:
         // no retry can change that.
         let (event, mut content) = audio_event_lasting(20 * 60 * 1000);
-        transcribe_audio_body(
+        let note = transcribe::audio_note_from_content(&content).unwrap();
+        let mut live = Box::pin(transcribe_audio_body(
             Some(&voice),
             &client,
             &event,
             "!r:example.org",
             &mut content,
             None,
-        )
-        .await;
+        ));
+        // #678: with no queue and no download, the live path first yields
+        // at the store write. Backfill must still wait for that write.
+        assert!(live.as_mut().now_or_never().is_none());
+        let mut backfill = Box::pin(voice.transcriber().transcribe_backfill(
+            &note,
+            async { voice.stored(event.event_id.as_str()).await.is_none() },
+            || async { panic!("downloaded an overlong note") },
+        ));
+        assert!(
+            backfill.as_mut().now_or_never().is_none(),
+            "backfill started before the live outcome was stored"
+        );
+        live.await;
+        assert_eq!(backfill.await, None);
         let body = content["body"].as_str().unwrap().to_owned();
         assert!(body.contains("max_seconds"), "{body}");
         assert_eq!(
@@ -4583,6 +4601,8 @@ mod catch_up_tests {
         stall_send_containing: Option<String>,
         /// Messages the daemon has sent.
         sends: usize,
+        /// Media downloads the daemon has asked for.
+        downloads: usize,
         /// Report [`ROOM`] as left.
         leaving: bool,
         /// Whether `/join` is refused, as it is for an invite the server has
@@ -4957,7 +4977,10 @@ mod catch_up_tests {
                 403,
                 json!({"errcode": "M_FORBIDDEN", "error": "history inaccessible"}),
             ),
-            ("GET", p) if p.contains("/download/") => (200, json!("audio")),
+            ("GET", p) if p.contains("/download/") => {
+                log.lock().unwrap().downloads += 1;
+                (200, json!("audio"))
+            }
             // A backward page ending before `from`, with redactions applied.
             ("GET", p) if p.ends_with("/messages") => {
                 let param = |name: &str| query.split('&').find_map(|kv| kv.strip_prefix(name));
@@ -5046,6 +5069,9 @@ mod catch_up_tests {
         client: Client,
         contexts: HandlerContexts,
         rooms: RoomTracking,
+        /// The `read` backfill queue of a daemon that transcribes. No worker
+        /// runs here: a test takes the jobs and runs them itself.
+        backfill: Option<tokio::sync::mpsc::Receiver<transcripts::BackfillJob>>,
     }
 
     impl Daemon {
@@ -5096,17 +5122,17 @@ mod catch_up_tests {
 
             let mailbox = Mailbox::open(&dir.join("mailbox.sqlite3")).expect("mailbox");
             let registry = Registry::new(personas, mailbox);
-            let transcriber = match voice {
+            let (transcriber, backfill) = match voice {
                 Some(gate) => {
                     let store = TranscriptStore::open(client.clone(), "passphrase")
                         .await
                         .expect("transcript store");
                     let transcriber = Transcriber::open(gate.config()).expect("transcriber");
-                    let (voice, _) = VoiceNotes::new(transcriber, store);
+                    let (voice, backfill) = VoiceNotes::new(transcriber, store);
                     registry.set_voice_notes(voice.clone());
-                    Some(voice)
+                    (Some(voice), Some(backfill))
                 }
-                None => None,
+                None => (None, None),
             };
             let contexts = HandlerContexts {
                 registry,
@@ -5123,6 +5149,7 @@ mod catch_up_tests {
                 client,
                 contexts,
                 rooms,
+                backfill,
             }
         }
 
