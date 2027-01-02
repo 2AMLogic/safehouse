@@ -264,13 +264,13 @@ pub fn spoken_text(body: &str, max_chars: usize) -> String {
         body,
         Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS,
     );
-    let mut out = String::new();
+    let mut spoken = String::with_capacity(max_chars.min(body.len()));
+    let mut remaining = max_chars;
+    let mut pending_space = false;
     for event in parser {
-        match event {
-            Event::Text(t) | Event::Code(t) => out.push_str(&t),
-            // Inline elements that are not words but do separate them: a
-            // line break, a raw `<br>`/`<hr>` tag, a task checkbox, a
-            // footnote marker, a math span.
+        let text = match &event {
+            Event::Text(t) | Event::Code(t) => t.as_ref(),
+            // These elements separate words without adding punctuation.
             Event::SoftBreak
             | Event::HardBreak
             | Event::InlineHtml(_)
@@ -278,59 +278,57 @@ pub fn spoken_text(body: &str, max_chars: usize) -> String {
             | Event::TaskListMarker(_)
             | Event::FootnoteReference(_)
             | Event::InlineMath(_)
-            | Event::DisplayMath(_) => out.push(' '),
-            Event::Rule => sentence_break(&mut out),
-            Event::End(
-                TagEnd::Paragraph
-                | TagEnd::Heading(_)
-                | TagEnd::Item
-                | TagEnd::BlockQuote(_)
-                | TagEnd::List(_),
-            ) => sentence_break(&mut out),
-            Event::End(
+            | Event::DisplayMath(_)
+            | Event::End(
                 TagEnd::CodeBlock
                 | TagEnd::TableCell
                 | TagEnd::TableRow
                 | TagEnd::Table
                 | TagEnd::FootnoteDefinition,
-            ) => out.push(' '),
+            ) => " ",
+            Event::Rule
+            | Event::End(
+                TagEnd::Paragraph
+                | TagEnd::Heading(_)
+                | TagEnd::Item
+                | TagEnd::BlockQuote(_)
+                | TagEnd::List(_),
+            ) => {
+                // A full stop goes before any pending space and counts toward the cap.
+                pending_space = false;
+                if spoken.is_empty() || spoken.ends_with(['.', '!', '?', ':', ';', ',']) {
+                    " "
+                } else {
+                    ". "
+                }
+            }
             // Emphasis, links, images and their ends: nothing to say. An
             // image contributes its alt text (a `Text` event); a link, its
             // label.
-            _ => {}
-        }
-    }
-
-    // Put a single space before each word and skip the leading one.
-    let mut chars = out
-        .split_whitespace()
-        .flat_map(|word| std::iter::once(' ').chain(word.chars()))
-        .skip(1);
-    let mut spoken = String::with_capacity(max_chars.min(out.len()));
-    spoken.extend(chars.by_ref().take(max_chars));
-    // Only back up to the last space if the text exceeds the cap.
-    if chars.next().is_some() {
-        if let Some(at) = spoken.rfind(' ') {
-            spoken.truncate(at);
+            _ => continue,
+        };
+        for ch in text.chars() {
+            // A separator only counts once another word follows, even across events.
+            if ch.is_whitespace() {
+                pending_space = !spoken.is_empty();
+                continue;
+            }
+            if pending_space && remaining > 0 {
+                spoken.push(' ');
+                remaining -= 1;
+                pending_space = false;
+            }
+            if remaining == 0 {
+                if let Some(at) = spoken.rfind(' ') {
+                    spoken.truncate(at);
+                }
+                return spoken;
+            }
+            spoken.push(ch);
+            remaining -= 1;
         }
     }
     spoken
-}
-
-/// End the current sentence: a full stop unless the text already ends in
-/// punctuation, then a space. A paragraph, heading or list item boundary is
-/// a pause to a reader even when the author left no period.
-fn sentence_break(out: &mut String) {
-    let trimmed = out.trim_end();
-    if trimmed.is_empty() {
-        return;
-    }
-    let punctuated = trimmed.ends_with(['.', '!', '?', ':', ';', ',']);
-    out.truncate(trimmed.len());
-    if !punctuated {
-        out.push('.');
-    }
-    out.push(' ');
 }
 
 /// Duration in milliseconds of an Opus-in-Ogg stream, from the last page's
@@ -711,11 +709,15 @@ mod tests {
     fn only_overflow_cuts_back_to_a_space_inside_the_prefix() {
         assert_eq!(spoken_text("one two!", 8), "one two!");
         assert_eq!(spoken_text("one two! three", 8), "one");
+        // The paragraph's full stop is the first character past the cap.
+        assert_eq!(spoken_text("one two", 7), "one");
     }
 
     #[test]
     fn unicode_whitespace_collapses_before_counting_characters() {
         assert_eq!(spoken_text("café\u{2003}\u{a0}au!", 8), "café au!");
+        assert_eq!(spoken_text("café **au!**\u{2003}", 8), "café au!");
+        assert_eq!(spoken_text("one *two*\u{2003}", 8), "one two.");
     }
 
     #[test]
