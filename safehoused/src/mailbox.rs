@@ -539,6 +539,11 @@ pub struct DeferredEvent {
 /// queue exactly when the room holds more than that many events.
 const DEFERRED_EXCEEDS_SQL: &str = "SELECT 1 FROM deferred WHERE room_id = ?1 LIMIT 1 OFFSET ?2";
 
+/// [`Mailbox::check_bounded`]: how many rows persona `?1` holds past `seq`
+/// `?2` — what a page left unread, asked only when the page's own query
+/// cannot say (#727).
+const COUNT_REMAINING_SQL: &str = "SELECT COUNT(*) FROM messages WHERE persona = ?1 AND seq > ?2";
+
 /// The original recipient of an event, including `*` for a broadcast.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreadTarget {
@@ -1224,7 +1229,9 @@ impl Mailbox {
             )
             .context("preparing mailbox query")?;
         let mut used_bytes: usize = 0;
-        let mut first = true;
+        // #727: rows the query has returned, whether or not the budget kept
+        // them. Fewer than `cap` means the query ran out of unread rows.
+        let mut seen = 0_i64;
         let rows = stmt
             .query_map(params![persona, cursor, cap], |row| {
                 // #413, #570: validate every column through the SQL limit,
@@ -1254,13 +1261,12 @@ impl Mailbox {
 
                 // #190: always deliver the first row. Count even excluded
                 // rows so a later, smaller one cannot jump ahead of them.
+                seen += 1;
                 let cost = entry_cost(room_id, event_id, sender, envelope)
                     + matrix.map_or(0, str::len)
                     + redacts.map_or(0, str::len);
                 used_bytes = used_bytes.saturating_add(cost);
-                let keep = first || used_bytes <= max_bytes;
-                first = false;
-                if !keep {
+                if seen > 1 && used_bytes > max_bytes {
                     return Ok(None);
                 }
                 Ok(Some((
@@ -1311,18 +1317,27 @@ impl Mailbox {
             });
         }
 
-        // Rows still unread beyond what this call is about to return — same
-        // "seq > N" shape as the primary query above, anchored to the last
-        // seq actually included (or the original cursor, when `entries` is
-        // empty) so this is correct whether the row cap, the byte budget, or
-        // neither was the limiting factor.
-        let remaining: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM messages WHERE persona = ?1 AND seq > ?2",
+        // Rows still unread beyond what this call is about to return.
+        // #727: a query that ended before its row cap has returned every
+        // unread row this persona has, and the budget kept a prefix of them,
+        // so the rows it left out are exactly the rows left unread. That
+        // needs no second read of the table, and a poll that finds nothing
+        // makes none. A query that filled its cap — a cap of zero is always
+        // full — may have stopped short of the backlog, so count what lies
+        // past the page: the same "seq > N" shape as the primary query
+        // above, anchored to the last seq actually included (or the original
+        // cursor, when `entries` is empty), which is correct whichever of
+        // the row cap and the byte budget was the limiting factor.
+        let remaining: i64 = if seen < cap {
+            seen - entries.len() as i64
+        } else {
+            conn.query_row(
+                COUNT_REMAINING_SQL,
                 params![persona, last_seq.unwrap_or(cursor)],
                 |row| row.get(0),
             )
-            .context("counting remaining unread mailbox rows")?;
+            .context("counting remaining unread mailbox rows")?
+        };
 
         // #364: the token names what this reply covers, for a later `ack`. A
         // reply with no entries covers nothing, so it carries none and moves
@@ -2121,6 +2136,187 @@ mod tests {
             .unwrap();
         assert_eq!(one.len(), 1);
         assert_eq!(one.remaining, 4);
+    }
+
+    thread_local! {
+        /// The SQL of each statement SQLite has started on this thread since
+        /// [`traced_check`] last took the list.
+        static TRACED_SQL: std::cell::RefCell<Vec<String>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// #727: one `check_bounded` call, and whether it counted the rows its
+    /// page left behind with a second read of `messages`. SQLite reports
+    /// each statement as it starts running, which is how a test sees a read
+    /// that changes no answer. A `#[tokio::test]` polls the call on the
+    /// test's own thread, so the per-thread list holds its statements alone.
+    /// Any read of `messages` other than the page and that count panics.
+    async fn traced_check(
+        mailbox: &Mailbox,
+        persona: &str,
+        advance: bool,
+        limit: Option<u32>,
+        max_bytes: usize,
+    ) -> (MailboxCheckResult, bool) {
+        use rusqlite::trace::{TraceEvent, TraceEventCodes};
+        fn record(event: TraceEvent<'_>) {
+            if let TraceEvent::Stmt(_, sql) = event {
+                TRACED_SQL.with_borrow_mut(|traced| traced.push(sql.to_owned()));
+            }
+        }
+        let trace = |mask, on: Option<fn(TraceEvent<'_>)>| async move {
+            mailbox.conn.lock().await.trace_v2(mask, on);
+        };
+        trace(TraceEventCodes::SQLITE_TRACE_STMT, Some(record)).await;
+        let page = mailbox
+            .check_bounded(persona, advance, limit, max_bytes)
+            .await;
+        trace(TraceEventCodes::empty(), None).await;
+
+        let reads: Vec<String> = TRACED_SQL
+            .take()
+            .into_iter()
+            .filter(|sql| sql.contains("FROM messages"))
+            .collect();
+        let recounted = match reads.as_slice() {
+            [page] if page != COUNT_REMAINING_SQL => false,
+            [page, count] if page != COUNT_REMAINING_SQL && count == COUNT_REMAINING_SQL => true,
+            other => panic!("unexpected reads of `messages`: {other:#?}"),
+        };
+        (page.unwrap(), recounted)
+    }
+
+    /// #727: a page whose query ends before its row limit has read every
+    /// unread row, so what it leaves behind is counted from the rows it
+    /// read. Only a page that fills its limit, and so may have stopped short
+    /// of the backlog, asks SQLite to count again — and a limit of zero,
+    /// which reads nothing, is always full.
+    #[tokio::test]
+    async fn remaining_is_recounted_only_when_the_page_fills_its_row_limit() {
+        let mailbox = Mailbox::open_in_memory().unwrap();
+        let bodies: Vec<String> = (0..5).map(|i| format!("msg {i}")).collect();
+        deliver_bodies(&mailbox, "writer_agent", &bodies).await;
+
+        // A zero budget keeps the first row of however many the query reads.
+        for (limit, recount) in [(4, true), (5, true), (6, false)] {
+            let (page, recounted) =
+                traced_check(&mailbox, "writer_agent", false, Some(limit), 0).await;
+            assert_eq!(page.len(), 1, "limit {limit}");
+            assert_eq!(page[0].envelope.body, bodies[0], "limit {limit}");
+            assert_eq!(
+                (page.remaining, page.more_available),
+                (4, true),
+                "limit {limit}"
+            );
+            assert!(page.ack_token.is_some(), "limit {limit}");
+            assert_eq!(recounted, recount, "limit {limit}");
+        }
+
+        let (none, recounted) = traced_check(&mailbox, "writer_agent", false, Some(0), 0).await;
+        assert!(none.is_empty());
+        assert_eq!((none.remaining, none.more_available), (5, true));
+        assert_eq!(none.ack_token, None);
+        assert!(recounted, "a page of no rows has seen none of the backlog");
+    }
+
+    /// #727: a poll that finds nothing asks SQLite once whether the persona
+    /// has unread mail, whether it has never had any or has read it all.
+    /// Another persona's unread mail is not part of the answer.
+    #[tokio::test]
+    async fn an_idle_poll_reads_the_messages_table_once() {
+        async fn assert_idle(mailbox: &Mailbox) {
+            for advance in [false, true] {
+                let (page, recounted) = traced_check(
+                    mailbox,
+                    "writer_agent",
+                    advance,
+                    None,
+                    DEFAULT_CHECK_BYTE_BUDGET,
+                )
+                .await;
+                assert!(page.is_empty(), "advance {advance}");
+                assert_eq!(
+                    (page.remaining, page.more_available, page.ack_token),
+                    (0, false, None),
+                    "advance {advance}"
+                );
+                assert!(!recounted, "advance {advance}");
+            }
+        }
+        let mailbox = Mailbox::open_in_memory().unwrap();
+        deliver_bodies(&mailbox, "research_agent", &["not yours".to_owned()]).await;
+        assert_idle(&mailbox).await;
+
+        deliver_bodies(&mailbox, "writer_agent", &["one".into(), "two".into()]).await;
+        let read = mailbox.check("writer_agent", true, None).await.unwrap();
+        assert_eq!((read.len(), read.remaining), (2, 0));
+        assert_idle(&mailbox).await;
+    }
+
+    /// #727: however `remaining` is counted, it is the unread backlog less
+    /// the page. Every backlog from none to six rows is peeked under every
+    /// row limit up to one past it and under budgets that hold one row, two
+    /// rows and all of them, with twice as much mail for another persona
+    /// filed in between; then one backlog is drained page by page.
+    #[tokio::test]
+    async fn remaining_is_the_backlog_less_the_page_under_every_bound() {
+        // Each row costs about 1.3 KB, so this holds two and not three.
+        const TWO_ROWS: usize = 3000;
+        let body = |i: usize| format!("msg {i} {}", "x".repeat(1000));
+        let mailbox = Mailbox::open_in_memory().unwrap();
+        for unread in 0..=6_usize {
+            let limits = std::iter::once(None).chain((0..=unread as u32 + 1).map(Some));
+            for limit in limits {
+                let cap = limit.unwrap_or(DEFAULT_CHECK_LIMIT) as usize;
+                for (max_bytes, fits) in [(0, 1), (TWO_ROWS, 2), (usize::MAX, unread)] {
+                    let case = format!("{unread} unread, limit {limit:?}, {fits} fit");
+                    let (page, recounted) =
+                        traced_check(&mailbox, "writer_agent", false, limit, max_bytes).await;
+                    let bodies: Vec<_> = page.iter().map(|e| e.envelope.body.clone()).collect();
+                    let expected: Vec<_> = (0..unread.min(cap).min(fits)).map(body).collect();
+                    assert_eq!(bodies, expected, "{case}");
+                    let remaining = (unread - expected.len()) as i64;
+                    assert_eq!(
+                        (page.remaining, page.more_available),
+                        (remaining, remaining > 0),
+                        "{case}"
+                    );
+                    assert_eq!(recounted, unread >= cap, "{case}");
+                }
+            }
+            deliver_bodies(&mailbox, "research_agent", &["theirs".to_owned()]).await;
+            deliver_bodies(&mailbox, "writer_agent", &[body(unread)]).await;
+            deliver_bodies(&mailbox, "research_agent", &["theirs".to_owned()]).await;
+        }
+
+        // Seven unread, read under a row limit of four and a budget of two
+        // rows. The first two pages fill the limit; the third, the fourth
+        // and the empty one after them each reach the end of the backlog.
+        let mut next = 0;
+        for (len, remaining, recount) in [
+            (2, 5, true),
+            (2, 3, true),
+            (2, 1, false),
+            (1, 0, false),
+            (0, 0, false),
+        ] {
+            let (page, recounted) =
+                traced_check(&mailbox, "writer_agent", true, Some(4), TWO_ROWS).await;
+            let bodies: Vec<_> = page.iter().map(|e| e.envelope.body.clone()).collect();
+            let expected: Vec<_> = (next..next + len).map(body).collect();
+            assert_eq!(bodies, expected, "from {next}");
+            assert_eq!(
+                (page.remaining, page.more_available),
+                (remaining, remaining > 0),
+                "from {next}"
+            );
+            assert_eq!(recounted, recount, "from {next}");
+            next += len;
+        }
+
+        // The other persona's mail was never part of any of those counts.
+        let theirs = mailbox.check("research_agent", false, None).await.unwrap();
+        assert_eq!((theirs.len(), theirs.remaining), (14, 0));
     }
 
     /// #601: a check that fails marks nothing read. The store id is the last
