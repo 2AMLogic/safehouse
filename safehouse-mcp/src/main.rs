@@ -985,15 +985,23 @@ fn daemon_call(mut op: Value) -> Result<(Value, Option<String>)> {
 
 /// Writes `value` as one line and flushes it, without building that line
 /// first (#457): an image request already holds up to 14 MB of Base64. The
-/// JSON is formatted through a small buffer, which a string that large
+/// JSON is serialized into a small buffer, which a string that large
 /// bypasses.
 ///
 /// A reply to the MCP client goes out this way too (#596). Formatted straight
 /// into stdout, a room history leaves in writes of a kilobyte at most, which
 /// is all that stream's own line buffer holds.
+///
+/// The serializer writes its bytes into that buffer itself (#783). `{value}`
+/// is the same compact JSON, but every fragment of it goes through a
+/// formatter as text first: a thousand calls for the tool list. A write that
+/// fails comes back from the serializer as the stream's own error.
 fn send_line(writer: &mut impl Write, value: &Value) -> Result<()> {
     let mut out = BufWriter::new(writer);
-    let sent = writeln!(out, "{value}").and_then(|()| out.flush());
+    let sent = serde_json::to_writer(&mut out, value)
+        .map_err(std::io::Error::from)
+        .and_then(|()| out.write_all(b"\n"))
+        .and_then(|()| out.flush());
     // Discard any unsent bytes before Drop can try writing them again.
     let _ = out.into_parts();
     Ok(sent?)
