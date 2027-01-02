@@ -209,11 +209,16 @@ fn assert_kept(password: &str, replies: &[Reply]) {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(output.status.success(), "{output:?}");
     assert!(stdout.contains("treating as success"), "{stdout}");
-    let user_ids: Vec<_> = stdout
+    // After progress messages, only the three fields read by the wrapper remain.
+    let summary: Vec<_> = stdout
         .lines()
-        .filter(|line| line.starts_with("USER_ID="))
+        .skip_while(|line| line.starts_with("provision-host: "))
         .collect();
-    assert_eq!(user_ids, [USER_ID], "{stdout}");
+    assert!(
+        matches!(summary.as_slice(), ["USERNAME=safehoused-t", USER_ID, file]
+            if file.starts_with("PASSWORD_FILE=")),
+        "{stdout}"
+    );
     assert_eq!(handoff.unwrap(), password);
 }
 
