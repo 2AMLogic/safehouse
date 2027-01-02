@@ -19,7 +19,7 @@ use std::{
     process::{Command, Stdio},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -39,6 +39,9 @@ const COLD_START: &str = "cold start, new device";
 
 /// What the daemon prints once its device is signed and its keys are backed up.
 const CROSS_SIGNED: &str = "cross-signed; backup Enabled";
+
+/// How many files `Account::fill_on_login` adds.
+const FILLER_FILES: usize = 20_000;
 
 /// The account the stub logs in.
 const USER: &str = "@safehoused:stub.test";
@@ -83,6 +86,9 @@ struct Homeserver {
 #[derive(Default)]
 struct Account {
     accept_logins: AtomicBool,
+    /// A store to fill with files when a login is accepted. Removing it then
+    /// takes long enough for a start that is also publishing keys to be seen.
+    fill_on_login: OnceLock<PathBuf>,
     /// Every request so far, as `METHOD /last/two` path segments.
     requests: Mutex<Vec<String>>,
     /// The published keys, in the shape `/keys/query` returns them.
@@ -135,6 +141,11 @@ impl Account {
         let answer = match request.as_str() {
             "GET client/versions" => json!({"versions": ["v1.11"]}),
             "POST v3/login" if self.accept_logins.load(Ordering::SeqCst) => {
+                if let Some(store) = self.fill_on_login.get() {
+                    for n in 0..FILLER_FILES {
+                        File::create(store.join(format!("filler-{n}"))).unwrap();
+                    }
+                }
                 json!({"user_id": USER, "access_token": "t", "device_id": "STUB"})
             }
             "POST v3/login" => {
@@ -412,6 +423,7 @@ fn a_login_whose_session_cannot_be_saved_leaves_no_store_either() {
     fs::create_dir(&in_the_way).unwrap();
     let homeserver = Homeserver::start();
     homeserver.accept_logins();
+    homeserver.account.fill_on_login.set(store.clone()).unwrap();
     let config = write_config(dir, &state_dir, &homeserver.url);
 
     let start = safehoused(dir, &config, None);
