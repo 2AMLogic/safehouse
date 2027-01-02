@@ -420,7 +420,7 @@ pub struct RedactionMeta {
 
 /// Result of [`Mailbox::check`]: the entries returned, plus whether a cap
 /// (default or caller-supplied) left more unread rows behind (#188). Derefs
-/// to `Vec<MailboxEntry>` so existing call sites that only care about the
+/// to `[MailboxEntry]` so existing call sites that only care about the
 /// entries (`.len()`, `.is_empty()`, indexing, `.iter()`) don't need to
 /// change; a caller that needs the backlog signal reaches for `.more_available`
 /// / `.remaining` explicitly.
@@ -455,18 +455,10 @@ pub struct MailboxCheckResult {
 }
 
 impl std::ops::Deref for MailboxCheckResult {
-    type Target = Vec<MailboxEntry>;
+    type Target = [MailboxEntry];
 
-    fn deref(&self) -> &Vec<MailboxEntry> {
+    fn deref(&self) -> &[MailboxEntry] {
         &self.entries
-    }
-}
-
-impl std::ops::Index<usize> for MailboxCheckResult {
-    type Output = MailboxEntry;
-
-    fn index(&self, idx: usize) -> &MailboxEntry {
-        &self.entries[idx]
     }
 }
 
