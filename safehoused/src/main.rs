@@ -1914,7 +1914,7 @@ async fn on_message(
     };
     if let Some(egress) = contexts.egress.as_ref().filter(|_| !superseded) {
         let room_id = room.room_id().as_str().to_owned();
-        if let Some(target) = egress::edit_target(&content) {
+        if let Some(target) = envelope::edit_target(&content) {
             if let Err(err) = egress.retract(&room_id, &target).await {
                 eprintln!(
                     "safehoused: egress retract (edit of {target}) in {room_id} failed: {err:#}"
