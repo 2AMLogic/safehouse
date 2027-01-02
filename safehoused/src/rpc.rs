@@ -1730,10 +1730,12 @@ pub(super) async fn read_messages(
         }
         // §7.2: never hand an agent a guessed envelope for a version we
         // don't support — mark it so the agent can surface, not act.
-        let (inbound, addressing) =
-            envelope::from_event_json_with_addressing(&content, sender, &registry.personas, None);
-        match inbound {
-            envelope::Inbound::Envelope(mut env, _unknown_persona) => {
+        match envelope::from_event_json(&content, sender, &registry.personas, None) {
+            envelope::Inbound::Envelope {
+                mut env,
+                addressing,
+                ..
+            } => {
                 // Live delivery skips synthesized voice copies. They remain
                 // readable attachments, but have no human delivery to recover.
                 if matches!(addressing, envelope::Addressing::HumanImplicit)
@@ -4909,7 +4911,7 @@ mod tests {
         assert_eq!(r["envelope"]["in_reply_to"], "request_7");
         assert_eq!(r["envelope"]["x_trace"], x_trace);
 
-        // Unsupported `v`: still refused whole — no `envelope` leaks.
+        // An unsupported version has no envelope or route to recover.
         let r = row(
             "$u",
             json!({"v": 2, "from": "writer_agent", "to": "*", "type": "chat",
@@ -4919,6 +4921,7 @@ mod tests {
         .await;
         assert_eq!(r["unsupported_version"], 2);
         assert!(r.get("envelope").is_none());
+        assert!(r.get("routing").is_none());
 
         // Unknown type: degraded to `chat` with `meta` dropped, extensions kept.
         let r = row(
@@ -5352,7 +5355,7 @@ mod tests {
                 "body": "confirm sources", "x_trace": {"parent": {"id": 7}, "tags": ["a", "b"]},
             }
         });
-        let envelope::Inbound::Envelope(env, _) =
+        let envelope::Inbound::Envelope { env, .. } =
             envelope::from_event_json(&content, "@safehoused-hostb:x", &[], None)
         else {
             panic!("expected Envelope");
