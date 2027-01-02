@@ -621,27 +621,7 @@ mod tests {
     // --- when to speak -----------------------------------------------------
 
     #[test]
-    fn voice_reply_speaks_only_for_a_chat_answering_a_voice_note() {
-        use SpeakWhen::*;
-        assert!(should_speak(VoiceReply, None, true, || true));
-        assert!(!should_speak(VoiceReply, None, true, || false));
-        assert!(!should_speak(VoiceReply, None, false, || true));
-    }
-
-    #[test]
-    fn always_and_explicit_are_scoped_to_chat_unless_the_send_says_otherwise() {
-        use SpeakWhen::*;
-        assert!(should_speak(Always, None, true, || false));
-        assert!(!should_speak(Always, None, false, || false));
-        assert!(!should_speak(Explicit, None, true, || true));
-        // The per-send override wins over the policy, both ways, for any type.
-        assert!(should_speak(Explicit, Some(true), false, || false));
-        assert!(!should_speak(Always, Some(false), true, || true));
-        assert!(!should_speak(VoiceReply, Some(false), true, || true));
-    }
-
-    #[test]
-    fn voice_history_is_looked_up_only_when_it_decides_the_outcome() {
+    fn speech_policy_decides_every_case_and_looks_up_history_only_when_needed() {
         use SpeakWhen::*;
         for when in [VoiceReply, Explicit, Always] {
             for speak in [None, Some(true), Some(false)] {
@@ -653,11 +633,16 @@ mod tests {
                             answers_voice
                         });
                         let case = format!("{when:?} {speak:?} {is_chat} {answers_voice}");
-                        let eligible = when == VoiceReply && speak.is_none() && is_chat;
-                        assert_eq!(lookups, usize::from(eligible), "{case}");
-                        if eligible {
-                            assert_eq!(spoken, answers_voice, "{case}");
-                        }
+                        // The per-send override wins over the policy, both
+                        // ways, for any type. Otherwise only a chat is spoken.
+                        let (expected, expected_lookups) = match (speak, when, is_chat) {
+                            (Some(speak), _, _) => (speak, 0),
+                            (None, Always, true) => (true, 0),
+                            (None, VoiceReply, true) => (answers_voice, 1),
+                            (None, _, _) => (false, 0),
+                        };
+                        assert_eq!(spoken, expected, "{case}");
+                        assert_eq!(lookups, expected_lookups, "{case}");
                     }
                 }
             }
