@@ -310,43 +310,41 @@ static UNKNOWN_TYPES_SEEN: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new())
 /// set: the real tracker is process-global and shared across every test in the
 /// binary, so a test that saturated it would break every other test that
 /// depends on a fresh type being newly noted.
-fn note_unknown_type_in(seen: &mut BTreeSet<String>, kind: &str) -> bool {
+///
+/// Returns the number of types tracked *after* inserting `kind`, or `None` if
+/// nothing was inserted. Each count is therefore returned at most once per set.
+fn note_unknown_type_in(seen: &mut BTreeSet<String>, kind: &str) -> Option<usize> {
     let key = truncate_type(kind);
     if seen.contains(key) {
-        return false;
+        return None;
     }
     // Saturated: stay silent rather than evict. Eviction would let a peer that
     // cycles `type` values re-report the same type forever, which is exactly
     // the flood the cap is here to stop — the first 64 types seen are the ones
     // most likely to be the genuine skew.
     if seen.len() >= MAX_UNKNOWN_TYPES_TRACKED {
-        return false;
+        return None;
     }
     seen.insert(key.to_owned());
-    true
+    Some(seen.len())
 }
 
-/// Record `kind` as an unknown type seen this session; `true` the first time
-/// this process sees it, `false` for every repeat **and** for every new type
-/// once the tracker is full ([`MAX_UNKNOWN_TYPES_TRACKED`]).
+/// Record `kind` as an unknown type seen this session; `Some(count)` the first
+/// time this process sees it, `None` for every repeat **and** for every new
+/// type once the tracker is full ([`MAX_UNKNOWN_TYPES_TRACKED`]).
+///
+/// `count` is the number of distinct types tracked including this one, read
+/// under the same lock as the insertion, so exactly one caller per process can
+/// ever see it reach the cap.
 ///
 /// Never panics: a poisoned lock is recovered rather than propagated, since
 /// the worst case is warning about the same type twice — not a reason to take
 /// the daemon down mid-dispatch.
-pub fn note_unknown_type(kind: &str) -> bool {
+pub fn note_unknown_type(kind: &str) -> Option<usize> {
     let mut seen = UNKNOWN_TYPES_SEEN
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     note_unknown_type_in(&mut seen, kind)
-}
-
-/// How many distinct unknown types this process is currently tracking, for the
-/// one-time "tracker is full" notice.
-fn unknown_types_tracked() -> usize {
-    UNKNOWN_TYPES_SEEN
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .len()
 }
 
 /// The §9 forward-compatibility rule, applied to `kind`: an unrecognized type
@@ -363,7 +361,7 @@ pub fn degrade_unknown_type<'a>(kind: &'a str, context: &str) -> &'a str {
     if KNOWN_TYPES.contains(&kind) {
         return kind;
     }
-    if note_unknown_type(kind) {
+    if let Some(tracked) = note_unknown_type(kind) {
         // Never echo the raw `kind`: it is unvalidated remote input and can be
         // as long as a Matrix event body. One log line stays one log line.
         let shown = truncate_type(kind);
@@ -378,9 +376,10 @@ pub fn degrade_unknown_type<'a>(kind: &'a str, context: &str) -> &'a str {
              This host is likely older than its peer; further {shown:?} \
              envelopes are degraded silently."
         );
-        // Exactly once per process: only a successful note can reach the cap,
-        // and the note that reaches it is the last one ever accepted.
-        if unknown_types_tracked() >= MAX_UNKNOWN_TYPES_TRACKED {
+        // Exactly once per process: `tracked` was counted under the lock that
+        // inserted this type, so only the last note ever accepted can equal the
+        // cap. Re-reading the count here would let concurrent notes both see it.
+        if tracked == MAX_UNKNOWN_TYPES_TRACKED {
             eprintln!(
                 "safehoused: warning: unknown-envelope-type tracker is full \
                  ({MAX_UNKNOWN_TYPES_TRACKED} distinct types this session) — further \
@@ -434,12 +433,17 @@ pub fn render_parts(
     };
     let (from, to) = (display(from), display(to.unwrap_or("*")));
     let mut plain = format!("{from} → {to}");
-    let mut html = format!("<b>{} → {}</b>", html_escape(&from), html_escape(&to));
+    let mut html = String::with_capacity(plain.len() + "<b></b>".len());
+    html.push_str("<b>");
+    push_html_escaped(&from, &mut html);
+    html.push_str(" → ");
+    push_html_escaped(&to, &mut html);
+    html.push_str("</b>");
     if kind != "chat" {
         plain.push_str(" · ");
         plain.push_str(kind);
         html.push_str(" · <i>");
-        html.push_str(&html_escape(kind));
+        push_html_escaped(kind, &mut html);
         html.push_str("</i>");
     }
     let Some(body) = body else {
@@ -478,38 +482,40 @@ pub fn render_parts(
 /// that — [`sanitize_link_event`] applies the same allowlist here, at the
 /// only place that renders.
 ///
-/// The parsed events are collected once, because a colour opener can only be
-/// accepted after its closer has been seen ([`pair_color_tags`]). Everything
-/// after that is one lazy pass straight into the HTML writer.
+/// Only collect events when the body could contain a colour opener. Accepting
+/// one requires looking ahead for its closer ([`pair_color_tags`]).
 fn push_body(body: &str, plain: &mut String, html: &mut String) {
     use pulldown_cmark::{html::push_html, CowStr, Event, Options, Parser};
-    let parsed: Vec<(Event<'_>, std::ops::Range<usize>)> =
-        Parser::new_ext(body, Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES)
-            .into_offset_iter()
-            .collect();
-    let colors = pair_color_tags(&parsed);
+    use std::ops::Range;
 
-    plain.reserve(body.len());
+    let parsed = Parser::new_ext(body, Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES)
+        .into_offset_iter();
     let mut copied_to = 0;
     let mut open_links = Vec::new();
-    let events = parsed
-        .into_iter()
-        .zip(colors)
-        .filter_map(|((event, range), color)| match (event, color) {
-            (Event::InlineHtml(_), Some(markup)) => {
-                // Validated colour wrapper: drop its source from the plain
-                // fallback, and emit the freshly built markup for the HTML.
-                plain.push_str(&body[copied_to..range.start]);
-                copied_to = range.end;
-                Some(Event::InlineHtml(CowStr::from(markup)))
+    let render = |((event, Range { start, end }), color)| match (event, color) {
+        (Event::InlineHtml(_), Some(markup)) => {
+            // Validated colour wrapper: drop its source from the plain
+            // fallback, and emit the freshly built markup for the HTML.
+            if copied_to == 0 {
+                plain.reserve(body.len());
             }
-            (Event::Html(raw) | Event::InlineHtml(raw), _) => Some(Event::Text(raw)),
-            (other, _) => sanitize_link_event(&mut open_links, other),
-        });
+            plain.push_str(&body[copied_to..start]);
+            copied_to = end;
+            Some(Event::InlineHtml(CowStr::from(markup)))
+        }
+        (Event::Html(raw) | Event::InlineHtml(raw), _) => Some(Event::Text(raw)),
+        (other, _) => sanitize_link_event(&mut open_links, other),
+    };
     let body_start = html.len();
-    push_html(html, events);
-    // The closure above fills `plain` as the writer pulls events, so the text
-    // after the last colour wrapper can only be added once the writer is done.
+    if body.contains(COLOR_ATTRIBUTE_PREFIX) {
+        let parsed: Vec<_> = parsed.collect();
+        let colors = pair_color_tags(&parsed);
+        push_html(html, parsed.into_iter().zip(colors).filter_map(render));
+    } else {
+        push_html(html, parsed.map(|item| (item, None)).filter_map(render));
+    }
+    // Append the tail after the writer has pulled every event. With no accepted
+    // tags, this copies the entire body once the parser has been dropped.
     plain.push_str(&body[copied_to..]);
     // The writer ends its last block with a newline. Trim the body alone: the
     // header before it is not this function's to shorten.
@@ -580,11 +586,13 @@ fn parse_color_tag(raw: &str) -> Option<ColorTag<'_>> {
     Some(ColorTag::Open(name, color))
 }
 
+const COLOR_ATTRIBUTE_PREFIX: &str = "data-mx-color=";
+
 /// Exactly one quoted hex colour, with only spaces or tabs around the attribute.
 fn parse_color_attribute(rest: &str) -> Option<&str> {
     let rest = rest
         .trim_start_matches([' ', '\t'])
-        .strip_prefix("data-mx-color=")?;
+        .strip_prefix(COLOR_ATTRIBUTE_PREFIX)?;
     let quote = match rest.as_bytes().first()? {
         b'"' => '"',
         b'\'' => '\'',
@@ -857,22 +865,32 @@ pub fn to_event_content(env: &Envelope, relates_to: Option<Value>) -> Value {
 /// If `content` carries an `m.relates_to` with `rel_type: m.thread`, return
 /// the referenced thread-root event id. `None` means this event either isn't
 /// part of a thread, or — per §2 — is itself the first message of one (its
-/// own event id becomes the root once observed).
-pub fn thread_root_from_content(content: &Value) -> Option<String> {
+/// own event id becomes the root once observed). The id is borrowed from
+/// `content`.
+pub fn thread_root_from_content(content: &Value) -> Option<&str> {
     relation_target(content, "m.thread")
 }
 
 /// The event `content`'s `m.relates_to` names, when its `rel_type` is
 /// `rel_type`.
-fn relation_target(content: &Value, rel_type: &str) -> Option<String> {
+fn relation_target<'a>(content: &'a Value, rel_type: &str) -> Option<&'a str> {
     let relates_to = content.get("m.relates_to")?;
     if relates_to.get("rel_type").and_then(Value::as_str) != Some(rel_type) {
         return None;
     }
-    relates_to
-        .get("event_id")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
+    relates_to.get("event_id").and_then(Value::as_str)
+}
+
+/// The event a native Matrix edit (`m.relates_to.rel_type == "m.replace"`)
+/// names as the one it replaces, whatever else the edit carries. Used to
+/// suppress a pending completion whose source message a human/agent edited
+/// inside the delay window — the same "undo" Element already gives them,
+/// reused rather than inventing a bespoke retract envelope.
+///
+/// The id is the edit sender's claim. Matrix honours an edit only from the
+/// sender of the original; nothing here checks that.
+pub fn edit_target(content: &Value) -> Option<String> {
+    relation_target(content, "m.replace").map(str::to_owned)
 }
 
 /// The event a human's native Matrix edit replaces (§5.4): the target of an
@@ -886,7 +904,7 @@ pub fn correction_target(content: &Value) -> Option<String> {
     if content.get(ENVELOPE_KEY).is_some() {
         return None;
     }
-    relation_target(content, "m.replace")
+    edit_target(content)
 }
 
 /// Read a human's edit as the message it turns its target into (§5.4), in
@@ -908,9 +926,8 @@ pub fn correction_target(content: &Value) -> Option<String> {
 /// content whole. It is still an edit, and its target is still returned.
 ///
 /// `m.new_content` itself stays in `content` as it was sent, and only those
-/// four values are copied out of it. The voice queue downloads an edited note
-/// from the corrected content, and the SDK does not read an `m.replace` as a
-/// message without its replacement.
+/// four values are copied out of it. An edited voice note keeps its outer
+/// message type and media source.
 pub fn apply_correction(content: &mut Value) -> Option<String> {
     let target = correction_target(content)?;
     if replacement(content, "body").is_some_and(Value::is_string) {
@@ -1047,7 +1064,7 @@ pub fn matrix_meta_from_content(content: &Value) -> MatrixMeta {
         mentions,
         formatted_body,
         in_reply_to,
-        thread_root: thread_root_from_content(content),
+        thread_root: thread_root_from_content(content).map(str::to_owned),
         replaces: correction_target(content),
         sender_display_name: None,
         joined_members: None,
@@ -1231,10 +1248,20 @@ pub fn unknown_persona_ack(to: &str, token: &str, personas: &[String]) -> Envelo
     )
 }
 
-fn html_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
+/// Appends `s` to `html` as the content of a text node. Quotes stay literal,
+/// so this must not be used for an attribute value.
+fn push_html_escaped(s: &str, html: &mut String) {
+    let mut rest = s;
+    while let Some(at) = rest.find(['&', '<', '>']) {
+        html.push_str(&rest[..at]);
+        html.push_str(match rest.as_bytes()[at] {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            _ => "&gt;",
+        });
+        rest = &rest[at + 1..];
+    }
+    html.push_str(rest);
 }
 
 #[cfg(test)]
@@ -2006,9 +2033,23 @@ mod tests {
     fn render_nested_link_and_image_close_only_their_own_tag() {
         // #471: the link filter sees one event at a time. The end of a dropped
         // image must not close the kept link around it, and an image that
-        // became a link still closes inside a dropped link. The colour wrapper
-        // and the text after it reach both outputs.
+        // became a link still closes inside a dropped link.
+        let literal =
+            "[<span>![logo](img/logo.png)</span> docs](https://example.org/docs) then more";
+        let with_code = format!("{literal} `data-mx-color=`");
         for (body, plain_body, html_body) in [
+            (
+                // Without a colour attribute the streamed span stays escaped.
+                literal,
+                literal,
+                "<p><a href=\"https://example.org/docs\">&lt;span&gt;logo&lt;/span&gt; docs</a> then more</p>",
+            ),
+            (
+                // The code span triggers pairing but authorizes no markup.
+                with_code.as_str(),
+                with_code.as_str(),
+                "<p><a href=\"https://example.org/docs\">&lt;span&gt;logo&lt;/span&gt; docs</a> then more <code>data-mx-color=</code></p>",
+            ),
             (
                 // Relative image inside an HTTPS link.
                 "[<span data-mx-color=\"#21918c\">![logo](img/logo.png)</span> docs](https://example.org/docs) then more",
@@ -2723,7 +2764,7 @@ mod tests {
             "body": "confirm the source list",
             "m.relates_to": thread_relation("$root", "$latest"),
         });
-        assert_eq!(thread_root_from_content(&content).as_deref(), Some("$root"));
+        assert_eq!(thread_root_from_content(&content), Some("$root"));
     }
 
     #[test]
@@ -2739,6 +2780,48 @@ mod tests {
     fn thread_root_from_content_none_when_absent() {
         let content = json!({ "body": "no relation here" });
         assert!(thread_root_from_content(&content).is_none());
+    }
+
+    #[test]
+    fn edit_target_extracts_replace_relation() {
+        let content = json!({
+            "body": "* edited",
+            "m.relates_to": { "rel_type": "m.replace", "event_id": "$orig" },
+        });
+        assert_eq!(edit_target(&content).as_deref(), Some("$orig"));
+    }
+
+    #[test]
+    fn edit_target_ignores_non_replace_relations() {
+        let thread = json!({
+            "m.relates_to": { "rel_type": "m.thread", "event_id": "$root" },
+        });
+        assert!(edit_target(&thread).is_none());
+        assert!(edit_target(&json!({ "body": "no relation" })).is_none());
+    }
+
+    /// An edit that carries an envelope is still an edit to the feed: only
+    /// the mailbox correction, which the envelope overrides, is not made.
+    #[test]
+    fn edit_target_sees_an_edit_however_it_is_addressed() {
+        let mut enveloped = element_edit("$orig", "ignored");
+        enveloped[ENVELOPE_KEY] =
+            serde_json::to_value(env("writer_agent", "*", "chat", "hi")).unwrap();
+        assert_eq!(edit_target(&enveloped).as_deref(), Some("$orig"));
+        assert!(correction_target(&enveloped).is_none());
+        assert_eq!(
+            correction_target(&element_edit("$orig", "fixed")).as_deref(),
+            Some("$orig")
+        );
+        // Not edits at all: a replacement that names no event, and one whose
+        // target is not a string.
+        for content in [
+            json!({ "m.relates_to": { "rel_type": "m.replace" } }),
+            json!({ "m.relates_to": { "rel_type": "m.replace", "event_id": 42 } }),
+        ] {
+            assert!(edit_target(&content).is_none(), "{content}");
+            assert!(correction_target(&content).is_none(), "{content}");
+        }
     }
 
     #[test]
@@ -3340,20 +3423,20 @@ mod tests {
 
     /// The degrade is diagnosable but not a flood: one warning per unknown
     /// type per session. `note_unknown_type` is the tracker the warning is
-    /// gated on — `true` exactly once per type.
+    /// gated on — `Some` exactly once per type.
     #[test]
     fn unknown_type_warns_once_per_type() {
         // Names are unique to this test: the tracker is process-global, and
         // tests share a process.
         assert_eq!(degrade_unknown_type("warn_once_alpha", "test"), "chat");
         assert!(
-            !note_unknown_type("warn_once_alpha"),
+            note_unknown_type("warn_once_alpha").is_none(),
             "second sighting of the same type must not re-warn"
         );
 
         // Per *type*, not once globally: a different unknown type still warns.
         assert!(
-            note_unknown_type("warn_once_beta"),
+            note_unknown_type("warn_once_beta").is_some(),
             "a distinct unknown type must warn on its first sighting"
         );
 
@@ -3370,7 +3453,7 @@ mod tests {
     fn known_type_is_never_noted_as_unknown() {
         assert_eq!(degrade_unknown_type("handoff", "test"), "handoff");
         assert!(
-            note_unknown_type("handoff"),
+            note_unknown_type("handoff").is_some(),
             "\"handoff\" must not have been recorded by degrade_unknown_type"
         );
     }
@@ -3389,17 +3472,26 @@ mod tests {
     fn unknown_type_tracker_saturates_at_the_cap() {
         let mut seen = BTreeSet::new();
         for i in 0..MAX_UNKNOWN_TYPES_TRACKED {
-            assert!(
+            // Counts run 1..=cap, so only the last accepted type returns the
+            // cap — the condition the one-time "tracker is full" notice uses.
+            assert_eq!(
                 note_unknown_type_in(&mut seen, &format!("skew_type_{i}")),
+                Some(i + 1),
                 "type {i} is within the cap and must be newly noted"
+            );
+            assert_eq!(
+                note_unknown_type_in(&mut seen, &format!("skew_type_{i}")),
+                None,
+                "a repeat of type {i} must not report an insertion"
             );
         }
         assert_eq!(seen.len(), MAX_UNKNOWN_TYPES_TRACKED);
 
         // Full: new types are silently degraded, never tracked, never logged.
         for i in 0..10 {
-            assert!(
-                !note_unknown_type_in(&mut seen, &format!("overflow_type_{i}")),
+            assert_eq!(
+                note_unknown_type_in(&mut seen, &format!("overflow_type_{i}")),
+                None,
                 "past the cap, a new type must not warn"
             );
         }
@@ -3411,7 +3503,7 @@ mod tests {
 
         // A type already tracked still reports "already seen" (not "new") once
         // the set is full — saturation must not resurrect duplicate warnings.
-        assert!(!note_unknown_type_in(&mut seen, "skew_type_0"));
+        assert_eq!(note_unknown_type_in(&mut seen, "skew_type_0"), None);
     }
 
     /// A remote `type` can be as long as a Matrix event body (~64 KiB); only a
@@ -3420,7 +3512,7 @@ mod tests {
     fn unknown_type_tracker_truncates_over_long_types() {
         let huge = "x".repeat(70_000);
         let mut seen = BTreeSet::new();
-        assert!(note_unknown_type_in(&mut seen, &huge));
+        assert_eq!(note_unknown_type_in(&mut seen, &huge), Some(1));
         let stored = seen.iter().next().expect("one entry");
         assert_eq!(
             stored.len(),
@@ -3430,10 +3522,10 @@ mod tests {
 
         // Two over-long types sharing the clamped prefix collapse to one entry
         // — fewer log lines, never more.
-        assert!(!note_unknown_type_in(
-            &mut seen,
-            &format!("{huge}_and_more")
-        ));
+        assert_eq!(
+            note_unknown_type_in(&mut seen, &format!("{huge}_and_more")),
+            None
+        );
         assert_eq!(seen.len(), 1);
     }
 
@@ -3544,6 +3636,19 @@ mod tests {
         let (plain, html) = render_parts("writer_agent", Some("@a<b:x"), "chat", None);
         assert_eq!(plain, "writer-agent → @a<b:x");
         assert_eq!(html, "<b>writer-agent → @a&lt;b:x</b>");
+    }
+
+    #[test]
+    fn render_parts_escapes_every_header_field_exactly_once() {
+        // Adjacent specials, one at each end, an existing entity, literal
+        // quotes, and multi-byte text on both sides of a special.
+        let (plain, html) = render_parts("@<&&>é&→:x", Some("@\"a\"&amp;'b'<>"), "<<&>>", None);
+        assert_eq!(plain, "@<&&>é&→:x → @\"a\"&amp;'b'<> · <<&>>");
+        assert_eq!(
+            html,
+            "<b>@&lt;&amp;&amp;&gt;é&amp;→:x → @\"a\"&amp;amp;'b'&lt;&gt;</b> \
+             · <i>&lt;&lt;&amp;&gt;&gt;</i>"
+        );
     }
 
     #[test]

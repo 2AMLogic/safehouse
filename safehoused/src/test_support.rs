@@ -196,7 +196,7 @@ fn echo_voice_notes(
     // path with a duration placeholder in it would be logged to under another
     // name, and a test asserting that no run happened would pass regardless.
     assert_eq!(
-        render_command(&config, None),
+        render_command(&config),
         config.command,
         "the run log path {runs:?} contains a transcriber placeholder"
     );

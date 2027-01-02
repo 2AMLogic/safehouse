@@ -41,7 +41,7 @@ use serde_json::Value;
 use tokio::task::{AbortHandle, JoinHandle};
 
 use crate::{
-    egress, envelope, fetch_audio, redaction_target, route_timeline_event, stop_waiting_for_key,
+    envelope, fetch_audio, redaction_target, route_timeline_event, stop_waiting_for_key,
     timeline::observe_thread,
     transcribe::{self, AudioNote, LiveGuard, Transcription},
     transcripts::VoiceNotes,
@@ -224,7 +224,7 @@ impl Deferred {
         }
         let target = match kind {
             "m.room.redaction" => redaction_target(raw.json().get()),
-            "m.room.message" => egress::edit_target(&shape.content),
+            "m.room.message" => envelope::edit_target(&shape.content),
             _ => None,
         }
         .filter(|_| deliver);
