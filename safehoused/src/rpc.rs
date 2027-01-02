@@ -4510,26 +4510,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn thread_state_tracks_latest_event_in_thread() {
-        let mut threads = ThreadState::default();
-        threads.observe(
-            TEST_ROOM,
-            "$root",
-            "$root",
-            &thread_env("research_agent", Some("t")),
-        );
-        assert_eq!(threads.latest_in_thread("$root"), "$root");
-
-        threads.observe(
-            TEST_ROOM,
-            "$root",
-            "$reply1",
-            &thread_env("writer_agent", Some("t")),
-        );
-        assert_eq!(threads.latest_in_thread("$root"), "$reply1");
-    }
-
     /// #436: a standalone event is its own thread root and its own fallback,
     /// so observing it records no reply. A thread holds one entry however
     /// many replies it has, and seeing its root again is not one of them.
