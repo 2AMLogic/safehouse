@@ -65,7 +65,13 @@ use std::{
 };
 
 use anyhow::{bail, Context, Result};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
+
+// Only the socket, persona and deadline override belong to the daemon fixture.
+#[cfg(not(test))]
+use std::env as daemon_env;
+#[cfg(test)]
+use tests::daemon_env;
 
 /// Message `type` values this shim can fully construct — the subset of
 /// `safehoused::envelope::KNOWN_TYPES` that needs no field the CLI has no flag
@@ -121,7 +127,7 @@ fn main() -> Result<()> {
     // bare invocation (no args) falls through unchanged to the stdio MCP
     // server below — see AC "no subcommand preserves existing behavior".
     if let Some(sub) = line.sub {
-        if let Some(command) = build_cli_op(sub, line.flags)? {
+        if let Some(command) = build_cli_op(sub, line.fields)? {
             return run_cli(sub, command);
         }
         if !sub.starts_with('-') {
@@ -193,6 +199,9 @@ fn serve_stdio(input: impl BufRead, output: &mut impl Write, temp_dir: &Path) ->
             Ok(v) => v,
             Err(_) => continue,
         };
+        // `msg` owns everything it needs, and a tool call can wait on the daemon
+        // for a long time: do not hold the raw frame beside it (#822).
+        drop(line);
         let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
         // Only a missing id denotes a notification. Echo an explicit null.
         let Some(id) = msg.get("id") else { continue };
@@ -464,10 +473,9 @@ fn count(flag: &str, raw: &str) -> Result<u64> {
         .with_context(|| format!("{flag} must be a non-negative integer, got {raw:?}"))
 }
 
-/// The flags of a command line in the order given: each one's name, what it
-/// does, and its value as borrowed from the command line (empty for a flag
-/// that takes none).
-type Flags<'a> = Vec<(&'a str, Flag, &'a str)>;
+/// What the flags of a command line set: each op field named by a [`Flag`],
+/// with its value already decoded. A repeated flag's last value wins.
+type Fields = Map<String, Value>;
 
 /// A command line, as [`parse_args`] read it.
 struct Parsed<'a> {
@@ -475,8 +483,8 @@ struct Parsed<'a> {
     sub: Option<&'a str>,
     /// `--help` or `--version`, if the command line asks for one.
     request: Option<Request>,
-    /// The flags after the first word, or what is wrong with them.
-    flags: Result<Flags<'a>>,
+    /// What the flags after the first word set, or what is wrong with them.
+    fields: Result<Fields>,
 }
 
 /// The one reading of the command line (#648), left to right. It touches
@@ -502,7 +510,7 @@ fn parse_args(args: &[String]) -> Parsed<'_> {
     let sub = args.next();
     let sub_name = sub.unwrap_or_default();
     let mut request = sub.and_then(Request::named);
-    let mut flags = Vec::new();
+    let mut fields = Fields::new();
     // Kept rather than returned: a later word can still be a request.
     let mut mistake = None;
     while let Some(arg) = args.next() {
@@ -514,69 +522,73 @@ fn parse_args(args: &[String]) -> Parsed<'_> {
             mistake.get_or_insert_with(|| anyhow::anyhow!("{sub_name}: unknown argument {arg:?}"));
             continue;
         };
-        let mut value = "";
-        if matches!(kind, Flag::Text(_) | Flag::Count(_)) {
-            let Some(given) = args.next() else {
-                mistake.get_or_insert_with(|| anyhow::anyhow!("{arg} requires a value"));
-                break;
-            };
-            if let Some(asked) = Request::named(given) {
-                let asked = match asked {
-                    Request::Help => "help",
-                    Request::Version => "the version",
+        let (field, value) = match kind {
+            Flag::Default => continue,
+            Flag::Set(field, on) => (field, json!(on)),
+            Flag::Text(field) | Flag::Count(field) => {
+                let Some(given) = args.next() else {
+                    mistake.get_or_insert_with(|| anyhow::anyhow!("{arg} requires a value"));
+                    break;
                 };
-                let flags = Err(anyhow::anyhow!(
-                    "{sub_name}: {arg} cannot take {given:?} as its value, because that \
-                     word asks for {asked}; nothing was run"
-                ));
-                return Parsed {
-                    sub,
-                    request: None,
-                    flags,
-                };
+                if let Some(asked) = Request::named(given) {
+                    let asked = match asked {
+                        Request::Help => "help",
+                        Request::Version => "the version",
+                    };
+                    let fields = Err(anyhow::anyhow!(
+                        "{sub_name}: {arg} cannot take {given:?} as its value, because that \
+                         word asks for {asked}; nothing was run"
+                    ));
+                    return Parsed {
+                        sub,
+                        request: None,
+                        fields,
+                    };
+                }
+                if let Flag::Count(_) = kind {
+                    // Every occurrence must be a number, not only the last.
+                    match count(arg, given) {
+                        Ok(number) => (field, json!(number)),
+                        Err(err) => {
+                            mistake.get_or_insert(err);
+                            continue;
+                        }
+                    }
+                } else {
+                    (field, json!(given))
+                }
             }
-            value = given;
-        }
-        if let Flag::Count(_) = kind {
-            if let Err(err) = count(arg, value) {
-                mistake.get_or_insert(err);
-            }
-        }
-        flags.push((arg, kind, value));
+        };
+        fields.insert(field.to_owned(), value);
     }
-    let flags = mistake.map_or(Ok(flags), Err);
+    let fields = mistake.map_or(Ok(fields), Err);
     Parsed {
         sub,
         request,
-        flags,
+        fields,
     }
 }
 
-/// Builds a CLI subcommand from its flags as [`parse_args`] read them.
+/// Builds a CLI subcommand from the fields [`parse_args`] read its flags into.
 /// Returns `Ok(None)` when `sub` isn't a recognized subcommand name, signaling
 /// the caller to fall through to stdio-MCP-server mode instead. Never opens
 /// the socket — the unit tests below exercise this directly, no daemon
 /// required — but `send-image` reads its file and `fetch-media` looks at its
 /// `--output` path here, so `main` calls this only once the firewall has let
 /// the invocation through.
-fn build_cli_op(sub: &str, flags: Result<Flags<'_>>) -> Result<Option<CliCommand>> {
+fn build_cli_op(sub: &str, fields: Result<Fields>) -> Result<Option<CliCommand>> {
     let apply_flags = |mut op: Value, required: &[&str]| -> Result<Value> {
         // Only a recognized subcommand reports flag errors.
-        let flags = flags?;
-        // A repeated flag's last value wins.
-        for &(flag, kind, value) in &flags {
-            match kind {
-                Flag::Text(field) => op[field] = json!(value),
-                Flag::Count(field) => op[field] = json!(count(flag, value)?),
-                Flag::Set(field, on) => op[field] = json!(on),
-                Flag::Default => {}
-            }
-        }
+        let fields = fields?;
         for &needed in required {
-            anyhow::ensure!(
-                flags.iter().any(|&(flag, ..)| flag == needed),
-                "{sub}: {needed} is required"
-            );
+            let given = match flag_kind(sub, needed) {
+                Some(Flag::Text(field) | Flag::Count(field)) => fields.contains_key(field),
+                _ => false,
+            };
+            anyhow::ensure!(given, "{sub}: {needed} is required");
+        }
+        for (field, value) in fields {
+            op[field] = value;
         }
         Ok(op)
     };
@@ -598,7 +610,7 @@ fn build_cli_op(sub: &str, flags: Result<Flags<'_>>) -> Result<Option<CliCommand
         }
         "send-image" => {
             let args = apply_flags(json!({}), &[])?;
-            send_image::build_op(&args)?
+            send_image::build_op(args)?
         }
         // `check` inverts the MCP tool's default: run bare, this is always a
         // stateless peek (no cursor advance). Advancing the persona's mailbox
@@ -821,7 +833,7 @@ fn handle_tool_call(mut msg: Value, temp_dir: &Path) -> Result<Response> {
                 "speak",
             ],
         ),
-        "safehouse_send_image" => match send_image::build_op(&args) {
+        "safehouse_send_image" => match send_image::build_op(args) {
             Ok(op) => op,
             Err(err) => return Ok(tool_error(err)),
         },
@@ -916,11 +928,11 @@ fn daemon_call(mut op: Value) -> Result<(Value, Option<String>)> {
             bail!("{op_name} `{field}` must be a string");
         }
     }
-    let socket = env::var("SAFEHOUSED_SOCKET").context("SAFEHOUSED_SOCKET must be set")?;
+    let socket = daemon_env::var("SAFEHOUSED_SOCKET").context("SAFEHOUSED_SOCKET must be set")?;
     let persona = if op_name == "status" {
         None
     } else {
-        Some(env::var("SAFEHOUSE_PERSONA").context("SAFEHOUSE_PERSONA must be set")?)
+        Some(daemon_env::var("SAFEHOUSE_PERSONA").context("SAFEHOUSE_PERSONA must be set")?)
     };
     let deadline = deadline::Deadline::for_op(&op)?;
     let stream = deadline
@@ -1181,7 +1193,7 @@ mod tests {
     /// as `main` does either side of the firewall.
     fn cli_command(sub: &str, flags: &[&str]) -> Result<Option<CliCommand>> {
         let line = args(&[&[sub], flags].concat());
-        build_cli_op(sub, parse_args(&line).flags)
+        build_cli_op(sub, parse_args(&line).fields)
     }
 
     /// The op [`cli_command`] builds for a word that is a subcommand.
@@ -1237,6 +1249,53 @@ mod tests {
     }
 
     #[test]
+    fn the_last_of_a_repeated_limit_wins_but_every_one_must_be_a_number() {
+        // One past the largest `u64`.
+        let too_big = "18446744073709551616";
+        for (sub, defaults) in [
+            ("read", json!({"op": "read"})),
+            ("check", json!({"op": "check", "peek": true})),
+        ] {
+            let max = u64::MAX.to_string();
+            for (last, number) in [("7", 7), (max.as_str(), u64::MAX)] {
+                let mut expected = defaults.clone();
+                expected["limit"] = json!(number);
+                let op = cli_op(sub, &["--limit", "5", "--limit", last]).unwrap();
+                assert_eq!(op, expected, "{sub} {last}");
+            }
+            for bad in ["many", "-1", "", too_big] {
+                for limits in [[bad, "7"], ["7", bad]] {
+                    let flags = ["--limit", limits[0], "--limit", limits[1]];
+                    let err = cli_op(sub, &flags).unwrap_err();
+                    assert_eq!(
+                        err.to_string(),
+                        format!("--limit must be a non-negative integer, got {bad:?}")
+                    );
+                    // The reason the number was refused is kept beneath it.
+                    let cause = err.downcast_ref::<std::num::ParseIntError>();
+                    assert_eq!(cause, bad.parse::<u64>().as_ref().err(), "{sub} {flags:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_first_missing_flag_is_the_one_reported() {
+        for (sub, needed) in [
+            ("send", "--to"),
+            ("invite", "--room"),
+            ("leave", "--room"),
+            ("fetch-media", "--event-id"),
+        ] {
+            let err = cli_command(sub, &[]).unwrap_err().to_string();
+            assert_eq!(err, format!("{sub}: {needed} is required"));
+        }
+        // An empty value is still a value.
+        let op = cli_op("send", &["--to", "", "--body", ""]).unwrap();
+        assert_eq!(op, json!({"op": "send", "to": "", "body": ""}));
+    }
+
+    #[test]
     fn every_subcommand_words_a_flag_mistake_the_same_way() {
         let err = |sub: &str, flags: &[&str]| cli_command(sub, flags).unwrap_err().to_string();
         assert_eq!(
@@ -1287,7 +1346,7 @@ mod tests {
     fn read(line: &[&str]) -> (Option<Request>, Result<(), String>) {
         let line = args(line);
         let parsed = parse_args(&line);
-        let flags = parsed.flags.map(drop).map_err(|err| err.to_string());
+        let flags = parsed.fields.map(drop).map_err(|err| err.to_string());
         (parsed.request, flags)
     }
 
@@ -1870,36 +1929,57 @@ mod tests {
 
     // ---- `status` needs no persona (#300) ---------------------------------
 
-    /// Serializes the tests that touch the process-wide environment
-    /// `daemon_call` reads: the harness runs tests on parallel threads and
-    /// `env` is global.
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    /// `daemon_call` reads all three settings before spawning the connect
+    /// thread. An invalid inherited timeout would fail the call before it
+    /// could reach either kind of fixture (#725).
+    pub(super) mod daemon_env {
+        use std::{cell::RefCell, env::VarError, ffi::OsString};
 
-    /// The process-wide state one socket test touches: `SAFEHOUSED_SOCKET`
-    /// and `SAFEHOUSE_PERSONA`, plus the fixture's socket file and the worker
-    /// that [`SocketEnv::serve`] or [`SocketEnv::serve_once`] starts. All of
-    /// it is cleared again on drop, so a failed assertion can't strand any of
-    /// it for the next test.
+        thread_local! {
+            pub(super) static SOCKET: RefCell<Option<OsString>> = const { RefCell::new(None) };
+            pub(super) static PERSONA: RefCell<Option<OsString>> = const { RefCell::new(None) };
+        }
+
+        pub fn var_os(name: &str) -> Option<OsString> {
+            match name {
+                "SAFEHOUSED_SOCKET" => SOCKET.with_borrow(Clone::clone),
+                "SAFEHOUSE_PERSONA" => PERSONA.with_borrow(Clone::clone),
+                crate::deadline::ENV_VAR => None,
+                _ => panic!("unexpected daemon setting {name}"),
+            }
+        }
+
+        pub fn var(name: &str) -> Result<String, VarError> {
+            var_os(name)
+                .ok_or(VarError::NotPresent)?
+                .into_string()
+                .map_err(VarError::NotUnicode)
+        }
+    }
+
+    /// Limit the number of file descriptors used by parallel socket tests.
+    static SOCKET_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Owns this thread's settings, the socket file and the worker started by
+    /// [`SocketEnv::serve`] or [`SocketEnv::serve_once`]. Cleans up all three
+    /// on drop, even if a test assertion fails.
     struct SocketEnv {
         socket: PathBuf,
         worker: Option<JoinHandle<()>>,
-        _env: MutexGuard<'static, ()>,
+        _lock: MutexGuard<'static, ()>,
     }
 
     impl SocketEnv {
         fn new(tag: &str, persona: Option<&str>) -> Self {
-            let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let lock = SOCKET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let socket =
                 env::temp_dir().join(format!("safehouse-mcp-{tag}-{}.sock", std::process::id()));
-            env::set_var("SAFEHOUSED_SOCKET", &socket);
-            match persona {
-                Some(p) => env::set_var("SAFEHOUSE_PERSONA", p),
-                None => env::remove_var("SAFEHOUSE_PERSONA"),
-            }
+            daemon_env::SOCKET.set(Some(socket.clone().into_os_string()));
+            daemon_env::PERSONA.set(persona.map(Into::into));
             Self {
                 socket,
                 worker: None,
-                _env: lock,
+                _lock: lock,
             }
         }
 
@@ -2001,8 +2081,8 @@ mod tests {
                     _ => Ok(worker.join()),
                 }
             });
-            env::remove_var("SAFEHOUSED_SOCKET");
-            env::remove_var("SAFEHOUSE_PERSONA");
+            daemon_env::SOCKET.set(None);
+            daemon_env::PERSONA.set(None);
             let _ = std::fs::remove_file(&self.socket);
             // A test that is already failing reports its own panic. A second
             // one from here would abort the whole run.
@@ -2015,6 +2095,57 @@ mod tests {
                 Some(Ok(Ok(()))) | None => {}
             }
         }
+    }
+
+    #[test]
+    fn socket_settings_are_local_to_the_fixture_thread() {
+        const NAMES: [&str; 3] = ["SAFEHOUSED_SOCKET", "SAFEHOUSE_PERSONA", deadline::ENV_VAR];
+        let inherited = NAMES.map(env::var_os);
+        let settings = || NAMES.map(daemon_env::var_os);
+        let unset = [None, None, None];
+
+        for fails in [false, true] {
+            let outcome = std::panic::catch_unwind(|| {
+                let fixture = SocketEnv::new("settings", Some("reader_agent"));
+                assert_eq!(
+                    settings(),
+                    [
+                        Some(fixture.socket.clone().into_os_string()),
+                        Some("reader_agent".into()),
+                        None,
+                    ]
+                );
+                assert_eq!(NAMES.map(env::var_os), inherited);
+                assert_eq!(std::thread::spawn(settings).join().unwrap(), unset);
+                assert!(!fails, "a failed assertion");
+            });
+            assert_eq!(outcome.is_err(), fails);
+            assert_eq!(settings(), unset);
+            assert_eq!(NAMES.map(env::var_os), inherited);
+        }
+    }
+
+    /// #725: exercise cleanup and a real handshake with all three variables
+    /// set, without changing the environment of other tests in this process.
+    #[test]
+    fn socket_tests_ignore_inherited_daemon_settings() {
+        let child = std::process::Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::socket_settings_are_local_to_the_fixture_thread",
+                "tests::read_still_requires_an_accepted_handshake",
+            ])
+            .env("SAFEHOUSED_SOCKET", "/dev/null")
+            .env("SAFEHOUSE_PERSONA", "inherited")
+            .env(deadline::ENV_VAR, "invalid")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            child.status.success() && stdout.contains("2 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&child.stderr)
+        );
     }
 
     /// #576: the worker ends with its guard, and with it the listener and the
@@ -2903,6 +3034,44 @@ mod tests {
                 "cli={cli}: {held} bytes held while waiting for the ack"
             );
         }
+    }
+
+    /// A tool call can wait on the daemon for the whole deadline. By then its
+    /// arguments have been moved into the request, and the frame they were
+    /// parsed from is not held beside them (#822).
+    #[test]
+    fn a_tool_call_awaiting_the_daemon_does_not_hold_its_raw_frame() {
+        const BODY: usize = 256 * 1024;
+        let mut env = SocketEnv::new("frame-held", Some("writer_agent"));
+        let held_at_send = Arc::new(Mutex::new(None));
+        let seen = held_at_send.clone();
+        env.serve(move |req| match req["op"].as_str().unwrap() {
+            "hello" => json!({"ok": true}),
+            // The shim has sent this and now only waits for the answer.
+            "send" => {
+                assert_eq!(req["body"].as_str().unwrap().len(), BODY);
+                *seen.lock().unwrap() = Some(held());
+                json!({"ok": true, "event_id": "$sent:x"})
+            }
+            other => panic!("unexpected op {other}"),
+        });
+        let frame = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": "safehouse_send",
+            "arguments": {"to": ["*"], "body": "b".repeat(BODY)},
+        }})
+        .to_string();
+        let mut out = Vec::new();
+
+        held_while(|| serve_stdio(frame.as_bytes(), &mut out, &env::temp_dir())).unwrap();
+
+        let reply: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+        let held = held_at_send.lock().unwrap().expect("the message is sent");
+        // The request keeps one copy of the body. The frame would be a second.
+        assert!(
+            held < (BODY + BODY / 2) as isize,
+            "{held} bytes held while waiting for the reply"
+        );
     }
 
     #[test]

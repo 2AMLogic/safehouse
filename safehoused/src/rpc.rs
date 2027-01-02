@@ -93,6 +93,29 @@ const OPS: &[&str] = &[
     "ack",
 ];
 
+/// Adds the capability fields that an accepted `hello` and every `status`
+/// reply both carry. Both replies are built through here, so a field added
+/// for one cannot be left out of the other:
+///
+/// - `known_types` (#95): the envelope `type`s this build knows. A caller
+///   newer than this daemon can see the skew up front instead of inferring
+///   it from a message that came back degraded, or from a log line on
+///   someone else's host.
+/// - `version` (#101): see [`DAEMON_VERSION`].
+/// - `ops` (#220): see [`OPS`].
+/// - `max_file_bytes` (#388): see [`file::MAX_FILE_BYTES`].
+///
+/// They are additions to the *local socket* replies only: the Matrix wire
+/// format is untouched, and a caller that ignores them behaves as it did
+/// before they existed.
+fn with_capabilities(mut reply: Value) -> Value {
+    reply["known_types"] = json!(envelope::KNOWN_TYPES);
+    reply["version"] = json!(DAEMON_VERSION);
+    reply["ops"] = json!(OPS);
+    reply["max_file_bytes"] = json!(file::MAX_FILE_BYTES);
+    reply
+}
+
 /// The longest reaction `key` the `react` op accepts, in UTF-8 bytes (#220):
 /// room for a single emoji — including multi-codepoint ones like a flag or a
 /// skin-toned hand (8 bytes each) — or a short word, and nothing that could
@@ -658,7 +681,12 @@ impl Registry {
         let last_event = secs_ago(*self.last_event_received_at.lock().unwrap());
         let last_sync = secs_ago(*self.last_sync_completed_at.lock().unwrap());
         let retry = *self.retry_state.lock().unwrap();
-        json!({
+        // The capability fields are the ones an accepted `hello` carries.
+        // `status` is the one op that needs no persona, so "connected, but
+        // which types does it know?" and "is this host on a stale build?"
+        // are answerable by a healthcheck, not only by an agent that has
+        // already handshaked.
+        with_capabilities(json!({
             "ok": true,
             "connected": retry.is_none(),
             "last_event_received_secs_ago": last_event,
@@ -667,21 +695,7 @@ impl Registry {
             "undecryptable_waiting": self.undecryptable_waiting.load(std::sync::atomic::Ordering::Relaxed),
             "retry_attempt": retry.map(|r| r.attempt),
             "retry_backoff_secs": retry.map(|r| r.backoff_secs),
-            // #95: same advertisement as the `hello` reply, on the one op that
-            // needs no persona — so "connected, but which types does it know?"
-            // is answerable by a healthcheck, not only by an agent that has
-            // already handshaked.
-            "known_types": envelope::KNOWN_TYPES,
-            // #101: same rationale as `known_types` above, but for the
-            // running binary's own version rather than its envelope-type
-            // vocabulary — lets a healthcheck answer "is this host on a
-            // stale build" without needing `hello` first.
-            "version": DAEMON_VERSION,
-            // #220: the ops this build answers, as in the `hello` reply.
-            "ops": OPS,
-            // #388: the `send_file`/`fetch_file` size limit, in bytes.
-            "max_file_bytes": file::MAX_FILE_BYTES,
-        })
+        }))
     }
 
     /// Record that an unsupported-version envelope from `sender` at `version`
@@ -955,31 +969,11 @@ async fn handle_conn(stream: UnixStream, client: Client, registry: Arc<Registry>
 
                 let mut reply = if op == "hello" {
                     match registry.register_push(&req, &tx, &mut registration) {
-                        Ok(()) => {
-                            json!({
-                                "ok": true,
-                                "user_id": client.user_id().map(|u| u.to_string()),
-                                "device_id": client.device_id().map(|d| d.to_string()),
-                                // #95: advertise the envelope `type`s this
-                                // build knows, so a newer caller can detect
-                                // skew at handshake instead of inferring it
-                                // from a degraded message (or a log line on
-                                // someone else's host). Purely additive to
-                                // the *local socket* reply — the Matrix wire
-                                // format is untouched, and a caller that
-                                // ignores this field behaves exactly as
-                                // before.
-                                "known_types": envelope::KNOWN_TYPES,
-                                // #101: the running binary's own version —
-                                // see `DAEMON_VERSION`'s doc comment.
-                                "version": DAEMON_VERSION,
-                                // #220: the ops this build answers — see
-                                // `OPS`'s doc comment.
-                                "ops": OPS,
-                                // #388: see `file::MAX_FILE_BYTES`.
-                                "max_file_bytes": file::MAX_FILE_BYTES,
-                            })
-                        }
+                        Ok(()) => with_capabilities(json!({
+                            "ok": true,
+                            "user_id": client.user_id().map(|u| u.to_string()),
+                            "device_id": client.device_id().map(|d| d.to_string()),
+                        })),
                         Err(e) => json!({"ok": false, "error": e.to_string()}),
                     }
                 } else if op == "status" {
@@ -1603,17 +1597,23 @@ async fn handle_op(
                 .mailbox
                 .check(persona, !check.peek, check.limit)
                 .await?;
+            // #435: the entries serialize into the reply as they are, once.
+            // #723: each entry is consumed here, so its decoded body and
+            // extensions are released as soon as their JSON exists rather
+            // than held beside a JSON copy of the whole page.
+            // `MailboxEntry`'s `Serialize` is the entry shape: `room_id`,
+            // `event_id`, `sender`, `envelope`, then `matrix` (#194,
+            // envelope-v1 §7a) only when the event carried metadata, and
+            // `redaction` (#229, §7b) only on a redaction notification —
+            // control data the client acts on (remove its archived copy of
+            // `(room_id, redaction.redacts)`).
+            let mut messages = Vec::with_capacity(result.entries.len());
+            for entry in result.entries {
+                messages.push(json!(entry));
+            }
             let mut reply = json!({
                 "ok": true,
                 "advanced": !check.peek,
-                // #435: the entries serialize into the reply as they are,
-                // once. `MailboxEntry`'s `Serialize` is the entry shape:
-                // `room_id`, `event_id`, `sender`, `envelope`, then `matrix`
-                // (#194, envelope-v1 §7a) only when the event carried
-                // metadata, and `redaction` (#229, §7b) only on a redaction
-                // notification — control data the client acts on (remove
-                // its archived copy of `(room_id, redaction.redacts)`).
-                "messages": result.entries,
                 // #188: tells a context-bounded caller whether a cap (default
                 // or explicit `limit`) left unread mail behind, so it can
                 // choose to call `check` again rather than assume the
@@ -1628,6 +1628,9 @@ async fn handle_op(
                 // that reports it clears it. Documented in envelope-v1 §7d.
                 "evicted_unread": result.evicted_unread,
             });
+            // #465: the finished rows move into the reply, as `read`'s do.
+            // `json!` would serialize them into a second tree.
+            reply["messages"] = Value::Array(messages);
             // #364: what `ack` takes; absent when there are no messages.
             if let Some(token) = result.ack_token {
                 reply["ack_token"] = json!(token);
@@ -1664,10 +1667,11 @@ async fn handle_op(
 /// #465: the events are the caller's own parsed copy, handed over. Each row
 /// is built from its event's `content` in place rather than from a copy of
 /// it. #582: every event given becomes a row. Nothing is filtered here, so a
-/// page goes through `read_page` first.
+/// page goes through `read_page` first. #819: each event is dropped once its
+/// row is built, so none is still held while the mailbox is asked.
 pub(super) async fn read_messages(
     room_id: &str,
-    mut events: Vec<Value>,
+    events: Vec<Value>,
     own: &str,
     registry: &Registry,
 ) -> Result<Vec<Value>> {
@@ -1684,13 +1688,13 @@ pub(super) async fn read_messages(
     };
     let mut messages = Vec::with_capacity(events.len());
     let mut missing_recipients = Vec::new();
-    for parsed in &mut events {
+    for mut parsed in events {
         let mut content = parsed
             .get_mut("content")
             .map(Value::take)
             .unwrap_or_default();
         // The event is only read from here on.
-        let parsed: &Value = parsed;
+        let parsed = &parsed;
         let sender = parsed.get("sender").and_then(Value::as_str).unwrap_or("");
         // #308: a human's edit is read as the message it turns its target
         // into, before anything below looks at the body, exactly as live
@@ -1729,10 +1733,12 @@ pub(super) async fn read_messages(
         }
         // §7.2: never hand an agent a guessed envelope for a version we
         // don't support — mark it so the agent can surface, not act.
-        let (inbound, addressing) =
-            envelope::from_event_json_with_addressing(&content, sender, &registry.personas, None);
-        match inbound {
-            envelope::Inbound::Envelope(mut env, _unknown_persona) => {
+        match envelope::from_event_json(&content, sender, &registry.personas, None) {
+            envelope::Inbound::Envelope {
+                mut env,
+                addressing,
+                ..
+            } => {
                 // Live delivery skips synthesized voice copies. They remain
                 // readable attachments, but have no human delivery to recover.
                 if matches!(addressing, envelope::Addressing::HumanImplicit)
@@ -1745,7 +1751,7 @@ pub(super) async fn read_messages(
                     if let Some(to) = source_id.and_then(|id| threads.recipient_of(room_id, id)) {
                         env.to = to;
                     } else if replaces.is_none() {
-                        missing_recipients.push((messages.len(), event_id));
+                        missing_recipients.push(messages.len());
                     }
                 }
                 obj.insert("envelope".into(), serde_json::to_value(env)?);
@@ -1759,13 +1765,16 @@ pub(super) async fn read_messages(
 
     // Batch cache misses so the mailbox scans the room's saved thread
     // targets once, keeping those of these events, before checking retained
-    // deliveries by event id.
-    let saved = registry
-        .recorded_thread_targets(room_id, missing_recipients.iter().filter_map(|(_, id)| *id))
-        .await;
-    for (index, event_id) in missing_recipients {
+    // deliveries by event id. The ids are read back from the rows (#819); a
+    // row whose id is absent or no string has nothing to look up.
+    let missing_ids = missing_recipients
+        .iter()
+        .filter_map(|&index| messages[index]["event_id"].as_str());
+    let saved = registry.recorded_thread_targets(room_id, missing_ids).await;
+    for index in missing_recipients {
         let row = &mut messages[index];
-        if let Some(target) = event_id.and_then(|id| saved.get(id)) {
+        let target = row["event_id"].as_str().and_then(|id| saved.get(id));
+        if let Some(target) = target {
             row["envelope"]["to"] = json!(target.persona);
         } else if row.get("thread_root").is_some() {
             // No record places this reply. A main-timeline row is already
@@ -1799,10 +1808,7 @@ fn read_page(events: impl IntoIterator<Item = Value>) -> (Vec<Value>, u64) {
         match event.get("type").and_then(Value::as_str) {
             Some("m.room.message") => messages.push(event),
             Some("m.room.encrypted") => {
-                let unredacted = event
-                    .get("unsigned")
-                    .and_then(|u| u.get("redacted_because"))
-                    .is_none();
+                let unredacted = !crate::has_redaction_marker(&event);
                 let annotation = event
                     .get("content")
                     .and_then(|c| c.get("m.relates_to"))
@@ -2333,11 +2339,7 @@ impl ReactionScan {
             }
         }
 
-        if event
-            .get("unsigned")
-            .and_then(|u| u.get("redacted_because"))
-            .is_some()
-        {
+        if crate::has_redaction_marker(&event) {
             return;
         }
         let Some(event_id) = take_string(&mut event, "event_id") else {
@@ -3056,63 +3058,64 @@ mod tests {
             .contains("requires persona"));
     }
 
-    /// #95: the handshake advertises the type vocabulary, so a caller newer
-    /// than this daemon can see the skew up front instead of inferring it from
-    /// a message that came back degraded.
+    /// `status`, asked before any `hello` so that a healthcheck can read it,
+    /// and an accepted `hello` advertise the same capabilities: the envelope
+    /// type vocabulary (#95), the running binary's version (#101), every op
+    /// this build answers (#220) and the file size limit (#388). Each is
+    /// compared whole, so one reply cannot lose an entry the other keeps.
     #[tokio::test]
-    async fn hello_advertises_known_types() {
+    async fn status_and_hello_advertise_the_same_capabilities() {
         let (mut write, mut read, _registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
-        send(
-            &mut write,
-            json!({"op": "hello", "persona": "writer_agent"}),
-        )
-        .await;
-        let reply = recv(&mut read).await;
-        assert_eq!(reply["known_types"], json!(envelope::KNOWN_TYPES));
-        assert!(reply["known_types"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("digest")));
-    }
+        let status = call(&mut write, &mut read, json!({"op": "status"})).await;
+        let handshake = json!({"op": "hello", "persona": "writer_agent"});
+        let hello = call(&mut write, &mut read, handshake).await;
 
-    /// #101: the handshake also advertises the running binary's own
-    /// version, mirroring `known_types` above — provisioning-parity
-    /// counterpart to #95's envelope-type skew signal.
-    #[tokio::test]
-    async fn hello_advertises_daemon_version() {
-        let (mut write, mut read, _registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
-        send(
-            &mut write,
-            json!({"op": "hello", "persona": "writer_agent"}),
-        )
-        .await;
-        let reply = recv(&mut read).await;
-        assert_eq!(reply["version"], json!(DAEMON_VERSION));
         assert_eq!(DAEMON_VERSION, env!("CARGO_PKG_VERSION"));
+        for (op, reply) in [("status", &status), ("hello", &hello)] {
+            assert_eq!(reply["ok"], true, "{op}: {reply}");
+            assert_eq!(
+                reply["known_types"],
+                json!(envelope::KNOWN_TYPES),
+                "{op}: {reply}"
+            );
+            assert_eq!(reply["version"], json!(DAEMON_VERSION), "{op}: {reply}");
+            // The whole list in its order, not a sample of it.
+            assert_eq!(reply["ops"], json!(OPS), "{op}: {reply}");
+            assert_eq!(
+                reply["max_file_bytes"],
+                json!(file::MAX_FILE_BYTES),
+                "{op}: {reply}"
+            );
+
+            let types = reply["known_types"].as_array().unwrap();
+            assert!(types.contains(&json!("digest")), "{op}: {types:?}");
+            let ops = reply["ops"].as_array().unwrap();
+            for name in ["send", "react", "redact", "reactions"] {
+                assert!(ops.contains(&json!(name)), "{op} lacks {name}: {ops:?}");
+            }
+        }
+
+        // Beyond `ok` and the echoed `id`, the capabilities are all that the
+        // two replies share. Identity stays with the handshake and health
+        // stays with `status`.
+        let mut shared: Vec<&str> = status
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .filter(|key| !["ok", "id"].contains(key) && hello.get(key).is_some())
+            .collect();
+        shared.sort_unstable();
+        assert_eq!(shared, ["known_types", "max_file_bytes", "ops", "version"]);
+        for key in ["user_id", "device_id"] {
+            assert!(hello.get(key).is_some(), "hello lacks {key}: {hello}");
+        }
+        for key in ["connected", "rooms"] {
+            assert!(status.get(key).is_some(), "status lacks {key}: {status}");
+        }
     }
 
     // ---- `status` op (#85) — liveness/staleness observability -------------
-
-    /// #95: same advertisement on the one op that needs no persona, so a
-    /// healthcheck can report skew alongside "connected".
-    #[tokio::test]
-    async fn status_advertises_known_types_before_hello() {
-        let (mut write, mut read, _registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
-        send(&mut write, json!({"op": "status"})).await;
-        let reply = recv(&mut read).await;
-        assert_eq!(reply["known_types"], json!(envelope::KNOWN_TYPES));
-    }
-
-    /// #101: same rationale as `status_advertises_known_types_before_hello`
-    /// — `status` needs no persona, so it's the healthcheck-friendly place
-    /// to answer "is this host on a stale build".
-    #[tokio::test]
-    async fn status_advertises_daemon_version_before_hello() {
-        let (mut write, mut read, _registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
-        send(&mut write, json!({"op": "status"})).await;
-        let reply = recv(&mut read).await;
-        assert_eq!(reply["version"], json!(DAEMON_VERSION));
-    }
 
     #[tokio::test]
     async fn status_is_queryable_before_hello() {
@@ -4905,7 +4908,7 @@ mod tests {
         assert_eq!(r["envelope"]["in_reply_to"], "request_7");
         assert_eq!(r["envelope"]["x_trace"], x_trace);
 
-        // Unsupported `v`: still refused whole — no `envelope` leaks.
+        // An unsupported version has no envelope or route to recover.
         let r = row(
             "$u",
             json!({"v": 2, "from": "writer_agent", "to": "*", "type": "chat",
@@ -4915,6 +4918,7 @@ mod tests {
         .await;
         assert_eq!(r["unsupported_version"], 2);
         assert!(r.get("envelope").is_none());
+        assert!(r.get("routing").is_none());
 
         // Unknown type: degraded to `chat` with `meta` dropped, extensions kept.
         let r = row(
@@ -5132,14 +5136,25 @@ mod tests {
             .unwrap();
         let early = human_message("$early", Some("$root"), "use the 2024 figures");
         let missing = human_message("$missing", Some("$root"), "what about 2023?");
-        let rows = read_messages(TEST_ROOM, vec![missing, early.clone()], "@bot:x", &registry)
+        // #819: a reply whose id is absent or no string gives the lookup no
+        // key. It is still unplaced, and must not shift its neighbours.
+        let mut no_id = human_message("$gone", Some("$root"), "and 2022?");
+        no_id.as_object_mut().unwrap().remove("event_id");
+        let mut odd_id = human_message("$gone", Some("$root"), "and 2021?");
+        odd_id["event_id"] = json!(7);
+        let page = vec![missing, no_id, odd_id, early.clone()];
+        let rows = read_messages(TEST_ROOM, page, "@bot:x", &registry)
             .await
             .unwrap();
-        assert_eq!(rows[0]["event_id"], "$missing");
-        assert_eq!(rows[0]["routing"], "unresolved");
-        assert_eq!(rows[1]["event_id"], "$early");
-        assert_eq!(rows[1]["envelope"]["to"], "research_agent");
-        assert!(rows[1].get("routing").is_none(), "{}", rows[1]);
+        assert_eq!(rows.len(), 4);
+        for (row, id) in rows.iter().zip([json!("$missing"), Value::Null, json!(7)]) {
+            assert_eq!(row.get("event_id"), Some(&id));
+            assert_eq!(row["envelope"]["to"], "*");
+            assert_eq!(row["routing"], "unresolved");
+        }
+        assert_eq!(rows[3]["event_id"], "$early");
+        assert_eq!(rows[3]["envelope"]["to"], "research_agent");
+        assert!(rows[3].get("routing").is_none(), "{}", rows[3]);
         assert!(
             registry
                 .threads
@@ -5337,7 +5352,7 @@ mod tests {
                 "body": "confirm sources", "x_trace": {"parent": {"id": 7}, "tags": ["a", "b"]},
             }
         });
-        let envelope::Inbound::Envelope(env, _) =
+        let envelope::Inbound::Envelope { env, .. } =
             envelope::from_event_json(&content, "@safehoused-hostb:x", &[], None)
         else {
             panic!("expected Envelope");
@@ -5372,6 +5387,100 @@ mod tests {
             json!({"parent": {"id": 7}, "tags": ["a", "b"]})
         );
         assert_eq!(msgs[0]["matrix"]["in_reply_to"], "$native");
+    }
+
+    /// #723: the handler builds each row from a consumed `MailboxEntry` and
+    /// moves the finished rows into the reply, so no decoded body outlives
+    /// its own JSON. The reply is still the object it was: every key in
+    /// place, the rows in mailbox order whatever their shape, and the facts
+    /// around `messages` read off the same `check` result.
+    #[tokio::test]
+    async fn check_reply_keeps_its_shape_when_each_entry_is_released_as_serialized() {
+        let (mut write, mut read, registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
+        deliver(&registry, "writer_agent", "$plain").await;
+        let env = env_to("@robb:x", "writer_agent");
+        registry
+            .mailbox
+            .deliver_with_matrix(
+                &registry.mailbox_recipients(false, &env),
+                "!room:x",
+                "$meta",
+                "@robb:x",
+                &env,
+                std::future::ready(crate::envelope::MatrixMeta {
+                    thread_root: Some("$root".to_owned()),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+        for event_id in ["$last", "$beyond"] {
+            deliver(&registry, "writer_agent", event_id).await;
+        }
+        call(
+            &mut write,
+            &mut read,
+            json!({"op": "hello", "persona": "writer_agent"}),
+        )
+        .await;
+
+        // A peeked page of three, oldest first, with a fourth left behind.
+        let reply = call(
+            &mut write,
+            &mut read,
+            json!({"op": "check", "peek": true, "limit": 3}),
+        )
+        .await;
+        let token = reply["ack_token"].clone();
+        assert!(token.is_string(), "{reply}");
+        let entry = |event_id: &str, matrix: Option<Value>| {
+            let mut entry = json!({
+                "room_id": "!room:x",
+                "event_id": event_id,
+                "sender": "@robb:x",
+                "envelope": {
+                    "v": 1, "from": "@robb:x", "to": "writer_agent", "type": "chat",
+                    "body": "hi",
+                },
+            });
+            if let Some(matrix) = matrix {
+                entry["matrix"] = matrix;
+            }
+            entry
+        };
+        let mut expected = json!({
+            "ok": true,
+            "id": null,
+            "advanced": false,
+            "messages": [
+                entry("$plain", None),
+                entry("$meta", Some(json!({"thread_root": "$root"}))),
+                entry("$last", None),
+            ],
+            "more_available": true,
+            "remaining": 1,
+            "evicted_unread": 0,
+        });
+        expected["ack_token"] = token;
+        assert_eq!(reply, expected);
+
+        // The consuming check takes the whole backlog, and the page after it
+        // is the same object with no rows and no token.
+        let reply = call(&mut write, &mut read, json!({"op": "check"})).await;
+        assert_eq!(event_ids(&reply), ["$plain", "$meta", "$last", "$beyond"]);
+        let reply = call(&mut write, &mut read, json!({"op": "check"})).await;
+        assert_eq!(
+            reply,
+            json!({
+                "ok": true,
+                "id": null,
+                "advanced": true,
+                "messages": [],
+                "more_available": false,
+                "remaining": 0,
+                "evicted_unread": 0,
+            })
+        );
     }
 
     // ---- #229: redaction notifications through check ------------------------
@@ -6597,30 +6706,6 @@ mod tests {
         for (event, me, why) in refused {
             let err = ensure_own_reaction(event.as_ref(), me).unwrap_err();
             assert_eq!(format!("{err:#}"), NOT_OWN_REACTION, "{why}");
-        }
-    }
-
-    #[tokio::test]
-    async fn hello_and_status_advertise_react_and_redact() {
-        let (mut write, mut read, _registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
-        send(&mut write, json!({"op": "status"})).await;
-        let status = recv(&mut read).await;
-        send(
-            &mut write,
-            json!({"op": "hello", "persona": "writer_agent"}),
-        )
-        .await;
-        let hello = recv(&mut read).await;
-        for reply in [&status, &hello] {
-            let ops: Vec<&str> = reply["ops"]
-                .as_array()
-                .expect("`ops` is an array")
-                .iter()
-                .map(|v| v.as_str().unwrap())
-                .collect();
-            assert!(ops.contains(&"react") && ops.contains(&"redact"), "{ops:?}");
-            assert!(ops.contains(&"reactions"), "{ops:?}");
-            assert!(ops.contains(&"send"), "{ops:?}");
         }
     }
 
@@ -9483,18 +9568,6 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn hello_and_status_state_the_file_limit() {
-        let (mut write, mut read, _registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
-        for req in [
-            json!({"op": "status"}),
-            json!({"op": "hello", "persona": "writer_agent"}),
-        ] {
-            let reply = ask(&mut write, &mut read, req).await;
-            assert_eq!(reply["max_file_bytes"], file::MAX_FILE_BYTES, "{reply}");
-        }
-    }
-
     // --- #277: speech on `send` ----------------------------------------------
 
     /// A registry with `[tts]` configured around `script` — a `/bin/sh -c`
@@ -9598,6 +9671,7 @@ mod tests {
         assert_eq!(audio["msgtype"], "m.audio");
         assert_eq!(audio["org.matrix.msc3245.voice"], json!({}));
         assert_eq!(audio["body"], "voice-reply.ogg");
+        assert_eq!(audio["info"]["mimetype"], "audio/ogg");
         assert_eq!(audio["file"]["url"], FAKE_MXC);
         assert!(audio.get("url").is_none(), "{audio}");
         assert_eq!(

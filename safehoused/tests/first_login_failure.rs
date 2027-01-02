@@ -13,6 +13,7 @@
 //! thread while the test waits for the daemon, so a panic in the stub fails
 //! the test, and its listener closes when the test drops it.
 
+mod common;
 #[path = "../src/test_support/refused.rs"]
 mod refused;
 
@@ -32,6 +33,8 @@ use tokio::{
     net::{TcpListener, TcpStream},
     process::Command,
 };
+
+use common::write_config;
 
 const SAFEHOUSED: &str = env!("CARGO_BIN_EXE_safehoused");
 
@@ -178,25 +181,6 @@ impl Homeserver {
         // A daemon that has exited or been stopped does not read its answer.
         let _ = stream.write_all(response.as_bytes()).await;
     }
-}
-
-/// A minimal valid config pointing at `state_dir` and `homeserver`.
-fn write_config(dir: &Path, state_dir: &Path, homeserver: &str) -> PathBuf {
-    let path = dir.join("config.toml");
-    fs::write(
-        &path,
-        format!(
-            "homeserver = \"{homeserver}\"\n\
-             username = \"safehoused\"\n\
-             password = \"pw\"\n\
-             state_dir = \"{}\"\n\
-             store_passphrase = \"sp\"\n\
-             recovery_passphrase = \"rp\"\n",
-            state_dir.display()
-        ),
-    )
-    .unwrap();
-    path
 }
 
 /// How one `safehoused <config>` start ended.
@@ -417,7 +401,8 @@ async fn a_login_whose_session_cannot_be_saved_leaves_no_store_either() {
 async fn a_store_path_the_start_did_not_create_is_not_removed() {
     let scratch = Scratch::new();
     let dir = &scratch.0;
-    let state_dir = dir.join("state");
+    // Both the quote and the literal backslash must survive the TOML round trip.
+    let state_dir = dir.join(r#"state"\t"#);
     fs::create_dir(&state_dir).unwrap();
     // The store lives on another volume, and that volume is not mounted.
     // `Path::exists` follows the link and reports nothing there, so this
@@ -432,6 +417,11 @@ async fn a_store_path_the_start_did_not_create_is_not_removed() {
     let start = safehoused(&mut homeserver, dir, &config, None).await;
 
     assert_eq!(start.exit_code, Some(1), "stderr: {}", start.stderr);
+    assert!(
+        state_dir.join("safehoused.lock").is_file(),
+        "the start must get past config validation and take the state lock: {}",
+        start.stderr
+    );
     assert_eq!(
         homeserver.logins(),
         0,

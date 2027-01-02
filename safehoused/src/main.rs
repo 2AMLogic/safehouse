@@ -309,7 +309,15 @@ impl BootSecrets {
 /// Parse a config file's contents, with an error that never echoes a value
 /// from the file (see [`config_secrets::sanitized_parse_error`]).
 fn parse_config(raw: &str) -> std::result::Result<Config, String> {
-    toml::from_str(raw).map_err(|err| config_secrets::sanitized_parse_error(raw, &err))
+    let sanitize = |err: toml::de::Error| config_secrets::sanitized_parse_error(raw, &err);
+    let config: Config = toml::from_str(raw).map_err(sanitize)?;
+    // `toml` 1.x reads an integer above `i64::MAX` into a `u64` field, where
+    // 0.8 refused it as a parse error (#591). Keep refusing it: `--print-config`
+    // cannot render such a value, and `egress.delay_seconds as i64` would wrap
+    // it into the past and publish at once. `toml::Value` holds integers as
+    // `i64`, so parsing into it fails on exactly those values.
+    toml::from_str::<toml::Value>(raw).map_err(sanitize)?;
+    Ok(config)
 }
 
 /// `safehoused --print-config [--no-redact] [<config.toml>]` (issue #215):
@@ -479,7 +487,7 @@ async fn main() -> ExitCode {
 }
 
 async fn run() -> Result<()> {
-    let (config, config_dir) = load_config()?;
+    let (mut config, config_dir) = load_config()?;
     // Advisory only — boot continues either way. A stale schema means a
     // field like `egress` (#30) may exist that this config predates and
     // never picked up automatically, since `scripts/install.sh` is
@@ -523,7 +531,7 @@ async fn run() -> Result<()> {
     // state lock; refusing a feed with no deny patterns does not.
     let egress_config = config
         .egress
-        .clone()
+        .take()
         .map(|cfg| {
             let cfg = egress::resolve_sink_url(cfg, &config_dir)?;
             egress::validate_egress_config(&cfg)?;
@@ -536,12 +544,12 @@ async fn run() -> Result<()> {
     // wiring after `boot()`, which is where the client they attach to exists.
     let transcriber = config
         .transcribe
-        .clone()
+        .take()
         .map(|cfg| Transcriber::open(cfg).context("initializing transcription"))
         .transpose()?;
     let synthesizer = config
         .tts
-        .clone()
+        .take()
         .map(|cfg| Synthesizer::open(cfg).context("initializing text-to-speech"))
         .transpose()?;
     // #309: one process per state directory. Taken after the checks above,
@@ -559,14 +567,14 @@ async fn run() -> Result<()> {
 
     let mailbox_path = config
         .mailbox_path
-        .clone()
+        .take()
         .unwrap_or_else(|| config.state_dir.join("mailbox.sqlite3"));
     let mailbox = Mailbox::open(&mailbox_path)
         .with_context(|| format!("opening mailbox store {}", mailbox_path.display()))?;
-    let registry = Registry::new(config.personas.clone(), mailbox);
+    let registry = Registry::new(std::mem::take(&mut config.personas), mailbox);
     let socket_path = config
         .socket_path
-        .clone()
+        .take()
         .unwrap_or_else(|| config.state_dir.join("safehoused.sock"));
 
     // Optional public-feed egress (#30). Built only when configured (its boot
@@ -640,12 +648,17 @@ async fn run() -> Result<()> {
 
     let contexts = HandlerContexts {
         registry: registry.clone(),
-        invite_allowlist: Arc::new(config.invite_allowlist.clone()),
+        invite_allowlist: Arc::new(config.invite_allowlist.take()),
         unknown_persona_ack: config.unknown_persona_ack,
         egress,
         transcriber,
         alone_watch,
     };
+    // #790: nothing below reads either, and the sync loop runs for as long as
+    // the daemon does. Dropped here so the login password and both passphrases
+    // are not held until shutdown. This ends ownership; it does not wipe memory.
+    drop(secrets);
+    drop(config);
     let mut rooms = start_routing(&client, &contexts, catch_up).await;
     let transcription = rooms.deferred.stopper();
     let start_rpc = |stop| tokio::spawn(rpc::serve(client.clone(), registry, socket_path, stop));
@@ -1132,9 +1145,8 @@ async fn replay_room_history(
     from: Option<String>,
     batch: &std::collections::HashSet<String>,
 ) {
-    match collect_recent_events(room, THREAD_REPLAY_MAX_EVENTS, from).await {
-        Ok(mut events) => {
-            events.truncate(history_before_catch_up(&events, batch));
+    match collect_recent_events(room, THREAD_REPLAY_MAX_EVENTS, from, batch).await {
+        Ok(events) => {
             if !events.is_empty() {
                 // Recover saved routing evidence for events in this replay,
                 // including original recipients that history cannot establish.
@@ -1166,56 +1178,63 @@ async fn replay_room_history(
     }
 }
 
-/// How many of `events` — a room's history, oldest first — precede the
-/// warm-start catch-up batch (#302), whose event ids are `batch`: everything
-/// before the first of them.
-///
-/// The history is read after the first sync, so it already contains the batch.
-/// Replaying those events here would show each one, when it is routed moments
-/// later, the thread state left by the events *after* it: an un-tokened §5.2
-/// reply sent before a thread was handed to another persona would follow the
-/// hand-over. Anything newer than the batch is dropped with it — the live
-/// sync loop delivers and observes those in order.
-fn history_before_catch_up(events: &[Value], batch: &std::collections::HashSet<String>) -> usize {
-    events
-        .iter()
-        .position(|event| {
-            event
-                .get("event_id")
-                .and_then(Value::as_str)
-                .is_some_and(|id| batch.contains(id))
-        })
-        .unwrap_or(events.len())
-}
-
-/// Walk `room` backward from `from` (the live edge when absent), collecting up to `max` decrypted
-/// events as parsed JSON in **chronological** (oldest-first) order — the same
+/// Walk `room` backward from `from` (the live edge when absent) over up to
+/// `max` decrypted events, and return the ones older than every event named in
+/// `batch` as parsed JSON in **chronological** (oldest-first) order — the same
 /// order the live sync path observes them, which [`rpc::ThreadState::observe`]
 /// depends on (it records the *first* root seen for a `task_id` and the
 /// *latest* agent addressed in a thread). Uses the same backward pagination as
 /// the `read` RPC op, continuing via the returned `end` token until `max` is
 /// reached or history is exhausted.
+///
+/// `batch` is the IDs of the events still to be routed: the warm-start
+/// catch-up batch (#302) and what waits in the room's queue (#442). The
+/// history is read after the first sync, so it already contains them.
+/// Replaying those events here would show each one, when it is routed moments
+/// later, the thread state left by the events *after* it: an un-tokened §5.2
+/// reply sent before a thread was handed to another persona would follow the
+/// hand-over. Anything newer than the batch is dropped with it — the live
+/// sync loop delivers and observes those in order.
+///
+/// The cutoff is applied as each page arrives (#724). The walk is newest
+/// first, so everything held when an event of `batch` turns up is newer than
+/// it and is released there, rather than kept until the last page is in.
 async fn collect_recent_events(
     room: &Room,
     max: usize,
     mut from: Option<String>,
+    batch: &std::collections::HashSet<String>,
 ) -> Result<Vec<Value>> {
     let mut newest_first: Vec<Value> = Vec::new();
-    while newest_first.len() < max {
+    // Every parsed event counts toward `max`, kept or not. Counting only what
+    // is kept would reach further back each time the cutoff drops something,
+    // to history older than the window, and could restore a stale route.
+    let mut seen = 0;
+    while seen < max {
         let mut options = MessagesOptions::backward();
         options.from = from.clone();
-        let remaining = max - newest_first.len();
+        let remaining = max - seen;
         options.limit = (remaining.min(100) as u32).into();
-        let batch = room.messages(options).await?;
-        if batch.chunk.is_empty() {
+        let page = room.messages(options).await?;
+        if page.chunk.is_empty() {
             break;
         }
-        for event in &batch.chunk {
-            if let Ok(parsed) = serde_json::from_str::<Value>(event.raw().json().get()) {
+        for event in page.chunk {
+            let Ok(parsed) = serde_json::from_str::<Value>(event.raw().json().get()) else {
+                continue;
+            };
+            seen += 1;
+            let in_batch = parsed
+                .get("event_id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| batch.contains(id));
+            if in_batch {
+                newest_first.clear();
+            } else {
                 newest_first.push(parsed);
             }
         }
-        match batch.end {
+        match page.end {
             Some(token) => from = Some(token),
             None => break, // reached the start of accessible history
         }
@@ -1292,14 +1311,13 @@ fn replay_thread_events(
             continue;
         }
         let thread_agent = threads.route_for(room_id, thread_root, replaces.as_deref());
-        let (inbound, addressing) = envelope::from_event_json_with_addressing(
-            &content,
-            sender,
-            personas,
-            thread_agent.as_deref(),
-        );
         // §7.2: the live path drops unsupported versions, so replay does too.
-        let envelope::Inbound::Envelope(mut env, _) = inbound else {
+        let envelope::Inbound::Envelope {
+            mut env,
+            addressing,
+            ..
+        } = envelope::from_event_json(&content, sender, personas, thread_agent.as_deref())
+        else {
             continue;
         };
         // A retained mailbox recipient can be an implicit reply to an old
@@ -1341,11 +1359,17 @@ fn replay_thread_events(
     }
 }
 
+/// Whether the homeserver marked a full event as redacted, with
+/// `unsigned.redacted_because`. The key's presence is the marker, whatever
+/// its value: null counts. A missing or malformed `unsigned` has no marker.
+fn has_redaction_marker(event: &Value) -> bool {
+    event["unsigned"].get("redacted_because").is_some()
+}
+
 /// Whether a history event has been redacted: the homeserver says so in
 /// `unsigned.redacted_because`, and either way nothing of its content is left.
 fn is_redacted(event: &Value) -> bool {
-    event["unsigned"].get("redacted_because").is_some()
-        || event["content"].as_object().is_none_or(|c| c.is_empty())
+    has_redaction_marker(event) || event["content"].as_object().is_none_or(|c| c.is_empty())
 }
 
 /// Cold/warm/recovery boot. The sequence Q-J verified live: build client on an
@@ -1756,7 +1780,11 @@ async fn on_message(
         &registry.personas,
         thread_agent.as_deref(),
     ) {
-        envelope::Inbound::Envelope(env, unknown_persona) => (env, unknown_persona),
+        envelope::Inbound::Envelope {
+            env,
+            unknown_persona,
+            ..
+        } => (env, unknown_persona),
         envelope::Inbound::UnsupportedVersion(v) => {
             eprintln!(
                 "safehoused: ignoring unsupported envelope version {v} from {} in {} (event {})",
@@ -2027,8 +2055,10 @@ async fn transcribe_audio_body(
         transcribe::apply_body(content, &body);
         return None;
     }
-    // A note that had to wait was transcribed already (`deferred.rs`); this
-    // runs the transcriber only if the queue could not take it.
+    // The queue holds backfill through the store write for a ready note.
+    // If it couldn't take the note, keep the same hold here so a waiting
+    // job sees the live outcome when it checks the store (#678).
+    let _until_stored = ready.is_none().then(|| transcriber.hold_backfill());
     let outcome = match ready {
         Some(outcome) => outcome,
         None => {
@@ -3098,6 +3128,41 @@ mod config_tests {
         assert!(err.contains("`sealed`"), "{err}");
     }
 
+    #[test]
+    fn an_integer_above_i64_max_is_a_parse_error() {
+        // `toml` 0.8 refused these while parsing. `toml` 1.x reads them into a
+        // `u64` field, so `parse_config` refuses them itself (#591): booting
+        // with one would wrap `egress.delay_seconds as i64` into the past.
+        for (extra, line) in [
+            ("[egress]\ndelay_seconds = 9223372036854775808\n", 8),
+            // The range check must not echo the source line, which can
+            // contain a secret alongside the number in an inline table.
+            (
+                "egress = { sink_url = 'https://h/?key=PrivateKey', delay_seconds = 18446744073709551615 }\n",
+                7,
+            ),
+            (
+                "[transcribe]\ncommand = [\"/bin/true\"]\nmax_bytes = 18446744073709551615\n",
+                9,
+            ),
+        ] {
+            let raw = config_toml(extra);
+            let err = parse_config(&raw)
+                .err()
+                .unwrap_or_else(|| panic!("accepted an out-of-range integer:\n{raw}"));
+            assert!(err.starts_with(&format!("line {line}, column ")), "{err}");
+            assert!(!err.contains("PrivateKey"), "{err}");
+            // `--print-config` reports the same error as boot, with its position.
+            assert_eq!(render_config(&raw, true).unwrap_err(), err);
+        }
+        // The largest integer TOML guarantees still loads.
+        let config = parse_config(&config_toml(
+            "[egress]\ndelay_seconds = 9223372036854775807\n",
+        ))
+        .unwrap_or_else(|err| panic!("{err}"));
+        assert_eq!(config.egress.unwrap().delay_seconds, i64::MAX as u64);
+    }
+
     /// With the value cut out, the error still says where, what kind, and
     /// what the field accepts. The first three are the cases in #638.
     #[test]
@@ -3150,8 +3215,8 @@ mod config_tests {
 /// Boot-time thread-state replay (§2/§5.2). These exercise
 /// [`replay_thread_events`] directly — the pure per-event replay logic — which
 /// is what makes the fix testable without a live homeserver (the paginating
-/// [`collect_recent_events`] wrapper does the network I/O and is covered in
-/// production, not here).
+/// [`collect_recent_events`] wrapper does the network I/O and is covered
+/// against the test homeserver in `catch_up_tests`).
 #[cfg(test)]
 mod replay_tests {
     use std::collections::HashMap;
@@ -3189,6 +3254,31 @@ mod replay_tests {
             "sender": "@robb:example.org", "content": {},
         }});
         event
+    }
+
+    /// The marker is the key's presence. Nothing else, emptied content
+    /// included, stands in for it, and a malformed event has none.
+    #[test]
+    fn redaction_marker_is_the_presence_of_its_key() {
+        for unsigned in [
+            json!({"redacted_because": {"type": "m.room.redaction"}}),
+            json!({"redacted_because": null}),
+        ] {
+            let event = json!({"content": {"body": "kept"}, "unsigned": unsigned});
+            assert!(has_redaction_marker(&event), "{event}");
+        }
+        for event in [
+            json!({"content": {}}),
+            json!({"content": {}, "unsigned": {"age": 5}}),
+            json!({"unsigned": null}),
+            json!({"unsigned": "redacted_because"}),
+            json!({"unsigned": ["redacted_because"]}),
+            json!({"redacted_because": {}}),
+            json!("unsigned"),
+            json!(null),
+        ] {
+            assert!(!has_redaction_marker(&event), "{event}");
+        }
     }
 
     fn recorded(entries: &[(&str, &str, &str)]) -> HashMap<String, mailbox::ThreadTarget> {
@@ -3425,27 +3515,6 @@ mod replay_tests {
         );
     }
 
-    /// #302: the replay stops at the first event of the warm-start catch-up
-    /// batch, wherever the rest of that batch — or anything newer — sits.
-    #[test]
-    fn replay_stops_where_the_catch_up_batch_begins() {
-        let history = vec![
-            agent_event("$a", None, "research_agent", None),
-            agent_event("$b", None, "research_agent", None),
-            agent_event("$c", None, "research_agent", None),
-            agent_event("$d", None, "research_agent", None),
-        ];
-        let batch = |ids: &[&str]| ids.iter().map(|id| (*id).to_owned()).collect();
-
-        assert_eq!(history_before_catch_up(&history, &batch(&["$c"])), 2);
-        // `$d` arrived after the first sync: it is the live loop's to observe.
-        assert_eq!(history_before_catch_up(&history, &batch(&["$c", "$b"])), 1);
-        assert_eq!(history_before_catch_up(&history, &batch(&["$a"])), 0);
-        // No batch in this room (or none of it within the replay window).
-        assert_eq!(history_before_catch_up(&history, &batch(&[])), 4);
-        assert_eq!(history_before_catch_up(&history, &batch(&["$z"])), 4);
-    }
-
     /// Replay runs room by room, and a task root replayed from one room must
     /// not leak into another: the same `task_id` in two rooms gets two roots,
     /// and a room that never saw the `task_id` has none.
@@ -3514,7 +3583,7 @@ mod replay_tests {
                 "x_trace": {"parent": {"id": 7}, "tags": ["a", "b"]},
             }
         });
-        let envelope::Inbound::Envelope(env, _) =
+        let envelope::Inbound::Envelope { env, .. } =
             envelope::from_event_json(&content, "@safehoused-hostb:x", &personas(), None)
         else {
             panic!("expected Envelope");
@@ -4409,20 +4478,36 @@ mod live_transcript_tests {
 
     #[tokio::test]
     async fn a_final_live_failure_is_stored_under_the_event_id() {
+        use futures_util::FutureExt;
+
         let client = offline_client().await;
         let voice = live_voice_notes(&client, None);
         // Twenty minutes, over the 600s cap with no placeholder to trim with:
         // no retry can change that.
         let (event, mut content) = audio_event_lasting(20 * 60 * 1000);
-        transcribe_audio_body(
+        let note = transcribe::audio_note_from_content(&content).unwrap();
+        let mut live = Box::pin(transcribe_audio_body(
             Some(&voice),
             &client,
             &event,
             "!r:example.org",
             &mut content,
             None,
-        )
-        .await;
+        ));
+        // #678: with no queue and no download, the live path first yields
+        // at the store write. Backfill must still wait for that write.
+        assert!(live.as_mut().now_or_never().is_none());
+        let mut backfill = Box::pin(voice.transcriber().transcribe_backfill(
+            &note,
+            async { voice.stored(event.event_id.as_str()).await.is_none() },
+            || async { panic!("downloaded an overlong note") },
+        ));
+        assert!(
+            backfill.as_mut().now_or_never().is_none(),
+            "backfill started before the live outcome was stored"
+        );
+        live.await;
+        assert_eq!(backfill.await, None);
         let body = content["body"].as_str().unwrap().to_owned();
         assert!(body.contains("max_seconds"), "{body}");
         assert_eq!(
@@ -4476,8 +4561,6 @@ mod catch_up_tests {
     use std::path::Path;
 
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-
-    use std::path::PathBuf;
 
     use super::*;
 
@@ -4537,6 +4620,8 @@ mod catch_up_tests {
         stall_send_containing: Option<String>,
         /// Messages the daemon has sent.
         sends: usize,
+        /// Media downloads the daemon has asked for.
+        downloads: usize,
         /// Report [`ROOM`] as left.
         leaving: bool,
         /// Whether `/join` is refused, as it is for an invite the server has
@@ -4911,7 +4996,10 @@ mod catch_up_tests {
                 403,
                 json!({"errcode": "M_FORBIDDEN", "error": "history inaccessible"}),
             ),
-            ("GET", p) if p.contains("/download/") => (200, json!("audio")),
+            ("GET", p) if p.contains("/download/") => {
+                log.lock().unwrap().downloads += 1;
+                (200, json!("audio"))
+            }
             // A backward page ending before `from`, with redactions applied.
             ("GET", p) if p.ends_with("/messages") => {
                 let param = |name: &str| query.split('&').find_map(|kv| kv.strip_prefix(name));
@@ -5000,6 +5088,9 @@ mod catch_up_tests {
         client: Client,
         contexts: HandlerContexts,
         rooms: RoomTracking,
+        /// The `read` backfill queue of a daemon that transcribes. No worker
+        /// runs here: a test takes the jobs and runs them itself.
+        backfill: Option<tokio::sync::mpsc::Receiver<transcripts::BackfillJob>>,
     }
 
     impl Daemon {
@@ -5050,17 +5141,17 @@ mod catch_up_tests {
 
             let mailbox = Mailbox::open(&dir.join("mailbox.sqlite3")).expect("mailbox");
             let registry = Registry::new(personas, mailbox);
-            let transcriber = match voice {
+            let (transcriber, backfill) = match voice {
                 Some(gate) => {
                     let store = TranscriptStore::open(client.clone(), "passphrase")
                         .await
                         .expect("transcript store");
                     let transcriber = Transcriber::open(gate.config()).expect("transcriber");
-                    let (voice, _) = VoiceNotes::new(transcriber, store);
+                    let (voice, backfill) = VoiceNotes::new(transcriber, store);
                     registry.set_voice_notes(voice.clone());
-                    Some(voice)
+                    (Some(voice), Some(backfill))
                 }
-                None => None,
+                None => (None, None),
             };
             let contexts = HandlerContexts {
                 registry,
@@ -5077,6 +5168,7 @@ mod catch_up_tests {
                 client,
                 contexts,
                 rooms,
+                backfill,
             }
         }
 
@@ -6490,6 +6582,122 @@ mod catch_up_tests {
         );
         drop(daemon);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A daemon on a room whose whole history is `ids`, oldest first, served
+    /// two events to a `/messages` page.
+    async fn daemon_with_history(name: &str, ids: &[&str]) -> (Homeserver, PathBuf, Daemon) {
+        let hs = Homeserver::start().await;
+        hs.log.lock().unwrap().history_page_size = Some(2);
+        let dir = test_support::tempdir(name);
+        for id in ids {
+            hs.post(human(id, None, "history"));
+        }
+        let daemon = Daemon::start(&hs, &dir).await;
+        (hs, dir, daemon)
+    }
+
+    impl Daemon {
+        /// What the thread replay keeps of [`ROOM`]'s newest `max` events
+        /// while `pending` are still to be routed: their IDs, oldest first.
+        async fn replayed(&self, max: usize, pending: &[&str]) -> Vec<String> {
+            let room = self
+                .client
+                .get_room(&RoomId::parse(ROOM).expect("room id"))
+                .expect("the room");
+            let pending = pending.iter().map(|id| (*id).to_owned()).collect();
+            collect_recent_events(&room, max, None, &pending)
+                .await
+                .expect("room history")
+                .iter()
+                .map(|event| event["event_id"].as_str().expect("event id").to_owned())
+                .collect()
+        }
+    }
+
+    /// #302: the replay stops at the first event of the warm-start catch-up
+    /// batch, wherever the rest of that batch — or anything newer — sits.
+    ///
+    /// #724: that is decided as each page of history arrives, not once all of
+    /// it is held. The pages here are `$d $c` and `$b $a`, so a batch can
+    /// begin on one and end on the other.
+    #[tokio::test]
+    async fn replay_stops_where_the_catch_up_batch_begins() {
+        let (_hs, dir, daemon) =
+            daemon_with_history("safehoused-replay-cutoff", &["$a", "$b", "$c", "$d"]).await;
+        let replayed = |pending| daemon.replayed(THREAD_REPLAY_MAX_EVENTS, pending);
+
+        assert_eq!(replayed(&["$c"]).await, ["$a", "$b"]);
+        // `$d` arrived after the first sync: it is the live loop's to observe.
+        assert_eq!(replayed(&["$c", "$b"]).await, ["$a"]);
+        assert!(replayed(&["$a"]).await.is_empty());
+        // No batch in this room (or none of it within the replay window).
+        assert_eq!(replayed(&[]).await, ["$a", "$b", "$c", "$d"]);
+        assert_eq!(replayed(&["$z"]).await, ["$a", "$b", "$c", "$d"]);
+        // `$c` is newer than the batch's first event though not part of it.
+        assert_eq!(replayed(&["$d", "$b"]).await, ["$a"]);
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// #724: an event the cutoff drops still counts toward the replay window.
+    /// Counting only what is kept would page further back to make up the
+    /// number, and rebuild thread state from history older than the window.
+    #[tokio::test]
+    async fn replay_window_counts_the_events_the_cutoff_drops() {
+        let (hs, dir, daemon) = daemon_with_history(
+            "safehoused-replay-window",
+            &["$a", "$b", "$c", "$d", "$e", "$f"],
+        )
+        .await;
+        let requests = || std::mem::take(&mut hs.log.lock().unwrap().history_requests);
+        requests();
+
+        // The window is the newest four, and takes two pages to read.
+        assert_eq!(daemon.replayed(4, &[]).await, ["$c", "$d", "$e", "$f"]);
+        assert_eq!(requests(), 2);
+        for (pending, kept) in [
+            (&["$f"][..], &["$c", "$d", "$e"][..]),
+            (&["$f", "$d"], &["$c"]),
+            // The window's oldest event: nothing in it precedes the batch.
+            (&["$c"], &[]),
+            // Outside the window, so never read.
+            (&["$b"], &["$c", "$d", "$e", "$f"]),
+        ] {
+            assert_eq!(daemon.replayed(4, pending).await, kept, "{pending:?}");
+            assert_eq!(requests(), 2, "{pending:?}");
+        }
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// #724: trimming page by page keeps what truncating the whole history at
+    /// its first pending event kept, whichever events are pending and
+    /// wherever the pages break.
+    #[tokio::test]
+    async fn replay_cutoff_does_not_depend_on_where_the_pages_break() {
+        let ids = ["$a", "$b", "$c", "$d", "$e", "$f"];
+        let (hs, dir, daemon) = daemon_with_history("safehoused-replay-pages", &ids).await;
+        for page_size in [1, 2, 3, 6] {
+            hs.log.lock().unwrap().history_page_size = Some(page_size);
+            for set in 0..1 << ids.len() {
+                let pending: Vec<_> = (0..ids.len())
+                    .filter(|i| set >> i & 1 == 1)
+                    .map(|i| ids[i])
+                    .collect();
+                let kept: Vec<_> = ids
+                    .into_iter()
+                    .take_while(|id| !pending.contains(id))
+                    .collect();
+                assert_eq!(
+                    daemon.replayed(THREAD_REPLAY_MAX_EVENTS, &pending).await,
+                    kept,
+                    "pending {pending:?}, {page_size} to a page"
+                );
+            }
+        }
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

@@ -41,12 +41,12 @@ trap 'rm -rf "$T" "$SHORT"' EXIT
 # --- the real binaries, from wherever Cargo puts them -------------------------
 # The whole workspace, as `cargo build`/`cargo test` select it: naming the two
 # packages instead would resolve other dependency features and rebuild them.
-MESSAGES=$(cd "$ROOT" && cargo build --locked --workspace --message-format=json-render-diagnostics)
+(cd "$ROOT" && cargo build --locked --workspace --message-format=json-render-diagnostics) >"$T/cargo.json"
 mkdir -p "$T/bin" "$T/built"
 for bin in provision-host safehouse-mcp; do
 	exe=$(jq -r --arg bin "$bin" '
 		select(.reason == "compiler-artifact" and .target.kind == ["bin"] and .target.name == $bin)
-		| .executable | strings' <<<"$MESSAGES")
+		| .executable | strings' <"$T/cargo.json")
 	if [ -z "$exe" ] || [ ! -x "$exe" ]; then
 		fail "cargo build reported no $bin executable"
 	fi

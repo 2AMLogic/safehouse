@@ -1,21 +1,26 @@
 //! Exercise both public image senders against a private Unix socket.
 
 mod common;
+#[path = "common/daemon.rs"]
+mod daemon;
 #[cfg(target_os = "linux")]
 #[path = "common/memory.rs"]
 mod memory;
 
+// Only the memory measurements read a daemon's side of a connection here.
+#[cfg(target_os = "linux")]
+use std::io::{BufRead, BufReader};
 use std::{
     fs,
-    io::{BufRead, BufReader, ErrorKind, Write},
+    io::Write,
     os::unix::net::UnixListener,
     path::{Path, PathBuf},
     process::Command,
-    thread,
 };
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use common::{finish, shim};
+use daemon::{assert_no_connection, serve_one};
 use serde_json::{json, Value};
 use tempfile::tempdir;
 
@@ -55,33 +60,18 @@ fn tool(socket: &Path, arguments: Value) -> (bool, String) {
     )
 }
 
-fn assert_no_connection(listener: &UnixListener) {
-    listener.set_nonblocking(true).unwrap();
-    assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
-}
-
-/// A daemon for one upload. It reads the request to the end of its line and
-/// only then sends `answer` as given, which need not be a whole reply. The
-/// shim must send nothing more. The listener comes back with the request so
-/// that a second attempt can be ruled out once the shim has exited.
-fn expect_upload(socket: &Path, answer: String) -> thread::JoinHandle<(Value, UnixListener)> {
-    let listener = UnixListener::bind(socket).unwrap();
-    thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
-        let hello: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
-        assert_eq!(hello, json!({"id":0, "op":"hello", "persona":"tester"}));
-        writeln!(
-            stream,
-            "{}",
-            json!({"id":0, "ok":true, "ops":["send_image"]})
-        )
-        .unwrap();
-        let request = lines.next().unwrap().unwrap();
-        stream.write_all(answer.as_bytes()).unwrap();
-        assert!(lines.next().is_none());
-        (serde_json::from_str(&request).unwrap(), listener)
-    })
+/// One upload by `sender`, to a daemon that lists `send_image` among its ops.
+/// It reads the request to the end of its line and only then sends `answer`
+/// as given, which need not be a whole reply. The shim must send nothing
+/// more, and a second attempt is ruled out once it has exited. The request
+/// comes back with what `sender` returned.
+fn upload(
+    socket: &Path,
+    answer: &str,
+    sender: impl FnOnce() -> (bool, String) + Send,
+) -> (Value, (bool, String)) {
+    let hello_reply = json!({"id":0, "ok":true, "ops":["send_image"]});
+    serve_one(socket, &hello_reply, answer, sender)
 }
 
 /// An image of exactly the 10 MiB that the daemon accepts. Every eight-byte
@@ -128,39 +118,39 @@ fn image_calls_round_trip_through_the_persona_handshake() {
             };
             let socket_dir = tempdir().unwrap();
             let socket = socket_dir.path().join("daemon.sock");
-            let daemon = expect_upload(&socket, format!("{daemon_reply}\n"));
-
-            let (ok, message) = if via_cli {
-                let mut flags = vec!["send-image", "--file", image.to_str().unwrap()];
-                if full {
-                    flags.extend([
-                        "--room",
-                        "#ops:x",
-                        "--caption",
-                        "CPU use",
-                        "--to",
-                        "ops",
-                        "--reply-to",
-                        "$q:x",
-                    ]);
-                }
-                cli(&socket, &flags)
-            } else {
-                let mut args = if full {
-                    json!({"room":"#ops:x", "caption":"CPU use", "to":"ops", "reply_to":"$q:x"})
+            let sender = || {
+                if via_cli {
+                    let mut flags = vec!["send-image", "--file", image.to_str().unwrap()];
+                    if full {
+                        flags.extend([
+                            "--room",
+                            "#ops:x",
+                            "--caption",
+                            "CPU use",
+                            "--to",
+                            "ops",
+                            "--reply-to",
+                            "$q:x",
+                        ]);
+                    }
+                    cli(&socket, &flags)
                 } else {
-                    json!({})
-                };
-                args["file"] = json!(image);
-                tool(&socket, args)
+                    let mut args = if full {
+                        json!({"room":"#ops:x", "caption":"CPU use", "to":"ops", "reply_to":"$q:x"})
+                    } else {
+                        json!({})
+                    };
+                    args["file"] = json!(image);
+                    tool(&socket, args)
+                }
             };
+            let (mut request, (ok, message)) =
+                upload(&socket, &format!("{daemon_reply}\n"), sender);
             assert_eq!(ok, accepted, "{message}");
             assert_eq!(
                 serde_json::from_str::<Value>(&message).unwrap(),
                 daemon_reply
             );
-            let (mut request, listener) = daemon.join().unwrap();
-            assert_no_connection(&listener);
             let encoded = request
                 .as_object_mut()
                 .unwrap()
@@ -335,12 +325,13 @@ fn a_full_size_image_arrives_whole_before_any_answer(via_cli: bool) {
     ] {
         let socket_dir = tempdir().unwrap();
         let socket = socket_dir.path().join("daemon.sock");
-        let daemon = expect_upload(&socket, answer);
-        let (ok, message) = if via_cli {
-            cli(&socket, &["send-image", "--file", file])
-        } else {
-            tool(&socket, json!({"file": file}))
-        };
+        let (mut request, (ok, message)) = upload(&socket, &answer, || {
+            if via_cli {
+                cli(&socket, &["send-image", "--file", file])
+            } else {
+                tool(&socket, json!({"file": file}))
+            }
+        });
         match reply {
             Some(reply) => {
                 assert_eq!(ok, reply["ok"] == true, "{message}");
@@ -356,8 +347,6 @@ fn a_full_size_image_arrives_whole_before_any_answer(via_cli: bool) {
                 }
             }
         }
-        let (mut request, listener) = daemon.join().unwrap();
-        assert_no_connection(&listener);
         let encoded = request
             .as_object_mut()
             .unwrap()
