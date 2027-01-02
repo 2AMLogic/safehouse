@@ -923,7 +923,7 @@ async fn handle_conn(stream: UnixStream, client: Client, registry: Arc<Registry>
                 // not held while the op runs. For an upload it is the
                 // largest buffer there is.
                 drop(line);
-                let req = match parsed {
+                let mut req = match parsed {
                     Ok(v) => v,
                     Err(e) => {
                         let reply = json!({"ok": false, "error": format!("bad json: {e}")});
@@ -931,7 +931,10 @@ async fn handle_conn(stream: UnixStream, client: Client, registry: Arc<Registry>
                         continue;
                     }
                 };
-                let id = req.get("id").cloned().unwrap_or(Value::Null);
+                // #995: no op reads the request's own `id`, so it moves into the
+                // reply. An absent `id`, or a request that is not an object,
+                // is answered with a null one.
+                let id = req.get_mut("id").map(Value::take).unwrap_or_default();
                 let op = req.get("op").and_then(Value::as_str).unwrap_or("");
 
                 let mut reply = if op == "hello" {
@@ -3501,6 +3504,38 @@ mod tests {
         .await;
         let reply = recv(&mut read).await;
         assert_eq!(reply["id"], 42);
+
+        // #995: the `id` is any JSON value, on whichever branch answers.
+        for id in [
+            json!("req-1"),
+            json!({"trace": ["a", {"n": 1}], "empty": {}}),
+            json!([1, "two", null, [false]]),
+            json!(true),
+            Value::Null,
+        ] {
+            for op in ["hello", "status", "list_rooms", "no_such_op"] {
+                send(
+                    &mut write,
+                    json!({"op": op, "persona": "writer_agent", "id": id}),
+                )
+                .await;
+                let reply = recv(&mut read).await;
+                assert_eq!(reply["ok"], op != "no_such_op", "{op}: {reply}");
+                assert_eq!(reply.get("id"), Some(&id), "{op}: {reply}");
+            }
+        }
+
+        // With no `id` to echo, the reply still carries a null one.
+        send(&mut write, json!({"op": "list_rooms"})).await;
+        let reply = recv(&mut read).await;
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(reply.get("id"), Some(&Value::Null), "{reply}");
+        for req in [json!(["id"]), json!("id"), json!(7), Value::Null] {
+            send(&mut write, req.clone()).await;
+            let reply = recv(&mut read).await;
+            assert_eq!(reply["ok"], false, "{req}: {reply}");
+            assert_eq!(reply.get("id"), Some(&Value::Null), "{req}: {reply}");
+        }
     }
 
     #[tokio::test]
