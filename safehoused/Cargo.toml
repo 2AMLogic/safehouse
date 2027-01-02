@@ -35,6 +35,10 @@ reqwest = { workspace = true }
 libc = "0.2"
 # Directory-relative operations keep RPC socket ownership tied to one directory.
 rustix = { version = "1", features = ["fs"] }
+# Already vendored transitively via rusqlite (MIT/Apache-2.0). Its
+# insertion-ordered map holds each room's recent event destinations once,
+# where a map and a queue held every event id twice (#581).
+hashlink = "0.12"
 
 # Already in the tree via matrix-sdk (Apache-2.0). The #377 tests encrypt an
 # event and hand its room key over separately.

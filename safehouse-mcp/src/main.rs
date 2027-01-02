@@ -208,7 +208,12 @@ fn serve_stdio(input: impl BufRead, output: &mut impl Write, temp_dir: &Path) ->
                 "serverInfo": {"name": "safehouse-mcp", "version": env!("CARGO_PKG_VERSION")},
             }))),
             "ping" => Ok(Response::plain(json!({}))),
-            "tools/list" => Ok(Response::plain(json!({"tools": tool_definitions()}))),
+            "tools/list" => {
+                // Moved in like the reply below: json! would copy every definition.
+                let mut result = json!({});
+                result["tools"] = tool_definitions();
+                Ok(Response::plain(result))
+            }
             "tools/call" => handle_tool_call(msg, temp_dir),
             other => Err(anyhow::anyhow!("method not found: {other}")),
         };
@@ -547,32 +552,66 @@ fn parse_args(args: &[String]) -> Parsed<'_> {
 /// `--output` path here, so `main` calls this only once the firewall has let
 /// the invocation through.
 fn build_cli_op(sub: &str, flags: Result<Flags<'_>>) -> Result<Option<CliCommand>> {
-    // The op before any flag is applied, and the flags it cannot go without.
-    let (mut op, required): (Value, &[&str]) = match sub {
-        "read" => (json!({"op": "read"}), &[]),
-        "send" => (json!({"op": "send"}), &["--to", "--body"]),
-        // The arguments `send_image::build_op` makes the op from, below.
-        "send-image" => (json!({}), &[]),
+    let apply_flags = |mut op: Value, required: &[&str]| -> Result<Value> {
+        // Only a recognized subcommand reports flag errors.
+        let flags = flags?;
+        // A repeated flag's last value wins.
+        for &(flag, kind, value) in &flags {
+            match kind {
+                Flag::Text(field) => op[field] = json!(value),
+                Flag::Count(field) => op[field] = json!(count(flag, value)?),
+                Flag::Set(field, on) => op[field] = json!(on),
+                Flag::Default => {}
+            }
+        }
+        for &needed in required {
+            anyhow::ensure!(
+                flags.iter().any(|&(flag, ..)| flag == needed),
+                "{sub}: {needed} is required"
+            );
+        }
+        Ok(op)
+    };
+
+    // Keep one arm per command. scripts/test-install-skill.sh reads these
+    // arms to check that the commands documented in the skill exist.
+    let mut output = None;
+    let op = match sub {
+        "read" => apply_flags(json!({"op": "read"}), &[])?,
+        "send" => {
+            let op = apply_flags(json!({"op": "send"}), &["--to", "--body"])?;
+            if let Some(kind) = op.get("type").and_then(Value::as_str) {
+                anyhow::ensure!(
+                    KNOWN_MESSAGE_TYPES.contains(&kind),
+                    "send: --type must be one of {KNOWN_MESSAGE_TYPES:?}, got {kind:?}"
+                );
+            }
+            op
+        }
+        "send-image" => {
+            let args = apply_flags(json!({}), &[])?;
+            send_image::build_op(&args)?
+        }
         // `check` inverts the MCP tool's default: run bare, this is always a
         // stateless peek (no cursor advance). Advancing the persona's mailbox
         // cursor requires the explicit `--consume` flag. This is the
         // read-vs-check trap the issue calls out — the CLI makes the safe
         // choice the default.
-        "check" => (json!({"op": "check", "peek": true}), &[]),
-        "list-rooms" => (json!({"op": "list_rooms"}), &[]),
+        "check" => apply_flags(json!({"op": "check", "peek": true}), &[])?,
+        "list-rooms" => apply_flags(json!({"op": "list_rooms"}), &[])?,
         // #85 — the daemon's liveness/staleness one-liner:
         // `last_event_received` vs. `last_sync_completed` (are they
         // diverging?), connection state, and any in-progress retry/backoff
         // attempt, so diagnosing "is this cut off" doesn't require reading a
         // multi-MB log and running `lsof`.
-        "status" => (json!({"op": "status"}), &[]),
+        "status" => apply_flags(json!({"op": "status"}), &[])?,
         // Onboarding a new fleet host into an existing room (#94): sends the
         // daemon's `invite` RPC op (`safehoused/src/rpc.rs`) from an
         // already-onboarded host's socket — see README "Running it" step 4,
         // "Onboarding a new fleet host into an existing room". The daemon on
         // the *receiving* end auto-joins via `on_invite`; this CLI is only
         // the sending half.
-        "invite" => (json!({"op": "invite"}), &["--room", "--user"]),
+        "invite" => apply_flags(json!({"op": "invite"}), &["--room", "--user"])?,
         // Getting the daemon out of a room (#201): sends the daemon's `leave`
         // RPC op, which leaves *and* forgets it. Deliberately a CLI
         // subcommand only and **not** an MCP tool, exactly as `invite` is:
@@ -580,48 +619,17 @@ fn build_cli_op(sub: &str, flags: Result<Flags<'_>>) -> Result<Option<CliCommand
         // something an agent should reach for mid-conversation. `--room` is
         // required — there is no "the only joined room" shorthand for a
         // destructive op.
-        "leave" => (json!({"op": "leave"}), &["--room"]),
+        "leave" => apply_flags(json!({"op": "leave"}), &["--room"])?,
         // Who is in a room (#250): sends the daemon's `members` RPC op, which
         // lists the joined and invited members. Read-only, so `--room` is
         // optional like `read`'s: with one joined room the daemon's shorthand
         // picks it.
-        "members" => (json!({"op": "members"}), &[]),
+        "members" => apply_flags(json!({"op": "members"}), &[])?,
         // Opening one attachment (#366): sends the daemon's `fetch_media` op,
         // which downloads and decrypts that one event's image or file.
         // `--room` is optional like `read`'s.
-        "fetch-media" => (json!({"op": "fetch_media"}), &["--event-id"]),
-        _ => return Ok(None),
-    };
-    let flags = flags?;
-    // A repeated flag's last value wins.
-    for &(flag, kind, value) in &flags {
-        match kind {
-            Flag::Text(field) => op[field] = json!(value),
-            Flag::Count(field) => op[field] = json!(count(flag, value)?),
-            Flag::Set(field, on) => op[field] = json!(on),
-            Flag::Default => {}
-        }
-    }
-    for &needed in required {
-        anyhow::ensure!(
-            flags.iter().any(|&(flag, ..)| flag == needed),
-            "{sub}: {needed} is required"
-        );
-    }
-
-    // Whatever else a subcommand checks, it checks on the op as built.
-    let mut output = None;
-    match sub {
-        "send" => {
-            if let Some(kind) = op.get("type").and_then(Value::as_str) {
-                anyhow::ensure!(
-                    KNOWN_MESSAGE_TYPES.contains(&kind),
-                    "send: --type must be one of {KNOWN_MESSAGE_TYPES:?}, got {kind:?}"
-                );
-            }
-        }
-        "send-image" => op = send_image::build_op(&op)?,
         "fetch-media" => {
+            let mut op = apply_flags(json!({"op": "fetch_media"}), &["--event-id"])?;
             // Taken back out of the op: the path is the shim's, not the daemon's.
             if let Some(Value::String(path)) = op.as_object_mut().and_then(|op| op.remove("output"))
             {
@@ -634,9 +642,10 @@ fn build_cli_op(sub: &str, flags: Result<Flags<'_>>) -> Result<Option<CliCommand
                 );
                 output = Some(PathBuf::from(path));
             }
+            op
         }
-        _ => {}
-    }
+        _ => return Ok(None),
+    };
     Ok(Some(CliCommand { op, output }))
 }
 
@@ -734,17 +743,29 @@ fn handle_tool_call(mut msg: Value, temp_dir: &Path) -> Result<Response> {
     let mut args = msg
         .pointer_mut("/params/arguments")
         .map(Value::take)
-        .unwrap_or_default();
+        .unwrap_or_else(|| json!({}));
     let name = msg
         .pointer("/params/name")
         .and_then(Value::as_str)
         .unwrap_or("");
-    // The named op with each listed field the caller gave. A null counts as
-    // omitted, and nothing unlisted is forwarded.
+    // Looking up fields on a non-object would turn a malformed peek into
+    // a consuming check for the default page (#685).
+    if name == "safehouse_check" && !args.is_object() {
+        return Ok(tool_error(anyhow::anyhow!(
+            "check `arguments` must be an object"
+        )));
+    }
+
+    // Forward only listed fields. Keep explicit nulls where daemon_call
+    // must reject them before a consuming read or a single-room fallback.
     let mut request = |op: &str, fields: &[&str]| {
         let mut req = json!({"op": op});
         for &field in fields {
-            if let Some(value) = args.get_mut(field).filter(|v| !v.is_null()) {
+            let keep_null = matches!(
+                (op, field),
+                ("check", "peek" | "limit") | ("fetch_media", "room")
+            );
+            if let Some(value) = args.get_mut(field).filter(|v| keep_null || !v.is_null()) {
                 req[field] = value.take();
             }
         }
@@ -772,24 +793,8 @@ fn handle_tool_call(mut msg: Value, temp_dir: &Path) -> Result<Response> {
         "safehouse_add_to_space" => request("add_to_space", &["space", "room"]),
         "safehouse_list_rooms" => json!({"op": "list_rooms"}),
         "safehouse_read" => request("read", &["room", "limit"]),
-        "safehouse_check" => {
-            let mut op = json!({"op": "check"});
-            // Preserve explicit nulls so daemon_call validates them.
-            for field in ["peek", "limit"] {
-                if let Some(value) = args.get_mut(field) {
-                    op[field] = value.take();
-                }
-            }
-            op
-        }
-        "safehouse_fetch_media" => {
-            let mut op = request("fetch_media", &["event_id"]);
-            // Only omission permits the daemon's single-room fallback.
-            if let Some(room) = args.get_mut("room") {
-                op["room"] = room.take();
-            }
-            op
-        }
+        "safehouse_check" => request("check", &["peek", "limit"]),
+        "safehouse_fetch_media" => request("fetch_media", &["event_id", "room"]),
         other => bail!("unknown tool: {other}"),
     };
     let op_name = op
@@ -1101,7 +1106,7 @@ fn tool_definitions() -> Value {
 mod tests {
     use super::*;
     use std::{
-        os::unix::net::UnixListener,
+        os::unix::net::{UnixListener, UnixStream},
         path::{Path, PathBuf},
         sync::{Arc, Mutex, MutexGuard},
         thread::JoinHandle,
@@ -1109,6 +1114,22 @@ mod tests {
 
     fn args(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// A tool as an MCP client is told of it: the entry called `name` under
+    /// `result.tools` in the reply to one `tools/list` request. Reading the
+    /// reply, not `tool_definitions()`, is what notices a list that is built
+    /// but does not reach the client where it looks.
+    fn listed_tool(name: &str) -> Value {
+        let frame = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).to_string();
+        let mut out = Vec::new();
+        serve_stdio(frame.as_bytes(), &mut out, &env::temp_dir()).unwrap();
+        let reply: Value = serde_json::from_slice(&out).unwrap();
+        let tools = reply.pointer("/result/tools").and_then(Value::as_array);
+        let tools = tools.expect("the tools/list reply should carry a result.tools array");
+        let tool = tools.iter().find(|tool| tool["name"] == name);
+        tool.unwrap_or_else(|| panic!("result.tools does not list {name}"))
+            .clone()
     }
 
     /// Reads `sub` and `flags` as one command line and builds its command,
@@ -1130,6 +1151,9 @@ mod tests {
         // CLI dispatcher at all, and any non-subcommand first word must not
         // be mistaken for one.
         assert!(cli_command("not-a-subcommand", &[]).unwrap().is_none());
+        assert!(cli_command("not-a-subcommand", &["--bogus"])
+            .unwrap()
+            .is_none());
         assert!(cli_command("--help", &[]).unwrap().is_none());
     }
 
@@ -1493,13 +1517,7 @@ mod tests {
     #[test]
     fn safehouse_send_tool_forwards_speak_and_documents_it() {
         // The tool-call path forwards the argument the schema advertises.
-        let tools = tool_definitions();
-        let send = tools
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|t| t["name"] == "safehouse_send")
-            .unwrap();
+        let send = listed_tool("safehouse_send");
         let props = &send["inputSchema"]["properties"];
         assert_eq!(props["speak"]["type"], json!("boolean"));
         let desc = props["speak"]["description"].as_str().unwrap();
@@ -1586,10 +1604,9 @@ mod tests {
     /// partial create is repaired with `safehouse_add_to_space`, not retried.
     #[test]
     fn space_tool_descriptions_document_the_partial_create_repair() {
-        let tools = tool_definitions();
         let description = |name: &str| {
-            let tool = tools.as_array().unwrap().iter().find(|t| t["name"] == name);
-            tool.unwrap()["description"].as_str().unwrap().to_owned()
+            let tool = listed_tool(name);
+            tool["description"].as_str().unwrap().to_owned()
         };
         let create = description("safehouse_create_room");
         for needed in [
@@ -1619,13 +1636,7 @@ mod tests {
     /// notifications as control data and never infer deletion from absence.
     #[test]
     fn check_tool_description_documents_redaction_notifications() {
-        let tools = tool_definitions();
-        let check = tools
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|t| t["name"] == "safehouse_check")
-            .unwrap();
+        let check = listed_tool("safehouse_check");
         let desc = check["description"].as_str().unwrap();
         for needed in [
             "redaction",
@@ -1646,13 +1657,7 @@ mod tests {
     /// was said.
     #[test]
     fn check_tool_description_documents_evicted_unread() {
-        let tools = tool_definitions();
-        let check = tools
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|t| t["name"] == "safehouse_check")
-            .unwrap();
+        let check = listed_tool("safehouse_check");
         let desc = check["description"].as_str().unwrap();
         for needed in [
             "evicted_unread",
@@ -1826,11 +1831,12 @@ mod tests {
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     /// The process-wide state one socket test touches: `SAFEHOUSED_SOCKET`
-    /// and `SAFEHOUSE_PERSONA`, plus the fixture's socket file. All of it is
-    /// cleared again on drop, so a failed assertion can't strand any of it
-    /// for the next test.
+    /// and `SAFEHOUSE_PERSONA`, plus the fixture's socket file and the worker
+    /// that [`SocketEnv::serve`] starts. All of it is cleared again on drop,
+    /// so a failed assertion can't strand any of it for the next test.
     struct SocketEnv {
         socket: PathBuf,
+        worker: Option<JoinHandle<()>>,
         _env: MutexGuard<'static, ()>,
     }
 
@@ -1844,15 +1850,83 @@ mod tests {
                 Some(p) => env::set_var("SAFEHOUSE_PERSONA", p),
                 None => env::remove_var("SAFEHOUSE_PERSONA"),
             }
-            Self { socket, _env: lock }
+            Self {
+                socket,
+                worker: None,
+                _env: lock,
+            }
+        }
+
+        /// A stand-in for `safehoused` that serves one connection after
+        /// another for as long as this guard lives, answering each request
+        /// with `reply`. The returned log holds every request as the daemon
+        /// read it, `hello` included, and a request is in it before its reply
+        /// is written.
+        ///
+        /// #576: a connection that closes after a request is a client that is
+        /// done, and the next one is accepted: the `ack`, or the next tool
+        /// call. Only a connection closed before its first frame ends the
+        /// loop, and that is how the guard stops the worker on drop.
+        fn serve(
+            &mut self,
+            mut reply: impl FnMut(&Value) -> Value + Send + 'static,
+        ) -> Arc<Mutex<Vec<Value>>> {
+            let listener = UnixListener::bind(&self.socket).expect("bind fixture socket");
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let seen = requests.clone();
+            self.worker = Some(std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let stream = stream.expect("accept fixture connection");
+                    let mut reader = BufReader::new(&stream);
+                    let mut frames = 0;
+                    loop {
+                        let mut line = String::new();
+                        match reader.read_line(&mut line) {
+                            Ok(0) if frames == 0 => return,
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => frames += 1,
+                        }
+                        let request: Value =
+                            serde_json::from_str(&line).expect("fixture request is json");
+                        let answer = reply(&request);
+                        seen.lock().unwrap().push(request);
+                        if writeln!(&stream, "{answer}").is_err() {
+                            break;
+                        }
+                    }
+                }
+            }));
+            requests
         }
     }
 
     impl Drop for SocketEnv {
         fn drop(&mut self) {
+            // The path is the only way to reach the worker, so it is stopped
+            // before the path is unlinked: by a connection with no frame on
+            // it, closed before the join so that the worker reads its end.
+            // A refused connection means nothing is listening: the worker has
+            // ended by itself and can be joined. After any other failure it
+            // is still in `accept`, and a join would never return.
+            let stopped = self.worker.take().map(|worker| {
+                match UnixStream::connect(&self.socket).map(drop) {
+                    Err(err) if err.kind() != std::io::ErrorKind::ConnectionRefused => Err(err),
+                    _ => Ok(worker.join()),
+                }
+            });
             env::remove_var("SAFEHOUSED_SOCKET");
             env::remove_var("SAFEHOUSE_PERSONA");
             let _ = std::fs::remove_file(&self.socket);
+            // A test that is already failing reports its own panic. A second
+            // one from here would abort the whole run.
+            if std::thread::panicking() {
+                return;
+            }
+            match stopped {
+                Some(Err(err)) => panic!("the fixture worker is still listening: {err}"),
+                Some(Ok(Err(panic))) => std::panic::resume_unwind(panic),
+                Some(Ok(Ok(()))) | None => {}
+            }
         }
     }
 
@@ -1881,6 +1955,66 @@ mod tests {
             }
             seen
         })
+    }
+
+    /// #576: the worker ends with its guard, and with it the listener and the
+    /// worker's hold on the log. That is so after a failed assertion too, and
+    /// the same path can then be served again.
+    #[test]
+    fn a_served_socket_closes_with_its_guard() {
+        for fails in [true, false] {
+            let mut kept = None;
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut env = SocketEnv::new("guard", Some("reader_agent"));
+                let requests = kept.insert(env.serve(|_| json!({"ok": true})));
+
+                // A connection each: the second is accepted after the first
+                // has closed.
+                daemon_call(json!({"op": "list_rooms"})).unwrap();
+                daemon_call(json!({"op": "read"})).unwrap();
+
+                let requests = requests.lock().unwrap();
+                let ops: Vec<&Value> = requests.iter().map(|r| &r["op"]).collect();
+                assert_eq!(ops, ["hello", "list_rooms", "hello", "read"]);
+                assert!(!fails, "a failed assertion");
+            }));
+
+            assert_eq!(outcome.is_err(), fails);
+            assert_eq!(Arc::strong_count(&kept.unwrap()), 1);
+        }
+    }
+
+    /// #576: a fixture that panicked fails the test that used it, unless that
+    /// test is failing already: a second panic during cleanup would abort the
+    /// run. A worker that cannot be woken is reported instead of joined.
+    #[test]
+    fn a_failed_fixture_is_reported_once_and_never_waited_for() {
+        let refuse = |fails: bool| {
+            std::panic::catch_unwind(move || {
+                let mut env = SocketEnv::new("guard-refuses", Some("reader_agent"));
+                env.serve(|_| panic!("the fixture refuses"));
+                daemon_call(json!({"op": "read"})).unwrap_err();
+                assert!(!fails, "a failed assertion");
+            })
+            .unwrap_err()
+        };
+        let refused = refuse(false);
+        assert_eq!(refused.downcast_ref::<&str>(), Some(&"the fixture refuses"));
+        let failed = refuse(true);
+        assert_eq!(failed.downcast_ref::<&str>(), Some(&"a failed assertion"));
+
+        // Nothing is bound at the path, so nothing can wake this worker.
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let stranded = std::panic::catch_unwind(move || {
+            let mut env = SocketEnv::new("guard-unreachable", None);
+            env.worker = Some(std::thread::spawn(move || {
+                let _ = blocked.recv();
+            }));
+        })
+        .unwrap_err();
+        let stranded = stranded.downcast_ref::<String>().unwrap();
+        assert!(stranded.contains("still listening"), "{stranded}");
+        drop(release);
     }
 
     /// #300: `status` is the README's setup health check, so it must work on
@@ -2092,24 +2226,6 @@ mod tests {
 
     // ---- replies are streamed to the client the same way (#596) ------------
 
-    /// A stand-in for `safehoused` that gives each op the reply listed for it.
-    fn daemon_answering(socket: &Path, replies: Value) {
-        let listener = UnixListener::bind(socket).expect("bind fixture socket");
-        std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                let mut writer = stream.expect("accept fixture connection");
-                let reader = BufReader::new(writer.try_clone().unwrap());
-                for line in reader.lines().map_while(std::io::Result::ok) {
-                    let request: Value = serde_json::from_str(&line).unwrap();
-                    let reply = &replies[request["op"].as_str().unwrap()];
-                    if writeln!(writer, "{reply}").is_err() {
-                        break;
-                    }
-                }
-            }
-        });
-    }
-
     /// A `read` reply of `rows` messages whose bodies are mostly escapes.
     fn room_history(rows: usize) -> Value {
         let body = "\"quoted\" back\\slash\ttab\r\nnul\u{0} é \u{1f600} \u{2028} ".repeat(8);
@@ -2133,7 +2249,7 @@ mod tests {
     /// its size, so anything one reply left behind would show in the next.
     #[test]
     fn a_session_reaches_the_client_byte_for_byte() {
-        let env = SocketEnv::new("stdio-session", Some("reader_agent"));
+        let mut env = SocketEnv::new("stdio-session", Some("reader_agent"));
         let png: Vec<u8> = b"\x89PNG\r\n\x1a\n"
             .iter()
             .copied()
@@ -2146,15 +2262,13 @@ mod tests {
             "room_id": "!new:x", "parent_space": "!space:x",
         });
         let image = media_reply("image/png", "shot.png", &png);
-        daemon_answering(
-            &env.socket,
-            json!({
-                "hello": {"ok": true, "ops": []},
-                "read": history,
-                "create_room": half_made,
-                "fetch_media": image,
-            }),
-        );
+        let replies = json!({
+            "hello": {"ok": true, "ops": []},
+            "read": history,
+            "create_room": half_made,
+            "fetch_media": image,
+        });
+        env.serve(move |request| replies[request["op"].as_str().unwrap()].clone());
         let call = |id: u64, tool: &str, arguments: Value| {
             json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
                    "params": {"name": tool, "arguments": arguments}})
@@ -2278,50 +2392,37 @@ mod tests {
     }
 
     impl FakeMailbox {
-        fn start(socket: &Path, lists_ack: bool, rows: &[&str]) -> Self {
-            let listener = UnixListener::bind(socket).expect("bind fixture socket");
-            let requests = Arc::new(Mutex::new(Vec::new()));
+        fn start(env: &mut SocketEnv, lists_ack: bool, rows: &[&str]) -> Self {
             let rows = Arc::new(Mutex::new(args(rows)));
-            let (seen, mail) = (requests.clone(), rows.clone());
-            std::thread::spawn(move || {
-                let mut cursor = 0;
-                for stream in listener.incoming() {
-                    let mut writer = stream.expect("accept fixture connection");
-                    let reader = BufReader::new(writer.try_clone().unwrap());
-                    for line in reader.lines().map_while(std::io::Result::ok) {
-                        let req: Value = serde_json::from_str(&line).unwrap();
-                        seen.lock().unwrap().push(req.clone());
-                        let reply = match req["op"].as_str().unwrap() {
-                            "hello" if lists_ack => json!({"ok": true, "ops": ["check", "ack"]}),
-                            "hello" => json!({"ok": true, "ops": ["check"]}),
-                            "check" => {
-                                let mail = mail.lock().unwrap();
-                                let unread = &mail[cursor..];
-                                let peek = req["peek"] == true;
-                                let mut reply = json!({
-                                    "ok": true,
-                                    "advanced": !peek,
-                                    "messages": unread,
-                                });
-                                if lists_ack && !unread.is_empty() {
-                                    reply["ack_token"] = json!(mail.len().to_string());
-                                }
-                                if !peek {
-                                    cursor = mail.len();
-                                }
-                                reply
-                            }
-                            "ack" => {
-                                cursor = req["token"].as_str().unwrap().parse().unwrap();
-                                json!({"ok": true})
-                            }
-                            other => panic!("unexpected op {other}"),
-                        };
-                        if writeln!(writer, "{reply}").is_err() {
-                            break;
-                        }
+            let mail = rows.clone();
+            let mut cursor: usize = 0;
+            let requests = env.serve(move |req| match req["op"].as_str().unwrap() {
+                "hello" if lists_ack => json!({"ok": true, "ops": ["check", "ack"]}),
+                "hello" => json!({"ok": true, "ops": ["check"]}),
+                "check" => {
+                    let mail = mail.lock().unwrap();
+                    let limit = req["limit"].as_u64().unwrap_or(u64::MAX) as usize;
+                    let end = cursor.saturating_add(limit).min(mail.len());
+                    let unread = &mail[cursor..end];
+                    let peek = req["peek"] == true;
+                    let mut reply = json!({
+                        "ok": true,
+                        "advanced": !peek,
+                        "messages": unread,
+                    });
+                    if lists_ack && !unread.is_empty() {
+                        reply["ack_token"] = json!(end.to_string());
                     }
+                    if !peek {
+                        cursor = end;
+                    }
+                    reply
                 }
+                "ack" => {
+                    cursor = req["token"].as_str().unwrap().parse().unwrap();
+                    json!({"ok": true})
+                }
+                other => panic!("unexpected op {other}"),
             });
             Self { requests, rows }
         }
@@ -2405,13 +2506,82 @@ mod tests {
         );
     }
 
+    /// #685: a double-encoded peek must never become a consuming default check.
+    #[test]
+    fn check_rejects_non_object_arguments_before_hello() {
+        for lists_ack in [false, true] {
+            for arguments in [
+                json!(r#"{"peek":true,"limit":1}"#),
+                json!([{"peek": true, "limit": 1}]),
+                json!(false),
+                json!(1),
+                Value::Null,
+            ] {
+                let mut env = SocketEnv::new("check-args", Some("writer_agent"));
+                let daemon = FakeMailbox::start(&mut env, lists_ack, &["$a", "$b"]);
+                let mut out = Vec::new();
+                mcp_check(arguments.clone(), &mut out).unwrap();
+
+                let reply: Value = serde_json::from_slice(&out).unwrap();
+                let result = &reply["result"];
+                assert_eq!(result["isError"], true, "{arguments}: {reply}");
+                assert!(result["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("arguments"));
+                // unread() sends its own hello and peek.
+                assert!(daemon.requests.lock().unwrap().is_empty());
+                assert_eq!(daemon.unread(), json!(["$a", "$b"]));
+            }
+        }
+    }
+
+    #[test]
+    fn check_preserves_defaults_peeks_and_page_limits() {
+        let omitted = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                             "params": {"name": "safehouse_check"}})
+        .to_string();
+        for lists_ack in [false, true] {
+            for (frame, messages, advanced, unread) in [
+                (omitted.clone(), json!(["$a", "$b"]), true, json!([])),
+                (check_frame(json!({})), json!(["$a", "$b"]), true, json!([])),
+                (
+                    check_frame(json!({"peek": true, "limit": 1})),
+                    json!(["$a"]),
+                    false,
+                    json!(["$a", "$b"]),
+                ),
+                (
+                    check_frame(json!({"limit": 1})),
+                    json!(["$a"]),
+                    true,
+                    json!(["$b"]),
+                ),
+            ] {
+                let mut env = SocketEnv::new("check-page", Some("writer_agent"));
+                let daemon = FakeMailbox::start(&mut env, lists_ack, &["$a", "$b"]);
+                let mut out = Vec::new();
+                serve_stdio(frame.as_bytes(), &mut out, &env::temp_dir()).unwrap();
+
+                let reply: Value = serde_json::from_slice(&out).unwrap();
+                let expected = json!({"ok": true, "advanced": advanced, "messages": messages});
+                assert_eq!(
+                    reply["result"],
+                    tool_result("check", expected).unwrap(),
+                    "{frame}"
+                );
+                assert_eq!(daemon.unread(), unread, "{frame}");
+            }
+        }
+    }
+
     /// The client goes away after the daemon has read the rows: nothing is
     /// acknowledged, and the next check returns the same entries.
     #[test]
     fn an_undelivered_check_is_not_acknowledged() {
         for accepts_writes in [false, true] {
-            let env = SocketEnv::new("ack-undelivered", Some("writer_agent"));
-            let daemon = FakeMailbox::start(&env.socket, true, &["$a", "$b"]);
+            let mut env = SocketEnv::new("ack-undelivered", Some("writer_agent"));
+            let daemon = FakeMailbox::start(&mut env, true, &["$a", "$b"]);
 
             mcp_check(json!({}), &mut Closed { accepts_writes }).unwrap_err();
             cli_check(&["--consume"], &mut Closed { accepts_writes }).unwrap_err();
@@ -2424,8 +2594,8 @@ mod tests {
     #[test]
     fn a_delivered_check_is_acknowledged_and_returns_nothing_next_time() {
         for cli in [false, true] {
-            let env = SocketEnv::new("ack-delivered", Some("writer_agent"));
-            let daemon = FakeMailbox::start(&env.socket, true, &["$a"]);
+            let mut env = SocketEnv::new("ack-delivered", Some("writer_agent"));
+            let daemon = FakeMailbox::start(&mut env, true, &["$a"]);
             let mut out = Vec::new();
 
             if cli {
@@ -2445,8 +2615,8 @@ mod tests {
     /// Mail that arrives after the read is not covered by the `ack`.
     #[test]
     fn mail_arriving_before_the_acknowledgement_stays_unread() {
-        let env = SocketEnv::new("ack-late-mail", Some("writer_agent"));
-        let daemon = FakeMailbox::start(&env.socket, true, &["$a"]);
+        let mut env = SocketEnv::new("ack-late-mail", Some("writer_agent"));
+        let daemon = FakeMailbox::start(&mut env, true, &["$a"]);
 
         let (reply, token) = daemon_call(json!({"op": "check"})).unwrap();
         assert_eq!(reply["advanced"], true);
@@ -2458,8 +2628,8 @@ mod tests {
 
     #[test]
     fn a_peek_is_never_acknowledged() {
-        let env = SocketEnv::new("ack-peek", Some("writer_agent"));
-        let daemon = FakeMailbox::start(&env.socket, true, &["$a"]);
+        let mut env = SocketEnv::new("ack-peek", Some("writer_agent"));
+        let daemon = FakeMailbox::start(&mut env, true, &["$a"]);
 
         mcp_check(json!({"peek": true}), &mut Vec::new()).unwrap();
         cli_check(&[], &mut Vec::new()).unwrap();
@@ -2491,8 +2661,8 @@ mod tests {
 
     #[test]
     fn a_daemon_without_ack_gets_the_consuming_check() {
-        let env = SocketEnv::new("ack-old-daemon", Some("writer_agent"));
-        let daemon = FakeMailbox::start(&env.socket, false, &["$a"]);
+        let mut env = SocketEnv::new("ack-old-daemon", Some("writer_agent"));
+        let daemon = FakeMailbox::start(&mut env, false, &["$a"]);
         let mut out = Vec::new();
 
         mcp_check(json!({}), &mut out).unwrap();
@@ -2964,13 +3134,7 @@ mod tests {
         assert!(String::from_utf8(help)
             .unwrap()
             .contains("send-image --file PATH"));
-        let tools = tool_definitions();
-        let tool = tools
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|tool| tool["name"] == "safehouse_send_image")
-            .unwrap();
+        let tool = listed_tool("safehouse_send_image");
         let schema = &tool["inputSchema"];
         assert_eq!(schema["required"], json!(["file"]));
         for field in ["file", "room", "caption", "to", "reply_to"] {
@@ -2980,13 +3144,7 @@ mod tests {
 
     #[test]
     fn fetch_media_tool_is_listed_with_its_arguments() {
-        let tools = tool_definitions();
-        let tool = tools
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|t| t["name"] == "safehouse_fetch_media")
-            .unwrap();
+        let tool = listed_tool("safehouse_fetch_media");
         assert_eq!(tool["inputSchema"]["required"], json!(["event_id"]));
         assert_eq!(
             tool["inputSchema"]["properties"]["event_id"]["type"],
@@ -3053,35 +3211,6 @@ mod tests {
 
     // ---- tool arguments become the daemon request (#446) --------------------
 
-    /// A stand-in for `safehoused` that accepts every op and keeps each
-    /// request as the daemon read it, handshakes aside.
-    fn record_daemon_requests(socket: &Path) -> Arc<Mutex<Vec<Value>>> {
-        let listener = UnixListener::bind(socket).expect("bind fixture socket");
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let seen = requests.clone();
-        std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                let mut writer = stream.expect("accept fixture connection");
-                let reader = BufReader::new(writer.try_clone().unwrap());
-                for line in reader.lines().map_while(std::io::Result::ok) {
-                    let request: Value = serde_json::from_str(&line).unwrap();
-                    let reply = match request["op"].as_str().unwrap() {
-                        "hello" => json!({"ok": true, "ops": []}),
-                        "fetch_media" => media_reply("text/plain", "notes.txt", b"notes"),
-                        _ => json!({"ok": true}),
-                    };
-                    if request["op"] != "hello" {
-                        seen.lock().unwrap().push(request);
-                    }
-                    if writeln!(writer, "{reply}").is_err() {
-                        break;
-                    }
-                }
-            }
-        });
-        requests
-    }
-
     /// #446: the arguments are moved into the daemon request instead of
     /// copied, and the request must be what it was. Each tool forwards its own
     /// fields and nothing else, so a caller's `op` or `id` never replaces the
@@ -3091,8 +3220,13 @@ mod tests {
     /// is opened.
     #[test]
     fn each_tool_forwards_only_its_own_arguments() {
-        let env = SocketEnv::new("tool-args", Some("reader_agent"));
-        let requests = record_daemon_requests(&env.socket);
+        let mut env = SocketEnv::new("tool-args", Some("reader_agent"));
+        // A daemon that accepts every op.
+        let requests = env.serve(|request| match request["op"].as_str().unwrap() {
+            "hello" => json!({"ok": true, "ops": []}),
+            "fetch_media" => media_reply("text/plain", "notes.txt", b"notes"),
+            _ => json!({"ok": true}),
+        });
         let scratch = tempfile::tempdir().unwrap();
         let image = scratch.path().join("shot.gif");
         std::fs::write(&image, b"GIF89a").unwrap();
@@ -3240,7 +3374,9 @@ mod tests {
 
         let forwarded: Vec<&Value> = calls.iter().filter_map(|call| call.2.as_ref()).collect();
         let seen = requests.lock().unwrap();
-        assert_eq!(seen.iter().collect::<Vec<_>>(), forwarded);
+        // Each call opens with a handshake, which carries none of its arguments.
+        let seen: Vec<&Value> = seen.iter().filter(|r| r["op"] != "hello").collect();
+        assert_eq!(seen, forwarded);
         let replies: Vec<Value> = out
             .as_slice()
             .lines()

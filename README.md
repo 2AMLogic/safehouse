@@ -638,7 +638,10 @@ script or a curious human should never silently eat a real agent's unread mail. 
 and the MCP tool, a supplied `peek` must be a boolean and a supplied `limit` a non-negative
 integer. Invalid values, including explicit JSON `null`, return a field-specific error and leave
 the cursor where it was (#313). Omit `peek` for a consuming read or `limit` for the default page
-size.
+size. For the MCP tool `safehouse_check`, omit `params.arguments` or pass `{}` to consume the
+default page. To peek at one message, pass `"arguments": {"peek": true, "limit": 1}`.
+The shim rejects any non-object `arguments` value, including `null` or a JSON-encoded string,
+before contacting the daemon (#685).
 
 **Acknowledging after delivery (#364):** a consuming socket `check` marks mail as read before the
 reply is sent, so a reply that never arrives is mail lost from the mailbox. To avoid that, send
