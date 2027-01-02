@@ -85,7 +85,7 @@
 use std::{collections::HashSet, path::Path};
 
 use anyhow::{Context, Result};
-use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use rusqlite::{params, types::ValueRef, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
@@ -515,6 +515,10 @@ pub struct DeferredEvent {
     pub deliver: bool,
 }
 
+/// [`Mailbox::deferred_exceeds`]: a row exists at offset `?2` of room `?1`'s
+/// queue exactly when the room holds more than that many events.
+const DEFERRED_EXCEEDS_SQL: &str = "SELECT 1 FROM deferred WHERE room_id = ?1 LIMIT 1 OFFSET ?2";
+
 /// The original recipient of an event, including `*` for a broadcast.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreadTarget {
@@ -871,7 +875,7 @@ impl Mailbox {
         let offset = i64::try_from(limit).unwrap_or(i64::MAX);
         let conn = self.conn.lock().await;
         let mut stmt = conn
-            .prepare_cached("SELECT 1 FROM deferred WHERE room_id = ?1 LIMIT 1 OFFSET ?2")
+            .prepare_cached(DEFERRED_EXCEEDS_SQL)
             .context("preparing queued events check")?;
         stmt.exists(params![room_id, offset])
             .context("checking queued events")
@@ -1135,6 +1139,10 @@ impl Mailbox {
     /// can bring back. A peek reports that count and leaves it standing; a
     /// call that advances the cursor reports it and clears it, so a client
     /// that only peeks keeps being told until it consumes something.
+    ///
+    /// A call that returns an error has moved neither the cursor nor that
+    /// count (#601): the write is the last thing a check does, so the mail
+    /// is still unread and the count still stands for the next call.
     pub async fn check(
         &self,
         persona: &str,
@@ -1197,50 +1205,67 @@ impl Mailbox {
         let mut first = true;
         let rows = stmt
             .query_map(params![persona, cursor, cap], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, Option<String>>(5)?,
-                    row.get::<_, Option<String>>(6)?,
-                ))
-            })
-            .context("querying mailbox rows")?
-            // #413: apply the size budget as rows are read, so a row the
-            // reply will not carry is dropped here instead of being held
-            // until the whole result has been read. Every row up to the row
-            // cap is still read, and a read error is kept for `collect` to
-            // report: a column that cannot be read fails the check wherever
-            // it sits, as it did when the rows were buffered first.
-            .filter(|row| {
-                let Ok((_, room_id, event_id, sender, envelope, matrix, redacts)) = row else {
-                    return true;
+                // #413, #570: validate every column through the SQL limit,
+                // but borrow the text until we know the row fits. Preserve
+                // the column index and type errors reported by Row::get.
+                let text = |index, value| match value {
+                    ValueRef::Text(bytes) => std::str::from_utf8(bytes)
+                        .map_err(|err| rusqlite::Error::Utf8Error(index, err)),
+                    other => Err(rusqlite::Error::InvalidColumnType(
+                        index,
+                        row.as_ref().column_name(index)?.to_owned(),
+                        other.data_type(),
+                    )),
                 };
-                // #190: leave out the row that would push the reply over the
-                // size budget — but never the first row, so an envelope that
-                // alone exceeds the budget is still delivered (alone).
-                // #229: redaction metadata is part of the reply and therefore
-                // part of its cost, like `matrix` before it.
+                let required = |i| text(i, row.get_ref(i)?);
+                let optional = |i| match row.get_ref(i)? {
+                    ValueRef::Null => Ok(None),
+                    value => text(i, value).map(Some),
+                };
+                let seq = row.get::<_, i64>(0)?;
+                let room_id = required(1)?;
+                let event_id = required(2)?;
+                let sender = required(3)?;
+                let envelope = required(4)?;
+                let matrix = optional(5)?;
+                let redacts = optional(6)?;
+
+                // #190: always deliver the first row. Count even excluded
+                // rows so a later, smaller one cannot jump ahead of them.
                 let cost = entry_cost(room_id, event_id, sender, envelope)
-                    + matrix.as_ref().map_or(0, String::len)
-                    + redacts.as_ref().map_or(0, String::len);
-                // A row left out still counts, so the total stays over the
-                // budget from there on and no later, smaller row is taken
-                // ahead of it.
+                    + matrix.map_or(0, str::len)
+                    + redacts.map_or(0, str::len);
                 used_bytes = used_bytes.saturating_add(cost);
                 let keep = first || used_bytes <= max_bytes;
                 first = false;
-                keep
+                if !keep {
+                    return Ok(None);
+                }
+                Ok(Some((
+                    seq,
+                    room_id.to_owned(),
+                    event_id.to_owned(),
+                    sender.to_owned(),
+                    envelope.to_owned(),
+                    matrix.map(str::to_owned),
+                    redacts.map(str::to_owned),
+                )))
             })
+            .context("querying mailbox rows")?
+            .filter_map(Result::transpose)
             .collect::<rusqlite::Result<Vec<_>>>()
             .context("reading mailbox rows")?;
 
+        // A column error anywhere in the query takes precedence over a
+        // JSON error in the page, so decode only after collecting the rows.
         let mut entries = Vec::with_capacity(rows.len());
-        let mut max_seq = cursor;
-        for (seq, room_id, event_id, sender, envelope, matrix, redacts) in rows {
-            max_seq = max_seq.max(seq);
+        // #601: the one boundary of this page. The query returns rows after
+        // the cursor in ascending `seq` and the size budget keeps a prefix of
+        // them, so the last row kept is the newest the reply carries. The
+        // token names it and a consuming check moves the cursor to it; an
+        // empty page has none, and so neither a token nor anything to move.
+        let last_seq = rows.last().map(|row| row.0);
+        for (_, room_id, event_id, sender, envelope, matrix, redacts) in rows {
             let envelope: Envelope =
                 serde_json::from_str(&envelope).context("decoding stored envelope")?;
             // A matrix blob that fails to decode is dropped rather than
@@ -1272,21 +1297,28 @@ impl Mailbox {
         let remaining: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM messages WHERE persona = ?1 AND seq > ?2",
-                params![persona, max_seq],
+                params![persona, last_seq.unwrap_or(cursor)],
                 |row| row.get(0),
             )
             .context("counting remaining unread mailbox rows")?;
 
-        if advance && max_seq > cursor {
-            acknowledge(&conn, persona, max_seq, evicted_total)?;
-        }
-        // #364: names what this reply covers, for a later `ack`. A reply with
-        // no entries covers nothing and carries none.
-        let ack_token = if entries.is_empty() {
-            None
-        } else {
-            let store = store_identity(&conn)?;
-            Some(format!("v1.{store}.{max_seq}.{evicted_total}.{persona}"))
+        // #364: the token names what this reply covers, for a later `ack`. A
+        // reply with no entries covers nothing, so it carries none and moves
+        // nothing.
+        // #601: the cursor is written last, after everything the reply needs
+        // has been read. A check that cannot name its page must not mark it
+        // read: the caller gets an error in place of the mail, and a cursor
+        // that had already moved would leave nothing to ask for again.
+        let ack_token = match last_seq {
+            None => None,
+            Some(seq) => {
+                let store = store_identity(&conn)?;
+                let token = format!("v1.{store}.{seq}.{evicted_total}.{persona}");
+                if advance {
+                    acknowledge(&conn, persona, seq, evicted_total)?;
+                }
+                Some(token)
+            }
         };
         Ok(MailboxCheckResult {
             entries,
@@ -1343,6 +1375,19 @@ impl Mailbox {
             .unchecked_transaction()
             .context("beginning mailbox gc transaction")?;
         gc_persona(tx, persona, cap)
+    }
+
+    /// How many times [`Self::deferred_exceeds`] has asked the database since
+    /// this mailbox was opened: SQLite's own count of the runs of its cached
+    /// statement, which is how a test sees a read that changes no answer.
+    /// A run SQLite repeats because the schema changed under it counts twice.
+    #[cfg(test)]
+    pub(crate) async fn deferred_exceeds_runs(&self) -> i32 {
+        let conn = self.conn.lock().await;
+        let stmt = conn
+            .prepare_cached(DEFERRED_EXCEEDS_SQL)
+            .expect("queued events check");
+        stmt.get_status(rusqlite::StatementStatus::Run)
     }
 
     /// Overwrite one stored row's `matrix` blob verbatim — tests only.
@@ -2056,6 +2101,162 @@ mod tests {
         assert_eq!(one.remaining, 4);
     }
 
+    /// #601: a check that fails marks nothing read. The store id is the last
+    /// thing a reply with mail needs, so a check that cannot read it returns
+    /// an error in place of the mail. Had the cursor moved by then, each
+    /// retry would consume one more page unseen, and the check that finally
+    /// succeeded would find an empty mailbox with no eviction to report.
+    #[tokio::test]
+    async fn a_check_that_cannot_read_the_store_id_keeps_its_mail_and_evictions_unread() {
+        fn bodies(reply: &MailboxCheckResult) -> Vec<&str> {
+            reply.iter().map(|e| e.envelope.body.as_str()).collect()
+        }
+        let dir = Scratch::new("sh-mbx-store-id");
+        let db_path = dir.join("mailbox.sqlite3");
+        {
+            let mailbox = Mailbox::open(&db_path).unwrap();
+            // The two mailboxes alternate, so each has gaps in `seq`.
+            for i in 0..5 {
+                for persona in ["writer_agent", "research_agent"] {
+                    mailbox
+                        .deliver(
+                            persona,
+                            "!room:x",
+                            &format!("$event{i}"),
+                            "@robb:x",
+                            &env("@robb:x", persona, &format!("msg {i}")),
+                        )
+                        .await
+                        .unwrap();
+                }
+            }
+            mailbox.gc_with_cap("writer_agent", 3).await.unwrap();
+
+            let store_id = {
+                let conn = mailbox.conn.lock().await;
+                let store_id = store_identity(&conn).unwrap();
+                conn.execute("UPDATE store_identity SET value = x'00' WHERE id = 1", [])
+                    .unwrap();
+                store_id
+            };
+            // One more attempt than there are pages: with three unread rows
+            // and a page of one, a cursor that moved on each failure would
+            // let the fourth succeed, with nothing in it.
+            for attempt in 1..=4 {
+                let err = mailbox
+                    .check("writer_agent", true, Some(1))
+                    .await
+                    .expect_err("no check of unread mail can succeed without the store id");
+                assert!(
+                    format!("{err:#}").contains("reading mailbox store identity"),
+                    "attempt {attempt}: {err:#}"
+                );
+            }
+
+            // Nothing was written: no cursor, and the loss unacknowledged.
+            let conn = mailbox.conn.lock().await;
+            let cursors: i64 = conn
+                .query_row("SELECT COUNT(*) FROM cursors", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(cursors, 0, "a failed check must not move a cursor");
+            let evicted: (i64, i64) = conn
+                .query_row(
+                    "SELECT unread, acked FROM evicted WHERE persona = 'writer_agent'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(evicted, (2, 0), "a failed check must not clear evictions");
+            conn.execute(
+                "UPDATE store_identity SET value = ?1 WHERE id = 1",
+                [store_id],
+            )
+            .unwrap();
+        }
+        let reopened = Mailbox::open(&db_path).unwrap();
+
+        let peek = reopened.check("writer_agent", false, None).await.unwrap();
+        assert_eq!(bodies(&peek), ["msg 2", "msg 3", "msg 4"]);
+        assert_eq!((peek.remaining, peek.evicted_unread), (0, 2));
+        let other = reopened.check("research_agent", false, None).await.unwrap();
+        assert_eq!(
+            bodies(&other),
+            ["msg 0", "msg 1", "msg 2", "msg 3", "msg 4"]
+        );
+        assert_eq!((other.remaining, other.evicted_unread), (0, 0));
+
+        // The same check now succeeds. Its token names the row its cursor
+        // moved to, so acknowledging that token moves nothing further.
+        let one = reopened.check("writer_agent", true, Some(1)).await.unwrap();
+        assert_eq!(bodies(&one), ["msg 2"]);
+        assert_eq!((one.remaining, one.evicted_unread), (2, 2));
+        assert!(!reopened
+            .ack("writer_agent", &one.ack_token.unwrap())
+            .await
+            .unwrap());
+        let rest = reopened.check("writer_agent", false, None).await.unwrap();
+        assert_eq!(bodies(&rest), ["msg 3", "msg 4"]);
+        assert_eq!((rest.remaining, rest.evicted_unread), (0, 0));
+    }
+
+    /// #601: a reply with no entries names no page, so it needs neither the
+    /// store id nor a write. It succeeds where a reply with mail cannot,
+    /// carries no token, and leaves the cursor and the eviction count alone —
+    /// whether the caller asked for no rows or the mailbox has none.
+    #[tokio::test]
+    async fn an_empty_page_carries_no_token_and_needs_no_store_id() {
+        /// A peek, then two consuming checks: the first cleared nothing, so
+        /// the second reports the same loss.
+        async fn assert_empty_pages(
+            mailbox: &Mailbox,
+            persona: &str,
+            limit: Option<u32>,
+            (remaining, evicted_unread): (i64, i64),
+        ) {
+            for advance in [false, true, true] {
+                let page = mailbox.check(persona, advance, limit).await.unwrap();
+                let case = format!("{persona}, limit {limit:?}, advance {advance}");
+                assert!(page.is_empty(), "{case}");
+                assert_eq!(page.ack_token, None, "{case}");
+                assert_eq!(
+                    (page.remaining, page.more_available, page.evicted_unread),
+                    (remaining, remaining > 0, evicted_unread),
+                    "{case}"
+                );
+            }
+        }
+        let mailbox = Mailbox::open_in_memory().unwrap();
+        let sent: Vec<String> = (0..5).map(|i| format!("msg {i}")).collect();
+        deliver_bodies(&mailbox, "writer_agent", &sent).await;
+        mailbox.gc_with_cap("writer_agent", 3).await.unwrap();
+        mailbox
+            .conn
+            .lock()
+            .await
+            .execute("UPDATE store_identity SET value = x'00' WHERE id = 1", [])
+            .unwrap();
+        // The store id is unreadable here: a page with mail in it fails.
+        let err = mailbox
+            .check("writer_agent", false, Some(1))
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "reading mailbox store identity");
+
+        // Unread mail, none of it asked for.
+        assert_empty_pages(&mailbox, "writer_agent", Some(0), (3, 2)).await;
+        // A persona that was never written to.
+        assert_empty_pages(&mailbox, "research_agent", None, (0, 0)).await;
+        // A backlog the retention cap has taken whole.
+        mailbox.gc_with_cap("writer_agent", 0).await.unwrap();
+        assert_empty_pages(&mailbox, "writer_agent", None, (0, 5)).await;
+
+        let conn = mailbox.conn.lock().await;
+        let cursors: i64 = conn
+            .query_row("SELECT COUNT(*) FROM cursors", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(cursors, 0, "an empty page must not move a cursor");
+    }
+
     /// #413: a row the size budget leaves out of the reply is dropped as it
     /// is read, but it is still read. A column that cannot be read, in a row
     /// past the ones the reply would carry, fails the check and leaves the
@@ -2094,6 +2295,82 @@ mod tests {
         assert_eq!(peek.len(), 1);
         assert_eq!(peek[0].envelope.body, bodies[0]);
         assert_eq!(peek.remaining, 2);
+    }
+
+    #[tokio::test]
+    async fn check_validates_utf8_but_skips_json_decoding_past_the_byte_budget() {
+        let mailbox = Mailbox::open_in_memory().unwrap();
+        let bodies = ["first".to_owned(), "second".to_owned(), "third".to_owned()];
+        deliver_bodies(&mailbox, "writer_agent", &bodies).await;
+        // A zero budget admits only the first row. Even after the second
+        // has been excluded, the third must still be valid SQLite text.
+        let update = "UPDATE messages SET envelope = CAST(?1 AS TEXT) \
+                      WHERE seq = (SELECT MAX(seq) FROM messages)";
+        let invalid: &[u8] = &[0xff];
+        let changed = mailbox
+            .conn
+            .lock()
+            .await
+            .execute(update, [invalid])
+            .unwrap();
+        assert_eq!(changed, 1);
+        let err = mailbox
+            .check_bounded("writer_agent", true, None, 0)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref::<rusqlite::Error>(),
+                Some(rusqlite::Error::Utf8Error(4, _))
+            ),
+            "{err:#}"
+        );
+
+        // Valid text, still invalid JSON. The failed check left the first
+        // message unread, and only that message needs to decode.
+        mailbox.conn.lock().await.execute(update, ["{"]).unwrap();
+        let page = mailbox
+            .check_bounded("writer_agent", true, None, 0)
+            .await
+            .unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].envelope.body, bodies[0]);
+        assert_eq!(page.remaining, 2);
+    }
+
+    #[tokio::test]
+    async fn later_column_error_precedes_decoding_the_first_envelope() {
+        let mailbox = Mailbox::open_in_memory().unwrap();
+        deliver_bodies(&mailbox, "writer_agent", &["first".into(), "second".into()]).await;
+        mailbox
+            .conn
+            .lock()
+            .await
+            .execute_batch(
+                "UPDATE messages SET envelope = '{' WHERE seq = (SELECT MIN(seq) FROM messages); \
+                 UPDATE messages SET redacts = x'00' WHERE seq = (SELECT MAX(seq) FROM messages);",
+            )
+            .unwrap();
+        let err = mailbox
+            .check_bounded("writer_agent", true, None, 0)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<rusqlite::Error>(),
+            Some(&rusqlite::Error::InvalidColumnType(
+                6,
+                "redacts".into(),
+                rusqlite::types::Type::Blob,
+            ))
+        );
+
+        // With the BLOB outside the SQL limit, the first row is still
+        // unread and its JSON error is now the one reported.
+        let err = mailbox
+            .check("writer_agent", true, Some(1))
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "decoding stored envelope");
     }
 
     #[tokio::test]

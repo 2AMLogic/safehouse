@@ -332,35 +332,27 @@ pub fn tool_result(reply: Value, dir: &Path) -> Result<Response> {
 fn deliver(mut reply: Value, dir: &Path) -> Result<Response> {
     // Checked before anything is taken from the reply.
     let attachment = Attachment::from_reply(&reply)?;
-    let introduction = format!("{UNTRUSTED_ATTACHMENT_NOTICE}\n{}", attachment.summary());
+    let introduction = || format!("{UNTRUSTED_ATTACHMENT_NOTICE}\n{}", attachment.summary());
+    let image = attachment.image();
+    let size = attachment.bytes.len();
 
-    if let Some((mime, _)) = attachment.image() {
-        if attachment.bytes.len() <= INLINE_IMAGE_MAX {
-            let mut result = json!({
-                "content": [
-                    {"type": "text", "text": introduction},
-                    {"type": "image", "mimeType": mime},
-                ],
-                "isError": false,
-            });
-            // `from_reply` decoded this string strictly, which only the
-            // canonical encoding of the bytes passes, so it is the image data
-            // as it stands: no second encoding. Interpolating it in json!
-            // would copy up to 4 MiB, so it is moved in afterwards.
-            result["content"][1]["data"] = reply["data_base64"].take();
-            return Ok(Response::plain(result));
-        }
-        return saved(
-            &attachment,
-            &introduction,
-            dir,
-            Some(format!(
-                "Too large to show inline ({} bytes; the limit is {} bytes), so it is saved as a file.",
-                attachment.bytes.len(),
-                INLINE_IMAGE_MAX
-            )),
-        );
+    if let Some((mime, _)) = image.filter(|_| size <= INLINE_IMAGE_MAX) {
+        let mut result = json!({
+            "content": [
+                {"type": "text", "text": introduction()},
+                {"type": "image", "mimeType": mime},
+            ],
+            "isError": false,
+        });
+        // `from_reply` decoded this string strictly, which only the
+        // canonical encoding of the bytes passes, so it is the image data
+        // as it stands: no second encoding. Interpolating it in json!
+        // would copy up to 4 MiB, so it is moved in afterwards.
+        result["content"][1]["data"] = reply["data_base64"].take();
+        return Ok(Response::plain(result));
     }
+    // Only an inline image needs the base64. Release it before any file I/O.
+    drop(reply);
 
     // The daemon types text from the bytes, so this is UTF-8 unless the reply
     // is not what it claims; a file is the honest form for that too.
@@ -379,7 +371,7 @@ fn deliver(mut reply: Value, dir: &Path) -> Result<Response> {
             block.push_str(&format!(
                 "TRUNCATED: only the first {} of {} bytes are shown above. The full attachment is at {}.\n",
                 shown.len(),
-                attachment.bytes.len(),
+                size,
                 path
             ));
             AfterDelivery::Keep(staging)
@@ -388,25 +380,15 @@ fn deliver(mut reply: Value, dir: &Path) -> Result<Response> {
         };
         return Ok(text_result(block, after_delivery));
     }
-    let why = attachment
-        .is_text()
-        .then(|| "Not valid UTF-8 despite its type, so it is saved as a file.".to_owned());
-    saved(&attachment, &introduction, dir, why)
-}
 
-/// The result for an attachment that is only saved: its introduction, why it
-/// was not shown inline when that is worth saying, and the path.
-fn saved(
-    attachment: &Attachment,
-    introduction: &str,
-    dir: &Path,
-    why: Option<String>,
-) -> Result<Response> {
     let (path, staging) = save_private(dir, &attachment.bytes, attachment.extension())?;
-    let mut text = introduction.to_owned();
-    if let Some(why) = why {
-        text.push('\n');
-        text.push_str(&why);
+    let mut text = introduction();
+    if image.is_some() {
+        text.push_str(&format!(
+            "\nToo large to show inline ({size} bytes; the limit is {INLINE_IMAGE_MAX} bytes), so it is saved as a file."
+        ));
+    } else if attachment.is_text() {
+        text.push_str("\nNot valid UTF-8 despite its type, so it is saved as a file.");
     }
     text.push_str(&format!("\nSaved to: {path}"));
     Ok(text_result(text, AfterDelivery::Keep(staging)))
@@ -428,6 +410,7 @@ pub fn cli_reply(reply: Value, output: Option<&Path>, dir: &Path) -> Result<Resp
         return Ok(Response::plain(refusal(reply)));
     }
     let attachment = Attachment::from_reply(&reply)?;
+    drop(reply);
     let (path, after_delivery) = match output {
         Some(output) => (
             save_to(output, &attachment.bytes, dir)?,
