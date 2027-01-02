@@ -32,7 +32,8 @@ use crate::{
 // `tests/state_dir_lock.rs` and `tests/first_login_failure.rs` can compile
 // the same file (#745, #857).
 mod scratch_dir;
-pub(crate) use scratch_dir::{tempdir, tempdir_in};
+pub(crate) use scratch_dir::tempdir;
+use scratch_dir::tempdir_in;
 
 /// Counts the calling thread's allocator requests, so a test can pin how
 /// many a piece of work makes without seeing the tests running beside it

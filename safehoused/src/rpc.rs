@@ -2733,12 +2733,12 @@ mod tests {
     };
 
     use super::*;
-    use crate::test_support::{model_runs, offline_client};
+    use crate::test_support::{model_runs, offline_client, Scratch};
 
     #[tokio::test]
     async fn installer_report_names_bound_socket_byte_for_byte() {
         // A long TMPDIR can exceed the Unix socket address limit.
-        let dir = crate::test_support::tempdir_in(Path::new("/tmp"), "rpc");
+        let dir = Scratch::new_in(Path::new("/tmp"), "rpc");
         let path = dir.join("agent\nrpc.sock\n");
         let report = dir.join("report");
         assert!(bind_listener(&dir.join("missing/agent.sock"), Some(&report)).is_err());
@@ -2751,7 +2751,6 @@ mod tests {
             Some(path.as_os_str().as_encoded_bytes())
         );
         UnixStream::connect(&path).await.unwrap();
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Spawn `handle_conn` on one end of a socket pair, returning the other
@@ -2793,7 +2792,7 @@ mod tests {
 
     #[tokio::test]
     async fn shutdown_closes_established_connections_before_backup() {
-        let dir = crate::test_support::tempdir_in(std::path::Path::new("/tmp"), "sh-rpc");
+        let dir = Scratch::new_in(Path::new("/tmp"), "sh-rpc");
         let path = dir.join("sock");
         let registry = Registry::new(
             vec!["writer_agent".into()],
@@ -2858,12 +2857,11 @@ mod tests {
         .unwrap()
         .unwrap_err();
         assert_eq!(err.to_string(), "sync stopped");
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
     async fn shutdown_preserves_replacement_socket() {
-        let dir = crate::test_support::tempdir_in(std::path::Path::new("/tmp"), "sh-rebind");
+        let dir = Scratch::new_in(Path::new("/tmp"), "sh-rebind");
         let path = dir.join("sock");
         let registry = Registry::new(vec![], Mailbox::open_in_memory().unwrap());
         let client = offline_client().await;
@@ -2891,12 +2889,11 @@ mod tests {
         .unwrap()
         .unwrap_err();
         assert_eq!(err.to_string(), "sync stopped");
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
     async fn failed_bind_preserves_existing_file_through_backup() {
-        let dir = crate::test_support::tempdir_in(std::path::Path::new("/tmp"), "sh-bind");
+        let dir = Scratch::new_in(Path::new("/tmp"), "sh-bind");
         let path = dir.join("sock");
         std::fs::write(&path, "existing file").unwrap();
         let registry = Registry::new(vec![], Mailbox::open_in_memory().unwrap());
@@ -2914,7 +2911,6 @@ mod tests {
         .unwrap()
         .unwrap_err();
         assert!(format!("{err:#}").contains("binding"));
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
