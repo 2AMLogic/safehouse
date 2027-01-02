@@ -20,11 +20,12 @@
 # printed at the end, and live in the skill's own "Setup" section.
 set -euo pipefail
 
-HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-SRC="$HERE/../skills/safehouse/SKILL.md"
+script=${BASH_SOURCE[0]}
+[[ $script == /* ]] || script=$PWD/$script
+SRC="${script%/*}/../skills/safehouse/SKILL.md"
 NAME=safehouse
 
-usage() { sed -n '2,8p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,8p' "$script" | sed 's/^# \{0,1\}//'; }
 
 base="$HOME" check=0
 while [ $# -gt 0 ]; do
@@ -32,7 +33,13 @@ while [ $# -gt 0 ]; do
         --repo)
             [ $# -ge 2 ] || { echo "install-skill: --repo needs a directory" >&2; exit 2; }
             [ -d "$2" ] || { echo "install-skill: no such directory: $2" >&2; exit 2; }
-            base=$(cd "$2" && pwd); shift 2 ;;
+            # Keep the path that passed -d. A logical cd can collapse link/..
+            # before following the link, or search CDPATH for a different repo.
+            base=$2
+            [[ $base == /* ]] || base="${PWD%/}/${base#./}"
+            while [[ $base == */ ]]; do base=${base%/}; done
+            base=${base%/.}
+            shift 2 ;;
         --check) check=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) echo "install-skill: unknown argument: $1" >&2; usage >&2; exit 2 ;;
@@ -54,7 +61,7 @@ if [ "$check" = 1 ]; then
 fi
 
 for t in "${targets[@]}"; do
-    mkdir -p "$(dirname "$t")"
+    mkdir -p "${t%/*}"
     # rm first: if $t is a symlink into some other checkout, replace the
     # link rather than writing through it.
     rm -f "$t"

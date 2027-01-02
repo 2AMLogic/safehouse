@@ -332,35 +332,27 @@ pub fn tool_result(reply: Value, dir: &Path) -> Result<Response> {
 fn deliver(mut reply: Value, dir: &Path) -> Result<Response> {
     // Checked before anything is taken from the reply.
     let attachment = Attachment::from_reply(&reply)?;
-    let introduction = format!("{UNTRUSTED_ATTACHMENT_NOTICE}\n{}", attachment.summary());
+    let introduction = || format!("{UNTRUSTED_ATTACHMENT_NOTICE}\n{}", attachment.summary());
+    let image = attachment.image();
+    let size = attachment.bytes.len();
 
-    if let Some((mime, _)) = attachment.image() {
-        if attachment.bytes.len() <= INLINE_IMAGE_MAX {
-            let mut result = json!({
-                "content": [
-                    {"type": "text", "text": introduction},
-                    {"type": "image", "mimeType": mime},
-                ],
-                "isError": false,
-            });
-            // `from_reply` decoded this string strictly, which only the
-            // canonical encoding of the bytes passes, so it is the image data
-            // as it stands: no second encoding. Interpolating it in json!
-            // would copy up to 4 MiB, so it is moved in afterwards.
-            result["content"][1]["data"] = reply["data_base64"].take();
-            return Ok(Response::plain(result));
-        }
-        return saved(
-            &attachment,
-            &introduction,
-            dir,
-            Some(format!(
-                "Too large to show inline ({} bytes; the limit is {} bytes), so it is saved as a file.",
-                attachment.bytes.len(),
-                INLINE_IMAGE_MAX
-            )),
-        );
+    if let Some((mime, _)) = image.filter(|_| size <= INLINE_IMAGE_MAX) {
+        let mut result = json!({
+            "content": [
+                {"type": "text", "text": introduction()},
+                {"type": "image", "mimeType": mime},
+            ],
+            "isError": false,
+        });
+        // `from_reply` decoded this string strictly, which only the
+        // canonical encoding of the bytes passes, so it is the image data
+        // as it stands: no second encoding. Interpolating it in json!
+        // would copy up to 4 MiB, so it is moved in afterwards.
+        result["content"][1]["data"] = reply["data_base64"].take();
+        return Ok(Response::plain(result));
     }
+    // Only an inline image needs the base64. Release it before any file I/O.
+    drop(reply);
 
     // The daemon types text from the bytes, so this is UTF-8 unless the reply
     // is not what it claims; a file is the honest form for that too.
@@ -379,7 +371,7 @@ fn deliver(mut reply: Value, dir: &Path) -> Result<Response> {
             block.push_str(&format!(
                 "TRUNCATED: only the first {} of {} bytes are shown above. The full attachment is at {}.\n",
                 shown.len(),
-                attachment.bytes.len(),
+                size,
                 path
             ));
             AfterDelivery::Keep(staging)
@@ -388,25 +380,15 @@ fn deliver(mut reply: Value, dir: &Path) -> Result<Response> {
         };
         return Ok(text_result(block, after_delivery));
     }
-    let why = attachment
-        .is_text()
-        .then(|| "Not valid UTF-8 despite its type, so it is saved as a file.".to_owned());
-    saved(&attachment, &introduction, dir, why)
-}
 
-/// The result for an attachment that is only saved: its introduction, why it
-/// was not shown inline when that is worth saying, and the path.
-fn saved(
-    attachment: &Attachment,
-    introduction: &str,
-    dir: &Path,
-    why: Option<String>,
-) -> Result<Response> {
     let (path, staging) = save_private(dir, &attachment.bytes, attachment.extension())?;
-    let mut text = introduction.to_owned();
-    if let Some(why) = why {
-        text.push('\n');
-        text.push_str(&why);
+    let mut text = introduction();
+    if image.is_some() {
+        text.push_str(&format!(
+            "\nToo large to show inline ({size} bytes; the limit is {INLINE_IMAGE_MAX} bytes), so it is saved as a file."
+        ));
+    } else if attachment.is_text() {
+        text.push_str("\nNot valid UTF-8 despite its type, so it is saved as a file.");
     }
     text.push_str(&format!("\nSaved to: {path}"));
     Ok(text_result(text, AfterDelivery::Keep(staging)))
@@ -428,6 +410,7 @@ pub fn cli_reply(reply: Value, output: Option<&Path>, dir: &Path) -> Result<Resp
         return Ok(Response::plain(refusal(reply)));
     }
     let attachment = Attachment::from_reply(&reply)?;
+    drop(reply);
     let (path, after_delivery) = match output {
         Some(output) => (
             save_to(output, &attachment.bytes, dir)?,
@@ -489,6 +472,7 @@ fn succeeded(reply: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::media_fixture::fresh_base;
 
     const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\x01\x02\x03";
 
@@ -550,11 +534,6 @@ mod tests {
             .permissions()
             .mode()
             & 0o777
-    }
-
-    /// A base directory of this test's own, removed on drop.
-    fn fresh_base() -> tempfile::TempDir {
-        tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap()
     }
 
     /// The one text block of a result, and its `isError`.
@@ -858,10 +837,12 @@ mod tests {
 
     #[test]
     fn unreportable_paths_fail_before_any_file_is_created() {
-        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+        use std::ffi::OsStr;
+        use std::os::unix::{ffi::OsStrExt, fs::DirBuilderExt};
+
         let base = fresh_base();
         let dir = base.path().join(OsStr::from_bytes(b"tmp-\xff"));
-        fs::create_dir(&dir).unwrap();
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
         let pdf = reply("application/pdf", "r.pdf", b"%PDF-1.7");
         let long = reply("text/plain", "long.txt", &vec![b'x'; INLINE_TEXT_MAX + 1]);
         for attachment in [&pdf, &long] {

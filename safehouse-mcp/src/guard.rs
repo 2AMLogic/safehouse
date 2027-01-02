@@ -353,6 +353,11 @@ const SECRET_KEYWORDS: &[&str] = &[
     "authorization",
 ];
 
+/// The separators `assigned_value` accepts after a keyword (`=>` begins with
+/// `=`). A line with none of them cannot be an assignment, so the keyword
+/// search skips it before lowercasing.
+const ASSIGNMENT_SEPARATORS: [char; 2] = ['=', ':'];
+
 /// Substrings that mark a value as illustrative rather than live. A documented
 /// example (`AKIAIOSFODNN7EXAMPLE`) or an obviously redacted value must not
 /// cost an operator a refused send — false positives are what make a guard get
@@ -412,10 +417,10 @@ pub fn scan_secret(body: &str) -> Option<SecretFinding> {
                 });
             }
         }
-        if url_with_credentials(word) {
+        if let Some(excerpt) = url_with_credentials(word) {
             return Some(SecretFinding {
                 rule: "URL with embedded credentials",
-                excerpt: mask_url(word),
+                excerpt,
             });
         }
     }
@@ -522,45 +527,32 @@ fn whole_token_rule(token: &str) -> Option<&'static str> {
     is_jwt.then_some("JSON Web Token")
 }
 
-/// `scheme://user:password@host` — a password in a URL is still a password.
-fn url_with_credentials(word: &str) -> bool {
-    let Some((_scheme, rest)) = word.split_once("://") else {
-        return false;
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let Some((userinfo, host)) = authority.rsplit_once('@') else {
-        return false;
-    };
+/// For `scheme://user:password@host`, return only the scheme and host (including port).
+/// Limit the search for `@` to the authority so later URL components stay private.
+fn url_with_credentials(word: &str) -> Option<String> {
+    let (scheme, rest) = word.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let (userinfo, host) = authority.rsplit_once('@')?;
     if host.is_empty() {
-        return false;
+        return None;
     }
-    match userinfo.split_once(':') {
-        Some((_user, password)) => password.len() >= 4 && !looks_like_placeholder(password),
-        None => false,
-    }
+    let (_, password) = userinfo.split_once(':')?;
+    (password.len() >= 4 && !looks_like_placeholder(password))
+        .then(|| format!("{scheme}://…@{host}"))
 }
 
 /// `token = <high-entropy value>` and friends, on a single line.
 fn keyword_assignment(body: &str) -> Option<SecretFinding> {
-    for line in body.lines() {
+    for line in body.lines().filter(|l| l.contains(ASSIGNMENT_SEPARATORS)) {
         let lower = line.to_ascii_lowercase();
         for keyword in SECRET_KEYWORDS {
-            let mut from = 0;
-            while let Some(hit) = lower[from..].find(keyword) {
-                let start = from + hit;
-                let end = start + keyword.len();
-                from = end;
+            for (start, _) in lower.match_indices(keyword) {
                 // Must be a whole identifier, not the tail of another word
                 // ("tokenizer", "subtoken") — otherwise prose trips it.
-                let before_ok = start == 0
-                    || !lower[..start]
-                        .chars()
-                        .next_back()
-                        .is_some_and(|c| c.is_ascii_alphanumeric());
-                if !before_ok {
+                if lower[..start].ends_with(|c: char| c.is_ascii_alphanumeric()) {
                     continue;
                 }
-                let after = &line[end..];
+                let after = &line[start + keyword.len()..];
                 let Some(value) = assigned_value(after) else {
                     continue;
                 };
@@ -583,8 +575,7 @@ fn assigned_value(after: &str) -> Option<&str> {
     let after = after.trim_start_matches(['"', '\'', ' ']);
     let after = after
         .strip_prefix("=>")
-        .or_else(|| after.strip_prefix('='))
-        .or_else(|| after.strip_prefix(':'))?;
+        .or_else(|| after.strip_prefix(ASSIGNMENT_SEPARATORS))?;
     let after = after.trim_start();
     let after = after
         .strip_prefix("Bearer ")
@@ -662,24 +653,6 @@ fn is_token_char(c: char) -> bool {
 fn mask(value: &str) -> String {
     let head: String = value.chars().take(4).collect();
     format!("{head}… ({} chars)", value.chars().count())
-}
-
-/// For a URL, keep the scheme and host (useful for finding the offending line)
-/// and drop the userinfo entirely.
-fn mask_url(word: &str) -> String {
-    match word.split_once("://") {
-        Some((scheme, rest)) => {
-            let host = rest
-                .rsplit_once('@')
-                .map(|(_, host)| host)
-                .unwrap_or(rest)
-                .split(['/', '?', '#'])
-                .next()
-                .unwrap_or("");
-            format!("{scheme}://…@{host}")
-        }
-        None => mask(word),
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -764,7 +737,7 @@ pub fn match_firewall<'a>(
     rules: &'a [Rule],
     cwd: &Path,
     remotes: &[String],
-    home: Option<&str>,
+    home: Option<&Path>,
 ) -> Option<&'a Rule> {
     let cwds = path_candidates(cwd);
     rules.iter().find(|rule| match rule {
@@ -777,11 +750,11 @@ pub fn match_firewall<'a>(
     })
 }
 
-fn expand_tilde(path: &str, home: Option<&str>) -> PathBuf {
+fn expand_tilde(path: &str, home: Option<&Path>) -> PathBuf {
     match (Path::new(path).strip_prefix("~"), home) {
         // Preserve the absolute expansion of `~/dir` to `/dir` for an empty HOME.
-        (Ok(rest), Some("")) => Path::new("/").join(rest),
-        (Ok(rest), Some(home)) => Path::new(home).join(rest),
+        (Ok(rest), Some(home)) if home.as_os_str().is_empty() => Path::new("/").join(rest),
+        (Ok(rest), Some(home)) => home.join(rest),
         _ => PathBuf::from(path),
     }
 }
@@ -860,22 +833,23 @@ fn resolve_relative(base: &Path, target: &str) -> PathBuf {
 /// `$XDG_CONFIG_HOME/safehouse/firewall`, else `~/.config/safehouse/firewall`.
 /// The bool is "the operator named this path explicitly", which makes a missing
 /// file an error instead of "no firewall configured".
+///
+/// The inputs are paths, not strings (#642): they are only ever used to find
+/// a file, and a directory name need not be UTF-8.
 pub fn firewall_path(
-    explicit: Option<&str>,
-    xdg_config_home: Option<&str>,
-    home: Option<&str>,
+    explicit: Option<&Path>,
+    xdg_config_home: Option<&Path>,
+    home: Option<&Path>,
 ) -> Option<(PathBuf, bool)> {
-    if let Some(path) = explicit.filter(|p| !p.is_empty()) {
-        return Some((PathBuf::from(path), true));
+    let set = |path: &&Path| !path.as_os_str().is_empty();
+    if let Some(path) = explicit.filter(set) {
+        return Some((path.to_owned(), true));
     }
-    if let Some(xdg) = xdg_config_home.filter(|p| !p.is_empty()) {
-        return Some((PathBuf::from(xdg).join("safehouse/firewall"), false));
-    }
-    let home = home.filter(|p| !p.is_empty())?;
-    Some((
-        PathBuf::from(home).join(".config/safehouse/firewall"),
-        false,
-    ))
+    let config = match xdg_config_home.filter(set) {
+        Some(xdg) => xdg.to_owned(),
+        None => home.filter(set)?.join(".config"),
+    };
+    Some((config.join("safehouse/firewall"), false))
 }
 
 /// Enforces the invention firewall for this invocation. Call once, before any
@@ -886,9 +860,11 @@ pub fn firewall_path(
 /// repository config cannot be read are all refusals, because "the firewall
 /// couldn't tell" must never read as "the firewall said yes".
 pub fn enforce_firewall() -> Result<()> {
-    let explicit = env::var("SAFEHOUSE_FIREWALL").ok();
-    let xdg = env::var("XDG_CONFIG_HOME").ok();
-    let home = env::var("HOME").ok();
+    // `var_os`, not `var`: `var` reports a value that isn't UTF-8 as an error,
+    // and reading that as "unset" skipped the deny file it named (#642).
+    let explicit = env::var_os("SAFEHOUSE_FIREWALL").map(PathBuf::from);
+    let xdg = env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
+    let home = env::var_os("HOME").map(PathBuf::from);
     let Some((path, is_explicit)) =
         firewall_path(explicit.as_deref(), xdg.as_deref(), home.as_deref())
     else {
@@ -956,6 +932,8 @@ mod tests {
     use std::{
         alloc::{GlobalAlloc, Layout, System},
         cell::Cell,
+        ffi::OsStr,
+        os::unix::ffi::OsStrExt,
     };
 
     use super::*;
@@ -1566,6 +1544,21 @@ mod tests {
     }
 
     #[test]
+    fn url_excerpt_ignores_at_signs_in_the_path_query_and_fragment() {
+        for suffix in ["/@team/project", "?owner=@team&tab=build", "#@section"] {
+            let url = format!("https://robb:s3cr3tpassw0rd@git.example.org:8443{suffix}");
+            assert_eq!(
+                scan_secret(&url),
+                Some(SecretFinding {
+                    rule: "URL with embedded credentials",
+                    excerpt: "https://…@git.example.org:8443".into(),
+                }),
+                "{suffix}"
+            );
+        }
+    }
+
+    #[test]
     fn refuses_credential_shaped_assignments() {
         for body in [
             "export API_KEY=9f3Ac7vQ2pLzR8mX1sT4",
@@ -1775,22 +1768,130 @@ mod tests {
 
     #[test]
     fn scanning_ordinary_words_does_not_allocate_per_word() {
-        // The send example in `skills/safehouse/SKILL.md`, a long log line,
-        // and a line of assignments and paths, which #656 splits further.
+        // The send example in `skills/safehouse/SKILL.md`, the same 1,024
+        // words as one long line and as a log of 1,024 lines.
         let skill_example = "build green on main; PR #42 ready for review";
-        let log_line = "build succeeded ".repeat(1024);
-        let assignments = "(a=b, c.d/e; f==g) ".repeat(256);
-        for body in [skill_example, &log_line, &assignments] {
+        let long_line = "build succeeded ".repeat(1024);
+        let plain_log = "build succeeded\n".repeat(1024);
+        for body in [skill_example, long_line.as_str(), plain_log.as_str()] {
             let before = ALLOCATIONS.get();
             let finding = scan_secret(body);
             let allocations = ALLOCATIONS.get() - before;
             assert_eq!(finding, None);
-            // What is left is the assignment rule's lowercase copy of the line.
-            assert!(
-                allocations <= 1,
+            // No line carries an assignment separator, so the assignment
+            // rule lowercases nothing.
+            assert_eq!(
+                allocations,
+                0,
                 "{allocations} allocations scanning {} words",
                 body.split_whitespace().count()
             );
+        }
+
+        // A line with a separator costs the assignment rule one lowercase
+        // copy — never one per word, per keyword, or per piece the token
+        // rules split a word of assignments and paths into (#656).
+        let separated_log = "build: succeeded\n".repeat(1024);
+        let assignments = "(a=b, c.d/e; f==g) ".repeat(256);
+        for body in [&separated_log, &assignments] {
+            let before = ALLOCATIONS.get();
+            let finding = scan_secret(body);
+            let allocations = ALLOCATIONS.get() - before;
+            assert_eq!(finding, None);
+            let lines = body.lines().count();
+            assert!(
+                allocations <= lines,
+                "{allocations} allocations scanning {lines} lines"
+            );
+        }
+    }
+
+    #[test]
+    fn assignment_rule_keeps_line_keyword_and_occurrence_order() {
+        let assignment = |excerpt: &str| {
+            Some(SecretFinding {
+                rule: "credential-shaped assignment",
+                excerpt: excerpt.into(),
+            })
+        };
+        let token = "9f3Ac7vQ2pLzR8mX1sT4";
+        let password = "hs7Kd93mZq1Xv8Lt";
+        let long = "Zk3p9QvX2mLr7TsA1bN4wY6cE8dF0gH2";
+
+        // The keyword matches in any case and after `=`, `:` or `=>`; the
+        // value keeps its own case.
+        for (body, excerpt) in [
+            ("PASSWORD: hs7Kd93mZq1Xv8Lt", "hs7K… (16 chars)"),
+            ("Token=9f3Ac7vQ2pLzR8mX1sT4", "9f3A… (20 chars)"),
+            ("api_key => 9f3Ac7vQ2pLzR8mX1sT4", "9f3A… (20 chars)"),
+            ("Api-Key=>9f3Ac7vQ2pLzR8mX1sT4", "9f3A… (20 chars)"),
+            (
+                "\"Client_Secret\": \"Zk3p9QvX2mLr7TsA1bN4wY6cE8dF0gH2\"",
+                "Zk3p… (32 chars)",
+            ),
+            ("token: Hs7Kd93mZq1Xv8Lt", "Hs7K… (16 chars)"),
+        ] {
+            assert_eq!(scan_secret(body), assignment(excerpt), "{body}");
+        }
+
+        // Within a keyword, occurrences are read left to right: a word, a
+        // reference or another word's tail comes before a live value.
+        for (body, expected) in [
+            (
+                format!("token: correct-horse-battery-staple token: {token}"),
+                assignment("9f3A… (20 chars)"),
+            ),
+            (
+                format!("token: ${{VAULT_TOKEN}} token: {token}"),
+                assignment("9f3A… (20 chars)"),
+            ),
+            (
+                format!("subtoken: {token} my_token={token}"),
+                assignment("9f3A… (20 chars)"),
+            ),
+            (format!("tokenizer: {token}"), None),
+            (format!("token {token}"), None),
+        ] {
+            assert_eq!(scan_secret(&body), expected, "{body}");
+        }
+
+        // On one line the keyword decides before the position does, and a
+        // keyword inside another keyword's name loses to the longer one.
+        for (body, excerpt) in [
+            (
+                format!("token: {token} password: {password}"),
+                "hs7K… (16 chars)",
+            ),
+            (
+                format!("password: {password} token: {token}"),
+                "hs7K… (16 chars)",
+            ),
+            (format!("secret_key={long}"), "Zk3p… (32 chars)"),
+        ] {
+            assert_eq!(scan_secret(&body), assignment(excerpt), "{body}");
+        }
+
+        // Across lines the first line with a live value decides, whatever
+        // keyword it used; lines without a separator are not an obstacle.
+        for (body, excerpt) in [
+            (
+                format!("token: {token}\npassword: {password}"),
+                "9f3A… (20 chars)",
+            ),
+            (
+                format!("password: {password}\ntoken: {token}"),
+                "hs7K… (16 chars)",
+            ),
+            (
+                format!("token {token}\nbuild succeeded\npassword: {password}"),
+                "hs7K… (16 chars)",
+            ),
+            (
+                format!("token: correct-horse-battery-staple\napi_key = {token}"),
+                "9f3A… (20 chars)",
+            ),
+        ] {
+            assert_eq!(scan_secret(&body), assignment(excerpt), "{body}");
         }
     }
 
@@ -1877,7 +1978,7 @@ mod tests {
         ] {
             let rules = [Rule::Path(prefix.into())];
             assert_eq!(
-                match_firewall(&rules, cwd, &[], Some("/home/robb")).is_some(),
+                match_firewall(&rules, cwd, &[], Some(Path::new("/home/robb"))).is_some(),
                 denied,
                 "path {prefix}"
             );
@@ -1886,8 +1987,9 @@ mod tests {
 
     #[test]
     fn empty_home_keeps_tilde_rules_rooted() {
-        assert_eq!(expand_tilde("~", Some("")), Path::new("/"));
-        assert_eq!(expand_tilde("~/dir", Some("")), Path::new("/dir"));
+        let home = Some(Path::new(""));
+        assert_eq!(expand_tilde("~", home), Path::new("/"));
+        assert_eq!(expand_tilde("~/dir", home), Path::new("/dir"));
     }
 
     #[test]
@@ -1897,16 +1999,36 @@ mod tests {
             &rules,
             Path::new("/home/robb/2am/notebook/x"),
             &[],
-            Some("/home/robb")
+            Some(Path::new("/home/robb"))
         )
         .is_some());
         assert!(match_firewall(
             &rules,
             Path::new("/home/robb/2am/notebook/x"),
             &[],
-            Some("/home/other")
+            Some(Path::new("/home/other"))
         )
         .is_none());
+    }
+
+    #[test]
+    fn tilde_rule_expands_against_a_home_that_is_not_utf8() {
+        // #642: a home directory named in Latin-1. While HOME was read as a
+        // string this one counted as unset, so `~` stayed literal and the rule
+        // matched nothing. Nothing is created here, so the test does not
+        // depend on the file system accepting the name.
+        let home = Path::new(OsStr::from_bytes(b"/home/caf\xe9"));
+        assert!(home.to_str().is_none());
+        let rules = vec![Rule::Path("~/secret".into())];
+        assert_eq!(
+            match_firewall(&rules, &home.join("secret/src"), &[], Some(home)),
+            Some(&rules[0])
+        );
+        assert!(match_firewall(&rules, &home.join("secret-public"), &[], Some(home)).is_none());
+        // Same bytes, read as UTF-8 with a replacement character: a different
+        // directory, which is why the value must not pass through a string.
+        let lossy = PathBuf::from(home.to_string_lossy().into_owned());
+        assert!(match_firewall(&rules, &lossy.join("secret/src"), &[], Some(home)).is_none());
     }
 
     #[test]
@@ -1993,32 +2115,47 @@ mod tests {
 
     #[test]
     fn firewall_path_precedence() {
+        let explicit = Some(Path::new("/etc/safehouse/deny"));
+        let xdg = Some(Path::new("/x/config"));
+        let home = Some(Path::new("/home/robb"));
+        let empty = Some(Path::new(""));
+        let under_home = Some((
+            PathBuf::from("/home/robb/.config/safehouse/firewall"),
+            false,
+        ));
         assert_eq!(
-            firewall_path(
-                Some("/etc/safehouse/deny"),
-                Some("/x/config"),
-                Some("/home/robb")
-            ),
+            firewall_path(explicit, xdg, home),
             Some((PathBuf::from("/etc/safehouse/deny"), true))
         );
         assert_eq!(
-            firewall_path(None, Some("/x/config"), Some("/home/robb")),
+            firewall_path(None, xdg, home),
             Some((PathBuf::from("/x/config/safehouse/firewall"), false))
         );
-        assert_eq!(
-            firewall_path(None, None, Some("/home/robb")),
-            Some((
-                PathBuf::from("/home/robb/.config/safehouse/firewall"),
-                false
-            ))
-        );
+        assert_eq!(firewall_path(None, None, home), under_home);
         assert_eq!(firewall_path(None, None, None), None);
+        assert_eq!(firewall_path(empty, None, home), under_home);
+        // An empty value is skipped at every level, not just the first.
+        assert_eq!(firewall_path(empty, empty, home), under_home);
+        assert_eq!(firewall_path(empty, empty, empty), None);
+    }
+
+    #[test]
+    fn firewall_path_keeps_a_value_that_is_not_utf8() {
+        // #642: each of the three is a path and is used byte for byte. None
+        // of them may fall through to the next location, or to "no deny file".
+        let latin1 = Path::new(OsStr::from_bytes(b"/srv/caf\xe9"));
+        let home = Some(Path::new("/home/robb"));
         assert_eq!(
-            firewall_path(Some(""), None, Some("/home/robb")),
-            Some((
-                PathBuf::from("/home/robb/.config/safehouse/firewall"),
-                false
-            ))
+            firewall_path(Some(latin1), None, home),
+            Some((latin1.to_owned(), true))
+        );
+        assert_eq!(
+            firewall_path(None, Some(latin1), home),
+            Some((latin1.join("safehouse/firewall"), false))
+        );
+        assert_eq!(
+            firewall_path(None, None, Some(latin1)),
+            Some((latin1.join(".config/safehouse/firewall"), false))
         );
     }
 
