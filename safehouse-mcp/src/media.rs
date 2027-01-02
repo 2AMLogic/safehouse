@@ -472,6 +472,7 @@ fn succeeded(reply: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::media_fixture::fresh_base;
 
     const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\x01\x02\x03";
 
@@ -533,11 +534,6 @@ mod tests {
             .permissions()
             .mode()
             & 0o777
-    }
-
-    /// A base directory of this test's own, removed on drop.
-    fn fresh_base() -> tempfile::TempDir {
-        tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap()
     }
 
     /// The one text block of a result, and its `isError`.
@@ -841,10 +837,12 @@ mod tests {
 
     #[test]
     fn unreportable_paths_fail_before_any_file_is_created() {
-        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+        use std::ffi::OsStr;
+        use std::os::unix::{ffi::OsStrExt, fs::DirBuilderExt};
+
         let base = fresh_base();
         let dir = base.path().join(OsStr::from_bytes(b"tmp-\xff"));
-        fs::create_dir(&dir).unwrap();
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
         let pdf = reply("application/pdf", "r.pdf", b"%PDF-1.7");
         let long = reply("text/plain", "long.txt", &vec![b'x'; INLINE_TEXT_MAX + 1]);
         for attachment in [&pdf, &long] {

@@ -49,7 +49,12 @@ See `decisions.md` for all nineteen (D1–D19) with rationale. The load-bearing 
    in our threat model.
 4. **Store passphrase and database directory are coupled.** Persist together, atomically. If the
    session blob is missing but the SQLite store exists, the store is undecryptable — purge and
-   cold-start. A half-written state here is the most likely way to brick the daemon.
+   cold-start. A half-written state here is the most likely way to brick the daemon. `boot()`
+   refuses such a store and leaves the purge to the operator, because it may hold room keys. The
+   one store it removes itself is the one a first start created and then saved no session for (a
+   refused login, an unreachable homeserver, an unwritable `session.json`), so fixing the cause
+   and starting again works (#644). A first start that is killed mid-login (Ctrl-C, SIGTERM) still
+   leaves its store behind, and the next start refuses it: delete `<state_dir>/store` by hand.
 5. **Never copy code from `baibot`** (AGPL) — it would make safehoused AGPL virally. Reading it is
    clean; copying is not. `mxlink` is LGPL — also read-only for us. See D8's decision table.
 6. **Never add a TCP listener or an in-process plugin ABI.** Security property *and* licensing
@@ -302,7 +307,9 @@ subprocess only** — the audio arrived E2E encrypted and a hosted API would und
 `max_bytes`, `max_seconds`, `timeout_seconds`, and a daemon-wide single-flight slot — with two
 caveats: `max_bytes`'s pre-download check relies on sender-controlled `info.size` (omit/understate
 it and the real memory bound is the homeserver's upload limit, as matrix-sdk (last verified on 0.18; not re-checked on 0.19) can't stream or
-cap downloads). Since #389 transcription runs in its own task (`deferred.rs`): only the note's room
+cap downloads). The command's stdout is bounded as well (#739): the first 1 MiB is kept and the rest
+is read and discarded, so runaway output cannot grow the daemon's memory and the command still runs
+to its own exit. Since #389 transcription runs in its own task (`deferred.rs`): only the note's room
 waits, in a durable `deferred` queue in the mailbox database, for up to ~3x `timeout_seconds`
 (download, slot wait, subprocess are sequential); live notes run one at a time and the #231
 backfill yields to them. Every failure falls back to the file name plus a visible reason. Optional

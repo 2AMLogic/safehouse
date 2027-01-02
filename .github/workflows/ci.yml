@@ -92,7 +92,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: shellcheck
-        run: shellcheck scripts/room-cutover.sh
+        run: shellcheck scripts/room-cutover.sh scripts/test-room-cutover.sh
       - name: dry run with no arguments previews the marked sample values
         run: |
           out="$(scripts/room-cutover.sh --dry-run)"
@@ -231,6 +231,10 @@ jobs:
             echo "missing expected warning: --invite not given" >&2
             exit 1
           }
+      # Hermetic: a stub cargo answers as the safehouse-mcp shim, so no Rust
+      # toolchain and no daemon socket. A lost reply is not a failed create.
+      - name: rollout commands are printed only for a confirmed create_room reply
+        run: scripts/test-room-cutover.sh
 
   installer-verification:
     name: host installer boot verification (install.sh)
@@ -272,5 +276,15 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: shellcheck
         run: shellcheck scripts/test-install-binaries.sh
+      # The host triple is exported on purpose (#721): the script has to drop a
+      # caller's CARGO_BUILD_TARGET, or Cargo moves the workspace pair to
+      # target/<triple>/release and the target/release checks fail on a correct
+      # install. The script drops it before building, so the build is unchanged.
       - name: installer installs safehoused and safehouse-mcp, and replaces a stale pair on rerun
-        run: scripts/test-install-binaries.sh
+        run: |
+          host="$(rustc -vV | sed -n 's/^host: //p')"
+          [ -n "$host" ] || {
+            echo "could not read the host triple from rustc -vV" >&2
+            exit 1
+          }
+          CARGO_BUILD_TARGET="$host" scripts/test-install-binaries.sh

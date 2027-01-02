@@ -59,7 +59,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::Mutex;
 
-use crate::transcribe::{exit_message, run_subprocess, RunError};
+use crate::transcribe::{exit_message, run_subprocess, RunError, StdoutLimit};
 
 /// The content key every daemon-synthesized voice message carries, so every
 /// safehoused that sees it knows it is output, not input. See the module
@@ -478,25 +478,18 @@ impl Synthesizer {
             .ok_or_else(|| "tts.command is empty".to_owned())?;
         let seconds = self.config.timeout_seconds;
         // Read one byte past max_bytes to distinguish an exact fit from overflow.
-        let limit = self.config.max_bytes.saturating_add(1);
-        let output = run_subprocess(
-            program,
-            args,
-            text.as_bytes(),
-            seconds,
-            &self.slot,
-            Some(limit),
-        )
-        .await
-        .map_err(|err| match err {
-            RunError::SlotTimeout => {
-                format!("another synthesis still held the single-flight slot after {seconds}s")
-            }
-            RunError::TimedOut => {
-                format!("{program} exceeded the {seconds}s tts.timeout_seconds cap (killed)")
-            }
-            RunError::Failed(message) => message,
-        })?;
+        let limit = StdoutLimit::Close(self.config.max_bytes.saturating_add(1));
+        let output = run_subprocess(program, args, text.as_bytes(), seconds, &self.slot, limit)
+            .await
+            .map_err(|err| match err {
+                RunError::SlotTimeout => {
+                    format!("another synthesis still held the single-flight slot after {seconds}s")
+                }
+                RunError::TimedOut => {
+                    format!("{program} exceeded the {seconds}s tts.timeout_seconds cap (killed)")
+                }
+                RunError::Failed(message) => message,
+            })?;
 
         // The size is checked before the exit status: a writer cut off at the
         // cap dies of SIGPIPE, and the size is the real reason.
@@ -828,30 +821,31 @@ mod tests {
 
     #[tokio::test]
     async fn example_wrapper_fails_if_piper_is_missing_and_encoder_succeeds() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = crate::test_support::tempdir("safehoused-piper-wrapper");
-        let wrapper = dir.join("piper-wrapper");
-        let encoder = dir.join("ffmpeg");
-        // Run the documented script against a private PATH with only an encoder
-        // that successfully emits container headers even when stdin is empty.
-        let script = include_str!("../example-config.toml")
+        let example = include_str!("../example-config.toml")
             .lines()
             .skip_while(|line| *line != "# [tts]")
             .skip_while(|line| !line.starts_with("#   #!"))
             .map_while(|line| line.strip_prefix("#   "))
             .collect::<Vec<_>>()
             .join("\n");
-        std::fs::write(&wrapper, script).unwrap();
-        std::fs::write(&encoder, "#!/bin/sh\nprintf OggS\n").unwrap();
-        for file in [&wrapper, &encoder] {
-            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let path = format!("PATH={}", dir.display());
-        let s =
-            Synthesizer::open(cfg(&["/usr/bin/env", &path, wrapper.to_str().unwrap()])).unwrap();
-        let err = s.synthesize("hi").await.unwrap_err();
-        std::fs::remove_dir_all(dir).unwrap();
+        // Hand the documented script to its own interpreter as an argument, so
+        // no file has to be executable: the temp dir may be mounted noexec.
+        let (interpreter, body) = example.split_once('\n').unwrap();
+        let shell = interpreter.strip_prefix("#!").unwrap();
+        // An empty environment and a PATH that resolves nothing leave the
+        // script only the commands defined ahead of it: no installed piper or
+        // ffmpeg, no inherited shell function. The encoder successfully emits
+        // container headers even when stdin is empty.
+        let synthesize = |piper: &str| {
+            let script = format!("{piper}ffmpeg() {{ printf OggS; }}\n{body}");
+            let command = ["/usr/bin/env", "-i", "PATH=/dev/null", shell, "-c", &script];
+            let s = Synthesizer::open(cfg(&command)).unwrap();
+            async move { s.synthesize("hi").await }
+        };
+        // Control: with a piper the script succeeds, so neither the shell nor
+        // the encoder accounts for the failure below.
+        assert_eq!(synthesize("piper() { :; }\n").await.unwrap(), b"OggS");
+        let err = synthesize("").await.unwrap_err();
         assert!(
             err.contains("exit status: 127") && err.contains("piper"),
             "{err}"
