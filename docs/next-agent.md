@@ -14,7 +14,8 @@ hold no keys. The **room is the single source of truth** so a human on Element g
 ## Status: steps 1–5 done and verified live; next is the first real agent
 
 Two research rounds are done (8 passes, all 2026-07-26, archived in `research/`). **Every question
-is answered and live-verified**, including the phone check on the production stack: cold start, warm
+that gated v0 is answered and live-verified** (Q-B, Q-C and Q-E still carry open items — see
+`open-questions.md`), including the phone check on the production stack: cold start, warm
 start, store-wipe disaster recovery (`research/2026-07-26-qj-integration-test.md`), envelope v1
 accepted and implemented, socket RPC + `safehouse-mcp` shipped, and the full chain proven —
 MCP tool call → unix socket → encrypted room → the human's Element X. The production homeserver
