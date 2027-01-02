@@ -1655,49 +1655,49 @@ async fn handle_op(
 /// is built from its event's `content` in place rather than from a copy of
 /// it. #582: every event given becomes a row. Nothing is filtered here, so a
 /// page goes through `read_page` first. #819: each event is dropped once its
-/// row is built, so none is still held while the mailbox is asked.
+/// row is built, so none is still held while the mailbox is asked. #906: the
+/// row takes the event's slot, so the vector given is the one returned.
 pub(super) async fn read_messages(
     room_id: &str,
-    events: Vec<Value>,
+    mut messages: Vec<Value>,
     own: &str,
     registry: &Registry,
 ) -> Result<Vec<Value>> {
     debug_assert!(
-        events.iter().all(|event| event["type"] == "m.room.message"),
+        messages
+            .iter()
+            .all(|event| event["type"] == "m.room.message"),
         "`read_messages` renders what `read_page` kept"
     );
     // #414: the lookup borrows the page as it is, so a page with no audio on
     // it (most pages) is not copied body by body to find that out. It runs
     // before any content is taken below: a queued job copies what it needs.
     let transcripts = match registry.voice.get() {
-        Some(voice) => voice.bodies_for_read(&events).await,
+        Some(voice) => voice.bodies_for_read(&messages).await,
         None => HashMap::new(),
     };
-    let mut messages = Vec::with_capacity(events.len());
     let mut missing_recipients = Vec::new();
-    for mut parsed in events {
-        let mut content = parsed
-            .get_mut("content")
-            .map(Value::take)
-            .unwrap_or_default();
-        // The event is only read from here on.
-        let parsed = &parsed;
-        let sender = parsed.get("sender").and_then(Value::as_str).unwrap_or("");
+    for (index, slot) in messages.iter_mut().enumerate() {
+        // #906: what the row keeps of its event is moved out of it, null
+        // where the event has no such key.
+        let mut take = |key: &str| slot.get_mut(key).map(Value::take).unwrap_or_default();
+        let mut content = take("content");
+        let event_id = take("event_id");
+        let ts = take("origin_server_ts");
+        let sender = match take("sender") {
+            Value::String(sender) => sender,
+            _ => String::new(),
+        };
         // #308: a human's edit is read as the message it turns its target
         // into, before anything below looks at the body, exactly as live
         // delivery reads it.
         let replaces = envelope::apply_correction(&mut content);
-        let event_id = parsed.get("event_id").and_then(Value::as_str);
-        if let Some(body) = event_id.and_then(|id| transcripts.get(id)) {
+        if let Some(body) = event_id.as_str().and_then(|id| transcripts.get(id)) {
             transcribe::apply_body(&mut content, body);
         }
-        let mut message = json!({
-            "event_id": parsed.get("event_id"),
-            "sender": sender,
-            "own": sender == own,
-            "ts": parsed.get("origin_server_ts"),
-        });
-        let obj = message.as_object_mut().expect("json object literal");
+        let mut obj = serde_json::Map::new();
+        obj.insert("own".into(), json!(sender == own));
+        obj.insert("ts".into(), ts);
         // Described, never fetched: an agent asks for the bytes with
         // `fetch_media` when it needs them.
         if let Some(a) = envelope::attachment_from_content(&content) {
@@ -1719,7 +1719,7 @@ pub(super) async fn read_messages(
         }
         // §7.2: never hand an agent a guessed envelope for a version we
         // don't support — mark it so the agent can surface, not act.
-        match envelope::from_event_json(&content, sender, &registry.personas, None) {
+        match envelope::from_event_json(&content, &sender, &registry.personas, None) {
             envelope::Inbound::Envelope {
                 mut env,
                 addressing,
@@ -1732,12 +1732,12 @@ pub(super) async fn read_messages(
                 {
                     // An edit uses its original's recorded route (§5.4).
                     // An ordinary reply uses its own route at delivery (§5.2).
-                    let source_id = replaces.as_deref().or(event_id);
+                    let source_id = replaces.as_deref().or(event_id.as_str());
                     let threads = registry.threads.lock().await;
                     if let Some(to) = source_id.and_then(|id| threads.recipient_of(room_id, id)) {
                         env.to = to;
                     } else if replaces.is_none() {
-                        missing_recipients.push(messages.len());
+                        missing_recipients.push(index);
                     }
                 }
                 obj.insert("envelope".into(), serde_json::to_value(env)?);
@@ -1746,7 +1746,10 @@ pub(super) async fn read_messages(
                 obj.insert("unsupported_version".into(), json!(v));
             }
         }
-        messages.push(message);
+        // Last, since everything above reads them.
+        obj.insert("event_id".into(), event_id);
+        obj.insert("sender".into(), Value::String(sender));
+        *slot = Value::Object(obj);
     }
     // A repeated event id may need the same transcript again. Once every
     // row owns its body, free the map before the mailbox wait (#855).
@@ -5187,6 +5190,55 @@ mod tests {
         let r = read_row(&registry, &early, "@bot:x").await.unwrap();
         assert_eq!(r["envelope"]["to"], "*");
         assert_eq!(r["routing"], "unresolved");
+    }
+
+    /// #906: each row takes its event's slot in the page's own vector, and
+    /// the event's id, sender and timestamp move into it. What they were is
+    /// what they stay: only a sender that is no string becomes the empty one.
+    #[tokio::test]
+    async fn read_messages_reuses_the_page_and_moves_its_metadata() {
+        let registry = Registry::new(vec![], Mailbox::open_in_memory().unwrap());
+        let content = json!({"msgtype": "m.text", "body": "hi"});
+        let whole = json!({"type": "m.room.message", "content": content, "event_id": "$whole",
+            "sender": "@a:example.org", "origin_server_ts": 1_700_000_000_000_u64});
+        let absent = json!({"type": "m.room.message", "content": content});
+        let null = json!({"type": "m.room.message", "content": content, "event_id": null,
+            "sender": null, "origin_server_ts": null});
+        let odd = json!({"type": "m.room.message", "content": content, "event_id": {"n": [7]},
+            "sender": 7, "origin_server_ts": "late"});
+        let page = vec![whole, absent, null, odd];
+
+        let text_at = |rows: &[Value], key: &str| rows[0][key].as_str().unwrap().as_ptr();
+        let (slots, id, sender) = (
+            page.as_ptr(),
+            text_at(&page, "event_id"),
+            text_at(&page, "sender"),
+        );
+        let rows = read_messages(TEST_ROOM, page, "@a:example.org", &registry)
+            .await
+            .unwrap();
+        assert_eq!(rows.as_ptr(), slots, "the page's vector is the reply's");
+        assert_eq!(text_at(&rows, "event_id"), id, "the id is moved");
+        assert_eq!(text_at(&rows, "sender"), sender, "the sender is moved");
+
+        let row = |id: Value, sender: &str, own: bool, ts: Value| {
+            json!({"event_id": id, "sender": sender, "own": own, "ts": ts,
+                "envelope": {"v": 1, "from": sender, "to": "*", "type": "chat", "body": "hi"}})
+        };
+        assert_eq!(
+            rows,
+            [
+                row(
+                    json!("$whole"),
+                    "@a:example.org",
+                    true,
+                    json!(1_700_000_000_000_u64)
+                ),
+                row(Value::Null, "", false, Value::Null),
+                row(Value::Null, "", false, Value::Null),
+                row(json!({"n": [7]}), "", false, json!("late")),
+            ]
+        );
     }
 
     /// #561: the saved routes handed back are those of the events named.
