@@ -917,17 +917,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_hung_synthesizer_is_killed_at_the_timeout() {
-        let mut config = cfg(&["/bin/sleep", "30"]);
-        config.timeout_seconds = 1;
-        let s = Synthesizer::open(config).unwrap();
-        let begun = std::time::Instant::now();
-        let err = s.synthesize("hi").await.unwrap_err();
-        assert!(err.contains("tts.timeout_seconds"), "{err}");
-        assert!(begun.elapsed() < Duration::from_secs(10));
-    }
-
-    #[tokio::test]
     async fn a_timed_out_synthesizer_is_stopped_with_its_whole_process_group() {
         // `sh -c 'sleep 60 &'` returns at once and leaves the sleep behind
         // unless the group is signalled; a wrapper that *hangs* while
@@ -940,8 +929,11 @@ mod tests {
         let mut config = cfg(&["/bin/sh", "-c", script, "sh", dir.path().to_str().unwrap()]);
         config.timeout_seconds = 1;
         let s = Synthesizer::open(config).unwrap();
+        let begun = std::time::Instant::now();
         let err = s.synthesize("hi").await.unwrap_err();
+        let elapsed = begun.elapsed();
         assert!(err.contains("tts.timeout_seconds"), "{err}");
+        assert!(elapsed < Duration::from_secs(10), "took {elapsed:?}");
 
         let read_pid = |name: &str| -> libc::pid_t {
             std::fs::read_to_string(dir.join(name))

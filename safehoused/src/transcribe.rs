@@ -1664,19 +1664,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_hung_transcriber_is_killed_at_the_timeout() {
-        let mut config = cfg(&["/bin/sleep", "30"]);
-        config.timeout_seconds = 1;
-        let t = Transcriber::open(config).unwrap();
-        let out = t
-            .transcribe(&voice_note(Some(41_500), None), || fetch_ok(b"audio"))
-            .await;
-        assert!(out.body().contains("timeout_seconds"), "{out:?}");
-        assert!(out.body().contains("Voice message.ogg"), "{out:?}");
-        assert_eq!(kind_of(&out), Some(FailureKind::Killed));
-    }
-
-    #[tokio::test]
     async fn transcriptions_are_serialized_never_concurrent() {
         // The single-flight criterion: two voice notes arriving together must
         // not put two transcriber processes on the host at once. The fake
@@ -1965,6 +1952,8 @@ mod tests {
         let out = t
             .transcribe(&voice_note(Some(1_000), None), || fetch_ok(b"slow"))
             .await;
+        assert!(out.body().contains("timeout_seconds"), "{out:?}");
+        assert!(out.body().contains("Voice message.ogg"), "{out:?}");
         assert_eq!(kind_of(&out), Some(FailureKind::Killed), "{out:?}");
         fake.assert_stopped().await;
     }
