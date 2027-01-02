@@ -184,32 +184,17 @@ pub struct Registry {
     /// Delivery to a live connection above is a low-latency convenience; the
     /// mailbox is what makes receipt independent of being connected at all.
     pub(super) mailbox: Mailbox,
-    /// #85 — liveness/staleness observability, exposed via the `status` RPC
-    /// op. `Instant`, not wall-clock time: the daemon only ever reports "how
-    /// long ago", never an absolute timestamp, which sidesteps clock-skew
-    /// concerns and is what an operator diagnosing "is this cut off" actually
-    /// wants. Plain `std::sync::Mutex`, not the `tokio::sync::Mutex` used
-    /// elsewhere in this struct — every critical section here is a single
-    /// field read/write with no `.await` inside it, so a blocking mutex adds
-    /// no async-runtime risk and keeps the call sites (an event handler hot
-    /// path, a per-sync-response callback) synchronous.
+    /// Track room events independently of sync completion so `status` can
+    /// distinguish a quiet room from a stalled sync (#85). Both clocks use
+    /// monotonic time and the locks cover only synchronous reads and writes.
     last_event_received_at: std::sync::Mutex<Option<Instant>>,
-    /// The instant the most recently *completed* sync cycle finished (#85) —
-    /// tracked separately from `last_event_received_at` so "the room is
-    /// quiet" (events stopped, sync still completing) and "sync is not
-    /// returning" (nothing completing at all) are distinguishable from each
-    /// other, not just from healthy.
-    last_sync_completed_at: std::sync::Mutex<Option<Instant>>,
+    /// A successful sync updates both fields together. Read them under the
+    /// same lock so `status` cannot pair a cleared retry with an old timestamp.
+    sync_status: std::sync::Mutex<SyncStatus>,
     /// Limited joined-room timelines that could not be recovered since startup.
     unfilled_sync_gaps: std::sync::atomic::AtomicU64,
     /// Events waiting for a room key as of the last sync (#377).
     undecryptable_waiting: std::sync::atomic::AtomicU64,
-    /// The in-progress sync retry/backoff attempt, if any (#85) — mirrors the
-    /// existing `"sync error (attempt N), retrying in Ms"` log line
-    /// (`main.rs`'s `resilient_sync`). Cleared back to `None` the moment
-    /// a sync cycle completes successfully, so `status`'s `connected` field
-    /// reflects live reality, not a stale in-backoff snapshot.
-    retry_state: std::sync::Mutex<Option<RetryState>>,
     /// Stored voice-note transcripts and the backfill queue (#231), set once
     /// at boot when `[transcribe]` is configured. Unset, `read` returns an
     /// `m.audio` row's file name exactly as before.
@@ -224,8 +209,13 @@ pub struct Registry {
     invite_markers: std::sync::OnceLock<Arc<InviteMarkers>>,
 }
 
-/// A snapshot of an in-progress sync retry/backoff cycle (#85). See
-/// `Registry::retry_state`.
+#[derive(Clone, Copy, Default)]
+struct SyncStatus {
+    last_completed_at: Option<Instant>,
+    retry: Option<RetryState>,
+}
+
+/// A snapshot of an in-progress sync retry/backoff cycle (#85).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RetryState {
     pub attempt: u32,
@@ -599,10 +589,9 @@ impl Registry {
             root_claims: RootClaims::default(),
             mailbox,
             last_event_received_at: std::sync::Mutex::new(None),
-            last_sync_completed_at: std::sync::Mutex::new(None),
+            sync_status: std::sync::Mutex::default(),
             unfilled_sync_gaps: Default::default(),
             undecryptable_waiting: Default::default(),
-            retry_state: std::sync::Mutex::new(None),
             voice: std::sync::OnceLock::new(),
             tts: std::sync::OnceLock::new(),
             invite_markers: std::sync::OnceLock::new(),
@@ -644,8 +633,9 @@ impl Registry {
     /// any in-progress retry/backoff state — a completed cycle is definitive
     /// proof the connection is no longer in backoff.
     pub fn record_sync_completed(&self) {
-        *self.last_sync_completed_at.lock().unwrap() = Some(Instant::now());
-        *self.retry_state.lock().unwrap() = None;
+        let mut sync = self.sync_status.lock().unwrap();
+        sync.last_completed_at = Some(Instant::now());
+        sync.retry = None;
     }
 
     pub fn record_unfilled_sync_gap(&self, room: &RoomId, reason: &anyhow::Error) {
@@ -664,7 +654,7 @@ impl Registry {
     /// existing `"sync error (attempt N), retrying in Ms"` log line in
     /// `main.rs::resilient_sync`, so the two never drift apart.
     pub fn record_retry_attempt(&self, attempt: u32, backoff_secs: u64) {
-        *self.retry_state.lock().unwrap() = Some(RetryState {
+        self.sync_status.lock().unwrap().retry = Some(RetryState {
             attempt,
             backoff_secs,
         });
@@ -678,11 +668,10 @@ impl Registry {
     /// which sidesteps clock-skew entirely. A field that has never fired
     /// (e.g. no sync has completed yet) is `null`, not a bogus zero.
     pub fn status(&self) -> Value {
+        let last_event = *self.last_event_received_at.lock().unwrap();
+        let sync = *self.sync_status.lock().unwrap();
         let now = Instant::now();
         let secs_ago = |at: Option<Instant>| at.map(|t| now.saturating_duration_since(t).as_secs());
-        let last_event = secs_ago(*self.last_event_received_at.lock().unwrap());
-        let last_sync = secs_ago(*self.last_sync_completed_at.lock().unwrap());
-        let retry = *self.retry_state.lock().unwrap();
         // The capability fields are the ones an accepted `hello` carries.
         // `status` is the one op that needs no persona, so "connected, but
         // which types does it know?" and "is this host on a stale build?"
@@ -690,13 +679,13 @@ impl Registry {
         // already handshaked.
         with_capabilities(json!({
             "ok": true,
-            "connected": retry.is_none(),
-            "last_event_received_secs_ago": last_event,
-            "last_sync_completed_secs_ago": last_sync,
+            "connected": sync.retry.is_none(),
+            "last_event_received_secs_ago": secs_ago(last_event),
+            "last_sync_completed_secs_ago": secs_ago(sync.last_completed_at),
             "unfilled_sync_gaps": self.unfilled_sync_gaps.load(std::sync::atomic::Ordering::Relaxed),
             "undecryptable_waiting": self.undecryptable_waiting.load(std::sync::atomic::Ordering::Relaxed),
-            "retry_attempt": retry.map(|r| r.attempt),
-            "retry_backoff_secs": retry.map(|r| r.backoff_secs),
+            "retry_attempt": sync.retry.map(|r| r.attempt),
+            "retry_backoff_secs": sync.retry.map(|r| r.backoff_secs),
         }))
     }
 
@@ -3261,6 +3250,8 @@ mod tests {
     #[tokio::test]
     async fn status_surfaces_an_in_progress_retry_attempt() {
         let (mut write, mut read, registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
+        // A later retry must keep the time of the last successful sync.
+        registry.record_sync_completed();
         registry.record_retry_attempt(3, 8);
 
         send(&mut write, json!({"op": "status"})).await;
@@ -3271,6 +3262,7 @@ mod tests {
         );
         assert_eq!(reply["retry_attempt"], 3);
         assert_eq!(reply["retry_backoff_secs"], 8);
+        assert!(reply["last_sync_completed_secs_ago"].is_number());
     }
 
     #[tokio::test]
@@ -3280,13 +3272,18 @@ mod tests {
         // after the connection actually recovered.
         let (mut write, mut read, registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
         registry.record_retry_attempt(2, 4);
-        registry.record_sync_completed();
+        let waiting = call(&mut write, &mut read, json!({"op": "status"})).await;
+        assert_eq!(waiting["connected"], false);
+        assert!(waiting["last_sync_completed_secs_ago"].is_null());
+        assert_eq!(waiting["retry_attempt"], 2);
+        assert_eq!(waiting["retry_backoff_secs"], 4);
 
-        send(&mut write, json!({"op": "status"})).await;
-        let reply = recv(&mut read).await;
-        assert_eq!(reply["connected"], true);
-        assert!(reply["retry_attempt"].is_null());
-        assert!(reply["retry_backoff_secs"].is_null());
+        registry.record_sync_completed();
+        let recovered = call(&mut write, &mut read, json!({"op": "status"})).await;
+        assert_eq!(recovered["connected"], true);
+        assert!(recovered["last_sync_completed_secs_ago"].is_number());
+        assert!(recovered["retry_attempt"].is_null());
+        assert!(recovered["retry_backoff_secs"].is_null());
     }
 
     #[tokio::test]
