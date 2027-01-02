@@ -6,7 +6,10 @@ license = "Apache-2.0"
 description = "Per-host Matrix E2E daemon for safehouse — owns one device, keyless agents behind it"
 
 [dependencies]
-matrix-sdk = { workspace = true }
+# The Matrix store and the mailbox (rusqlite, D17) share libsqlite3-sys.
+# Cargo unifies its features, so bundling SQLite here lets both stores build
+# without libsqlite3-dev on Linux (see README "Running it" > Prerequisites).
+matrix-sdk = { workspace = true, default-features = true, features = ["bundled-sqlite"] }
 matrix-sdk-store-encryption = { workspace = true }
 tokio = { workspace = true }
 anyhow = { workspace = true }
