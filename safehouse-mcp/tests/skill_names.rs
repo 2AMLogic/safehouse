@@ -67,6 +67,10 @@ fn every_tool_the_skill_documents_is_one_the_shim_lists() {
     let dir = tempdir().unwrap();
     let socket = dir.path().join("no-daemon.sock");
     let mut child = shim(&socket, "3", &[]).spawn().unwrap();
+    // The reply outgrows a small pipe, so this fails if nothing reads it
+    // until the shim exits.
+    #[cfg(target_os = "linux")]
+    rustix::pipe::fcntl_setpipe_size(child.stdout.as_ref().unwrap(), 4096).unwrap();
     let request = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
     // Dropping stdin afterwards ends the server.
     writeln!(child.stdin.take().unwrap(), "{request}").unwrap();
