@@ -41,10 +41,8 @@ jobs:
       - name: cargo fmt --check
         run: cargo fmt --all --check
 
-  # Every tracked script under scripts/, subdirectories included, so a new
-  # script is linted without a workflow edit. The per-job file lists this
-  # replaces had drifted: install.sh and deprovision-host.sh were in none of
-  # them (issue #740). loom.sh is installed and managed by Loom, not linted here.
+  # Git's pathspec includes subdirectories, so new scripts are linted
+  # automatically (#740). Loom manages the top-level loom.sh separately.
   shellcheck:
     name: shellcheck
     runs-on: ubuntu-latest
@@ -76,6 +74,11 @@ jobs:
           # Keep --workspace to reuse the test binary built above.
           # -p safehoused would drop the rustix process feature enabled by safehouse-mcp.
           cargo test --locked --workspace --bin safehoused rpc::tests::installer_report_names_bound_socket_byte_for_byte -- --exact
+      # Exercise the suite's own checkout lookup before it runs the wrapper.
+      - name: deprovision-host.sh runs its Cargo call in the checkout
+        env:
+          CDPATH: .
+        run: scripts/test-deprovision-host.sh
       # The real provisioner and shim, reused from the workspace build above.
       # Also runs both wrappers against a recording cargo: a help flag in an
       # option's value position must stop them before anything is sent (#711).

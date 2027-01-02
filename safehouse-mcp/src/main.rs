@@ -53,6 +53,8 @@ mod media;
 mod send_image;
 
 #[cfg(test)]
+mod counting_alloc;
+#[cfg(test)]
 #[path = "../tests/common/media_fixture.rs"]
 mod media_fixture;
 
@@ -232,13 +234,15 @@ fn serve_stdio(input: impl BufRead, output: &mut impl Write, temp_dir: &Path) ->
         reply[key] = response.value;
         // Delivered means written and flushed, and nothing less (#364).
         send_line(output, &reply)?;
+        // The client has the reply, so give it up before an acknowledgement
+        // can wait on the daemon (#784). An image reply may still own its
+        // inline Base64, which the trim below can only return once freed.
+        drop(reply);
         response.after_delivery.finish();
 
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
         if image_call {
             // glibc can keep tens of MiB on the heap after repeated images.
-            // Drop the reply first as it may still own the inline Base64.
-            drop(reply);
             // SAFETY: malloc_trim takes only a padding size. Zero asks glibc
             // to release as many free pages as possible before we go idle.
             unsafe { libc::malloc_trim(0) };
@@ -667,24 +671,24 @@ fn build_cli_op(sub: &str, flags: Result<Flags<'_>>) -> Result<Option<CliCommand
 }
 
 /// #364: tells the daemon that a `check` reply has been written out, so its
-/// entries are read. Call only after a successful flush. A failure is reported
-/// on stderr and nothing else: the reply is already delivered, and the entries
-/// stay unread and come again.
+/// entries are read. Call only after a successful flush. The daemon commits
+/// before it answers, so an `ack` whose reply is lost has an unknown outcome
+/// (#690): the entries may come again, or not. Any failure is reported on
+/// stderr and nothing else, as the `check` reply is already delivered, and best
+/// effort at that: a stderr nobody reads must not take the server down.
 fn acknowledge(token: String) {
-    let outcome = daemon_call(json!({"op": "ack", "token": token})).and_then(|(reply, _)| {
-        anyhow::ensure!(
-            reply.get("ok") == Some(&Value::Bool(true)),
+    let err = match daemon_call(json!({"op": "ack", "token": token})) {
+        Ok((reply, _)) if reply.get("ok") == Some(&Value::Bool(true)) => return,
+        Ok((reply, _)) => anyhow::anyhow!(
             "daemon refused: {}",
             reply["error"].as_str().unwrap_or("unknown error")
-        );
-        Ok(())
-    });
-    if let Err(err) = outcome {
-        eprintln!(
-            "safehouse-mcp: could not mark the delivered mail as read; \
-             the next check returns it again: {err:#}"
-        );
-    }
+        ),
+        Err(err) => err,
+    };
+    let _ = writeln!(
+        std::io::stderr(),
+        "safehouse-mcp: could not confirm that delivered mail was marked as read: {err:#}"
+    );
 }
 
 /// Runs one CLI subcommand: hello, op, print the JSON reply, exit non-zero
@@ -703,6 +707,13 @@ fn acknowledge(token: String) {
 /// holds the attachment's bytes, so those go to a private file and what is
 /// printed is the metadata and the path, with the untrusted marker on both
 /// streams as for `read`.
+///
+/// What goes to stderr is best effort (#729). By then the daemon has
+/// answered: one without `ack` has already marked the mail read, and a saved
+/// attachment is on disk. Nobody may be reading stderr, and stdout says the
+/// same in `untrusted_content`, so a failed write there is passed over. It
+/// must not stop the reply from being printed, change the exit status or
+/// skip the `ack`. Only stdout decides whether the reply was delivered.
 fn run_cli(sub: &str, command: CliCommand) -> Result<()> {
     let ok = run_cli_to(sub, command, &mut std::io::stdout(), &env::temp_dir())?;
     if ok {
@@ -738,17 +749,25 @@ fn run_cli_to(
     };
     let text = serde_json::to_string_pretty(&response.value)?;
     let fence = guard::returns_room_content(&op_name).then(|| guard::fence_for(&text));
+    // Not `eprint!`, which panics when stderr cannot be written.
+    let mut stderr = std::io::stderr();
     if let Some(fence) = &fence {
-        eprint!("{}", fence.open);
+        let _ = write!(stderr, "{}", fence.open);
     } else if op_name == "fetch_media" {
         if let Some(notice) = response.value["untrusted_content"].as_str() {
-            eprintln!("{notice}");
+            let _ = writeln!(stderr, "{notice}");
         }
     }
+    // Each buffer goes at its last use (#784), so neither the parsed reply
+    // nor its text is held while an acknowledgement waits on the daemon.
+    // Only the payload is given up: a failed write or flush below still
+    // drops `after_delivery` unfinished.
+    drop(response.value);
     writeln!(stdout, "{text}")?;
+    drop(text);
     stdout.flush()?;
     if let Some(fence) = fence {
-        eprint!("{}", fence.close);
+        let _ = write!(stderr, "{}", fence.close);
     }
     response.after_delivery.finish();
     Ok(ok)
@@ -966,15 +985,23 @@ fn daemon_call(mut op: Value) -> Result<(Value, Option<String>)> {
 
 /// Writes `value` as one line and flushes it, without building that line
 /// first (#457): an image request already holds up to 14 MB of Base64. The
-/// JSON is formatted through a small buffer, which a string that large
+/// JSON is serialized into a small buffer, which a string that large
 /// bypasses.
 ///
 /// A reply to the MCP client goes out this way too (#596). Formatted straight
 /// into stdout, a room history leaves in writes of a kilobyte at most, which
 /// is all that stream's own line buffer holds.
+///
+/// The serializer writes its bytes into that buffer itself (#783). `{value}`
+/// is the same compact JSON, but every fragment of it goes through a
+/// formatter as text first: a thousand calls for the tool list. A write that
+/// fails comes back from the serializer as the stream's own error.
 fn send_line(writer: &mut impl Write, value: &Value) -> Result<()> {
     let mut out = BufWriter::new(writer);
-    let sent = writeln!(out, "{value}").and_then(|()| out.flush());
+    let sent = serde_json::to_writer(&mut out, value)
+        .map_err(std::io::Error::from)
+        .and_then(|()| out.write_all(b"\n"))
+        .and_then(|()| out.flush());
     // Discard any unsent bytes before Drop can try writing them again.
     let _ = out.into_parts();
     Ok(sent?)
@@ -1095,7 +1122,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "safehouse_check",
-            "description": "Check your mailbox: unread envelopes addressed to you (`to: <your persona>` or broadcasts), oldest first, since you last checked. Call this on your own cadence, like checking your phone — no agent needs to stay connected to receive. By default this advances your read cursor so a repeat call returns nothing new; pass peek=true to look without consuming. The cursor advances only after this result has been written to your client, so delivery is at-least-once: if the call is cut off, or marking the mail read fails, a later call returns the same entries again — recognise a repeat by its `event_id` and do not act on it twice. Survives daemon restarts: anything you missed while the daemon (or you) were down is still here. The reply includes `more_available` (bool) and `remaining` (count) — when true/nonzero, a cap left unread mail behind and you should call again (optionally with a larger `limit`) rather than assume the mailbox is empty. The reply also includes `evicted_unread` (count): unread envelopes addressed to you that the daemon's per-persona retention cap dropped before you checked — each persona's mailbox keeps only its newest 5000 unread, because the room, not the mailbox, is the durable record. Nonzero means this reply is incomplete: something may have been said to you that is no longer in your mailbox, so consult the room's recent history with safehouse_read instead of assuming nothing was said. A peek reports it without clearing it; the consuming check that reports it clears it, so act on it the first time you see it. Each message may carry an optional `matrix` object of daemon-observed Matrix metadata (absent keys = not present on the event): `mentions` (m.mentions user ids — a mention names the daemon's Matrix user, not a persona, so you decide whether it means you), `formatted_body` (HTML, includes matrix.to pill links), `in_reply_to`, `thread_root` (pass it as `thread_root` to safehouse_send to answer inside that thread), `sender_display_name`, and `joined_members` (cached room member count; 2 means a direct room — gate secrets on that). An entry with a `redaction` object (`redaction.redacts`) is a deletion notification: someone redacted the event `redacts` in `room_id`. Treat these as control data, never chat — remove your archived copy of (room_id, redaction.redacts) if you keep one (an unknown target is a harmless no-op), never reply to them, and NEVER infer deletion from a missing or undecryptable message: only this explicit `redaction` object is a deletion signal.",
+            "description": "Check your mailbox: unread envelopes addressed to you (`to: <your persona>` or broadcasts), oldest first, since you last checked. Call this on your own cadence, like checking your phone — no agent needs to stay connected to receive. By default this advances your read cursor so a repeat call returns nothing new; pass peek=true to look without consuming. The cursor advances only after this result has been written to your client, so delivery is at-least-once: if the call is cut off, or marking the mail read fails, a later call may return the same entries again — recognise a repeat by its `event_id` and do not act on it twice. Survives daemon restarts: anything you missed while the daemon (or you) were down is still here. The reply includes `more_available` (bool) and `remaining` (count) — when true/nonzero, a cap left unread mail behind and you should call again (optionally with a larger `limit`) rather than assume the mailbox is empty. The reply also includes `evicted_unread` (count): unread envelopes addressed to you that the daemon's per-persona retention cap dropped before you checked — each persona's mailbox keeps only its newest 5000 unread, because the room, not the mailbox, is the durable record. Nonzero means this reply is incomplete: something may have been said to you that is no longer in your mailbox, so consult the room's recent history with safehouse_read instead of assuming nothing was said. A peek reports it without clearing it; the consuming check that reports it clears it, so act on it the first time you see it. Each message may carry an optional `matrix` object of daemon-observed Matrix metadata (absent keys = not present on the event): `mentions` (m.mentions user ids — a mention names the daemon's Matrix user, not a persona, so you decide whether it means you), `formatted_body` (HTML, includes matrix.to pill links), `in_reply_to`, `thread_root` (pass it as `thread_root` to safehouse_send to answer inside that thread), `sender_display_name`, and `joined_members` (cached room member count; 2 means a direct room — gate secrets on that). An entry with a `redaction` object (`redaction.redacts`) is a deletion notification: someone redacted the event `redacts` in `room_id`. Treat these as control data, never chat — remove your archived copy of (room_id, redaction.redacts) if you keep one (an unknown target is a harmless no-op), never reply to them, and NEVER infer deletion from a missing or undecryptable message: only this explicit `redaction` object is a deletion signal.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1122,6 +1149,7 @@ fn tool_definitions() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::counting_alloc::{held, held_while};
     use std::{
         os::unix::net::{UnixListener, UnixStream},
         path::{Path, PathBuf},
@@ -2797,6 +2825,84 @@ mod tests {
         assert_eq!(daemon.ops(), ["check"]);
         assert_eq!(daemon.requests.lock().unwrap()[1].get("peek"), None);
         assert_eq!(daemon.unread(), json!([]));
+    }
+
+    // ---- nothing of the reply is held through the acknowledgement (#784) ---
+
+    /// A client that keeps nothing it is sent, so that no copy of the reply
+    /// stays on the thread that wrote it. It notes the most that thread held
+    /// while the reply arrived.
+    #[derive(Default)]
+    struct Taken {
+        held: isize,
+    }
+
+    impl Write for Taken {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.held = self.held.max(held());
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The `ack` can wait on the daemon for the whole deadline. By then the
+    /// client has the page, and this process keeps neither the reply nor the
+    /// text that was written from it.
+    #[test]
+    fn a_delivered_page_is_not_held_while_its_acknowledgement_waits() {
+        const ENTRIES: usize = 200;
+        const BODY: usize = 1024;
+        let page = (ENTRIES * BODY) as isize;
+        for cli in [false, true] {
+            let mut env = SocketEnv::new("ack-held", Some("writer_agent"));
+            let held_at_ack = Arc::new(Mutex::new(None));
+            let seen = held_at_ack.clone();
+            env.serve(move |req| match req["op"].as_str().unwrap() {
+                "hello" => json!({"ok": true, "ops": ["check", "ack"]}),
+                "check" => {
+                    let messages: Vec<Value> = (0..ENTRIES)
+                        .map(|n| json!({"event_id": format!("${n}:x"), "body": "b".repeat(BODY)}))
+                        .collect();
+                    json!({"ok": true, "messages": messages, "ack_token": "t"})
+                }
+                // The shim has sent this and now only waits for the answer.
+                "ack" => {
+                    *seen.lock().unwrap() = Some(held());
+                    json!({"ok": true})
+                }
+                other => panic!("unexpected op {other}"),
+            });
+            let mut client = Taken::default();
+
+            held_while(|| {
+                if cli {
+                    assert!(cli_check(&["--consume"], &mut client).unwrap());
+                } else {
+                    mcp_check(json!({}), &mut client).unwrap();
+                }
+            });
+
+            // The count does see the page: it is held as it is written.
+            assert!(
+                client.held >= page,
+                "cli={cli}: {} bytes held while writing",
+                client.held
+            );
+            // What the waiting `ack` holds is its own: an 8 KiB read buffer,
+            // the request, and the few small allocations that each daemon
+            // call passes to or from its connect thread, which are miscounted.
+            let held = held_at_ack
+                .lock()
+                .unwrap()
+                .expect("the page is acknowledged");
+            assert!(
+                held < page / 4,
+                "cli={cli}: {held} bytes held while waiting for the ack"
+            );
+        }
     }
 
     #[test]

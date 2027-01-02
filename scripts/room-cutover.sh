@@ -176,8 +176,12 @@ fi
 command -v jq >/dev/null 2>&1 ||
 	die "jq not found — install it (e.g. 'brew install jq' / 'apt install jq') and re-run."
 
-SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-REPO_ROOT=$(cd "$SCRIPT_DIR/.." && pwd)
+# The checkout is the one this script's own path leads to on the filesystem
+# (#764): a logical cd cancels `link/..` before following the link and so
+# picked the caller's directory, and a set CDPATH made cd print into the lookup.
+# CDPATH is unset rather than blanked: dash takes an empty CDPATH as "." and prints.
+SCRIPT_DIR=$(dirname -- "${BASH_SOURCE[0]}")
+REPO_ROOT=$(unset CDPATH; cd -P -- "$SCRIPT_DIR/.." && pwd)
 
 # ---------------------------------------------------------------------------
 # Step 1: create_room (with invite) — over the socket.

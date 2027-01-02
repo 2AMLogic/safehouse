@@ -129,7 +129,8 @@ backed by eight research passes (2026-07-26) archived under [`docs/research/`](d
 **Prerequisites (Linux).** sqlite is vendored (`matrix-sdk`'s `bundled-sqlite` feature, which also
 covers the direct `rusqlite` dependency used by the mailbox store, D17), so the only Linux build
 requirement is a C toolchain: `sudo apt install build-essential`. (macOS ships one via Xcode Command
-Line Tools.) No `libsqlite3-dev` or other system sqlite package is needed.
+Line Tools.) No `libsqlite3-dev` or other system sqlite package is needed. The installer's
+`systemd --user` unit needs systemd 242 or newer.
 
 **Fastest path (recommended): the one-command installer.** On a host that has `git`, `cargo`, `jq`, and a
 reachable homeserver, from a checkout of this repo:
@@ -659,7 +660,7 @@ reply is sent, so a reply that never arrives is mail lost from the mailbox. To a
 `check` with `"peek": true`, store the result, then send `{"op": "ack", "token": <ack_token>}`.
 `safehouse_check` and `safehouse-mcp check --consume` do this themselves: they acknowledge only after
 the output is written and flushed. Delivery is therefore **at-least-once**: if the shim stops, or the
-`ack` fails, the same entries come again, so recognise a repeat by its `event_id`. A daemon that does
+`ack` fails, the same entries may come again, so recognise a repeat by its `event_id`. A daemon that does
 not list `ack` in `ops` gets the old consuming `check`. See
 [envelope-v1 §7e](docs/protocol/envelope-v1.md#7e-acknowledging-after-delivery--ack_token-and-the-ack-op).
 
@@ -863,7 +864,11 @@ written to **stderr** and the JSON to stdout, so `safehouse-mcp read | jq` still
 JSON document; the reply also gains an additive `untrusted_content` field for consumers that only
 read stdout. The enclosure is therefore only visually intact for a reader that keeps the two streams
 separate — a consumer that merges stderr into stdout sees the markers interleaved with the JSON, and
-should key off `untrusted_content` instead. Bodies are never rewritten. `status`/`send` replies are the daemon
+should key off `untrusted_content` instead. What the CLI writes to stderr — these markers, and the
+notice `fetch-media` prints — is best effort (#729): if stderr cannot be written, for instance
+because whatever was reading it has gone, the command still prints its JSON, exits with the op's
+status and acknowledges a consuming `check`. Only a failed write to stdout is an error.
+Bodies are never rewritten. `status`/`send` replies are the daemon
 describing its own state and are deliberately left unfenced. `list-rooms` is unfenced too, except
 that each room's name is the remote-authored `m.room.name` (#185): the shim replaces `name` with
 `name_untrusted` (the raw value, for matching) and `name_display` (flattened to one line with

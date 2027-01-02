@@ -407,35 +407,44 @@ async fn on_message(
 /// previous sync token by default — see `SyncSettings::default()`'s
 /// `SyncToken::ReusePrevious` — so each call continues where the last left
 /// off) until either `watch` holds a reply to its command or `deadline`
-/// elapses. The slot is read before the deadline is, so a sync that runs past
-/// the deadline still has its reply honoured.
+/// elapses. Check the reply first so a sync already in flight can still
+/// deliver an answer up to about 10 seconds past the deadline.
 async fn wait_for_ack<'a>(
     client: &Client,
     watch: &'a AckWatch,
     deadline: Duration,
 ) -> Option<&'a OriginalSyncRoomMessageEvent> {
+    const SYNC_GRACE: Duration = Duration::from_secs(10);
+
     let start = tokio::time::Instant::now();
     loop {
         if let Some(reply) = watch.reply.get() {
             return Some(reply);
         }
-        if start.elapsed() >= deadline {
+        let remaining = deadline.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
             return None;
         }
-        let remaining = deadline.saturating_sub(start.elapsed());
-        let step = remaining
-            .min(Duration::from_secs(2))
-            .max(Duration::from_millis(100));
-        // A sync error here (e.g. a transient network blip) is not fatal to
-        // the wait — just fall through and retry on the next iteration,
-        // bounded by the same overall deadline.
-        let _ = client
-            .sync_once(SyncSettings::default().timeout(step))
-            .await;
+        // SyncSettings limits the server's long poll. Bound the whole call
+        // too, since the SDK can spend minutes retrying a 502 or 429.
+        let step = remaining.clamp(Duration::from_millis(100), Duration::from_secs(2));
+        let sync = client.sync_once(SyncSettings::default().timeout(step));
+        if !matches!(
+            tokio::time::timeout(step + SYNC_GRACE, sync).await,
+            Ok(Ok(_))
+        ) {
+            // A dropped connection can fail immediately. Pause before retrying.
+            tokio::time::sleep(step.min(Duration::from_millis(500))).await;
+        }
     }
 }
 
-#[tokio::main]
+// No worker pool: each step below is awaited in turn, and the reply handler
+// runs inside `wait_for_ack`'s own `sync_once` calls, so the run fits on the
+// calling thread. A worker per CPU would only sit idle, and a host that
+// refuses new threads would fail at startup, before any command is sent
+// (issue #772). Resolving a hostname can still start a thread on demand.
+#[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let mode = env::args().nth(1).context(
         "usage: provision-host <create|deactivate> (run via scripts/provision-host.sh \
