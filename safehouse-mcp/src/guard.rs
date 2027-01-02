@@ -490,9 +490,9 @@ const EMPHASIS: [char; 2] = ['_', '~'];
 /// through to the run's end (#715). So `--build-arg=PAT=ghp_…` is read as the
 /// token it carries, while a JWT with `=` padding is still seen intact rather
 /// than cut at every `=`. Emphasis is dropped from each start. At the end a
-/// run that closes a sentence loses its dots, and is tried both without its
-/// closing emphasis (`_AKIA…_`) and with it, since a real token can end in
-/// `_`.
+/// run loses its sentence dots and closing emphasis (`_AKIA…_`), and is also
+/// tried with the underscores next to the token put back, since a real token
+/// can end in `_` even when it is struck through (`~~eyJ…_~~`).
 ///
 /// Yields only slices of `word` and allocates nothing. The end is trimmed
 /// once per run and each start is carried into the next, so a long run of
@@ -500,9 +500,11 @@ const EMPHASIS: [char; 2] = ['_', '~'];
 fn tokens(word: &str) -> impl Iterator<Item = &str> {
     word.split(|c| !is_token_char(c) || c == '/')
         .flat_map(|run| {
-            let whole = run.trim_end_matches('.');
             let bare = run.trim_end_matches(['.', '_', '~']);
-            iter::once(bare).chain((bare.len() < whole.len()).then_some(whole))
+            let closing = &run[bare.len()..];
+            let underscores = closing.len() - closing.trim_start_matches('_').len();
+            let kept = &run[..bare.len() + underscores];
+            iter::once(bare).chain((underscores > 0).then_some(kept))
         })
         .flat_map(|run| {
             iter::successors(Some(run.trim_start_matches(EMPHASIS)), |rest| {
@@ -1653,6 +1655,15 @@ mod tests {
                 format!("--env=NAME={token}"),
                 format!("--set=a=b=c={token}"),
                 format!("_{token}_"),
+                format!("__{token}__"),
+                format!("~~{token}~~"),
+                // Nested either way round, with an assignment, and closing a
+                // sentence.
+                format!("~~_{token}_~~"),
+                format!("_~~{token}~~_"),
+                format!("~~--env=NAME={token}~~"),
+                format!("~~use {token}.~~"),
+                format!("~~{token}~~."),
             ] {
                 assert_eq!(scan_secret(&body).map(|f| f.rule), Some(rule), "{body}");
             }
