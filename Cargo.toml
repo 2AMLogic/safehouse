@@ -3,13 +3,13 @@ resolver = "2"
 members = ["safehoused", "safehouse-mcp", "spikes/provision-host"]
 
 [workspace.dependencies]
-# "bundled-sqlite" (not "sqlite") vendors sqlite via libsqlite3-sys/bundled instead of
-# linking the system library. Cargo feature unification means the direct `rusqlite`
-# dep below (mailbox store, D17) shares the same libsqlite3-sys and gets the bundled
-# build too — one flag covers both consumers. Without it, a bare Linux toolchain
-# fails to link with "unable to find library -lsqlite3" unless libsqlite3-dev is
-# installed (see README "Running it" > Prerequisites).
-matrix-sdk = { version = "0.19", features = ["e2e-encryption", "bundled-sqlite"] }
+# provision-host uses the in-memory store. Share the SDK defaults except
+# SQLite, which safehoused enables for its persistent store.
+matrix-sdk = { version = "0.19", default-features = false, features = [
+    "e2e-encryption",
+    "automatic-room-key-forwarding",
+    "rustls-aws-lc-rs",
+] }
 # "process" + "io-util" are for the optional local transcriber (#200,
 # safehoused/src/transcribe.rs): it pipes decrypted voice-note audio into a
 # configured local subprocess over stdin. "time" bounds that subprocess (and

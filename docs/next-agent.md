@@ -65,10 +65,11 @@ See `decisions.md` for all nineteen (D1–D19) with rationale. The load-bearing 
    live in Q-J: a key minted just before exit hadn't reached the server-side backup, and one message
    was permanently lost to the store wipe. Backup upload is a background task; treat an unflushed
    backup as not-yet-durable.
-9. **sqlite is vendored, not system-linked.** Workspace `Cargo.toml` enables matrix-sdk's
-   `bundled-sqlite` feature (covers the direct `rusqlite` dep too, via cargo feature unification on
-   `libsqlite3-sys`) so a bare Linux toolchain builds standalone — no `libsqlite3-dev` package
-   needed. Don't drop back to plain `sqlite` without re-adding that prerequisite to the README.
+9. **The daemon vendors SQLite.** `safehoused/Cargo.toml` enables `matrix-sdk`'s `bundled-sqlite`
+   feature. Cargo unifies `libsqlite3-sys` features, so the mailbox's direct `rusqlite` dependency
+   also builds without `libsqlite3-dev` on Linux. Keep SQLite out of the shared SDK features so
+   standalone `provision-host` builds skip it. Switching to plain `sqlite` would require adding
+   `libsqlite3-dev` back to the README prerequisites.
 10. **One process per `state_dir`, and the daemon enforces it (#309).** `run()` takes an exclusive
     `flock` on `<state_dir>/safehoused.lock` (`safehoused/src/state_lock.rs`) just before `boot()`
     and holds it until the process exits; a second start exits non-zero naming the directory.
@@ -223,6 +224,13 @@ and the egress publisher starts only after the batch is routed, so an overdue co
 batch retracts is never published. A first sync with **no** saved position (cold start) is a page of
 room history, not a catch-up, and is still not delivered — that would re-file consumed mail.
 
+**Replay cutoff while paging (#724).** That replay reads history newest first, so
+`collect_recent_events` takes the IDs still to be routed (the batch and the voice queue) and lets
+go of everything it holds each time one of them turns up: what it has read so far is newer. Only
+the events older than all of them are kept and replayed, instead of the whole window being held for
+the caller to truncate. An event dropped this way still counts toward the 500-event window;
+counting only what is kept would page further back and could restore a stale route.
+
 **Quiet restart (#486).** `boot` waits on that first sync before the RPC socket is served, so a
 resumed first sync asks for `timeout=0`. With nothing missed, the homeserver would otherwise hold it
 for the SDK's default 30 s long poll (`ignore_timeout_on_first_sync` does not apply to `sync_once`).
@@ -307,7 +315,9 @@ subprocess only** — the audio arrived E2E encrypted and a hosted API would und
 `max_bytes`, `max_seconds`, `timeout_seconds`, and a daemon-wide single-flight slot — with two
 caveats: `max_bytes`'s pre-download check relies on sender-controlled `info.size` (omit/understate
 it and the real memory bound is the homeserver's upload limit, as matrix-sdk (last verified on 0.18; not re-checked on 0.19) can't stream or
-cap downloads). Since #389 transcription runs in its own task (`deferred.rs`): only the note's room
+cap downloads). The command's stdout is bounded as well (#739): the first 1 MiB is kept and the rest
+is read and discarded, so runaway output cannot grow the daemon's memory and the command still runs
+to its own exit. Since #389 transcription runs in its own task (`deferred.rs`): only the note's room
 waits, in a durable `deferred` queue in the mailbox database, for up to ~3x `timeout_seconds`
 (download, slot wait, subprocess are sequential); live notes run one at a time and the #231
 backfill yields to them. Every failure falls back to the file name plus a visible reason. Optional
@@ -319,7 +329,10 @@ change: over a cap, undecodable audio) is also stored, encrypted, per event id
 (`safehoused/src/transcripts.rs`), so `read` returns the transcript for an `m.audio` row; transient
 failures are not stored and are retried by a later `read`. Old notes are backfilled in the
 background, at most `backfill_per_read` (default 2) per `read`, at lower priority than live notes: a
-live note cancels a running backfill, so the backfill never delays a live note.
+live note cancels a running backfill, so the backfill never delays a live note. **#707:**
+`max_seconds` is compared with `info.duration` to the millisecond (`Transcriber::plan`); rounding to
+the second is for display only. The command's `{max_seconds}`/`{max_millis}` placeholders always
+stand for the configured cap, so they are expanded once, in `Transcriber::open`.
 
 ### 9. ~~Text replies become voice (#277)~~ ✅ DONE
 `safehoused/src/tts.rs` — an **opt-in** `[tts]` config block, the reverse of #200: an agent's text

@@ -17,11 +17,15 @@ const MAX_BYTES: u64 = 10 * 1024 * 1024;
 /// The longest signature that `content_type` looks at, which is WebP's.
 const SIGNATURE_BYTES: usize = 12;
 
-pub fn build_op(args: &Value) -> Result<Value> {
+/// Takes `args` so that the forwarded strings are moved into the request: a
+/// long caption is not held twice while the daemon uploads the image.
+pub fn build_op(mut args: Value) -> Result<Value> {
+    let file = args
+        .get_mut("file")
+        .context("send-image requires a file (--file PATH)")?
+        .take();
     let path = Path::new(
-        args.get("file")
-            .context("send-image requires a file (--file PATH)")?
-            .as_str()
+        file.as_str()
             .context("send-image `file` must be a string")?,
     );
     let filename = path
@@ -34,10 +38,10 @@ pub fn build_op(args: &Value) -> Result<Value> {
     );
     let mut op = json!({"op": "send_image", "filename": filename});
     for field in ["room", "caption", "to", "reply_to"] {
-        if let Some(value) = args.get(field) {
+        if let Some(value) = args.get_mut(field) {
             // Only omission may select a default (especially the sole room).
             ensure!(value.is_string(), "send-image `{field}` must be a string");
-            op[field] = value.clone();
+            op[field] = value.take();
         }
     }
 
@@ -185,13 +189,35 @@ mod tests {
         let mut file = tempfile::NamedTempFile::new().unwrap();
         file.write_all(b"GIF89a").unwrap();
         file.as_file().set_len(10 * 1024 * 1024).unwrap();
-        let op = build_op(&json!({"file": file.path()})).unwrap();
+        let op = build_op(json!({"file": file.path()})).unwrap();
         assert_eq!(op["content_type"], "image/gif");
         let bytes = STANDARD
             .decode(op["image_base64"].as_str().unwrap())
             .unwrap();
         assert_eq!(bytes.len(), 10 * 1024 * 1024);
         assert!(bytes.starts_with(b"GIF89a"));
+    }
+
+    /// The request holds the very strings it was given, not copies of them,
+    /// and nothing that is not an option.
+    #[test]
+    fn options_are_moved_into_the_request() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(b"GIF89a").unwrap();
+        let fields = ["room", "caption", "to", "reply_to"];
+        let mut args = json!({"file": file.path(), "op": "send", "other": "ignored"});
+        for field in fields {
+            args[field] = json!(format!("the {field}"));
+        }
+        let given = fields.map(|field| args[field].as_str().unwrap().as_ptr());
+        let op = build_op(args).unwrap();
+        for (field, given) in fields.into_iter().zip(given) {
+            assert_eq!(op[field], format!("the {field}"));
+            assert_eq!(op[field].as_str().unwrap().as_ptr(), given, "{field}");
+        }
+        assert_eq!(op["op"], "send_image");
+        // With `op`, `filename`, `content_type` and `image_base64`.
+        assert_eq!(op.as_object().unwrap().len(), fields.len() + 4);
     }
 
     /// The signature is read apart from the rest, and the Base64 is built

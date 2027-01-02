@@ -23,7 +23,9 @@
 //!   been delivered.
 //! - **Redactions and edits** keep their place behind the event they target.
 //!   Their egress retraction, and dropping a redacted event's wait for a room
-//!   key, happen as soon as they arrive.
+//!   key, happen as soon as they arrive. The event they target is not then
+//!   published or echoed as a transcript: routing looks for them once, and
+//!   only when one of those two is about to happen (#738).
 
 use std::{
     collections::HashMap,
@@ -39,7 +41,7 @@ use serde_json::Value;
 use tokio::task::{AbortHandle, JoinHandle};
 
 use crate::{
-    egress, envelope, fetch_audio, redaction_target, route_timeline_event, stop_waiting_for_key,
+    envelope, fetch_audio, redaction_target, route_timeline_event, stop_waiting_for_key,
     timeline::observe_thread,
     transcribe::{self, AudioNote, LiveGuard, Transcription},
     transcripts::VoiceNotes,
@@ -222,7 +224,7 @@ impl Deferred {
         }
         let target = match kind {
             "m.room.redaction" => redaction_target(raw.json().get()),
-            "m.room.message" => egress::edit_target(&shape.content),
+            "m.room.message" => envelope::edit_target(&shape.content),
             _ => None,
         }
         .filter(|_| deliver);
@@ -369,11 +371,12 @@ impl Deferred {
                             }
                         }
                         if head.deliver {
-                            let superseded = mailbox
-                                .deferred_targets(id, &head.event_id)
-                                .await
-                                .unwrap_or(false);
-                            let turn = Turn { ready, superseded };
+                            // Whether a redaction or edit waits behind it is
+                            // for routing to ask, if it needs to know (#738).
+                            let turn = Turn {
+                                ready,
+                                queued_id: Some(head.event_id),
+                            };
                             route_timeline_event(client, &room, contexts, &raw, turn).await;
                         } else {
                             let recorded = contexts

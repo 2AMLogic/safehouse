@@ -9,16 +9,23 @@
 # port, whose accounts live on a server name unlike the address it is reached
 # at, and a unix socket playing an onboarded host's daemon, which records what
 # the shim sends. The wrapper's `cargo run -p <package>` reaches a stub that
-# execs the binary built below, so nothing is compiled during a case, and each
-# case gets an empty environment, so no real socket or account can be reached.
+# execs the binary built below and records the directory it ran in, so nothing
+# is compiled during a case, and each case gets an empty environment, so no
+# real socket or account can be reached.
+#
+# The last section covers the command line provision-host.sh shares with
+# deprovision-host.sh (issue #711): a help flag is never an option's value. It
+# needs no homeserver, only a cargo that records how it was called.
 #
 # Needs cargo (one workspace build, reused if already fresh), jq and python3.
 #
 #   scripts/test-provision-host.sh
 set -euo pipefail
-HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-ROOT=$(cd "$HERE/.." && pwd)
+unset CDPATH
+HERE=$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+ROOT=${HERE%/*}
 WRAPPER="$HERE/provision-host.sh"
+TEARDOWN="$HERE/deprovision-host.sh"
 fail() { echo "FAIL: $*" >&2; exit 1; }
 pass() { echo "ok - $*"; }
 for tool in cargo jq python3; do
@@ -34,12 +41,12 @@ trap 'rm -rf "$T" "$SHORT"' EXIT
 # --- the real binaries, from wherever Cargo puts them -------------------------
 # The whole workspace, as `cargo build`/`cargo test` select it: naming the two
 # packages instead would resolve other dependency features and rebuild them.
-MESSAGES=$(cd "$ROOT" && cargo build --locked --workspace --message-format=json-render-diagnostics)
+(cd "$ROOT" && cargo build --locked --workspace --message-format=json-render-diagnostics) >"$T/cargo.json"
 mkdir -p "$T/bin" "$T/built"
 for bin in provision-host safehouse-mcp; do
 	exe=$(jq -r --arg bin "$bin" '
 		select(.reason == "compiler-artifact" and .target.kind == ["bin"] and .target.name == $bin)
-		| .executable | strings' <<<"$MESSAGES")
+		| .executable | strings' <"$T/cargo.json")
 	if [ -z "$exe" ] || [ ! -x "$exe" ]; then
 		fail "cargo build reported no $bin executable"
 	fi
@@ -56,6 +63,7 @@ if [ $# -lt 5 ] || [ "$1 $2 $3 $5" != "run --quiet -p --" ]; then
 fi
 package=$4
 shift 5
+pwd -P >>"${STUB_CWD_LOG:?set it to the file recording where each call ran}"
 exec "${0%/*}/../built/$package" "$@"
 EOF
 chmod 0755 "$T/bin/cargo"
@@ -203,7 +211,8 @@ FLEET_ROOM='!fleet:example.test'
 # run_case NAME [VAR=value ...] — one wrapper run for host `t`, in an empty
 # environment plus the defaults below; a later VAR=value replaces a default.
 # The outcome lands in $CASE: stdout, stderr, status, socket (the requests the
-# stand-in daemon received) and, if the provisioner kept it, password.
+# stand-in daemon received), cwd (where each cargo call ran) and, if the
+# provisioner kept it, password.
 run_case() {
 	CASE="$T/$1"
 	mkdir -p "$CASE/tmp"
@@ -215,6 +224,7 @@ run_case() {
 		SAFEHOUSE_ADMIN_USERNAME=admin SAFEHOUSE_ADMIN_PASSWORD=admin-fixture \
 		SAFEHOUSE_ADMIN_ROOM="$ADMIN_ROOM" PROVISION_PASSWORD_FILE="$CASE/password" \
 		SAFEHOUSE_INVITE_SOCKET="$SHORT/$name.sock" SAFEHOUSE_FLEET_ROOM="$FLEET_ROOM" \
+		STUB_CWD_LOG="$CASE/cwd" \
 		"$@" \
 		"$PYTHON" "$T/run-case.py" "$CASE" bash "$WRAPPER" --host t ||
 		fail "$name: the fixture itself failed"
@@ -222,16 +232,26 @@ run_case() {
 
 show() { tail -n +1 "$CASE/stdout" "$CASE/stderr" "$CASE/socket" >&2; }
 
-# minted LABEL LOCALPART — the run succeeded and handed the caller the
-# localpart and the private password file, whose value reached neither stream.
+# minted LABEL LOCALPART [HANDOFF] — the run succeeded and handed the caller the
+# localpart and the private password file (the case's own unless HANDOFF names
+# it), whose value reached neither stream.
 minted() {
+	local handoff=${3:-$CASE/password}
 	[ "$(cat "$CASE/status")" = 0 ] || { show; fail "$1: the wrapper exited $(cat "$CASE/status")"; }
 	[ "$(grep -E '^(USERNAME|PASSWORD_FILE)=' "$CASE/stdout")" = "USERNAME=$2
-PASSWORD_FILE=$CASE/password" ] || { show; fail "$1: wrong machine-readable lines for the caller"; }
-	[ -s "$CASE/password" ] || fail "$1: no password was handed off"
-	[ "$(find "$CASE/password" -perm 0600)" = "$CASE/password" ] || fail "$1: the password file is not 0600"
-	if grep -qF -f "$CASE/password" "$CASE/stdout" "$CASE/stderr"; then
+PASSWORD_FILE=$handoff" ] || { show; fail "$1: wrong machine-readable lines for the caller"; }
+	[ -s "$handoff" ] || fail "$1: no password was handed off"
+	[ "$(find "$handoff" -perm 0600)" = "$handoff" ] || fail "$1: the password file is not 0600"
+	if grep -qF -f "$handoff" "$CASE/stdout" "$CASE/stderr"; then
 		fail "$1: the password reached a stream"
+	fi
+}
+
+# ran_in LABEL N — each of the stub's N calls ran in the checkout, ROOT.
+ran_in() {
+	if [ "$(wc -l <"$CASE/cwd")" -ne "$2" ] || [ "$(sort -u "$CASE/cwd")" != "$ROOT" ]; then
+		show
+		fail "$1: cargo ran in $(tr '\n' ' ' <"$CASE/cwd"), expected $ROOT for all $2 calls"
 	fi
 }
 
@@ -256,6 +276,7 @@ label="server name unlike the URL host"
 run_case plain
 minted "$label" safehoused-t
 invited "$label" '@safehoused-t:example.test'
+ran_in "$label" 2
 grep -qF "invited @safehoused-t:example.test to $FLEET_ROOM" "$CASE/stdout" ||
 	{ show; fail "$label: the wrapper did not report the invite"; }
 pass "$label: the account the homeserver created is the one invited"
@@ -349,4 +370,157 @@ if grep -q 'your-server' "$CASE/stdout" "$CASE/stderr"; then
 fi
 pass "$label: the manual command names the account in full"
 
-echo "all provision-host.sh invite tests passed"
+# --- 5. the checkout is the one the script's path leads to ---------------------
+# A logical cd would cancel `link/..` and find the caller's scripts directory
+# (#764). The shared parser and both cargo calls belong to the linked checkout.
+# A relative password file still belongs to the caller.
+mkdir -p "$T/caller/scripts" "$T/caller/spikes/provision-host" "$T/caller/handoff"
+: >"$T/caller/spikes/provision-host/Cargo.toml"
+ln -s "$ROOT/docs" "$T/caller/link"
+(
+	cd -P "$T/caller"
+	linked=link/../scripts/provision-host.sh
+	label="run as $linked"
+	WRAPPER="$linked" run_case linked PROVISION_PASSWORD_FILE=handoff/password
+	minted "$label" safehoused-t "$PWD/handoff/password"
+	invited "$label" '@safehoused-t:example.test'
+	ran_in "$label" 2
+	pass "$label: both cargo calls run in the linked checkout and the caller gets the handoff"
+)
+
+# --- 6. a help flag is never an option's value (issue #711) -------------------
+# `--host --help` used to mint or deactivate an account for a host called
+# "--help", and `--user retired-bot --host --help` deactivated retired-bot.
+# Both wrappers run here with dummy admin settings and a cargo that only
+# records each call: what it was asked to run, and for which host and login.
+# An empty record means the provisioner never started, so nothing was sent.
+mkdir -p "$T/recording"
+cat >"$T/recording/cargo" <<'EOF'
+#!/usr/bin/env bash
+printf '%s host=%s user=%s\n' "${*: -1}" "${PROVISION_HOST-}" "${PROVISION_NEW_USERNAME-}" >>"$CARGO_CALLS"
+EOF
+chmod 0755 "$T/recording/cargo"
+
+# args_case [VAR=value ...] COMMAND... — one wrapper run in an empty
+# environment plus the dummy admin settings. The outcome lands in $CASE:
+# stdout, stderr, status and cargo (one line per call of the recording cargo).
+args_case() {
+	CASE="$T/args"
+	mkdir -p "$CASE"
+	: >"$CASE/cargo"
+	local status=0
+	env -i PATH="$T/recording:/usr/bin:/bin" CARGO_CALLS="$CASE/cargo" \
+		SAFEHOUSE_ADMIN_HOMESERVER=http://127.0.0.1:9 SAFEHOUSE_ADMIN_USERNAME=admin \
+		SAFEHOUSE_ADMIN_PASSWORD=admin-fixture SAFEHOUSE_ADMIN_ROOM="$ADMIN_ROOM" \
+		"$@" </dev/null >"$CASE/stdout" 2>"$CASE/stderr" || status=$?
+	echo "$status" >"$CASE/status"
+}
+
+show_args() { tail -n +1 "$CASE/stdout" "$CASE/stderr" "$CASE/cargo" >&2; }
+
+# called LABEL RECORD — cargo was called exactly once, as RECORD.
+called() {
+	[ "$(cat "$CASE/cargo")" = "$2" ] || { show_args; fail "$1: expected the one cargo call '$2'"; }
+}
+
+# not_called LABEL — cargo was never called.
+not_called() {
+	[ ! -s "$CASE/cargo" ] || { show_args; fail "$1: cargo was called"; }
+}
+
+# refused LABEL OPTION FLAG — the wrapper failed on OPTION's value before
+# calling cargo, and the error naming both words is all it printed.
+refused() {
+	[ "$(cat "$CASE/status")" != 0 ] || { show_args; fail "$1: the wrapper succeeded"; }
+	not_called "$1"
+	[ "$(cat "$CASE/stderr")" = "fail: $2 requires a value, but the next argument is the flag $3 — nothing was sent" ] ||
+		{ show_args; fail "$1: the error does not name $2 and $3"; }
+	[ ! -s "$CASE/stdout" ] || { show_args; fail "$1: the wrapper printed more than the error"; }
+}
+
+# helped LABEL SCRIPT — the wrapper printed its own help and exited 0 without
+# calling cargo.
+helped() {
+	[ "$(cat "$CASE/status")" = 0 ] || { show_args; fail "$1: the wrapper exited $(cat "$CASE/status")"; }
+	not_called "$1"
+	if ! grep -q "^$2 — " "$CASE/stdout" || ! grep -q "^Usage:  scripts/$2 " "$CASE/stdout"; then
+		show_args
+		fail "$1: the wrapper did not print its own help"
+	fi
+}
+
+# The recording cargo does record, and teardown's --user names the account
+# whichever side of --host it is on.
+label="deprovision-host.sh --user retired-bot --host studio"
+args_case bash "$TEARDOWN" --user retired-bot --host studio
+[ "$(cat "$CASE/status")" = 0 ] || { show_args; fail "$label: the wrapper exited $(cat "$CASE/status")"; }
+called "$label" 'deactivate host=studio user=retired-bot'
+args_case bash "$TEARDOWN" --host studio --user retired-bot
+called "deprovision-host.sh --host studio --user retired-bot" 'deactivate host=studio user=retired-bot'
+pass "$label: one deactivate call for retired-bot, in either order"
+
+# Both wrappers must still find host-args.sh through the link with CDPATH set.
+(
+	cd "$T/caller"
+	for script in provision-host.sh deprovision-host.sh; do
+		label="link/../scripts/$script --host --help with CDPATH set"
+		args_case CDPATH=. bash "link/../scripts/$script" --host --help
+		refused "$label" --host --help
+		pass "$label: refused before cargo"
+	done
+)
+
+for flag in --help -h; do
+	label="provision-host.sh --host $flag"
+	args_case bash "$WRAPPER" --host "$flag"
+	refused "$label" --host "$flag"
+	args_case PROVISION_NEW_USERNAME=fleet-bot bash "$WRAPPER" --host "$flag"
+	refused "$label with PROVISION_NEW_USERNAME" --host "$flag"
+	pass "$label: refused before cargo, with or without a username override"
+
+	label="deprovision-host.sh --host $flag"
+	args_case bash "$TEARDOWN" --host "$flag"
+	refused "$label" --host "$flag"
+	pass "$label: refused before cargo"
+
+	label="deprovision-host.sh --user $flag"
+	args_case bash "$TEARDOWN" --user "$flag"
+	refused "$label" --user "$flag"
+	pass "$label: refused before cargo"
+
+	# The named login used to win over the swallowed flag and be deactivated.
+	label="deprovision-host.sh --user retired-bot --host $flag"
+	args_case bash "$TEARDOWN" --user retired-bot --host "$flag"
+	refused "$label" --host "$flag"
+	args_case bash "$TEARDOWN" --host "$flag" --user retired-bot
+	refused "deprovision-host.sh --host $flag --user retired-bot" --host "$flag"
+	pass "$label: refused before cargo, in either order"
+
+	# After a complete option the same word is still a request for help.
+	label="--host studio $flag"
+	args_case bash "$WRAPPER" --host studio "$flag"
+	helped "provision-host.sh $label" provision-host.sh
+	args_case bash "$TEARDOWN" --host studio "$flag"
+	helped "deprovision-host.sh $label" deprovision-host.sh
+	pass "$label: each wrapper prints its own help and exits 0 without cargo"
+done
+
+# Only those two words are reserved, and --user stays teardown's alone.
+label="deprovision-host.sh --host -x"
+args_case bash "$TEARDOWN" --host -x
+called "$label" 'deactivate host=-x user='
+pass "$label: any other leading dash is still a value"
+
+label="deprovision-host.sh --host first --host second"
+args_case bash "$TEARDOWN" --host first --host second
+called "$label" 'deactivate host=second user='
+pass "$label: a repeated option keeps its last value"
+
+label="provision-host.sh --user retired-bot"
+args_case bash "$WRAPPER" --user retired-bot
+[ "$(cat "$CASE/stderr")" = "fail: unknown argument: --user (try --help)" ] ||
+	{ show_args; fail "$label: --user was not refused as an unknown argument"; }
+not_called "$label"
+pass "$label: --user is not an onboarding option"
+
+echo "all provision-host.sh and deprovision-host.sh tests passed"

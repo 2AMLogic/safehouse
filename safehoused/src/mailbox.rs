@@ -131,6 +131,12 @@ const MAX_UNCONSUMED_PER_PERSONA: i64 = 5_000;
 /// the truncation only by counting.
 pub(crate) const DEFAULT_CHECK_LIMIT: u32 = 200;
 
+/// [`Mailbox::check_bounded`]'s page: the rows of persona `?1` past `seq`
+/// `?2`, oldest first, at most `?3` of them.
+const CHECK_PAGE_SQL: &str =
+    "SELECT seq, room_id, event_id, sender, envelope, matrix, redacts FROM messages \
+     WHERE persona = ?1 AND seq > ?2 ORDER BY seq ASC LIMIT ?3";
+
 /// Size budget, in bytes, on the envelopes a single [`Mailbox::check`] call
 /// returns (#190) — applied *in addition to* the row cap
 /// ([`DEFAULT_CHECK_LIMIT`] or an explicit `limit`), whichever bites first.
@@ -182,6 +188,32 @@ fn is_ephemeral_body(body: &str) -> bool {
     )
 }
 
+const READ_CURSOR_SQL: &str = "SELECT seq FROM cursors WHERE persona = ?1";
+
+/// The last sequence read by `persona`, or zero if it has no cursor yet.
+fn read_cursor(conn: &Connection, persona: &str) -> rusqlite::Result<i64> {
+    let mut stmt = conn.prepare_cached(READ_CURSOR_SQL)?;
+    Ok(stmt
+        .query_row([persona], |row| row.get(0))
+        .optional()?
+        .unwrap_or(0))
+}
+
+/// [`gc_persona`] step 1: drop the rows of persona `?1` at or below its read
+/// cursor `?2`.
+const DROP_CONSUMED_SQL: &str = "DELETE FROM messages WHERE persona = ?1 AND seq <= ?2";
+
+/// [`gc_persona`] step 2: drop every row of persona `?1` but its newest `?2`.
+///
+/// #434: one cutoff, not a list of rows to keep. The newest row outside the
+/// cap and everything older go; with no such row the cutoff is NULL and
+/// nothing does. A negative cap is no cap, as it was for `LIMIT`.
+const CAP_UNCONSUMED_SQL: &str =
+    "DELETE FROM messages WHERE persona = ?1 AND ?2 >= 0 AND seq <= ( \
+         SELECT seq FROM messages WHERE persona = ?1 \
+         ORDER BY seq DESC LIMIT 1 OFFSET ?2 \
+     )";
+
 /// Bound `persona`'s mailbox (#60) and commit `tx`, the transaction that has
 /// just filed a row for it — one commit for a delivery and its cleanup, not
 /// a second one to drop mail the persona has read (#538):
@@ -212,34 +244,14 @@ fn is_ephemeral_body(body: &str) -> bool {
 /// from a static row count — once the commit has gone through, and not
 /// before.
 fn gc_persona(tx: Transaction<'_>, persona: &str, cap: i64) -> Result<()> {
-    let cursor: i64 = tx
-        .query_row(
-            "SELECT seq FROM cursors WHERE persona = ?1",
-            params![persona],
-            |row| row.get(0),
-        )
-        .optional()
-        .context("reading mailbox cursor for gc")?
-        .unwrap_or(0);
+    let cursor = read_cursor(&tx, persona).context("reading mailbox cursor for gc")?;
 
     let consumed_dropped = tx
-        .execute(
-            "DELETE FROM messages WHERE persona = ?1 AND seq <= ?2",
-            params![persona, cursor],
-        )
+        .execute(DROP_CONSUMED_SQL, params![persona, cursor])
         .context("dropping consumed mailbox rows")?;
 
-    // #434: one cutoff, not a list of rows to keep. The newest row outside
-    // the cap and everything older go; with no such row the cutoff is NULL
-    // and nothing does. A negative cap is no cap, as it was for `LIMIT`.
     let capped_dropped = tx
-        .execute(
-            "DELETE FROM messages WHERE persona = ?1 AND ?2 >= 0 AND seq <= ( \
-                 SELECT seq FROM messages WHERE persona = ?1 \
-                 ORDER BY seq DESC LIMIT 1 OFFSET ?2 \
-             )",
-            params![persona, cap],
-        )
+        .execute(CAP_UNCONSUMED_SQL, params![persona, cap])
         .context("capping unconsumed mailbox backlog")?;
 
     if capped_dropped > 0 {
@@ -345,6 +357,19 @@ fn store_identity(conn: &Connection) -> Result<String> {
     .context("reading mailbox store identity")
 }
 
+/// #561: the text in `column` of a saved thread target, read where SQLite
+/// holds it instead of copied out. Valid until the statement moves to its
+/// next row. Anything but text is an error, as it is for an owned `String`.
+fn thread_target_text<'row>(row: &'row rusqlite::Row<'_>, column: usize) -> Result<&'row str> {
+    let value = row.get_ref(column).context("reading thread target row")?;
+    value.as_str().with_context(|| {
+        format!(
+            "reading thread target column {column} ({})",
+            value.data_type()
+        )
+    })
+}
+
 /// One delivered-and-stored envelope, as returned by [`Mailbox::check`].
 ///
 /// Its `Serialize` form **is** an entry of the `check` reply's `messages`
@@ -445,6 +470,9 @@ impl std::ops::Index<usize> for MailboxCheckResult {
 
 pub struct Mailbox {
     conn: Mutex<Connection>,
+    /// See [`Mailbox::deferred_targets_reads`].
+    #[cfg(test)]
+    deferred_targets_reads: std::sync::atomic::AtomicUsize,
 }
 
 /// The fields shared by every recipient of one event, ready for SQLite.
@@ -468,18 +496,12 @@ struct MailboxRow<'a> {
 /// never consults [`is_ephemeral_body`], so the #60 ephemeral filter cannot
 /// discard it.
 fn redaction_envelope(sender: &str, room_id: &str, redacts: &str) -> Envelope {
-    Envelope {
-        v: crate::envelope::SUPPORTED_VERSION,
-        from: crate::envelope::DAEMON_PERSONA.to_owned(),
-        to: "*".to_owned(),
-        kind: "chat".to_owned(),
-        task_id: None,
-        body: format!("redaction: {sender} redacted {redacts} in {room_id}"),
-        wake: None,
-        meta: None,
-        in_reply_to: None,
-        extra: serde_json::Map::new(),
-    }
+    Envelope::new(
+        crate::envelope::DAEMON_PERSONA,
+        "*",
+        "chat",
+        format!("redaction: {sender} redacted {redacts} in {room_id}"),
+    )
 }
 
 /// Cap on the thread targets kept per room (#302). The boot thread replay
@@ -515,6 +537,17 @@ const MAX_UNDECRYPTABLE: i64 = 500;
 /// How long an event waits for its room key before the daemon gives up (#377).
 const UNDECRYPTABLE_MAX_AGE_SECS: i64 = 7 * 24 * 60 * 60;
 
+/// [`Mailbox::deferred_head`]: the oldest event queued in room `?1`.
+/// `idx_deferred_room_seq` keeps each room in queue order — `seq` is the
+/// rowid, which ends every entry of that index (#848) — so this is the
+/// room's first entry there, with nothing to sort (#571).
+const DEFERRED_HEAD_SQL: &str = "SELECT seq, event_id, event, deliver FROM deferred \
+     WHERE room_id = ?1 ORDER BY seq LIMIT 1";
+
+/// [`Mailbox::deferred_targets`]: a queued event of room `?1` that redacts or
+/// edits `?2`. Answered from `idx_deferred_target` (#571).
+const DEFERRED_TARGETS_SQL: &str = "SELECT 1 FROM deferred WHERE room_id = ?1 AND target = ?2";
+
 /// An event kept by [`Mailbox::keep_undecryptable`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UndecryptableEvent {
@@ -538,6 +571,26 @@ pub struct DeferredEvent {
 /// [`Mailbox::deferred_exceeds`]: a row exists at offset `?2` of room `?1`'s
 /// queue exactly when the room holds more than that many events.
 const DEFERRED_EXCEEDS_SQL: &str = "SELECT 1 FROM deferred WHERE room_id = ?1 LIMIT 1 OFFSET ?2";
+
+/// [`Mailbox::deferred_rooms`]: the rooms with queued events, the one whose
+/// oldest event has waited longest first.
+const DEFERRED_ROOMS_SQL: &str = "SELECT room_id FROM deferred GROUP BY room_id ORDER BY MIN(seq)";
+
+/// [`Mailbox::deferred_event_ids`]: the IDs of the events queued in room `?1`.
+const DEFERRED_EVENT_IDS_SQL: &str = "SELECT event_id FROM deferred WHERE room_id = ?1";
+
+/// [`Mailbox::remove_deferred`]: take the event numbered `?2` out of room
+/// `?1`'s queue.
+const REMOVE_DEFERRED_SQL: &str = "DELETE FROM deferred WHERE room_id = ?1 AND seq = ?2";
+
+/// [`Mailbox::set_routing_position`]: the filings of room `?1` whose event
+/// is no longer queued. Each delivery is looked up by the queue's
+/// `(room_id, event_id)` key, so the whole queue is not listed on every save.
+const DROP_UNQUEUED_FILED_SQL: &str = "DELETE FROM filed WHERE room_id = ?1 AND NOT EXISTS ( \
+     SELECT 1 FROM deferred \
+     WHERE deferred.room_id = filed.room_id \
+       AND deferred.event_id = filed.event_id \
+ )";
 
 /// The original recipient of an event, including `*` for a broadcast.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -581,7 +634,7 @@ impl Mailbox {
                 matrix    TEXT,
                 redacts   TEXT
             );
-            CREATE INDEX IF NOT EXISTS idx_messages_persona_seq ON messages(persona, seq);
+            CREATE INDEX IF NOT EXISTS idx_messages_persona_seq ON messages(persona);
             CREATE INDEX IF NOT EXISTS idx_messages_room_event ON messages(room_id, event_id);
             CREATE TABLE IF NOT EXISTS cursors (
                 persona TEXT PRIMARY KEY,
@@ -607,6 +660,9 @@ impl Mailbox {
                 target   TEXT,
                 UNIQUE (room_id, event_id)
             );
+            CREATE INDEX IF NOT EXISTS idx_deferred_room_seq ON deferred(room_id);
+            CREATE INDEX IF NOT EXISTS idx_deferred_target
+                ON deferred(room_id, target) WHERE target IS NOT NULL;
             CREATE TABLE IF NOT EXISTS filed (
                 room_id  TEXT NOT NULL,
                 event_id TEXT NOT NULL,
@@ -635,6 +691,34 @@ impl Mailbox {
             ",
         )
         .context("creating mailbox schema")?;
+        // #782: `idx_messages_persona_seq` names `persona` alone. `seq` is
+        // the rowid, and SQLite ends every index entry with the rowid, so an
+        // index on `persona` already holds a persona's rows in `seq` order
+        // and answers a bound on `seq` — everything `CHECK_PAGE_SQL`, the
+        // count of what a page leaves and both statements of `gc_persona`
+        // ask of it. Naming `seq` as well stored each row's number twice.
+        // The name is kept, `_seq` and all, because it is what `IF NOT
+        // EXISTS` goes by: a store from before this change keeps the wider
+        // index it has and is not rebuilt, and the same statements read it
+        // the same way. Only a store created since has the narrower one.
+        // #571: `deferred`'s unique key orders a room by event ID, so it can
+        // find neither the room's oldest event nor the events that target
+        // another. The first is asked for every event routed from the queue,
+        // the second for those the feed or a transcript notice needs (#738).
+        // `idx_deferred_room_seq` and `idx_deferred_target` answer them; the
+        // second holds only the redactions and edits. `IF NOT EXISTS` is the
+        // whole upgrade: a queue written before them is indexed when its
+        // store is next opened.
+        // #848: `idx_deferred_room_seq` names `room_id` alone, for the
+        // reason `idx_messages_persona_seq` above does: `seq` is the rowid,
+        // and SQLite ends every index entry with the rowid, so an index on
+        // `room_id` already holds a room's rows in `seq` order. That is
+        // what `DEFERRED_HEAD_SQL` takes from it — the room's first entry,
+        // with nothing to sort — and the depth check and the rooms scan
+        // read it the same way; naming `seq` as well stored each row's
+        // number twice. The name is kept the same way and for the same
+        // reason: a store from before this change keeps the index it has,
+        // and a build from before it leaves a new store's alone.
         // #667: `idx_thread_targets_room` lets the per-room cap find its
         // cutoff without sorting (see `CAP_THREAD_TARGETS_SQL`). `IF NOT
         // EXISTS` is the whole upgrade here too: a store from before the
@@ -668,6 +752,8 @@ impl Mailbox {
         .context("creating mailbox redaction idempotency index")?;
         Ok(Self {
             conn: Mutex::new(conn),
+            #[cfg(test)]
+            deferred_targets_reads: Default::default(),
         })
     }
 
@@ -807,16 +893,8 @@ impl Mailbox {
             )?;
         }
         // Nothing up to the new position is routed again, except what is
-        // still queued and may be part way through routing. Look up each
-        // delivery by key to avoid listing the whole queue on every save.
-        tx.execute(
-            "DELETE FROM filed WHERE room_id = ?1 AND NOT EXISTS ( \
-                 SELECT 1 FROM deferred \
-                 WHERE deferred.room_id = filed.room_id \
-                   AND deferred.event_id = filed.event_id \
-             )",
-            [room_id],
-        )?;
+        // still queued and may be part way through routing.
+        tx.execute(DROP_UNQUEUED_FILED_SQL, [room_id])?;
         tx.commit()?;
         Ok(())
     }
@@ -847,7 +925,7 @@ impl Mailbox {
     pub async fn deferred_rooms(&self) -> Result<Vec<String>> {
         let conn = self.conn.lock().await;
         let mut stmt = conn
-            .prepare("SELECT room_id FROM deferred GROUP BY room_id ORDER BY MIN(seq)")
+            .prepare(DEFERRED_ROOMS_SQL)
             .context("preparing queued rooms query")?;
         let rows = stmt
             .query_map([], |row| row.get(0))
@@ -856,23 +934,19 @@ impl Mailbox {
             .context("reading queued room row")
     }
 
+    /// The event that has waited longest in `room_id`: the next to route.
     pub async fn deferred_head(&self, room_id: &str) -> Result<Option<DeferredEvent>> {
         self.conn
             .lock()
             .await
-            .query_row(
-                "SELECT seq, event_id, event, deliver FROM deferred \
-                 WHERE room_id = ?1 ORDER BY seq LIMIT 1",
-                [room_id],
-                |row| {
-                    Ok(DeferredEvent {
-                        seq: row.get(0)?,
-                        event_id: row.get(1)?,
-                        event: row.get(2)?,
-                        deliver: row.get(3)?,
-                    })
-                },
-            )
+            .query_row(DEFERRED_HEAD_SQL, [room_id], |row| {
+                Ok(DeferredEvent {
+                    seq: row.get(0)?,
+                    event_id: row.get(1)?,
+                    event: row.get(2)?,
+                    deliver: row.get(3)?,
+                })
+            })
             .optional()
             .context("reading the next queued event")
     }
@@ -882,7 +956,7 @@ impl Mailbox {
     pub async fn deferred_event_ids(&self, room_id: &str) -> Result<HashSet<String>> {
         let conn = self.conn.lock().await;
         let mut stmt = conn
-            .prepare("SELECT event_id FROM deferred WHERE room_id = ?1")
+            .prepare(DEFERRED_EVENT_IDS_SQL)
             .context("preparing queued event IDs query")?;
         let rows = stmt
             .query_map([room_id], |row| row.get(0))
@@ -906,16 +980,19 @@ impl Mailbox {
             .context("checking queued events")
     }
 
-    /// Whether a queued event redacts or edits `event_id`.
+    /// Whether an event queued in `room_id` redacts or edits `event_id`.
+    /// Asked of an event routed from the queue when the feed or a transcript
+    /// notice needs to know (#738), and usually answered with no: an event
+    /// with no target is not in the index this reads.
     pub async fn deferred_targets(&self, room_id: &str, event_id: &str) -> Result<bool> {
-        self.conn
-            .lock()
-            .await
-            .query_row(
-                "SELECT EXISTS (SELECT 1 FROM deferred WHERE room_id = ?1 AND target = ?2)",
-                [room_id, event_id],
-                |row| row.get(0),
-            )
+        #[cfg(test)]
+        self.deferred_targets_reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let conn = self.conn.lock().await;
+        let mut stmt = conn
+            .prepare_cached(DEFERRED_TARGETS_SQL)
+            .context("preparing queued redaction or edit check")?;
+        stmt.exists([room_id, event_id])
             .context("looking for a queued redaction or edit")
     }
 
@@ -923,10 +1000,7 @@ impl Mailbox {
         self.conn
             .lock()
             .await
-            .execute(
-                "DELETE FROM deferred WHERE room_id = ?1 AND seq = ?2",
-                params![room_id, seq],
-            )
+            .execute(REMOVE_DEFERRED_SQL, params![room_id, seq])
             .context("removing queued event")?;
         Ok(())
     }
@@ -1051,35 +1125,51 @@ impl Mailbox {
     /// For replayed events without a saved target, recover only the original
     /// recipient from a retained delivery. Read the envelope's `to` so a
     /// broadcast stays a broadcast regardless of which mailbox still holds it.
+    ///
+    /// #561: only the targets set by `replay_ids` are returned. A room keeps
+    /// up to [`MAX_THREAD_TARGETS_PER_ROOM`] of them and most lookups ask
+    /// about one event, so a saved row is read in place and copied only when
+    /// it was asked for. With no ids every saved target of the room is
+    /// returned; [`crate::rpc::Registry::recorded_thread_targets`] never
+    /// asks that.
     pub async fn thread_targets(
         &self,
         room_id: &str,
-        replay_ids: &[&str],
+        mut replay_ids: Vec<&str>,
     ) -> Result<std::collections::HashMap<String, ThreadTarget>> {
+        // Ordered for the search below, before the store is held.
+        replay_ids.sort_unstable();
+        replay_ids.dedup();
         let conn = self.conn.lock().await;
         let mut stmt = conn
             .prepare("SELECT event_id, thread_root, persona FROM thread_targets WHERE room_id = ?1")
             .context("preparing thread target query")?;
-        let rows = stmt
-            .query_map(params![room_id], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    ThreadTarget {
-                        addressed_root: Some(row.get(1)?),
-                        persona: row.get(2)?,
-                    },
-                ))
-            })
+        let mut rows = stmt
+            .query(params![room_id])
             .context("reading thread targets")?;
-        let mut targets = rows
-            .collect::<rusqlite::Result<std::collections::HashMap<_, _>>>()
-            .context("reading thread target row")?;
+        let mut targets = std::collections::HashMap::new();
+        while let Some(row) = rows.next().context("reading thread target row")? {
+            // Every row is checked, asked for or not: a row that cannot be
+            // read fails the lookup instead of quietly dropping out of it.
+            let event_id = thread_target_text(row, 0)?;
+            let thread_root = thread_target_text(row, 1)?;
+            let persona = thread_target_text(row, 2)?;
+            if replay_ids.is_empty() || replay_ids.binary_search(&event_id).is_ok() {
+                targets.insert(
+                    event_id.to_owned(),
+                    ThreadTarget {
+                        addressed_root: Some(thread_root.to_owned()),
+                        persona: persona.to_owned(),
+                    },
+                );
+            }
+        }
         let mut delivery = conn.prepare(
             "SELECT json_extract(envelope, '$.to') FROM messages \
              WHERE room_id = ?1 AND event_id = ?2 AND redacts IS NULL \
              ORDER BY seq LIMIT 1",
         )?;
-        for &id in replay_ids {
+        for &id in &replay_ids {
             if targets.contains_key(id) {
                 continue;
             }
@@ -1190,15 +1280,7 @@ impl Mailbox {
         max_bytes: usize,
     ) -> Result<MailboxCheckResult> {
         let conn = self.conn.lock().await;
-        let cursor: i64 = conn
-            .query_row(
-                "SELECT seq FROM cursors WHERE persona = ?1",
-                params![persona],
-                |row| row.get(0),
-            )
-            .optional()
-            .context("reading mailbox cursor")?
-            .unwrap_or(0);
+        let cursor = read_cursor(&conn, persona).context("reading mailbox cursor")?;
         // #321: read before anything is acknowledged, so the value reported
         // is the one this call is clearing (when it clears it at all). No
         // row means nothing has been evicted — or the last advancing check
@@ -1218,10 +1300,7 @@ impl Mailbox {
             .map(i64::from)
             .unwrap_or(i64::from(DEFAULT_CHECK_LIMIT));
         let mut stmt = conn
-            .prepare(
-                "SELECT seq, room_id, event_id, sender, envelope, matrix, redacts FROM messages \
-                 WHERE persona = ?1 AND seq > ?2 ORDER BY seq ASC LIMIT ?3",
-            )
+            .prepare(CHECK_PAGE_SQL)
             .context("preparing mailbox query")?;
         let mut used_bytes: usize = 0;
         let mut first = true;
@@ -1410,6 +1489,16 @@ impl Mailbox {
             .prepare_cached(DEFERRED_EXCEEDS_SQL)
             .expect("queued events check");
         stmt.get_status(rusqlite::StatementStatus::Run)
+    }
+
+    /// How many times [`Self::deferred_targets`] has locked this mailbox to
+    /// ask the database since it was opened — tests only (#738). Counted
+    /// here, not by SQLite as for [`Self::deferred_exceeds_runs`], so a run
+    /// repeated after a schema change is not counted twice.
+    #[cfg(test)]
+    pub(crate) fn deferred_targets_reads(&self) -> usize {
+        self.deferred_targets_reads
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Overwrite one stored row's `matrix` blob verbatim — tests only.
@@ -2746,6 +2835,406 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
+    // ---- #782: the persona index names `persona` alone ----------------------
+
+    /// The two definitions `idx_messages_persona_seq` has had. Every store
+    /// made before #782 has the first and keeps it; a store made since has
+    /// the second.
+    const PERSONA_INDEXES: [&str; 2] = [
+        "CREATE INDEX idx_messages_persona_seq ON messages(persona, seq)",
+        "CREATE INDEX idx_messages_persona_seq ON messages(persona)",
+    ];
+
+    /// The start of a store from before #782, when the persona index named
+    /// `seq` as well: its `messages` table with that index on it. Opening
+    /// the store adds the rest of the schema and finds the index's name
+    /// taken.
+    fn create_messages_as_before_782(conn: &Connection) {
+        conn.execute_batch(&format!(
+            "CREATE TABLE messages (
+                seq       INTEGER PRIMARY KEY AUTOINCREMENT,
+                persona   TEXT NOT NULL,
+                room_id   TEXT NOT NULL,
+                event_id  TEXT NOT NULL,
+                sender    TEXT NOT NULL,
+                envelope  TEXT NOT NULL,
+                matrix    TEXT,
+                redacts   TEXT
+            );
+            {};",
+            PERSONA_INDEXES[0]
+        ))
+        .unwrap();
+    }
+
+    /// How this store defines `idx_messages_persona_seq`, and the columns
+    /// SQLite keeps in each of its entries, in order: `None` is the rowid
+    /// that ends every entry.
+    fn persona_index(conn: &Connection) -> (String, Vec<Option<String>>) {
+        let sql = conn
+            .query_row(
+                "SELECT sql FROM sqlite_schema WHERE name = 'idx_messages_persona_seq'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let columns = conn
+            .prepare(
+                "SELECT name FROM pragma_index_xinfo('idx_messages_persona_seq') ORDER BY seqno",
+            )
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        (sql, columns)
+    }
+
+    /// The count [`Mailbox::check_bounded`] makes of the rows its page left
+    /// unread. That statement is written where it is run, so this is a copy
+    /// of it, kept in step by hand.
+    const COUNT_UNREAD_SQL: &str = "SELECT COUNT(*) FROM messages WHERE persona = ?1 AND seq > ?2";
+
+    /// #782: SQLite's plan for `sql` reads `messages` once for each of
+    /// `searches`, in that order, and each read is a search of the persona
+    /// index under that constraint. Nothing is scanned and nothing sorted.
+    fn assert_plan_searches_the_persona_index(
+        conn: &Connection,
+        sql: &str,
+        params: impl rusqlite::Params,
+        searches: &[&str],
+    ) {
+        let plan: Vec<String> = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap()
+            .query_map(params, |row| row.get("detail"))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            plan.iter()
+                .all(|step| !step.starts_with("SCAN") && !step.contains("TEMP B-TREE")),
+            "{sql} scans or sorts: {plan:#?}"
+        );
+        let reads: Vec<_> = plan
+            .iter()
+            .filter(|step| step.contains("messages"))
+            .collect();
+        assert_eq!(reads.len(), searches.len(), "{sql}: {plan:#?}");
+        for (read, search) in reads.iter().zip(searches) {
+            assert!(
+                read.ends_with(&format!("INDEX idx_messages_persona_seq {search}")),
+                "{sql} does not search the persona index by {search}: {plan:#?}"
+            );
+        }
+    }
+
+    /// #782: `stmt` has just run, and running it sorted nothing and stepped
+    /// through nothing from end to end.
+    fn assert_ran_without_sorting_or_scanning(stmt: &rusqlite::Statement<'_>) {
+        use rusqlite::StatementStatus::{FullscanStep, Sort};
+        let sql = stmt.expanded_sql().unwrap_or_default();
+        assert_eq!(stmt.get_status(Sort), 0, "sorted: {sql}");
+        assert_eq!(stmt.get_status(FullscanStep), 0, "scanned: {sql}");
+    }
+
+    /// #782: the four statements that take a persona's rows in `seq` order —
+    /// a check's page, the count of what the page left, and the two deletes
+    /// of [`gc_persona`] — find them by a bounded search of the persona
+    /// index and sort nothing, whether that index names `seq` (a store from
+    /// before #782) or leaves it to the rowid that ends every entry. They
+    /// return and drop the same rows either way.
+    ///
+    /// Three personas' rows alternate, so every range, and the cap's count
+    /// back from a persona's newest row, passes over rows that are someone
+    /// else's. The sequence starts at one, above ten million, and above five
+    /// billion, where a bound no longer fits in 32 bits.
+    #[test]
+    fn statements_in_seq_order_search_the_persona_index_whether_or_not_it_names_seq() {
+        const PERSONAS: [&str; 3] = ["writer_agent", "research_agent", "ops_agent"];
+        const ROUNDS: i64 = 40;
+        const READ: i64 = 10;
+        const PAGE: i64 = 7;
+        const CAP: i64 = 12;
+
+        // How SQLite names the bound on `seq` that each index answers.
+        let searches = [
+            ["(persona=? AND seq>?)", "(persona=? AND seq<?)"],
+            ["(persona=? AND rowid>?)", "(persona=? AND rowid<?)"],
+        ];
+        for (index, [above, at_or_below]) in PERSONA_INDEXES.iter().zip(searches) {
+            for first in [1_i64, 10_000_001, 5_000_000_001] {
+                let case = format!("{index}, from seq {first}");
+                let conn = Connection::open_in_memory().unwrap();
+                if *index == PERSONA_INDEXES[0] {
+                    create_messages_as_before_782(&conn);
+                }
+                let conn = Mailbox::from_connection(conn).unwrap().conn.into_inner();
+                assert_eq!(persona_index(&conn).0, *index);
+
+                // The `seq` of the row a persona gets in one round, and in
+                // each of several.
+                let seq_of = |slot: usize, round: i64| first + round * 3 + slot as i64;
+                let seqs = |slot: usize, rounds: std::ops::Range<i64>| -> Vec<i64> {
+                    rounds.map(|round| seq_of(slot, round)).collect()
+                };
+                for round in 0..ROUNDS {
+                    for (slot, persona) in PERSONAS.iter().enumerate() {
+                        conn.execute(
+                            "INSERT INTO messages \
+                             (seq, persona, room_id, event_id, sender, envelope) \
+                             VALUES (?1, ?2, '!room:x', ?3, '@robb:x', '{}')",
+                            params![seq_of(slot, round), persona, format!("$seed{round}")],
+                        )
+                        .unwrap();
+                    }
+                }
+                // What a persona still holds, read without any index.
+                let held = |slot: usize| -> Vec<i64> {
+                    conn.prepare(
+                        "SELECT seq FROM messages NOT INDEXED WHERE persona = ?1 ORDER BY seq",
+                    )
+                    .unwrap()
+                    .query_map([PERSONAS[slot]], |row| row.get(0))
+                    .unwrap()
+                    .collect::<rusqlite::Result<_>>()
+                    .unwrap()
+                };
+
+                // The persona in the middle of every round has read its
+                // first `READ` rows.
+                let (slot, persona) = (1, PERSONAS[1]);
+                let cursor = seq_of(slot, READ - 1);
+
+                let mut page = conn.prepare(CHECK_PAGE_SQL).unwrap();
+                let got: Vec<i64> = page
+                    .query_map(params![persona, cursor, PAGE], |row| row.get("seq"))
+                    .unwrap()
+                    .collect::<rusqlite::Result<_>>()
+                    .unwrap();
+                assert_eq!(got, seqs(slot, READ..READ + PAGE), "{case}");
+                assert_ran_without_sorting_or_scanning(&page);
+                assert_plan_searches_the_persona_index(
+                    &conn,
+                    CHECK_PAGE_SQL,
+                    params![persona, cursor, PAGE],
+                    &[above],
+                );
+
+                let mut count = conn.prepare(COUNT_UNREAD_SQL).unwrap();
+                let unread: i64 = count
+                    .query_row(params![persona, cursor], |row| row.get(0))
+                    .unwrap();
+                assert_eq!(unread, ROUNDS - READ, "{case}");
+                assert_ran_without_sorting_or_scanning(&count);
+                assert_plan_searches_the_persona_index(
+                    &conn,
+                    COUNT_UNREAD_SQL,
+                    params![persona, cursor],
+                    &[above],
+                );
+
+                let mut drop_consumed = conn.prepare(DROP_CONSUMED_SQL).unwrap();
+                let dropped = drop_consumed.execute(params![persona, cursor]).unwrap();
+                assert_eq!(dropped as i64, READ, "{case}");
+                assert_eq!(held(slot), seqs(slot, READ..ROUNDS), "{case}");
+                assert_ran_without_sorting_or_scanning(&drop_consumed);
+                assert_plan_searches_the_persona_index(
+                    &conn,
+                    DROP_CONSUMED_SQL,
+                    params![persona, cursor],
+                    &[at_or_below],
+                );
+
+                // One read drops the rows at or below the cutoff. The other
+                // steps back from the persona's newest row to find it.
+                let mut cap = conn.prepare(CAP_UNCONSUMED_SQL).unwrap();
+                let dropped = cap.execute(params![persona, CAP]).unwrap();
+                assert_eq!(dropped as i64, ROUNDS - READ - CAP, "{case}");
+                assert_eq!(held(slot), seqs(slot, ROUNDS - CAP..ROUNDS), "{case}");
+                assert_ran_without_sorting_or_scanning(&cap);
+                assert_plan_searches_the_persona_index(
+                    &conn,
+                    CAP_UNCONSUMED_SQL,
+                    params![persona, CAP],
+                    &[at_or_below, "(persona=?)"],
+                );
+
+                // None of it reached the rows on either side.
+                for other in [0, 2] {
+                    assert_eq!(held(other), seqs(other, 0..ROUNDS), "{case}");
+                }
+            }
+        }
+    }
+
+    /// One check's whole reply as a line of text. The part of the ack token
+    /// that names the store is left out, so two stores can be compared; the
+    /// rest of it is the `seq` the reply reached.
+    fn reply_line(persona: &str, page: &MailboxCheckResult) -> String {
+        let reached = page.ack_token.as_deref().map(|token| {
+            let parts: Vec<&str> = token.splitn(5, '.').collect();
+            [parts[0], parts[2], parts[3], parts[4]].join(".")
+        });
+        format!(
+            "{persona}: remaining {} more {} evicted {} reached {reached:?} {}",
+            page.remaining,
+            page.more_available,
+            page.evicted_unread,
+            serde_json::to_string(&page.entries).unwrap()
+        )
+    }
+
+    /// Every row a check, an ack or a cleanup reads or writes, as lines of
+    /// text: the mail with its `seq`, and what it redacts if it is a
+    /// redaction, then the cursors and the eviction counts.
+    async fn mailbox_lines(mailbox: &Mailbox) -> Vec<String> {
+        let conn = mailbox.conn.lock().await;
+        let mut lines = Vec::new();
+        for sql in [
+            "SELECT format('mail %d %s %s', seq, persona, event_id) \
+             || ifnull(' redacts ' || redacts, '') FROM messages ORDER BY seq",
+            "SELECT format('cursor %s %d', persona, seq) FROM cursors ORDER BY persona",
+            "SELECT format('evicted %s %d unread %d acked', persona, unread, acked) \
+             FROM evicted ORDER BY persona",
+        ] {
+            let mut stmt = conn.prepare(sql).unwrap();
+            let rows = stmt.query_map([], |row| row.get(0)).unwrap();
+            lines.extend(rows.map(Result::unwrap));
+        }
+        lines
+    }
+
+    /// #782: a store that has the persona index on `(persona, seq)` and a
+    /// new one that has it on `persona` give the same replies and end up
+    /// holding the same rows, and each still has the index it began with
+    /// after it is opened again: this build narrows no old index and a
+    /// reopen widens no new one.
+    ///
+    /// Three personas' mailboxes are filled to the production cap with their
+    /// rows alternating. One persona peeks and acknowledges, one consumes,
+    /// one never checks in, and a broadcast and a redaction then take each
+    /// mailbox through its cleanup, before and after the reopen.
+    #[tokio::test]
+    async fn a_store_with_either_persona_index_answers_alike_and_keeps_its_index_when_reopened() {
+        const PERSONAS: [&str; 3] = ["writer_agent", "research_agent", "ops_agent"];
+        const CAP: i64 = MAX_UNCONSUMED_PER_PERSONA;
+
+        async fn broadcast(mailbox: &Mailbox, event_id: &str, body: &str) {
+            mailbox
+                .deliver_with_matrix(
+                    &PERSONAS,
+                    "!room:x",
+                    event_id,
+                    "@robb:x",
+                    &env("@robb:x", "*", body),
+                    std::future::ready(MatrixMeta::default()),
+                )
+                .await
+                .unwrap();
+        }
+
+        let dir = Scratch::new("safehoused-mailbox-test");
+        let column = |name: &str| Some(name.to_owned());
+        let mut outcomes = Vec::new();
+        for (index, columns) in PERSONA_INDEXES.iter().zip([
+            vec![column("persona"), column("seq"), None],
+            vec![column("persona"), None],
+        ]) {
+            let defined = ((*index).to_owned(), columns);
+            let db_path = dir.join(format!("{}-columns.sqlite3", defined.1.len()));
+            if *index == PERSONA_INDEXES[0] {
+                create_messages_as_before_782(&Connection::open(&db_path).unwrap());
+            }
+            let mut seen = Vec::new();
+            {
+                let mailbox = Mailbox::open(&db_path).unwrap();
+                assert_eq!(persona_index(&*mailbox.conn.lock().await), defined);
+                fill_to_the_cap(&mailbox, &PERSONAS).await;
+
+                let peek = mailbox.check("writer_agent", false, Some(3)).await.unwrap();
+                seen.push(reply_line("writer_agent", &peek));
+                let token = peek.ack_token.as_deref().unwrap();
+                assert!(mailbox.ack("writer_agent", token).await.unwrap());
+                for _ in 0..2 {
+                    let page = mailbox
+                        .check("research_agent", true, Some(2))
+                        .await
+                        .unwrap();
+                    seen.push(reply_line("research_agent", &page));
+                }
+
+                // Each delivery drops what its persona has read and caps the
+                // rest. Two deliveries cost the persona that has read
+                // nothing its two oldest rows, and the other two none.
+                broadcast(&mailbox, "$mail", "one more").await;
+                for persona in PERSONAS {
+                    deliver_one_redaction(&mailbox, persona, "$redaction", "$mail")
+                        .await
+                        .unwrap();
+                }
+                for (persona, oldest, unread, evicted) in [
+                    ("writer_agent", "msg 3", CAP - 1, 0),
+                    ("research_agent", "msg 4", CAP - 2, 0),
+                    ("ops_agent", "msg 2", CAP, 2),
+                ] {
+                    let peek = mailbox.check(persona, false, Some(2)).await.unwrap();
+                    assert_eq!(
+                        (
+                            peek[0].envelope.body.as_str(),
+                            peek.len() as i64 + peek.remaining,
+                            peek.evicted_unread
+                        ),
+                        (oldest, unread, evicted),
+                        "{persona}, {index}"
+                    );
+                    seen.push(reply_line(persona, &peek));
+                }
+                seen.extend(mailbox_lines(&mailbox).await);
+            }
+
+            let reopened = Mailbox::open(&db_path).unwrap();
+            assert_eq!(persona_index(&*reopened.conn.lock().await), defined);
+            broadcast(&reopened, "$later", "after the reopen").await;
+            for persona in PERSONAS {
+                // The default page, then the rest of the backlog.
+                let mut page = reopened.check(persona, true, None).await.unwrap();
+                seen.push(reply_line(persona, &page));
+                while page.more_available {
+                    page = reopened.check(persona, true, Some(1000)).await.unwrap();
+                    seen.push(reply_line(persona, &page));
+                }
+            }
+            // A delivery to a mailbox read to its end leaves the new row.
+            broadcast(&reopened, "$last", "to empty mailboxes").await;
+            let left = mailbox_lines(&reopened).await;
+            assert_eq!(
+                left,
+                [
+                    "mail 15010 writer_agent $last",
+                    "mail 15011 research_agent $last",
+                    "mail 15012 ops_agent $last",
+                    "cursor ops_agent 15009",
+                    "cursor research_agent 15008",
+                    "cursor writer_agent 15007",
+                    "evicted ops_agent 0 unread 3 acked",
+                ],
+                "{index}"
+            );
+            assert_eq!(persona_index(&*reopened.conn.lock().await), defined);
+            outcomes.push(seen);
+        }
+
+        // Line by line, so a difference shows the one reply or row it is in.
+        let [wide, narrow] = &outcomes[..] else {
+            unreachable!("one outcome for each index")
+        };
+        assert_eq!(wide.len(), narrow.len());
+        for (line, (wide, narrow)) in wide.iter().zip(narrow).enumerate() {
+            assert_eq!(wide, narrow, "line {line}");
+        }
+    }
+
     // ---- #538: the cleanup shares the delivery's transaction ---------------
 
     /// The change counter in the database file's header, which SQLite raises
@@ -2789,6 +3278,57 @@ mod tests {
     /// planted in an in-memory store.
     async fn run_sql(mailbox: &Mailbox, sql: &str) {
         mailbox.conn.lock().await.execute_batch(sql).unwrap();
+    }
+
+    #[tokio::test]
+    async fn cleanup_and_checks_share_one_cached_cursor_query() {
+        let mailbox = with_read_mail(Mailbox::open_in_memory().unwrap()).await;
+        deliver_event(&mailbox, "$mail").await.unwrap();
+        assert_eq!(events_in(&mailbox, "messages").await, ["$mail"]);
+        let peek = mailbox.check("writer_agent", false, None).await.unwrap();
+        assert_eq!(peek.len(), 1);
+        assert_eq!(peek[0].event_id, "$mail");
+
+        // Both cleanups, the consuming check and the peek ran the same statement.
+        let conn = mailbox.conn.lock().await;
+        let stmt = conn.prepare_cached(READ_CURSOR_SQL).unwrap();
+        assert_eq!(stmt.get_status(rusqlite::StatementStatus::Run), 4);
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_cursor_fails_checks_and_cleanup_but_keeps_deliveries() {
+        let mailbox = with_read_mail(Mailbox::open_in_memory().unwrap()).await;
+        run_sql(&mailbox, "UPDATE cursors SET seq = CAST(seq AS BLOB)").await;
+
+        for err in [
+            deliver_event(&mailbox, "$mail").await.unwrap_err(),
+            deliver_one_redaction(&mailbox, "writer_agent", "$gone", "$mail")
+                .await
+                .unwrap_err(),
+        ] {
+            assert!(
+                format!("{err:#}").contains("reading mailbox cursor for gc"),
+                "{err:#}"
+            );
+        }
+        for advance in [false, true] {
+            let err = mailbox
+                .check("writer_agent", advance, None)
+                .await
+                .unwrap_err();
+            assert_eq!(err.to_string(), "reading mailbox cursor");
+        }
+        for table in ["messages", "filed"] {
+            assert_eq!(
+                events_in(&mailbox, table).await,
+                ["$read", "$mail", "$gone"]
+            );
+        }
+
+        run_sql(&mailbox, "UPDATE cursors SET seq = CAST(seq AS INTEGER)").await;
+        let unread = mailbox.check("writer_agent", true, None).await.unwrap();
+        let ids: Vec<_> = unread.iter().map(|e| e.event_id.as_str()).collect();
+        assert_eq!(ids, ["$mail", "$gone"]);
     }
 
     /// #538: mail the persona has read is dropped by the transaction that
@@ -3200,7 +3740,7 @@ mod tests {
             addressed_root: Some(root.to_owned()),
         };
         assert_eq!(
-            reopened.thread_targets("!room:x", &[]).await.unwrap(),
+            reopened.thread_targets("!room:x", vec![]).await.unwrap(),
             std::collections::HashMap::from([
                 ("$reply".to_owned(), target("$root", "writer_agent")),
                 ("$other".to_owned(), target("$other", "reviewer_agent")),
@@ -3208,7 +3748,10 @@ mod tests {
             "`$root`'s own row was replaced when `$reply` re-addressed the thread"
         );
         assert_eq!(
-            reopened.thread_targets("!elsewhere:x", &[]).await.unwrap(),
+            reopened
+                .thread_targets("!elsewhere:x", vec![])
+                .await
+                .unwrap(),
             std::collections::HashMap::from([(
                 "$root".to_owned(),
                 target("$root", "reviewer_agent")
@@ -3247,7 +3790,7 @@ mod tests {
             .await
             .unwrap();
         let routes = mailbox
-            .thread_targets("!room:x", &["$event", "$reply"])
+            .thread_targets("!room:x", vec!["$event", "$reply"])
             .await
             .unwrap();
         assert_eq!(routes["$event"].persona, "*");
@@ -3255,7 +3798,7 @@ mod tests {
         assert_eq!(routes["$reply"].persona, "writer_agent");
         assert_eq!(routes["$reply"].addressed_root, None);
         assert!(mailbox
-            .thread_targets("!other:x", &["$event", "$reply"])
+            .thread_targets("!other:x", vec!["$event", "$reply"])
             .await
             .unwrap()
             .is_empty());
@@ -3263,6 +3806,168 @@ mod tests {
         let mail = mailbox.check("writer_agent", false, None).await.unwrap();
         assert_eq!(mail[1].event_id, "$reply");
         assert_eq!(mail[1].matrix.as_ref(), Some(&matrix));
+    }
+
+    /// #561: a lookup returns the routes of the events it names and none of
+    /// the room's others, however the ids are ordered or repeated. A saved
+    /// target still comes before a retained delivery, a retained delivery
+    /// still answers for an event with no saved target, and an event with
+    /// neither is left out.
+    #[tokio::test]
+    async fn thread_targets_return_only_the_events_asked_for() {
+        let mailbox = Mailbox::open_in_memory().unwrap();
+        for (room, root, persona, event) in [
+            ("!room:x", "$root", "writer_agent", "$saved"),
+            ("!room:x", "$first", "reviewer_agent", "$a"),
+            ("!room:x", "$second", "reviewer_agent", "$b"),
+            ("!room:x", "$third", "reviewer_agent", "$c"),
+            ("!room:x", "$quiet", "editor_agent", "$unasked"),
+            ("!elsewhere:x", "$root", "editor_agent", "$saved"),
+        ] {
+            mailbox
+                .record_thread_target(room, root, persona, event)
+                .await
+                .unwrap();
+        }
+        // `$saved` is also still on file as mail; only `$broadcast` relies on it.
+        for (event, to) in [("$saved", "writer_agent"), ("$broadcast", "*")] {
+            mailbox
+                .deliver(
+                    "writer_agent",
+                    "!room:x",
+                    event,
+                    "@human:x",
+                    &env("@human:x", to, "hello"),
+                )
+                .await
+                .unwrap();
+        }
+        let saved = |root: &str, persona: &str| ThreadTarget {
+            persona: persona.to_owned(),
+            addressed_root: Some(root.to_owned()),
+        };
+
+        // One saved id twice, a retained broadcast and an id never seen.
+        assert_eq!(
+            mailbox
+                .thread_targets(
+                    "!room:x",
+                    vec!["$saved", "$broadcast", "$saved", "$missing"]
+                )
+                .await
+                .unwrap(),
+            std::collections::HashMap::from([
+                ("$saved".to_owned(), saved("$root", "writer_agent")),
+                (
+                    "$broadcast".to_owned(),
+                    ThreadTarget {
+                        persona: "*".to_owned(),
+                        addressed_root: None,
+                    }
+                ),
+            ]),
+            "exactly the two events on record, the saved target ahead of the delivery"
+        );
+        // Ids arrive in room order, which is not the order they sort in.
+        assert_eq!(
+            mailbox
+                .thread_targets("!room:x", vec!["$saved", "$c", "$b", "$a"])
+                .await
+                .unwrap(),
+            std::collections::HashMap::from([
+                ("$saved".to_owned(), saved("$root", "writer_agent")),
+                ("$a".to_owned(), saved("$first", "reviewer_agent")),
+                ("$b".to_owned(), saved("$second", "reviewer_agent")),
+                ("$c".to_owned(), saved("$third", "reviewer_agent")),
+            ])
+        );
+        assert_eq!(
+            mailbox
+                .thread_targets("!elsewhere:x", vec!["$saved", "$a", "$broadcast"])
+                .await
+                .unwrap(),
+            std::collections::HashMap::from([(
+                "$saved".to_owned(),
+                saved("$root", "editor_agent")
+            )]),
+            "another room's saved targets and deliveries stay out of the answer"
+        );
+    }
+
+    /// #561: saved targets are read in place, and one nobody asked about is
+    /// still read in full. A row that is not text fails the lookup, as it did
+    /// when every row was copied out, instead of dropping out of it unseen.
+    #[tokio::test]
+    async fn a_thread_target_that_is_not_text_fails_a_lookup_for_another_event() {
+        let mailbox = Mailbox::open_in_memory().unwrap();
+        mailbox
+            .record_thread_target("!room:x", "$root", "writer_agent", "$saved")
+            .await
+            .unwrap();
+        for (room, event_id, thread_root, persona) in [
+            ("!event:x", "x'ff'", "'$root'", "'writer_agent'"),
+            ("!root:x", "'$event'", "x'ff'", "'writer_agent'"),
+            ("!persona:x", "'$event'", "'$root'", "x'ff'"),
+        ] {
+            mailbox
+                .conn
+                .lock()
+                .await
+                .execute(
+                    &format!(
+                        "INSERT INTO thread_targets (room_id, event_id, thread_root, persona) \
+                         VALUES (?1, {event_id}, {thread_root}, {persona})"
+                    ),
+                    [room],
+                )
+                .unwrap();
+            let err = mailbox
+                .thread_targets(room, vec!["$saved"])
+                .await
+                .unwrap_err();
+            assert!(
+                format!("{err:#}").contains("reading thread target column"),
+                "{room}: {err:#}"
+            );
+        }
+        assert_eq!(
+            mailbox
+                .thread_targets("!room:x", vec!["$saved"])
+                .await
+                .unwrap()
+                .len(),
+            1,
+            "a room without such a row is unaffected"
+        );
+    }
+
+    /// #561: what a lookup asks of the allocator follows the events it names,
+    /// not how many targets the room has saved. With the room at its cap, a
+    /// saved target costs its key, its root, its persona and the map's table,
+    /// and an event the store never saw costs nothing. Each used to copy out
+    /// every row of the room: three strings apiece, 1,500 in all.
+    #[tokio::test]
+    async fn a_lookup_copies_only_the_thread_targets_asked_for() {
+        let mailbox = Mailbox::open_in_memory().unwrap();
+        for i in 0..MAX_THREAD_TARGETS_PER_ROOM {
+            let id = format!("$root{i}");
+            mailbox
+                .record_thread_target("!room:x", &id, "writer_agent", &id)
+                .await
+                .unwrap();
+        }
+        for (event_id, found, allowed) in [("$root7", 1, 4), ("$missing", 0, 0)] {
+            let replay_ids = vec![event_id];
+            let before = crate::test_support::allocations();
+            let routes = mailbox.thread_targets("!room:x", replay_ids).await.unwrap();
+            let allocations = crate::test_support::allocations() - before;
+            assert_eq!(routes.len(), found, "{event_id}");
+            assert!(
+                allocations <= allowed,
+                "{allocations} allocations looking up {event_id} among {} saved targets",
+                MAX_THREAD_TARGETS_PER_ROOM
+            );
+        }
     }
 
     #[tokio::test]
@@ -3280,13 +3985,13 @@ mod tests {
             .record_thread_target("!elsewhere:x", "$root0", "writer_agent", "$root0")
             .await
             .unwrap();
-        let kept = mailbox.thread_targets("!room:x", &[]).await.unwrap();
+        let kept = mailbox.thread_targets("!room:x", vec![]).await.unwrap();
         assert_eq!(kept.len(), cap);
         assert!(!kept.contains_key("$root2"), "the oldest rows are dropped");
         assert!(kept.contains_key("$root3"));
         assert_eq!(
             mailbox
-                .thread_targets("!elsewhere:x", &[])
+                .thread_targets("!elsewhere:x", vec![])
                 .await
                 .unwrap()
                 .len(),
@@ -3317,7 +4022,7 @@ mod tests {
                 .unwrap();
         }
 
-        let kept = mailbox.thread_targets("!room:x", &[]).await.unwrap();
+        let kept = mailbox.thread_targets("!room:x", vec![]).await.unwrap();
         assert_eq!(kept.len(), cap);
         assert_eq!(
             kept.get("$reply"),
@@ -3335,7 +4040,10 @@ mod tests {
         assert!(kept.contains_key(&root(2)));
         assert!(kept.contains_key("$new"));
 
-        let elsewhere = mailbox.thread_targets("!elsewhere:x", &[]).await.unwrap();
+        let elsewhere = mailbox
+            .thread_targets("!elsewhere:x", vec![])
+            .await
+            .unwrap();
         let mut ids: Vec<_> = elsewhere.keys().map(String::as_str).collect();
         ids.sort_unstable();
         assert_eq!(ids, ["$early", "$late"]);
@@ -3477,7 +4185,7 @@ mod tests {
         }
         {
             let reopened = Mailbox::open(&db_path).unwrap();
-            let kept = reopened.thread_targets("!b:x", &[]).await.unwrap();
+            let kept = reopened.thread_targets("!b:x", vec![]).await.unwrap();
             assert_eq!(kept.len(), cap, "a refresh at the cap drops nothing");
             reopened
                 .record_thread_target("!b:x", "$new", "writer_agent", "$new")
@@ -3492,7 +4200,7 @@ mod tests {
         capped.insert("$reply".to_owned(), target("reviewer_agent", root(0)));
         capped.insert("$new".to_owned(), target("writer_agent", "$new".to_owned()));
         for room in ROOMS {
-            let kept = reopened.thread_targets(room, &[]).await.unwrap();
+            let kept = reopened.thread_targets(room, vec![]).await.unwrap();
             // The events of the old store that no longer name a thread.
             let gone: Vec<_> = (0..cap)
                 .map(root)
@@ -3536,7 +4244,7 @@ mod tests {
                 "x_trace": {"parent": {"id": 7}, "tags": ["a", "b"]},
             }
         });
-        let crate::envelope::Inbound::Envelope(env, _) =
+        let crate::envelope::Inbound::Envelope { env, .. } =
             crate::envelope::from_event_json(&content, "@safehoused-hostb:x", &[], None)
         else {
             panic!("expected Envelope");
@@ -4095,5 +4803,786 @@ mod tests {
         assert_depth(&mailbox, busy, LIMIT).await;
         assert_depth(&mailbox, quiet, 1).await;
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// What SQLite does to answer `sql`: the `detail` of each step of its
+    /// query plan.
+    async fn query_plan(mailbox: &Mailbox, sql: &str) -> Vec<String> {
+        let conn = mailbox.conn.lock().await;
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let unbound = vec![rusqlite::types::Null; stmt.parameter_count()];
+        let steps = stmt
+            .query_map(rusqlite::params_from_iter(unbound), |row| row.get("detail"))
+            .unwrap();
+        steps.collect::<rusqlite::Result<_>>().unwrap()
+    }
+
+    /// #571: each of the two reads made for every queued event goes straight
+    /// to its rows, however many events the room has waiting.
+    async fn assert_queue_reads_use_their_indexes(mailbox: &Mailbox) {
+        // The room's first entry in queue order, with nothing to sort.
+        let head = query_plan(mailbox, DEFERRED_HEAD_SQL).await;
+        assert!(
+            head.iter()
+                .any(|step| step.contains("INDEX idx_deferred_room_seq (room_id=?)")),
+            "{head:?}"
+        );
+        assert!(
+            !head.iter().any(|step| step.contains("TEMP B-TREE")),
+            "{head:?}"
+        );
+        // Found by room and target together, not by looking through the room.
+        let targets = query_plan(mailbox, DEFERRED_TARGETS_SQL).await;
+        assert!(
+            targets
+                .iter()
+                .any(|step| step.contains("INDEX idx_deferred_target (room_id=? AND target=?)")),
+            "{targets:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_new_queue_answers_its_per_event_reads_from_indexes() {
+        let mailbox = Mailbox::open_in_memory().unwrap();
+        assert_queue_reads_use_their_indexes(&mailbox).await;
+    }
+
+    /// #571: a queue written before its indexes existed gains them when the
+    /// store is next opened, and is routed exactly as it would have been.
+    #[tokio::test]
+    async fn an_older_queue_gains_its_indexes_and_is_routed_in_the_same_order() {
+        const A: &str = "!a:x";
+        const B: &str = "!b:x";
+        // As queued: the rooms interleaved, and no room in event ID order,
+        // which is the order of the table's unique key. Each room has its own
+        // `$z`, `$note`, `$history` and `$edit`.
+        let queued: [(&str, &str, bool, Option<&str>); 11] = [
+            (A, "$z", true, None),
+            (B, "$z", true, None),
+            (A, "$note", true, None),
+            // Targets the `$z` of its own room only.
+            (B, "$fix", true, Some("$z")),
+            (A, "$history", false, None),
+            (B, "$note", true, None),
+            // Two events target A's `$note`.
+            (A, "$edit", true, Some("$note")),
+            (A, "$redaction", true, Some("$note")),
+            (B, "$history", false, None),
+            (B, "$edit", true, Some("$note")),
+            (A, "$m", true, None),
+        ];
+
+        /// What each event is queued as, so a read shows whose row it found.
+        fn body(room: &str, event_id: &str) -> String {
+            format!("{room} {event_id}")
+        }
+
+        /// Whether something queued in `room` redacts or edits `event_id`.
+        async fn superseded(mailbox: &Mailbox, room: &str, event_id: &str) -> bool {
+            mailbox.deferred_targets(room, event_id).await.unwrap()
+        }
+
+        /// Take the `count` oldest events off `room`'s queue.
+        async fn route(mailbox: &Mailbox, room: &str, count: usize) -> Vec<(String, bool)> {
+            let mut routed = Vec::new();
+            for _ in 0..count {
+                let head = mailbox.deferred_head(room).await.unwrap().unwrap();
+                assert_eq!(head.event, body(room, &head.event_id));
+                mailbox.remove_deferred(room, head.seq).await.unwrap();
+                routed.push((head.event_id, head.deliver));
+            }
+            routed
+        }
+
+        fn events(expected: &[(&str, bool)]) -> Vec<(String, bool)> {
+            expected
+                .iter()
+                .map(|(event_id, deliver)| ((*event_id).to_owned(), *deliver))
+                .collect()
+        }
+
+        let dir = crate::test_support::tempdir("safehoused-mailbox-test");
+        let db_path = dir.join("mailbox.sqlite3");
+        {
+            // The table as every store before #571 has it.
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "BEGIN;
+                 CREATE TABLE deferred (
+                     seq      INTEGER PRIMARY KEY AUTOINCREMENT,
+                     room_id  TEXT NOT NULL,
+                     event_id TEXT NOT NULL,
+                     event    TEXT NOT NULL,
+                     deliver  INTEGER NOT NULL,
+                     target   TEXT,
+                     UNIQUE (room_id, event_id)
+                 );",
+            )
+            .unwrap();
+            for (room, event_id, deliver, target) in queued {
+                conn.execute(
+                    "INSERT INTO deferred (room_id, event_id, event, deliver, target) \
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![room, event_id, body(room, event_id), deliver, target],
+                )
+                .unwrap();
+            }
+            conn.execute_batch("COMMIT").unwrap();
+        }
+
+        // Opened twice: the indexes are created once and then left alone.
+        drop(Mailbox::open(&db_path).unwrap());
+        let mailbox = Mailbox::open(&db_path).unwrap();
+        assert_queue_reads_use_their_indexes(&mailbox).await;
+
+        // Queued again, as after a sync overlap: each keeps its place, its
+        // body and its target. A new event goes to the back of its room.
+        mailbox
+            .defer(A, "$note", "again", true, Some("$z"))
+            .await
+            .unwrap();
+        mailbox
+            .defer(B, "$fix", "again", false, None)
+            .await
+            .unwrap();
+        mailbox
+            .defer(A, "$new", &body(A, "$new"), true, None)
+            .await
+            .unwrap();
+        assert_eq!(mailbox.deferred_rooms().await.unwrap(), [A, B]);
+
+        // B's `$fix` says nothing about the `$z` of A.
+        assert!(!superseded(&mailbox, A, "$z").await);
+        assert!(superseded(&mailbox, B, "$z").await);
+        // Nothing targets A's history row or the event at the back.
+        assert!(!superseded(&mailbox, A, "$history").await);
+        assert!(!superseded(&mailbox, A, "$m").await);
+
+        assert_eq!(
+            route(&mailbox, A, 3).await,
+            events(&[("$z", true), ("$note", true), ("$history", false)])
+        );
+        assert_eq!(route(&mailbox, B, 1).await, events(&[("$z", true)]));
+        // Both of A's events that target `$note` are still queued.
+        assert!(superseded(&mailbox, A, "$note").await);
+        assert_eq!(route(&mailbox, A, 1).await, events(&[("$edit", true)]));
+        // One of them has gone; the redaction remains.
+        assert!(superseded(&mailbox, A, "$note").await);
+        assert_eq!(route(&mailbox, A, 1).await, events(&[("$redaction", true)]));
+        // Both have gone. B's edit of its own `$note` is still queued, and
+        // counts only there.
+        assert!(!superseded(&mailbox, A, "$note").await);
+        assert!(superseded(&mailbox, B, "$note").await);
+
+        assert!(superseded(&mailbox, B, "$z").await);
+        assert_eq!(route(&mailbox, B, 1).await, events(&[("$fix", true)]));
+        assert!(!superseded(&mailbox, B, "$z").await);
+        assert_eq!(
+            route(&mailbox, B, 3).await,
+            events(&[("$note", true), ("$history", false), ("$edit", true)])
+        );
+        assert!(!superseded(&mailbox, B, "$note").await);
+        assert!(mailbox.deferred_head(B).await.unwrap().is_none());
+        assert_eq!(mailbox.deferred_rooms().await.unwrap(), [A]);
+
+        assert_eq!(
+            route(&mailbox, A, 2).await,
+            events(&[("$m", true), ("$new", true)])
+        );
+        assert!(mailbox.deferred_head(A).await.unwrap().is_none());
+        assert!(mailbox.deferred_rooms().await.unwrap().is_empty());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    // ---- #848: the queue's room index names `room_id` alone ------------------
+
+    /// The two definitions `idx_deferred_room_seq` has had. Every store
+    /// made before #848 has the first and keeps it; a store made since has
+    /// the second.
+    const ROOM_SEQ_INDEXES: [&str; 2] = [
+        "CREATE INDEX idx_deferred_room_seq ON deferred(room_id, seq)",
+        "CREATE INDEX idx_deferred_room_seq ON deferred(room_id)",
+    ];
+
+    /// Replace the store's room index with the one a build before #848
+    /// makes, which names `seq` as well.
+    fn create_room_seq_index_as_before_848(conn: &Connection) {
+        conn.execute_batch("DROP INDEX idx_deferred_room_seq")
+            .unwrap();
+        conn.execute_batch(ROOM_SEQ_INDEXES[0]).unwrap();
+    }
+
+    /// How this store defines `idx_deferred_room_seq`, and the columns
+    /// SQLite keeps in each of its entries, in order: `None` is the rowid
+    /// that ends every entry.
+    fn room_seq_index(conn: &Connection) -> (String, Vec<Option<String>>) {
+        let sql = conn
+            .query_row(
+                "SELECT sql FROM sqlite_schema WHERE name = 'idx_deferred_room_seq'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let columns = conn
+            .prepare("SELECT name FROM pragma_index_xinfo('idx_deferred_room_seq') ORDER BY seqno")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        (sql, columns)
+    }
+
+    /// #848: every statement that reads or changes the queue for a room —
+    /// the head, the depth, the rooms in wait order, the event IDs, the
+    /// removal and the filings left without a queued event — plans the same
+    /// against a room index that names `seq` (a store from before #848) as
+    /// against one that leaves it to the rowid, and returns and drops the
+    /// same rows either way. The head and depth reads go straight to the
+    /// room's entries: nothing sorted, nothing stepped through from end to
+    /// end.
+    ///
+    /// Four rooms' events alternate, so every room's entries in the index
+    /// have the other rooms' between them. The sequence starts at one and
+    /// above five billion, where it no longer fits in 32 bits.
+    #[test]
+    fn queue_statements_plan_and_answer_alike_from_either_room_index() {
+        const ROOMS: [&str; 4] = ["!a:x", "!b:x", "!c:x", "!d:x"];
+        const ROUNDS: i64 = 24;
+
+        /// What SQLite does to answer `sql`: its plan, as one line.
+        fn plan(conn: &Connection, sql: &str) -> String {
+            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let unbound = vec![rusqlite::types::Null; stmt.parameter_count()];
+            let steps = stmt
+                .query_map(rusqlite::params_from_iter(unbound), |row| {
+                    row.get::<_, String>("detail")
+                })
+                .unwrap();
+            steps
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+                .join(" | ")
+        }
+
+        /// The rooms with queued events, the longest waiting first.
+        fn rooms(conn: &Connection) -> Vec<String> {
+            conn.prepare(DEFERRED_ROOMS_SQL)
+                .unwrap()
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        }
+
+        /// `room`'s first event in queue order — its `seq`, ID and body —
+        /// having sorted nothing and stepped through no table from end to
+        /// end.
+        fn head(conn: &Connection, room: &str) -> (i64, String, String) {
+            let mut stmt = conn.prepare(DEFERRED_HEAD_SQL).unwrap();
+            let got = stmt
+                .query_row([room], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                .unwrap();
+            assert_ran_without_sorting_or_scanning(&stmt);
+            got
+        }
+
+        /// Whether `room` holds more than `limit` events, read the same way.
+        fn exceeds(conn: &Connection, room: &str, limit: i64) -> bool {
+            let mut stmt = conn.prepare_cached(DEFERRED_EXCEEDS_SQL).unwrap();
+            let more = stmt.exists(params![room, limit]).unwrap();
+            assert_ran_without_sorting_or_scanning(&stmt);
+            more
+        }
+
+        /// Every filing, as lines.
+        fn filed(conn: &Connection) -> Vec<String> {
+            conn.prepare(
+                "SELECT format('%s %s %s', room_id, event_id, persona) \
+                 FROM filed ORDER BY 1",
+            )
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+        }
+
+        let column = |name: &str| Some(name.to_owned());
+        for first in [1_i64, 5_000_000_001] {
+            let mut outcomes = Vec::new();
+            for (index, columns) in ROOM_SEQ_INDEXES.iter().zip([
+                vec![column("room_id"), column("seq"), None],
+                vec![column("room_id"), None],
+            ]) {
+                let defined = ((*index).to_owned(), columns);
+                let case = format!("{} from seq {first}", defined.0);
+                // Made by this build, given the index of the layout under
+                // test, and opened by this build once more: its declaration
+                // finds the name taken, whichever index that is.
+                let made = Mailbox::from_connection(Connection::open_in_memory().unwrap())
+                    .unwrap()
+                    .conn
+                    .into_inner();
+                if *index == ROOM_SEQ_INDEXES[0] {
+                    create_room_seq_index_as_before_848(&made);
+                }
+                let conn = Mailbox::from_connection(made).unwrap().conn.into_inner();
+                assert_eq!(room_seq_index(&conn), defined, "{case}");
+
+                // The `seq` of room slot `s` in round `r` is `first + 4r + s`.
+                let seq_of =
+                    |slot: usize, round: i64| first + round * ROOMS.len() as i64 + slot as i64;
+                for round in 0..ROUNDS {
+                    for (slot, room) in ROOMS.iter().enumerate() {
+                        // Every third event targets the one before it in
+                        // its own room.
+                        let event_id = format!("$e{round}");
+                        conn.execute(
+                            "INSERT INTO deferred (seq, room_id, event_id, event, deliver, target) \
+                             VALUES (?1, ?2, ?3, ?4, 1, ?5)",
+                            params![
+                                seq_of(slot, round),
+                                room,
+                                event_id,
+                                format!("{room} {event_id}"),
+                                (round % 3 == 1).then(|| format!("$e{}", round - 1))
+                            ],
+                        )
+                        .unwrap();
+                    }
+                }
+                // Every queued event is filed for a persona, as a delivery
+                // files it, and so is one event per room that never was
+                // queued.
+                for room in ROOMS {
+                    for round in 0..ROUNDS {
+                        conn.execute(
+                            "INSERT INTO filed (room_id, event_id, persona) \
+                             VALUES (?1, ?2, 'writer_agent')",
+                            params![room, format!("$e{round}")],
+                        )
+                        .unwrap();
+                    }
+                    conn.execute(
+                        "INSERT INTO filed (room_id, event_id, persona) \
+                         VALUES (?1, '$never', 'writer_agent')",
+                        [room],
+                    )
+                    .unwrap();
+                }
+
+                let mut seen = Vec::new();
+                seen.push(format!(
+                    "rooms: {} = {:?}",
+                    plan(&conn, DEFERRED_ROOMS_SQL),
+                    rooms(&conn)
+                ));
+                assert_eq!(rooms(&conn), ROOMS, "{case}");
+                for (slot, room) in ROOMS.iter().enumerate() {
+                    // The room's first entry in the index, with nothing to sort.
+                    let head_plan = plan(&conn, DEFERRED_HEAD_SQL);
+                    assert!(
+                        head_plan.contains("INDEX idx_deferred_room_seq (room_id=?)"),
+                        "{case}: {head_plan}"
+                    );
+                    assert!(!head_plan.contains("TEMP B-TREE"), "{case}: {head_plan}");
+                    let got = head(&conn, room);
+                    assert_eq!(
+                        got,
+                        (seq_of(slot, 0), "$e0".to_owned(), format!("{room} $e0")),
+                        "{case}"
+                    );
+                    seen.push(format!("head {room}: {head_plan} = {got:?}"));
+                    for limit in [0_i64, 1, ROUNDS - 1, ROUNDS, ROUNDS + 1, i64::MAX] {
+                        let more = exceeds(&conn, room, limit);
+                        assert_eq!(more, limit < ROUNDS, "{case}: {room} asked about {limit}");
+                        seen.push(format!(
+                            "exceeds {room} {limit}: {} = {more}",
+                            plan(&conn, DEFERRED_EXCEEDS_SQL)
+                        ));
+                    }
+                    let ids: HashSet<String> = conn
+                        .prepare(DEFERRED_EVENT_IDS_SQL)
+                        .unwrap()
+                        .query_map([room], |row| row.get(0))
+                        .unwrap()
+                        .collect::<rusqlite::Result<_>>()
+                        .unwrap();
+                    assert_eq!(
+                        ids,
+                        (0..ROUNDS).map(|r| format!("$e{r}")).collect(),
+                        "{case}"
+                    );
+                    let mut ids: Vec<String> = ids.into_iter().collect();
+                    ids.sort();
+                    seen.push(format!(
+                        "ids {room}: {} = {ids:?}",
+                        plan(&conn, DEFERRED_EVENT_IDS_SQL)
+                    ));
+                    for event_id in ["$e0", "$e3", "$e1", "$never"] {
+                        let mut stmt = conn.prepare_cached(DEFERRED_TARGETS_SQL).unwrap();
+                        let found = stmt.exists(params![room, event_id]).unwrap();
+                        assert_eq!(found, matches!(event_id, "$e0" | "$e3"), "{case}");
+                        seen.push(format!(
+                            "targets {room} {event_id}: {} = {found}",
+                            plan(&conn, DEFERRED_TARGETS_SQL)
+                        ));
+                    }
+                }
+
+                // The first room in the wait order loses the most and the
+                // last none, as routing takes them, so the rooms turn around
+                // in that order. Removing any of them again finds nothing.
+                let lost = |slot: usize| (ROOMS.len() - 1 - slot) as i64;
+                for (slot, room) in ROOMS.iter().enumerate() {
+                    for round in 0..lost(slot) {
+                        let removed = conn
+                            .execute(REMOVE_DEFERRED_SQL, params![room, seq_of(slot, round)])
+                            .unwrap();
+                        assert_eq!(removed, 1, "{case}");
+                    }
+                    for round in 0..lost(slot) {
+                        let removed = conn
+                            .execute(REMOVE_DEFERRED_SQL, params![room, seq_of(slot, round)])
+                            .unwrap();
+                        assert_eq!(removed, 0, "{case}");
+                    }
+                    seen.push(format!(
+                        "remove {room}: {}",
+                        plan(&conn, REMOVE_DEFERRED_SQL)
+                    ));
+                }
+                let order = ["!d:x", "!c:x", "!b:x", "!a:x"];
+                seen.push(format!(
+                    "rooms: {} = {:?}",
+                    plan(&conn, DEFERRED_ROOMS_SQL),
+                    rooms(&conn)
+                ));
+                assert_eq!(rooms(&conn), order, "{case}");
+                for (slot, room) in ROOMS.iter().enumerate() {
+                    let got = head(&conn, room);
+                    assert_eq!(
+                        got,
+                        (
+                            seq_of(slot, lost(slot)),
+                            format!("$e{}", lost(slot)),
+                            format!("{room} $e{}", lost(slot))
+                        ),
+                        "{case}"
+                    );
+                    seen.push(format!("head {room} = {got:?}"));
+                    let left = ROUNDS - lost(slot);
+                    for limit in [left - 1, left, left + 1] {
+                        assert_eq!(
+                            exceeds(&conn, room, limit),
+                            limit < left,
+                            "{case}: {room} asked about {limit}"
+                        );
+                    }
+                    seen.push(format!(
+                        "exceeds {room} {left}: {}",
+                        exceeds(&conn, room, left)
+                    ));
+                }
+
+                // Advancing each room's position forgets the filings of the
+                // events taken off its queue, and of the one never queued.
+                // Every other filing stays.
+                for (slot, room) in ROOMS.iter().enumerate() {
+                    let forgotten = conn.execute(DROP_UNQUEUED_FILED_SQL, [room]).unwrap();
+                    assert_eq!(forgotten as i64, lost(slot) + 1, "{case}: {room}");
+                    seen.push(format!(
+                        "filed {room}: {} = {forgotten}",
+                        plan(&conn, DROP_UNQUEUED_FILED_SQL)
+                    ));
+                }
+                seen.extend(filed(&conn));
+
+                // Queued again, the removed events go to the back of their
+                // rooms, and an event still queued keeps its place.
+                for (slot, room) in ROOMS.iter().enumerate() {
+                    for round in 0..lost(slot) {
+                        conn.execute(
+                            "INSERT OR IGNORE INTO deferred \
+                             (room_id, event_id, event, deliver, target) \
+                             VALUES (?1, ?2, ?3, 1, NULL)",
+                            params![
+                                room,
+                                format!("$e{round}"),
+                                format!("{room} $e{round} again")
+                            ],
+                        )
+                        .unwrap();
+                    }
+                    conn.execute(
+                        "INSERT OR IGNORE INTO deferred \
+                         (room_id, event_id, event, deliver, target) \
+                         VALUES (?1, ?2, ?3, 1, NULL)",
+                        params![
+                            room,
+                            format!("$e{}", lost(slot)),
+                            format!("{room} $e{} again", lost(slot))
+                        ],
+                    )
+                    .unwrap();
+                }
+                assert_eq!(rooms(&conn), order, "{case}");
+                for (slot, room) in ROOMS.iter().enumerate() {
+                    let got = head(&conn, room);
+                    assert_eq!(
+                        got,
+                        (
+                            seq_of(slot, lost(slot)),
+                            format!("$e{}", lost(slot)),
+                            format!("{room} $e{}", lost(slot))
+                        ),
+                        "{case}"
+                    );
+                    assert!(exceeds(&conn, room, ROUNDS - 1), "{case}");
+                    assert!(!exceeds(&conn, room, ROUNDS), "{case}");
+                    seen.push(format!("again {room} = {got:?}"));
+                }
+                outcomes.push(seen);
+            }
+
+            // Line by line, so a difference shows the one plan or row it is in.
+            let [wide, narrow] = &outcomes[..] else {
+                unreachable!("one outcome for each index")
+            };
+            assert_eq!(wide.len(), narrow.len());
+            for (line, (wide, narrow)) in wide.iter().zip(narrow).enumerate() {
+                assert_eq!(wide, narrow, "line {line}");
+            }
+        }
+    }
+
+    /// #848: a queue whose room index names `(room_id, seq)` and one whose
+    /// index names `room_id` alone are routed in the same order through the
+    /// calls the pump makes — rooms in wait order, heads, depths, targets,
+    /// event IDs, position changes and removals, across a reopen — and each
+    /// still has the index it began with afterwards: this build narrows no
+    /// old index, the declaration a build before #848 runs widens no new
+    /// one, and a reopen changes neither.
+    ///
+    /// Three rooms' events are queued interleaved, none of them in event ID
+    /// order, which is the order of the table's unique key, and every event
+    /// is filed for a persona as a delivery files it.
+    #[tokio::test]
+    async fn a_queue_with_either_room_index_is_routed_alike_and_keeps_its_index_when_reopened() {
+        const ROOMS: [&str; 3] = ["!a:x", "!b:x", "!c:x"];
+        const QUEUED: [(&str, &str, bool, Option<&str>); 15] = [
+            ("!a:x", "$z", true, None),
+            ("!b:x", "$z", true, None),
+            ("!c:x", "$z", true, None),
+            ("!a:x", "$note", true, None),
+            ("!b:x", "$fix", true, Some("$z")),
+            ("!c:x", "$history", false, None),
+            ("!b:x", "$note", true, None),
+            ("!a:x", "$edit", true, Some("$note")),
+            ("!c:x", "$note", true, None),
+            ("!a:x", "$redaction", true, Some("$note")),
+            ("!b:x", "$history", false, None),
+            ("!c:x", "$edit", true, Some("$note")),
+            ("!a:x", "$history", false, None),
+            ("!b:x", "$edit", true, Some("$note")),
+            ("!a:x", "$m", true, None),
+        ];
+
+        /// What each event is queued as, so a read shows whose row it found.
+        fn body(room: &str, event_id: &str) -> String {
+            format!("{room} {event_id}")
+        }
+
+        /// The queue as the pump finds it: the rooms in wait order, and for
+        /// each its head, how many events it holds and their IDs; then, for
+        /// every room, whether its `$z`, `$note` or `$m` is still targeted.
+        async fn queue_state(mailbox: &Mailbox) -> Vec<String> {
+            let mut lines = Vec::new();
+            let rooms = mailbox.deferred_rooms().await.unwrap();
+            lines.push(format!("rooms {rooms:?}"));
+            for room in &rooms {
+                let head = mailbox.deferred_head(room).await.unwrap().unwrap();
+                lines.push(format!(
+                    "{room} head {} {} {}",
+                    head.seq, head.event_id, head.deliver
+                ));
+                let mut held = 0;
+                while mailbox.deferred_exceeds(room, held).await.unwrap() {
+                    held += 1;
+                }
+                lines.push(format!("{room} holds {held}"));
+                let mut ids: Vec<String> = mailbox
+                    .deferred_event_ids(room)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .collect();
+                ids.sort();
+                lines.push(format!("{room} ids {ids:?}"));
+            }
+            for room in ROOMS {
+                for event_id in ["$z", "$note", "$m"] {
+                    lines.push(format!(
+                        "{room} targets {event_id} {}",
+                        mailbox.deferred_targets(room, event_id).await.unwrap()
+                    ));
+                }
+            }
+            lines
+        }
+
+        /// Every filing, as lines.
+        async fn filings(mailbox: &Mailbox) -> Vec<String> {
+            let conn = mailbox.conn.lock().await;
+            let mut stmt = conn
+                .prepare(
+                    "SELECT format('%s %s %s', room_id, event_id, persona) FROM filed ORDER BY 1",
+                )
+                .unwrap();
+            let rows = stmt.query_map([], |row| row.get(0)).unwrap();
+            rows.map(Result::unwrap).collect()
+        }
+
+        /// Route as the pump does, `count` times or until the queue is
+        /// empty: the room that has waited longest loses its head.
+        async fn pump(mailbox: &Mailbox, mut count: usize) -> Vec<String> {
+            let mut lines = Vec::new();
+            while let Some(room) = mailbox.deferred_rooms().await.unwrap().first().cloned() {
+                if count == 0 {
+                    break;
+                }
+                count -= 1;
+                let head = mailbox.deferred_head(&room).await.unwrap().unwrap();
+                assert_eq!(head.event, body(&room, &head.event_id));
+                assert!(mailbox.deferred_exceeds(&room, 0).await.unwrap(), "{room}");
+                mailbox.remove_deferred(&room, head.seq).await.unwrap();
+                lines.push(format!(
+                    "routed {room} {} {} {}",
+                    head.seq, head.event_id, head.deliver
+                ));
+            }
+            lines
+        }
+
+        let dir = Scratch::new("safehoused-mailbox-test");
+        let column = |name: &str| Some(name.to_owned());
+        let mut outcomes = Vec::new();
+        for (index, columns) in ROOM_SEQ_INDEXES.iter().zip([
+            vec![column("room_id"), column("seq"), None],
+            vec![column("room_id"), None],
+        ]) {
+            let defined = ((*index).to_owned(), columns);
+            let db_path = dir.join(format!("{}-columns.sqlite3", defined.1.len()));
+            // A store this build makes, as ...
+            drop(Mailbox::open(&db_path).unwrap());
+            if *index == ROOM_SEQ_INDEXES[0] {
+                // ... a build before #848 then left it, or
+                create_room_seq_index_as_before_848(&Connection::open(&db_path).unwrap());
+            } else {
+                // ... opened once more by a build before #848, whose
+                // declaration finds the index's name taken.
+                Connection::open(&db_path)
+                    .unwrap()
+                    .execute_batch(
+                        "CREATE INDEX IF NOT EXISTS idx_deferred_room_seq \
+                         ON deferred(room_id, seq)",
+                    )
+                    .unwrap();
+            }
+
+            let mut seen = Vec::new();
+            {
+                let mailbox = Mailbox::open(&db_path).unwrap();
+                assert_eq!(room_seq_index(&*mailbox.conn.lock().await), defined);
+                assert_queue_reads_use_their_indexes(&mailbox).await;
+                for (room, event_id, deliver, target) in QUEUED {
+                    mailbox
+                        .defer(room, event_id, &body(room, event_id), deliver, target)
+                        .await
+                        .unwrap();
+                }
+                // Each event filed for a persona, as a delivery files it,
+                // and in every room one event that never was queued.
+                for room in ROOMS {
+                    let filed = QUEUED
+                        .iter()
+                        .filter(|(queued, ..)| *queued == room)
+                        .map(|(_, event_id, ..)| *event_id)
+                        .chain(["$gone"]);
+                    for event_id in filed {
+                        mailbox
+                            .deliver(
+                                "writer_agent",
+                                room,
+                                event_id,
+                                "@robb:x",
+                                &env("@robb:x", "writer_agent", event_id),
+                            )
+                            .await
+                            .unwrap();
+                    }
+                }
+                seen.extend(queue_state(&mailbox).await);
+                // Advancing the position forgets only what is not queued.
+                for room in ROOMS {
+                    mailbox
+                        .set_routing_position(room, Some("$position"))
+                        .await
+                        .unwrap();
+                }
+                seen.extend(filings(&mailbox).await);
+            }
+
+            let reopened = Mailbox::open(&db_path).unwrap();
+            assert_eq!(room_seq_index(&*reopened.conn.lock().await), defined);
+            assert_queue_reads_use_their_indexes(&reopened).await;
+            seen.extend(queue_state(&reopened).await);
+
+            // Queued again, as after a sync overlap: each keeps its place.
+            // A new event goes to the back of its room.
+            reopened
+                .defer("!a:x", "$note", "again", true, Some("$z"))
+                .await
+                .unwrap();
+            reopened
+                .defer("!b:x", "$fix", "again", false, None)
+                .await
+                .unwrap();
+            reopened
+                .defer("!a:x", "$new", &body("!a:x", "$new"), true, None)
+                .await
+                .unwrap();
+            seen.extend(queue_state(&reopened).await);
+
+            seen.extend(pump(&reopened, 8).await);
+            // What has been routed is forgotten on the next position change;
+            // what is still queued stays filed.
+            for room in ROOMS {
+                reopened
+                    .set_routing_position(room, Some("$later"))
+                    .await
+                    .unwrap();
+            }
+            seen.extend(filings(&reopened).await);
+            seen.extend(queue_state(&reopened).await);
+            seen.extend(pump(&reopened, usize::MAX).await);
+            assert!(reopened.deferred_rooms().await.unwrap().is_empty());
+            for room in ROOMS {
+                assert!(reopened.deferred_head(room).await.unwrap().is_none());
+                assert!(!reopened.deferred_exceeds(room, 0).await.unwrap());
+            }
+            assert_eq!(room_seq_index(&*reopened.conn.lock().await), defined);
+            outcomes.push(seen);
+        }
+
+        // Line by line, so a difference shows the one reply or row it is in.
+        let [wide, narrow] = &outcomes[..] else {
+            unreachable!("one outcome for each index")
+        };
+        assert_eq!(wide.len(), narrow.len());
+        for (line, (wide, narrow)) in wide.iter().zip(narrow).enumerate() {
+            assert_eq!(wide, narrow, "line {line}");
+        }
     }
 }

@@ -1,6 +1,7 @@
 //! Order and bound mailbox delivery independently of the homeserver's /sync page size.
 
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     time::Duration,
 };
@@ -183,7 +184,7 @@ pub async fn route_response(
                 .await
                 .unwrap_or_default();
             unrouted.extend(batch.events.iter().filter_map(event_id));
-            replay_room_history(&room, &contexts.registry, batch.before.clone(), &unrouted).await;
+            replay_room_history(&room, &contexts.registry, batch.before, &unrouted).await;
         }
         let deliverable = if pass == Pass::ColdBoot {
             vec![false; batch.events.len()]
@@ -208,22 +209,23 @@ pub async fn route_response(
         // Whether the room's voice queue holds anything: read once, not for
         // every event (#625).
         let mut waiting = None;
-        for (event, deliver) in batch.events.iter().zip(deliverable) {
+        // Release each event's raw JSON before the next delivery can stall.
+        for (event, deliver) in batch.events.into_iter().zip(deliverable) {
             let queued = rooms
                 .deferred
-                .defer(&room, contexts, event, deliver, &mut waiting)
+                .defer(&room, contexts, &event, deliver, &mut waiting)
                 .await;
             if queued {
                 // Held durably, so the position may pass it.
             } else if deliver {
-                route_timeline_event(client, &room, contexts, event, Turn::default()).await;
+                route_timeline_event(client, &room, contexts, &event, Turn::default()).await;
             } else {
-                observe_thread(&room, contexts, event, &recorded).await;
+                observe_thread(&room, contexts, &event, &recorded).await;
             }
             if !is_joined {
                 continue;
             }
-            let Some(event_id) = event_id(event) else {
+            let Some(event_id) = event_id(&event) else {
                 // The batch save still uses the last usable ID.
                 last_saved = false;
                 continue;
@@ -283,9 +285,9 @@ pub async fn observe_thread(
 /// it replaced when the server says.
 fn own_membership(event: &Event, own: Option<&UserId>) -> Option<(String, Option<String>)> {
     #[derive(serde::Deserialize)]
-    struct Member {
-        #[serde(rename = "type")]
-        event_type: String,
+    struct Member<'a> {
+        #[serde(borrow, rename = "type")]
+        event_type: Cow<'a, str>,
         state_key: Option<String>,
         content: Content,
         #[serde(default)]
@@ -528,6 +530,33 @@ mod tests {
     fn a_timeline_without_the_daemons_membership_takes_the_default() {
         assert_flags(&[], &[], &[]);
         assert_flags(&[Message, Message], &[false, false], &[true, true]);
+    }
+
+    #[test]
+    fn checking_an_ordinary_message_for_membership_does_not_allocate() {
+        let message = event(Message);
+        let before = crate::test_support::allocations();
+        let membership = own_membership(&message, Some(own()));
+        let allocations = crate::test_support::allocations() - before;
+        assert!(membership.is_none());
+        assert_eq!(allocations, 0);
+    }
+
+    #[test]
+    fn an_escaped_member_type_still_marks_the_join_boundary() {
+        let join = Raw::from_json_string(
+            event(Own("join", Some("invite")))
+                .json()
+                .get()
+                .replace("m.room.member", r"m.room\u002emember"),
+        )
+        .expect("event json");
+        assert!(is_own_join(&join, Some(own())));
+        let events = [event(Message), join, event(Message)];
+        assert_eq!(
+            sent_while_member(&events, Some(own()), true),
+            [false, true, true]
+        );
     }
 
     #[test]
