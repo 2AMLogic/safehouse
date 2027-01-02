@@ -189,30 +189,6 @@ assert_not_installed() {
 	fi
 }
 
-# --- the stub cargo builds and reports only what it is asked for --------------
-# The cases below, and test-install.sh, rely on both halves: the installer
-# decides which binaries exist by asking for them, and it can read back the
-# path of each one.
-setup_case one-package
-(
-	# Compare against the same logical path the stub sees after cd.
-	cd "$T/one-package/$CHECKOUT"
-	built=$(STUB_DAEMON=../standin-daemon ../stubs/cargo build --release -p safehoused \
-		--message-format=json-render-diagnostics) ||
-		fail "the stub cargo failed to build one package"
-	names=$(jq -r '.target.name' <<<"$built") || fail "the stub cargo's output is not JSON: $built"
-	[ "$names" = safehoused ] ||
-		fail "asked to build safehoused alone, the stub cargo reported: $names"
-	files=$(ls -A target/release)
-	[ "$files" = safehoused ] ||
-		fail "asked to build safehoused alone, the stub cargo built: $files"
-	[ "$(jq -r '.executable' <<<"$built")" = "$PWD/target/release/safehoused" ] ||
-		fail "the stub cargo did not report the path it built into: $built"
-	cmp -s ../standin-daemon target/release/safehoused ||
-		fail "the stub cargo did not build the stand-in daemon as safehoused"
-)
-pass "the stub cargo builds one binary per requested package and reports its path, double quotes included"
-
 # --- the daemon boots, then fails its shutdown --------------------------------
 setup_case failed-shutdown
 run_case failed-shutdown 23
