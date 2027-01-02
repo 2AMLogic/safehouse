@@ -31,8 +31,8 @@
 //! it never binds a listening socket** (D8 — see `docs/design.md` §4.1.2).
 //!
 //! The network POST never runs while holding the delay-buffer's sqlite
-//! [`Mutex`]: [`Egress::publish_due`] selects due rows under the lock, releases
-//! it, then publishes each row (the only part that may block on the network),
+//! [`Mutex`]: [`Egress::publish_due`] selects one due row under the lock,
+//! releases it, publishes the row (the only part that may block on the network),
 //! and re-acquires the lock just to record the outcome. This keeps a slow or
 //! unreachable sink from stalling `consider`/`retract`, which run on the live
 //! sync-event path.
@@ -46,6 +46,14 @@
 //! immediately without consuming retry attempts — the operator needs to look
 //! at it, not have the daemon hammer a broken endpoint.
 //!
+//! **Redirects are never followed** (#633): a `3xx` from the sink is the same
+//! kind of config problem and is marked `failed` the same way, so `sink_url`
+//! must be the sink's final address. Following one could mark a row published
+//! on the `200` of a page that never received it (a `301`/`302`/`303` turns
+//! the `POST` into a bodiless `GET`), deliver the completion to a host the
+//! operator never configured (`307`/`308`), and hand `sink_url`'s query
+//! string — ingest secret included — to that host as `Referer`.
+//!
 //! **At-least-once delivery.** A crash between a successful sink write and the
 //! `published = 1` update re-emits that row on restart. The wrapper object
 //! POSTed (`{"room_id", "event_id", "payload"}`) carries the natural dedup key
@@ -55,14 +63,14 @@
 use std::{
     collections::HashSet,
     fs::OpenOptions,
-    io::Write as _,
+    io::Write,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
@@ -243,40 +251,44 @@ pub fn is_public_visibility(meta: &Value) -> bool {
 
 /// Apply the deny-pattern list to every string value in `meta`, recursively.
 ///
-/// **Matching is literal substring** (not regex): a deny pattern matches
-/// anywhere it appears inside any string, and every match is replaced with
-/// `[REDACTED]`. This was chosen over regex to avoid a new dependency and to
-/// keep the security-critical behavior trivially auditable — an operator's
-/// deny list means exactly what it says, with no metacharacter surprises.
-/// Empty patterns are ignored (they would otherwise "match" everywhere).
+/// Each pattern matches literal, case-sensitive substrings of the original
+/// text. Literal matching avoids regex dependencies and metacharacters.
+/// Overlapping matches share one `[REDACTED]` marker regardless of list order.
+/// Empty patterns are ignored and object keys are preserved.
 pub fn redact(meta: &Value, deny_patterns: &[String]) -> Value {
-    let mut cloned = meta.clone();
-    redact_in_place(&mut cloned, deny_patterns);
-    cloned
+    match meta {
+        Value::String(s) => Value::String(redact_string(s, deny_patterns)),
+        Value::Array(items) => items
+            .iter()
+            .map(|item| redact(item, deny_patterns))
+            .collect(),
+        Value::Object(map) => map
+            .iter()
+            .map(|(key, value)| (key.clone(), redact(value, deny_patterns)))
+            .collect(),
+        other => other.clone(),
+    }
 }
 
-fn redact_in_place(value: &mut Value, deny_patterns: &[String]) {
-    match value {
-        Value::String(s) => {
-            for pattern in deny_patterns {
-                if !pattern.is_empty() && s.contains(pattern.as_str()) {
-                    *s = s.replace(pattern.as_str(), "[REDACTED]");
-                }
+fn redact_string(text: &str, deny_patterns: &[String]) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut redacted_until = 0;
+    // A match starting inside a redacted span can extend past its end,
+    // so check every character boundary even inside an earlier match.
+    for (start, _) in text.char_indices() {
+        for pattern in deny_patterns {
+            if pattern.is_empty() || !text[start..].starts_with(pattern) {
+                continue;
             }
-        }
-        Value::Array(items) => {
-            for item in items.iter_mut() {
-                redact_in_place(item, deny_patterns);
+            if start >= redacted_until {
+                out.push_str(&text[redacted_until..start]);
+                out.push_str("[REDACTED]");
             }
+            redacted_until = redacted_until.max(start + pattern.len());
         }
-        Value::Object(map) => {
-            for v in map.values_mut() {
-                redact_in_place(v, deny_patterns);
-            }
-        }
-        // Numbers, bools, and null carry nothing to redact.
-        _ => {}
     }
+    out.push_str(&text[redacted_until..]);
+    out
 }
 
 /// If `content` is a native Matrix edit (`m.relates_to.rel_type == "m.replace"`),
@@ -315,7 +327,8 @@ enum Sink {
     /// The #31 outbound HTTP POST target. `client` is a single shared
     /// `reqwest::Client` (connection pooling, one place to bound the
     /// request timeout) — never used to accept a connection, only to
-    /// originate one.
+    /// originate one, and only ever to `url` itself: it does not follow
+    /// redirects.
     Http {
         url: String,
         client: reqwest::Client,
@@ -327,8 +340,9 @@ enum Sink {
 enum SinkError {
     /// Network error or `5xx` — may well succeed on a later attempt.
     Retryable(String),
-    /// `4xx`, or a local file-sink error (bad path/permissions) — retrying
-    /// without operator intervention won't help; surface it instead.
+    /// `4xx`, a redirect (never followed), or a local file-sink error (bad
+    /// path/permissions) — retrying without operator intervention won't help;
+    /// surface it instead.
     Terminal(String),
 }
 
@@ -362,6 +376,12 @@ pub struct Egress {
 impl Egress {
     /// Open the egress subsystem: validate config, open (creating if needed) the
     /// durable delay-buffer store at `db_path`.
+    ///
+    /// The daemon has already run [`validate_egress_config`] on `config` by
+    /// the time it gets here: `run()` makes that check before it logs in
+    /// (#687), while this has to wait for the state lock, because it writes
+    /// to the state directory. The check is repeated here so that no caller
+    /// can open a feed the guard refuses.
     pub fn open(config: EgressConfig, db_path: &Path) -> Result<Arc<Self>> {
         validate_egress_config(&config)
             .map_err(|e| anyhow::anyhow!("invalid egress config: {e}"))?;
@@ -426,6 +446,17 @@ impl Egress {
                 url,
                 client: reqwest::Client::builder()
                     .timeout(HTTP_TIMEOUT)
+                    // Never follow a redirect (#633); reqwest's default
+                    // follows up to 10. Only `sink_url` itself may accept a
+                    // record: a followed `301`/`302`/`303` becomes a bodiless
+                    // `GET` whose `200` would mark the row published with
+                    // nothing delivered, a followed `307`/`308` re-POSTs the
+                    // completion to a host the operator never configured, and
+                    // either one can send `sink_url`'s query string — ingest
+                    // secret included — to that host as `Referer`. The `3xx`
+                    // comes back to `publish_to_sink` instead, which fails
+                    // the row.
+                    .redirect(reqwest::redirect::Policy::none())
                     .build()
                     .context("building egress HTTP client")?,
             },
@@ -536,23 +567,24 @@ impl Egress {
     /// row actually published, in publish order. Idempotent across calls — a
     /// published row is never re-emitted.
     ///
-    /// Shape: **select due rows under the lock, release it, publish (the only
-    /// part that may hit the network), then re-acquire the lock per row just
-    /// to record the outcome.** The lock is never held across a sink publish,
-    /// so a slow/unreachable HTTP sink cannot stall `consider`/`retract`, which
-    /// run on the live sync-event path and share this same connection.
+    /// Select one due row at a time so a retraction during a send can still
+    /// suppress a later row in the same poll. Release the lock before each
+    /// send and take it again to record the outcome, so a slow HTTP sink
+    /// cannot stall `consider` or `retract` on the live sync-event path.
     pub async fn publish_due(&self, now: i64) -> Result<Vec<PublishedRecord>> {
-        let rows = {
-            let conn = self.conn.lock().await;
-            let mut stmt = conn
-                .prepare(
-                    "SELECT id, room_id, event_id, payload_json, attempts FROM pending_publish \
-                     WHERE publish_after <= ?1 AND retracted = 0 AND published = 0 \
-                     AND failed = 0 ORDER BY id ASC",
-                )
-                .context("preparing pending_publish query")?;
-            let rows = stmt
-                .query_map(params![now], |row| {
+        let mut published = Vec::new();
+        let mut last_id = 0;
+        loop {
+            let next = {
+                let conn = self.conn.lock().await;
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT id, room_id, event_id, payload_json, attempts FROM pending_publish \
+                         WHERE id > ?1 AND publish_after <= ?2 AND retracted = 0 \
+                         AND published = 0 AND failed = 0 ORDER BY id ASC LIMIT 1",
+                    )
+                    .context("preparing pending_publish query")?;
+                stmt.query_row(params![last_id, now], |row| {
                     Ok((
                         row.get::<_, i64>(0)?,
                         row.get::<_, String>(1)?,
@@ -561,16 +593,14 @@ impl Egress {
                         row.get::<_, i64>(4)?,
                     ))
                 })
-                .context("querying pending_publish rows")?
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .context("reading pending_publish rows")?;
-            rows
-            // `conn`/`stmt` (and the lock guard) drop here, at the end of the
-            // block — deliberately, before any row is published.
-        };
+                .optional()
+                .context("reading next pending_publish row")?
+            };
+            let Some((id, room_id, event_id, payload_json, attempts)) = next else {
+                break;
+            };
+            last_id = id;
 
-        let mut published = Vec::with_capacity(rows.len());
-        for (id, room_id, event_id, payload_json, attempts) in rows {
             let payload: Value =
                 serde_json::from_str(&payload_json).context("decoding buffered egress payload")?;
             match self.publish_to_sink(&room_id, &event_id, payload).await {
@@ -647,8 +677,9 @@ impl Egress {
         let mut body = json!({ "room_id": room_id, "event_id": event_id });
         body["payload"] = payload;
         match &self.sink {
-            Sink::File(path) => Self::write_to_file_sink(path, &body)
-                .map_err(|e| SinkError::Terminal(e.to_string())),
+            Sink::File(path) => {
+                Self::write_to_file_sink(path, body).map_err(|e| SinkError::Terminal(e.to_string()))
+            }
             Sink::Http { url, client } => {
                 let response = client.post(url).json(&body).send().await;
                 match response {
@@ -661,6 +692,17 @@ impl Egress {
                             // request — worth retrying.
                             Err(SinkError::Retryable(format!(
                                 "sink returned {status} (transient)"
+                            )))
+                        } else if status.is_redirection() {
+                            // 3xx: the client never follows a redirect, so
+                            // nothing has accepted this record. Only the
+                            // operator can fix that, by pointing `sink_url`
+                            // at the final address. The `Location` value is
+                            // left out of the message on purpose: the server
+                            // chose it, and it may carry a secret of its own.
+                            Err(SinkError::Terminal(format!(
+                                "sink returned {status}; redirects are not followed, so \
+                                 sink_url must be the final address (not retrying)"
                             )))
                         } else {
                             // 4xx and anything else unexpected: our request
@@ -691,7 +733,10 @@ impl Egress {
 
     /// Append one published record to the local JSON-lines sink (the #30
     /// default, kept for `sink_path`-only configs).
-    fn write_to_file_sink(sink_path: &Path, body: &Value) -> Result<()> {
+    ///
+    /// Takes `body` by value: [`append_record`] turns it into the one line
+    /// that is written, and nothing here needs it afterwards.
+    fn write_to_file_sink(sink_path: &Path, body: Value) -> Result<()> {
         if let Some(parent) = sink_path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)
@@ -703,7 +748,7 @@ impl Egress {
             .append(true)
             .open(sink_path)
             .with_context(|| format!("opening sink {}", sink_path.display()))?;
-        writeln!(file, "{body}")
+        append_record(&mut file, body)
             .with_context(|| format!("writing to sink {}", sink_path.display()))?;
         Ok(())
     }
@@ -729,6 +774,19 @@ impl Egress {
             }
         }
     }
+}
+
+/// Hand one record to `out` as a single buffer: the JSON and the newline that
+/// frames it, formatted before the first write.
+///
+/// #640: the sink is an unbuffered append handle, and formatting the value
+/// straight into it issued one `write` per fragment of JSON — 122 of them for
+/// a 399-byte completion record — so another appender to the same file could
+/// land between two fragments of one record. Formatted first, a record
+/// normally reaches the file in one `write`. That is not an atomicity
+/// guarantee: `write_all` issues another `write` after a short one.
+fn append_record(out: &mut impl Write, body: Value) -> std::io::Result<()> {
+    out.write_all(crate::json_line(body).as_bytes())
 }
 
 /// Current wall-clock time in whole seconds since the Unix epoch.
@@ -803,33 +861,57 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let received: Arc<TokioMutex<Vec<Value>>> = Arc::new(TokioMutex::new(Vec::new()));
         let received_task = received.clone();
-        tokio::spawn(async move {
-            let mut idx = 0usize;
-            while let Ok((mut stream, _)) = listener.accept().await {
-                let status = statuses
-                    .get(idx)
-                    .or_else(|| statuses.last())
-                    .copied()
-                    .unwrap_or(200);
-                idx += 1;
-                handle_mock_conn(&mut stream, status, &received_task).await;
-            }
-        });
+        tokio::spawn(serve_mock_sink(listener, statuses, async move |body| {
+            received_task.lock().await.push(body);
+        }));
         (format!("http://{addr}"), received)
+    }
+
+    async fn serve_mock_sink(
+        listener: TcpListener,
+        statuses: Vec<u16>,
+        mut on_request: impl AsyncFnMut(Value),
+    ) {
+        let mut idx = 0usize;
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let status = statuses
+                .get(idx)
+                .or_else(|| statuses.last())
+                .copied()
+                .unwrap_or(200);
+            idx += 1;
+            handle_mock_conn(&mut stream, status, &mut on_request).await;
+        }
     }
 
     async fn handle_mock_conn(
         stream: &mut tokio::net::TcpStream,
         status: u16,
-        received: &Arc<TokioMutex<Vec<Value>>>,
+        on_request: impl AsyncFnOnce(Value),
     ) {
         let (read_half, mut write_half) = stream.split();
+        let Some((_head, body)) = read_mock_request(read_half).await else {
+            return;
+        };
+        if let Ok(json) = serde_json::from_slice::<Value>(&body) {
+            on_request(json).await;
+        }
+        write_mock_response(&mut write_half, status, None).await;
+    }
+
+    /// Read one HTTP/1.1 request: its head (the request line and each header
+    /// line, as sent) and its body, which is empty for a bodiless request such
+    /// as a `GET`. `None` if the peer went away before sending all of it.
+    async fn read_mock_request(
+        read_half: impl tokio::io::AsyncRead + Unpin,
+    ) -> Option<(String, Vec<u8>)> {
         let mut reader = BufReader::new(read_half);
+        let mut head = String::new();
         let mut content_length = 0usize;
         loop {
             let mut line = String::new();
             match reader.read_line(&mut line).await {
-                Ok(0) | Err(_) => return,
+                Ok(0) | Err(_) => return None,
                 Ok(_) => {}
             }
             let trimmed = line.trim_end();
@@ -841,24 +923,68 @@ mod tests {
                     content_length = value.trim().parse().unwrap_or(0);
                 }
             }
+            head.push_str(&line);
         }
         let mut body = vec![0u8; content_length];
         if content_length > 0 && reader.read_exact(&mut body).await.is_err() {
-            return;
+            return None;
         }
-        if let Ok(json) = serde_json::from_slice::<Value>(&body) {
-            received.lock().await.push(json);
-        }
+        Some((head, body))
+    }
+
+    /// Answer a request with `status`, an empty body and, if given, a
+    /// `Location` header — what makes a `3xx` a redirect a client can follow.
+    async fn write_mock_response(
+        mut write_half: impl tokio::io::AsyncWrite + Unpin,
+        status: u16,
+        location: Option<&str>,
+    ) {
         let reason = match status {
             200 => "OK",
             400 => "Bad Request",
             500 => "Internal Server Error",
             _ => "Status",
         };
-        let response =
-            format!("HTTP/1.1 {status} {reason}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+        let location = location.map_or(String::new(), |l| format!("location: {l}\r\n"));
+        let response = format!(
+            "HTTP/1.1 {status} {reason}\r\n{location}content-length: 0\r\nconnection: close\r\n\r\n"
+        );
         let _ = write_half.write_all(response.as_bytes()).await;
         let _ = write_half.flush().await;
+    }
+
+    /// A mock server for the redirect tests (#633), which need two things
+    /// [`spawn_mock_sink`] does not give: a `Location` header on the reply,
+    /// and a record of *every* connection — a followed `301`/`302`/`303`
+    /// arrives as a bodiless `GET`, which a log of JSON bodies never shows.
+    ///
+    /// Answers each request with `status`, plus `Location: <location>` when
+    /// one is given. Returns its URL and one entry per accepted connection, in
+    /// arrival order: the head of the request it carried.
+    async fn spawn_recording_server(
+        status: u16,
+        location: Option<String>,
+    ) -> (String, Arc<TokioMutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen: Arc<TokioMutex<Vec<String>>> = Arc::new(TokioMutex::new(Vec::new()));
+        let seen_task = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let (read_half, mut write_half) = stream.split();
+                let Some((head, _body)) = read_mock_request(read_half).await else {
+                    // Still a connection this server was not meant to get.
+                    seen_task
+                        .lock()
+                        .await
+                        .push("<closed before a full request>".to_owned());
+                    continue;
+                };
+                seen_task.lock().await.push(head);
+                write_mock_response(&mut write_half, status, location.as_deref()).await;
+            }
+        });
+        (format!("http://{addr}"), seen)
     }
 
     /// A local address nothing is listening on — connecting to it fails fast
@@ -978,6 +1104,40 @@ mod tests {
         assert_eq!(out["list"][1], "clean");
         // Non-string values are untouched.
         assert_eq!(out["schema"], "completion-v1");
+    }
+
+    #[test]
+    fn redact_covers_overlapping_matches_in_either_order() {
+        for ([a, b], input, expected) in [
+            (
+                ["example.com", "git.example.com"],
+                "git.example.com/x",
+                "[REDACTED]/x",
+            ),
+            (
+                ["acme", "acme-payments"],
+                "acme-payments/ledger",
+                "[REDACTED]/ledger",
+            ),
+            (["foo-bar", "bar-baz"], "foo-bar-baz", "[REDACTED]"),
+        ] {
+            for patterns in [[a, b], [b, a]] {
+                let deny = patterns.map(str::to_owned);
+                assert_eq!(redact(&json!(input), &deny), expected, "{patterns:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn redact_matches_only_original_string_values() {
+        let deny = ["secret", "RED", "éé", "a.b"].map(str::to_owned);
+        let meta = json!({ "secret": ["secretRED", "xéééé!", "a.b axb A.B", 7, false, null] });
+        assert_eq!(
+            redact(&meta, &deny),
+            json!({ "secret": [
+                "[REDACTED][REDACTED]", "x[REDACTED]!", "[REDACTED] axb A.B", 7, false, null
+            ] })
+        );
     }
 
     #[test]
@@ -1427,6 +1587,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn overlapping_patterns_are_redacted_in_the_queue_and_file_sink_in_either_order() {
+        let mut meta = public_completion_meta();
+        meta["repo"] = json!("acme-payments/ledger");
+        meta["ref"] = json!("https://git.example.com/acme-payments/ledger/pull/7");
+        meta["detail"] = json!(["foo-bar-baz"]);
+        let completion = env("completion", Some(meta));
+
+        let mut expected = public_completion_meta();
+        expected["repo"] = json!("[REDACTED]/ledger");
+        expected["ref"] = json!("https://[REDACTED]/[REDACTED]/ledger/pull/7");
+        expected["detail"] = json!(["[REDACTED]"]);
+
+        let patterns = [
+            "example.com",
+            "git.example.com",
+            "acme",
+            "acme-payments",
+            "foo-bar",
+            "bar-baz",
+        ];
+        let mut reversed = patterns;
+        reversed.reverse();
+        for deny in [patterns, reversed] {
+            let dir = crate::test_support::Scratch::new("safehoused-egress-test");
+            let sink = dir.join("sink.jsonl");
+            let egress = Egress::open_in_memory(config(&["!r:x"], &deny, 0, sink.clone())).unwrap();
+            assert!(egress.consider("!r:x", "$1", &completion).await.unwrap());
+            let queued: Value =
+                serde_json::from_str(&queued_payload_json(&egress, "!r:x", "$1").await).unwrap();
+
+            assert_eq!(egress.publish_due(unix_now() + 10).await.unwrap().len(), 1);
+            let line: Value = serde_json::from_slice(&std::fs::read(&sink).unwrap()).unwrap();
+            assert_eq!(line["payload"], expected, "{deny:?}");
+            assert_eq!(queued, expected, "{deny:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn buffer_is_durable_across_reopen() {
         // Mirrors mailbox.rs's restart test: a completion queued before a
         // "restart" (fresh handle over the same file) still publishes after.
@@ -1607,6 +1805,100 @@ mod tests {
         );
     }
 
+    /// The statuses reqwest's default redirect policy would follow.
+    const REDIRECT_STATUSES: [u16; 5] = [301, 302, 303, 307, 308];
+
+    #[tokio::test]
+    async fn http_sink_redirect_is_not_followed_and_fails_the_row() {
+        // #633: a second server that answers 200 to anything stands in for
+        // wherever the redirect points — a login page, a moved host. Followed,
+        // a 301/302/303 reaches it as a bodiless GET and a 307/308 as a re-POST
+        // of the completion; either way its 200 would mark the row published.
+        for status in REDIRECT_STATUSES {
+            let (target_url, target_seen) = spawn_recording_server(200, None).await;
+            let (sink_url, sink_seen) =
+                spawn_recording_server(status, Some(format!("{target_url}/landing"))).await;
+            let egress = Egress::open_in_memory(http_config(
+                &["!r:x"],
+                &["nothing"],
+                0,
+                format!("{sink_url}/ingest?key=probe-secret"),
+            ))
+            .unwrap();
+            let payload = redact(
+                &crate::test_support::completion_meta(),
+                &["nothing".to_owned()],
+            );
+            egress.enqueue("!r:x", "$1", 1_000, &payload).await.unwrap();
+
+            let due = egress.publish_due(1_000).await.unwrap();
+            assert_eq!(
+                *target_seen.lock().await,
+                Vec::<String>::new(),
+                "a {status} must not be followed to the server it points at"
+            );
+            assert!(due.is_empty(), "a {status} must not count as published");
+            assert_eq!(
+                row_outcomes(&egress).await,
+                [("$1".to_owned(), false, true, 0)],
+                "a {status} must leave the row failed and unpublished, with no retry spent"
+            );
+
+            // A much later poll must not retry the row, nor follow the
+            // redirect then.
+            let due = egress.publish_due(1_000_000).await.unwrap();
+            assert!(due.is_empty());
+            let sink_seen = sink_seen.lock().await;
+            assert_eq!(
+                sink_seen.len(),
+                1,
+                "a {status} row gets exactly one attempt, ever: {sink_seen:?}"
+            );
+            assert!(
+                sink_seen[0].starts_with("POST /ingest?key=probe-secret "),
+                "{status}: {sink_seen:?}"
+            );
+            assert_eq!(
+                *target_seen.lock().await,
+                Vec::<String>::new(),
+                "a {status} must not be followed on a later poll either"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_redirect_error_says_what_to_fix_without_the_url_secret_or_the_target() {
+        // The `Location` points at a port nothing listens on, so a client that
+        // did follow it would fail at the transport rather than reach anyone.
+        let location = format!("{}/landing?token=location-secret", unreachable_addr());
+        for status in REDIRECT_STATUSES {
+            let (sink_url, _sink_seen) =
+                spawn_recording_server(status, Some(location.clone())).await;
+            let egress = Egress::open_in_memory(http_config(
+                &["!r:x"],
+                &["nothing"],
+                0,
+                format!("{sink_url}/ingest?key=probe-secret"),
+            ))
+            .unwrap();
+            let Err(err) = egress.publish_to_sink("!r:x", "$e", json!({})).await else {
+                panic!("a {status} must not count as delivered");
+            };
+            let msg = err.to_string();
+            assert!(
+                matches!(err, SinkError::Terminal(_)),
+                "a {status} is the operator's to fix, not a fault to retry: {msg}"
+            );
+            assert!(msg.contains(&format!("sink returned {status} ")), "{msg}");
+            assert!(msg.contains("sink_url must be the final address"), "{msg}");
+            assert!(!msg.contains("probe-secret"), "{msg}");
+            assert!(
+                !msg.contains("location-secret") && !msg.contains("/landing"),
+                "{msg}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn http_sink_gives_up_after_max_attempts_on_repeated_5xx() {
         let (url, received) = spawn_mock_sink(vec![500]).await;
@@ -1706,6 +1998,18 @@ mod tests {
         meta
     }
 
+    /// [`public_completion_meta`] plus strings that JSON has to escape — a line
+    /// feed, a CRLF, a tab, quotes, a backslash — beside text that is written
+    /// as is. A raw newline reaching the sink would split the record in two.
+    fn escaped_public_completion_meta() -> Value {
+        let mut meta = public_completion_meta();
+        meta["detail"] = json!({
+            "note": "first line\nsecond \"quoted\" line\r\n\tby rjwalters \\ café ✓",
+            "reviewers": ["a \"b\"\nc"],
+        });
+        meta
+    }
+
     #[tokio::test]
     async fn file_and_http_sinks_publish_the_same_redacted_body() {
         let dir = crate::test_support::tempdir("safehoused-egress-test");
@@ -1715,17 +2019,30 @@ mod tests {
             Egress::open_in_memory(config(&["!r:x"], &["rjwalters"], 0, sink.clone())).unwrap();
         let to_http =
             Egress::open_in_memory(http_config(&["!r:x"], &["rjwalters"], 0, url)).unwrap();
-        let completion = env("completion", Some(nested_public_completion_meta()));
-        for egress in [&to_file, &to_http] {
-            assert!(egress.consider("!r:x", "$1", &completion).await.unwrap());
-            let due = egress.publish_due(unix_now() + 10).await.unwrap();
-            assert_eq!(
-                due,
-                [PublishedRecord {
-                    room_id: "!r:x".to_owned(),
-                    event_id: "$1".to_owned(),
-                }]
-            );
+        // Two records, each published by its own poll: the second is appended
+        // to a file that already holds the first (#640).
+        let completions = [
+            (
+                "$1",
+                env("completion", Some(nested_public_completion_meta())),
+            ),
+            (
+                "$2",
+                env("completion", Some(escaped_public_completion_meta())),
+            ),
+        ];
+        for (event_id, completion) in &completions {
+            for egress in [&to_file, &to_http] {
+                assert!(egress.consider("!r:x", event_id, completion).await.unwrap());
+                let due = egress.publish_due(unix_now() + 10).await.unwrap();
+                assert_eq!(
+                    due,
+                    [PublishedRecord {
+                        room_id: "!r:x".to_owned(),
+                        event_id: (*event_id).to_owned(),
+                    }]
+                );
+            }
         }
 
         // Redaction reached the nested fields of the buffered payload...
@@ -1738,17 +2055,172 @@ mod tests {
                 "links": { "fork": "https://github.com/[REDACTED]/fork" },
             })
         );
-        // ...the file line is that payload wrapped with both ids, nothing more...
-        let sink_body = std::fs::read_to_string(&sink).unwrap();
-        assert!(!sink_body.contains("rjwalters"), "{sink_body}");
-        assert_eq!(sink_body.lines().count(), 1);
-        let line: Value = serde_json::from_str(sink_body.lines().next().unwrap()).unwrap();
+        // ...and left every other character of the escaped strings alone.
+        let queued_escaped: Value =
+            serde_json::from_str(&queued_payload_json(&to_file, "!r:x", "$2").await).unwrap();
         assert_eq!(
-            line,
-            json!({ "room_id": "!r:x", "event_id": "$1", "payload": queued })
+            queued_escaped["detail"],
+            json!({
+                "note": "first line\nsecond \"quoted\" line\r\n\tby [REDACTED] \\ café ✓",
+                "reviewers": ["a \"b\"\nc"],
+            })
         );
-        // ...and the HTTP sink POSTs the same body.
-        assert_eq!(*received.lock().await, [line]);
+        // Each file line is that payload wrapped with both ids, nothing more...
+        let expected = [
+            json!({ "room_id": "!r:x", "event_id": "$1", "payload": queued }),
+            json!({ "room_id": "!r:x", "event_id": "$2", "payload": queued_escaped }),
+        ];
+        let sink_bytes = std::fs::read(&sink).unwrap();
+        let sink_body = std::str::from_utf8(&sink_bytes).unwrap();
+        assert!(!sink_body.contains("rjwalters"), "{sink_body}");
+        // ...byte for byte: the compact JSON, then one newline, per record.
+        assert_eq!(
+            sink_body,
+            format!("{}\n{}\n", expected[0], expected[1]),
+            "the sink file is not exactly two framed records"
+        );
+        // The only raw newlines are the two that end a record: the embedded
+        // line breaks and quotes are on disk in their escaped form.
+        assert_eq!(sink_bytes.iter().filter(|b| **b == b'\n').count(), 2);
+        assert!(!sink_bytes.contains(&b'\r'), "{sink_body}");
+        assert!(!sink_bytes.contains(&b'\t'), "{sink_body}");
+        assert!(
+            sink_body.contains(
+                r#""note":"first line\nsecond \"quoted\" line\r\n\tby [REDACTED] \\ café ✓""#
+            ),
+            "{sink_body}"
+        );
+        assert!(
+            sink_body.contains(r#""reviewers":["a \"b\"\nc"]"#),
+            "{sink_body}"
+        );
+        let lines: Vec<Value> = sink_body
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines, expected);
+        // ...and the HTTP sink POSTs the same two bodies.
+        assert_eq!(*received.lock().await, lines);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    // ---- one write per file-sink record (#640) -----------------------------
+
+    /// Records each `write` call it is handed, and accepts at most `limit`
+    /// bytes of it — `usize::MAX` for a writer that never writes short.
+    struct WriteLog {
+        writes: Vec<Vec<u8>>,
+        limit: usize,
+    }
+
+    impl Write for WriteLog {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let taken = buf.len().min(self.limit);
+            self.writes.push(buf[..taken].to_vec());
+            Ok(taken)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn nested_record() -> Value {
+        json!({
+            "room_id": "!r:x",
+            "event_id": "$1",
+            "payload": nested_public_completion_meta(),
+        })
+    }
+
+    #[test]
+    fn a_file_sink_record_reaches_its_writer_in_one_write() {
+        let record = nested_record();
+        let line = format!("{record}\n");
+        let mut out = WriteLog {
+            writes: Vec::new(),
+            limit: usize::MAX,
+        };
+        append_record(&mut out, record).unwrap();
+        // The whole record and its newline, in a single call: nothing another
+        // appender to the same file could land in the middle of. Formatting
+        // the value straight into the handle made it one call per fragment.
+        assert_eq!(out.writes, [line.into_bytes()]);
+    }
+
+    #[test]
+    fn a_short_write_still_delivers_the_whole_file_sink_record() {
+        let record = nested_record();
+        let line = format!("{record}\n");
+        let mut out = WriteLog {
+            writes: Vec::new(),
+            limit: 64,
+        };
+        append_record(&mut out, record).unwrap();
+        // One write per record is the normal case, not a guarantee: a writer
+        // that takes 64 bytes at a time is offered the rest again, in order,
+        // until the record is complete.
+        assert_eq!(out.writes.len(), line.len().div_ceil(64));
+        assert_eq!(out.writes.concat(), line.into_bytes());
+    }
+
+    /// `/dev/full` opens for append and refuses every write with `ENOSPC` —
+    /// a sink whose disk has filled up.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_file_sink_write_failure_fails_the_row_without_retrying() {
+        let full = PathBuf::from("/dev/full");
+        let err = Egress::write_to_file_sink(&full, nested_record()).unwrap_err();
+        assert_eq!(err.to_string(), "writing to sink /dev/full");
+        let source = err
+            .downcast_ref::<std::io::Error>()
+            .expect("the write error is kept as the source");
+        assert_eq!(source.kind(), std::io::ErrorKind::StorageFull, "{err:#}");
+
+        let egress = Egress::open_in_memory(config(&["!r:x"], &["nothing"], 0, full)).unwrap();
+        let payload = redact(&nested_public_completion_meta(), &["nothing".to_owned()]);
+        egress.enqueue("!r:x", "$1", 1_000, &payload).await.unwrap();
+
+        let due = egress.publish_due(1_000).await.unwrap();
+        assert!(due.is_empty(), "a failed write must not count as published");
+        let failed = [("$1".to_owned(), false, true, 0)];
+        assert_eq!(row_outcomes(&egress).await, failed);
+
+        // A local write error is terminal: a much later poll leaves the row
+        // exactly as it was, with no retry counted.
+        let due = egress.publish_due(1_000_000).await.unwrap();
+        assert!(due.is_empty());
+        assert_eq!(row_outcomes(&egress).await, failed);
+    }
+
+    #[tokio::test]
+    async fn with_both_sinks_configured_only_the_http_sink_is_written() {
+        let dir = crate::test_support::tempdir("safehoused-egress-test");
+        let sink = dir.join("sink.jsonl");
+        let (url, received) = spawn_mock_sink(vec![200]).await;
+        let mut both = http_config(&["!r:x"], &["rjwalters"], 0, url);
+        both.sink_path = Some(sink.clone());
+        let egress = Egress::open_in_memory(both).unwrap();
+        let completion = env("completion", Some(nested_public_completion_meta()));
+        assert!(egress.consider("!r:x", "$1", &completion).await.unwrap());
+
+        let due = egress.publish_due(unix_now() + 10).await.unwrap();
+        assert_eq!(
+            due,
+            [PublishedRecord {
+                room_id: "!r:x".to_owned(),
+                event_id: "$1".to_owned(),
+            }]
+        );
+        // `sink_url` wins: one POST carries the record, and the file sink is
+        // not so much as created.
+        let queued: Value =
+            serde_json::from_str(&queued_payload_json(&egress, "!r:x", "$1").await).unwrap();
+        assert_eq!(
+            *received.lock().await,
+            [json!({ "room_id": "!r:x", "event_id": "$1", "payload": queued })]
+        );
+        assert!(!sink.exists(), "the file sink was written as well");
         std::fs::remove_dir_all(dir).ok();
     }
 
@@ -1803,6 +2275,49 @@ mod tests {
         let bodies = received.lock().await;
         assert_eq!(bodies.len(), 6, "the 400 row must not be attempted again");
         assert_eq!(bodies[5], expected[1]);
+    }
+
+    #[tokio::test]
+    async fn retraction_during_a_send_skips_a_later_row_in_the_same_poll() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let egress = Egress::open_in_memory(http_config(&["!r:x"], &["nothing"], 0, url)).unwrap();
+        for event_id in ["$0", "$1", "$2"] {
+            egress
+                .enqueue("!r:x", event_id, 1_000, &json!({}))
+                .await
+                .unwrap();
+        }
+
+        // Retract $1 after receiving $0 but before replying to it, so the
+        // publisher is still awaiting the first POST when the row changes.
+        let mut received = Vec::new();
+        let sink = serve_mock_sink(listener, vec![200], async |body| {
+            if body["event_id"] == "$0" {
+                egress.retract("!r:x", "$1").await.unwrap();
+            }
+            received.push(body["event_id"].as_str().unwrap().to_owned());
+        });
+        let due = tokio::select! {
+            result = egress.publish_due(1_000) => result.unwrap(),
+            () = sink => panic!("mock sink stopped before the poll finished"),
+        };
+        assert_eq!(received, ["$0", "$2"]);
+        assert_eq!(
+            due.iter().map(|r| r.event_id.as_str()).collect::<Vec<_>>(),
+            ["$0", "$2"]
+        );
+        let state: (bool, bool) = egress
+            .conn
+            .lock()
+            .await
+            .query_row(
+                "SELECT retracted, published FROM pending_publish WHERE event_id = '$1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(state, (true, false));
     }
 
     #[tokio::test]

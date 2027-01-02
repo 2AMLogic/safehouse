@@ -2317,6 +2317,7 @@ dependencies = [
  "anyhow",
  "matrix-sdk",
  "serde_json",
+ "tempfile",
  "tokio",
  "toml 0.8.23",
 ]
@@ -2928,6 +2929,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "libc",
  "rustix",
  "serde_json",
  "tempfile",
@@ -2940,6 +2942,7 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "futures-util",
+ "hashlink",
  "libc",
  "matrix-sdk",
  "matrix-sdk-crypto",

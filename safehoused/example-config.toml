@@ -223,7 +223,9 @@ recovery_passphrase = "change-me-as-well"
 # secret (e.g. `?key=...`), prefer `sink_url_file` (same rules as the
 # `*_file` references at the top: exactly one of sink_url / sink_url_file).
 # Logs and `--print-config` show this URL with userinfo and secret-looking
-# query parameters redacted.
+# query parameters redacted. Redirects are not followed, so this must be the
+# sink's final address: a 3xx answer marks the completion `failed` (logged
+# with the status code, never retried).
 # sink_url = "https://feed.example.com/completions"
 # sink_url_file = "/run/credentials/safehoused/sink_url"
 #

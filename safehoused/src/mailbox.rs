@@ -85,7 +85,7 @@
 use std::{collections::HashSet, path::Path};
 
 use anyhow::{Context, Result};
-use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use rusqlite::{params, types::ValueRef, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
@@ -488,6 +488,26 @@ fn redaction_envelope(sender: &str, room_id: &str, redacts: &str) -> Envelope {
 /// row older than the newest this-many can never be looked up again.
 const MAX_THREAD_TARGETS_PER_ROOM: i64 = crate::THREAD_REPLAY_MAX_EVENTS as i64;
 
+/// Drop every thread target of room `?1` except its newest `?2`, where newer
+/// means a higher rowid (see [`Mailbox::record_thread_target`]).
+///
+/// The inner query finds the newest row that is over the cap and the outer
+/// one deletes it and everything older. Both name the room: rowids are shared
+/// by every room in the table, so a cutoff alone would reach into the others.
+///
+/// #667: `idx_thread_targets_room` is what keeps this from sorting. The
+/// primary key keeps a room's rows in thread-root order, so finding the
+/// cutoff through it meant sorting the whole room by rowid on every write.
+/// An index on `room_id` alone keeps them in rowid order instead, because
+/// SQLite ends every index entry with the rowid: the inner query steps back
+/// from the room's newest entry to the cutoff, and the outer one reads only
+/// the entries it deletes.
+const CAP_THREAD_TARGETS_SQL: &str =
+    "DELETE FROM thread_targets WHERE room_id = ?1 AND rowid <= ( \
+         SELECT rowid FROM thread_targets WHERE room_id = ?1 \
+         ORDER BY rowid DESC LIMIT 1 OFFSET ?2 \
+     )";
+
 /// Cap on the events waiting for a room key, across all rooms (#377). Each is
 /// tried again after every sync, so this bounds that work too.
 const MAX_UNDECRYPTABLE: i64 = 500;
@@ -524,6 +544,10 @@ pub struct DeferredEvent {
     /// False for history that only seeds thread state.
     pub deliver: bool,
 }
+
+/// [`Mailbox::deferred_exceeds`]: a row exists at offset `?2` of room `?1`'s
+/// queue exactly when the room holds more than that many events.
+const DEFERRED_EXCEEDS_SQL: &str = "SELECT 1 FROM deferred WHERE room_id = ?1 LIMIT 1 OFFSET ?2";
 
 /// The original recipient of an event, including `*` for a broadcast.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -609,6 +633,7 @@ impl Mailbox {
                 event_id    TEXT NOT NULL,
                 PRIMARY KEY (room_id, thread_root)
             );
+            CREATE INDEX IF NOT EXISTS idx_thread_targets_room ON thread_targets(room_id);
             CREATE TABLE IF NOT EXISTS evicted (
                 persona TEXT PRIMARY KEY,
                 unread  INTEGER NOT NULL,
@@ -630,6 +655,10 @@ impl Mailbox {
         // second holds only the redactions and edits. `IF NOT EXISTS` is the
         // whole upgrade: a queue written before them is indexed when its
         // store is next opened.
+        // #667: `idx_thread_targets_room` lets the per-room cap find its
+        // cutoff without sorting (see `CAP_THREAD_TARGETS_SQL`). `IF NOT
+        // EXISTS` is the whole upgrade here too: a store from before the
+        // index builds it over the rows it already holds, once, on this open.
         // #321: `evicted` is the per-persona count of unread rows the
         // retention cap has dropped and no advancing check has acknowledged
         // (no row = 0). `IF NOT EXISTS` is the whole upgrade: a store from
@@ -798,10 +827,14 @@ impl Mailbox {
             )?;
         }
         // Nothing up to the new position is routed again, except what is
-        // still queued and may be part way through routing.
+        // still queued and may be part way through routing. Look up each
+        // delivery by key to avoid listing the whole queue on every save.
         tx.execute(
-            "DELETE FROM filed WHERE room_id = ?1 AND event_id NOT IN \
-                 (SELECT event_id FROM deferred WHERE room_id = ?1)",
+            "DELETE FROM filed WHERE room_id = ?1 AND NOT EXISTS ( \
+                 SELECT 1 FROM deferred \
+                 WHERE deferred.room_id = filed.room_id \
+                   AND deferred.event_id = filed.event_id \
+             )",
             [room_id],
         )?;
         tx.commit()?;
@@ -883,7 +916,7 @@ impl Mailbox {
         let offset = i64::try_from(limit).unwrap_or(i64::MAX);
         let conn = self.conn.lock().await;
         let mut stmt = conn
-            .prepare_cached("SELECT 1 FROM deferred WHERE room_id = ?1 LIMIT 1 OFFSET ?2")
+            .prepare_cached(DEFERRED_EXCEEDS_SQL)
             .context("preparing queued events check")?;
         stmt.exists(params![room_id, offset])
             .context("checking queued events")
@@ -1021,10 +1054,7 @@ impl Mailbox {
         )
         .context("recording thread target")?;
         conn.execute(
-            "DELETE FROM thread_targets WHERE room_id = ?1 AND rowid <= ( \
-                 SELECT rowid FROM thread_targets WHERE room_id = ?1 \
-                 ORDER BY rowid DESC LIMIT 1 OFFSET ?2 \
-             )",
+            CAP_THREAD_TARGETS_SQL,
             params![room_id, MAX_THREAD_TARGETS_PER_ROOM],
         )
         .context("capping recorded thread targets")?;
@@ -1146,6 +1176,10 @@ impl Mailbox {
     /// can bring back. A peek reports that count and leaves it standing; a
     /// call that advances the cursor reports it and clears it, so a client
     /// that only peeks keeps being told until it consumes something.
+    ///
+    /// A call that returns an error has moved neither the cursor nor that
+    /// count (#601): the write is the last thing a check does, so the mail
+    /// is still unread and the count still stands for the next call.
     pub async fn check(
         &self,
         persona: &str,
@@ -1208,50 +1242,67 @@ impl Mailbox {
         let mut first = true;
         let rows = stmt
             .query_map(params![persona, cursor, cap], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, Option<String>>(5)?,
-                    row.get::<_, Option<String>>(6)?,
-                ))
-            })
-            .context("querying mailbox rows")?
-            // #413: apply the size budget as rows are read, so a row the
-            // reply will not carry is dropped here instead of being held
-            // until the whole result has been read. Every row up to the row
-            // cap is still read, and a read error is kept for `collect` to
-            // report: a column that cannot be read fails the check wherever
-            // it sits, as it did when the rows were buffered first.
-            .filter(|row| {
-                let Ok((_, room_id, event_id, sender, envelope, matrix, redacts)) = row else {
-                    return true;
+                // #413, #570: validate every column through the SQL limit,
+                // but borrow the text until we know the row fits. Preserve
+                // the column index and type errors reported by Row::get.
+                let text = |index, value| match value {
+                    ValueRef::Text(bytes) => std::str::from_utf8(bytes)
+                        .map_err(|err| rusqlite::Error::Utf8Error(index, err)),
+                    other => Err(rusqlite::Error::InvalidColumnType(
+                        index,
+                        row.as_ref().column_name(index)?.to_owned(),
+                        other.data_type(),
+                    )),
                 };
-                // #190: leave out the row that would push the reply over the
-                // size budget — but never the first row, so an envelope that
-                // alone exceeds the budget is still delivered (alone).
-                // #229: redaction metadata is part of the reply and therefore
-                // part of its cost, like `matrix` before it.
+                let required = |i| text(i, row.get_ref(i)?);
+                let optional = |i| match row.get_ref(i)? {
+                    ValueRef::Null => Ok(None),
+                    value => text(i, value).map(Some),
+                };
+                let seq = row.get::<_, i64>(0)?;
+                let room_id = required(1)?;
+                let event_id = required(2)?;
+                let sender = required(3)?;
+                let envelope = required(4)?;
+                let matrix = optional(5)?;
+                let redacts = optional(6)?;
+
+                // #190: always deliver the first row. Count even excluded
+                // rows so a later, smaller one cannot jump ahead of them.
                 let cost = entry_cost(room_id, event_id, sender, envelope)
-                    + matrix.as_ref().map_or(0, String::len)
-                    + redacts.as_ref().map_or(0, String::len);
-                // A row left out still counts, so the total stays over the
-                // budget from there on and no later, smaller row is taken
-                // ahead of it.
+                    + matrix.map_or(0, str::len)
+                    + redacts.map_or(0, str::len);
                 used_bytes = used_bytes.saturating_add(cost);
                 let keep = first || used_bytes <= max_bytes;
                 first = false;
-                keep
+                if !keep {
+                    return Ok(None);
+                }
+                Ok(Some((
+                    seq,
+                    room_id.to_owned(),
+                    event_id.to_owned(),
+                    sender.to_owned(),
+                    envelope.to_owned(),
+                    matrix.map(str::to_owned),
+                    redacts.map(str::to_owned),
+                )))
             })
+            .context("querying mailbox rows")?
+            .filter_map(Result::transpose)
             .collect::<rusqlite::Result<Vec<_>>>()
             .context("reading mailbox rows")?;
 
+        // A column error anywhere in the query takes precedence over a
+        // JSON error in the page, so decode only after collecting the rows.
         let mut entries = Vec::with_capacity(rows.len());
-        let mut max_seq = cursor;
-        for (seq, room_id, event_id, sender, envelope, matrix, redacts) in rows {
-            max_seq = max_seq.max(seq);
+        // #601: the one boundary of this page. The query returns rows after
+        // the cursor in ascending `seq` and the size budget keeps a prefix of
+        // them, so the last row kept is the newest the reply carries. The
+        // token names it and a consuming check moves the cursor to it; an
+        // empty page has none, and so neither a token nor anything to move.
+        let last_seq = rows.last().map(|row| row.0);
+        for (_, room_id, event_id, sender, envelope, matrix, redacts) in rows {
             let envelope: Envelope =
                 serde_json::from_str(&envelope).context("decoding stored envelope")?;
             // A matrix blob that fails to decode is dropped rather than
@@ -1283,21 +1334,28 @@ impl Mailbox {
         let remaining: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM messages WHERE persona = ?1 AND seq > ?2",
-                params![persona, max_seq],
+                params![persona, last_seq.unwrap_or(cursor)],
                 |row| row.get(0),
             )
             .context("counting remaining unread mailbox rows")?;
 
-        if advance && max_seq > cursor {
-            acknowledge(&conn, persona, max_seq, evicted_total)?;
-        }
-        // #364: names what this reply covers, for a later `ack`. A reply with
-        // no entries covers nothing and carries none.
-        let ack_token = if entries.is_empty() {
-            None
-        } else {
-            let store = store_identity(&conn)?;
-            Some(format!("v1.{store}.{max_seq}.{evicted_total}.{persona}"))
+        // #364: the token names what this reply covers, for a later `ack`. A
+        // reply with no entries covers nothing, so it carries none and moves
+        // nothing.
+        // #601: the cursor is written last, after everything the reply needs
+        // has been read. A check that cannot name its page must not mark it
+        // read: the caller gets an error in place of the mail, and a cursor
+        // that had already moved would leave nothing to ask for again.
+        let ack_token = match last_seq {
+            None => None,
+            Some(seq) => {
+                let store = store_identity(&conn)?;
+                let token = format!("v1.{store}.{seq}.{evicted_total}.{persona}");
+                if advance {
+                    acknowledge(&conn, persona, seq, evicted_total)?;
+                }
+                Some(token)
+            }
         };
         Ok(MailboxCheckResult {
             entries,
@@ -1356,6 +1414,19 @@ impl Mailbox {
         gc_persona(tx, persona, cap)
     }
 
+    /// How many times [`Self::deferred_exceeds`] has asked the database since
+    /// this mailbox was opened: SQLite's own count of the runs of its cached
+    /// statement, which is how a test sees a read that changes no answer.
+    /// A run SQLite repeats because the schema changed under it counts twice.
+    #[cfg(test)]
+    pub(crate) async fn deferred_exceeds_runs(&self) -> i32 {
+        let conn = self.conn.lock().await;
+        let stmt = conn
+            .prepare_cached(DEFERRED_EXCEEDS_SQL)
+            .expect("queued events check");
+        stmt.get_status(rusqlite::StatementStatus::Run)
+    }
+
     /// Overwrite one stored row's `matrix` blob verbatim — tests only.
     /// [`Self::deliver_with_matrix`] stores an empty value as NULL, so this
     /// is how a test plants what another build could have left there: `{}`,
@@ -1382,6 +1453,7 @@ impl Mailbox {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::Scratch;
 
     fn env(from: &str, to: &str, body: &str) -> Envelope {
         crate::test_support::envelope(from, to, "chat", body)
@@ -1671,6 +1743,69 @@ mod tests {
         route().await;
         let repeat = mailbox.check("writer_agent", true, None).await.unwrap();
         assert!(repeat.is_empty());
+    }
+
+    /// #586: after a restart, moving or clearing a room's position must
+    /// preserve every recipient's delivery for events still in its queue.
+    #[tokio::test]
+    async fn position_changes_forget_only_unqueued_deliveries_in_that_room() {
+        async fn route(mailbox: &Mailbox, persona: &str) -> Vec<MailboxEntry> {
+            let mail = env("@robb:x", "*", "hi");
+            for (room, event) in [
+                ("!room", "$queued"),
+                ("!room", "$history"),
+                ("!room", "$elsewhere"),
+                ("!other", "$queued"),
+            ] {
+                mailbox
+                    .deliver(persona, room, event, "@robb:x", &mail)
+                    .await
+                    .unwrap();
+            }
+            mailbox.check(persona, true, None).await.unwrap().entries
+        }
+
+        let dir = crate::test_support::tempdir("safehoused-mailbox-test");
+        let path = dir.join("mailbox.sqlite3");
+        let mb = Mailbox::open(&path).unwrap();
+        mb.set_routing_position("!other", Some("$saved"))
+            .await
+            .unwrap();
+        for (room, event, deliver) in [
+            ("!room", "$queued", true),
+            ("!room", "$history", false),
+            ("!other", "$elsewhere", true),
+        ] {
+            mb.defer(room, event, "{}", deliver, None).await.unwrap();
+        }
+        let personas = ["writer_agent", "reviewer_agent"];
+        for persona in personas {
+            assert_eq!(route(&mb, persona).await.len(), 4);
+        }
+        drop(mb);
+
+        let mb = Mailbox::open(&path).unwrap();
+        for position in [Some("$next"), None] {
+            mb.set_routing_position("!room", position).await.unwrap();
+            assert_eq!(
+                mb.routing_position("!room").await.unwrap().as_deref(),
+                position
+            );
+            assert_eq!(
+                mb.routing_position("!other").await.unwrap().as_deref(),
+                Some("$saved")
+            );
+            // Only the event queued exclusively in the other room can be
+            // filed again here. Replaying it also sets up the next pass.
+            for persona in personas {
+                let got = route(&mb, persona).await;
+                assert_eq!(got.len(), 1, "{persona}: {got:?}");
+                assert_eq!(got[0].room_id, "!room");
+                assert_eq!(got[0].event_id, "$elsewhere");
+            }
+        }
+        drop(mb);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// The fleet's documented allowlist: five personas on one host.
@@ -2003,6 +2138,162 @@ mod tests {
         assert_eq!(one.remaining, 4);
     }
 
+    /// #601: a check that fails marks nothing read. The store id is the last
+    /// thing a reply with mail needs, so a check that cannot read it returns
+    /// an error in place of the mail. Had the cursor moved by then, each
+    /// retry would consume one more page unseen, and the check that finally
+    /// succeeded would find an empty mailbox with no eviction to report.
+    #[tokio::test]
+    async fn a_check_that_cannot_read_the_store_id_keeps_its_mail_and_evictions_unread() {
+        fn bodies(reply: &MailboxCheckResult) -> Vec<&str> {
+            reply.iter().map(|e| e.envelope.body.as_str()).collect()
+        }
+        let dir = Scratch::new("sh-mbx-store-id");
+        let db_path = dir.join("mailbox.sqlite3");
+        {
+            let mailbox = Mailbox::open(&db_path).unwrap();
+            // The two mailboxes alternate, so each has gaps in `seq`.
+            for i in 0..5 {
+                for persona in ["writer_agent", "research_agent"] {
+                    mailbox
+                        .deliver(
+                            persona,
+                            "!room:x",
+                            &format!("$event{i}"),
+                            "@robb:x",
+                            &env("@robb:x", persona, &format!("msg {i}")),
+                        )
+                        .await
+                        .unwrap();
+                }
+            }
+            mailbox.gc_with_cap("writer_agent", 3).await.unwrap();
+
+            let store_id = {
+                let conn = mailbox.conn.lock().await;
+                let store_id = store_identity(&conn).unwrap();
+                conn.execute("UPDATE store_identity SET value = x'00' WHERE id = 1", [])
+                    .unwrap();
+                store_id
+            };
+            // One more attempt than there are pages: with three unread rows
+            // and a page of one, a cursor that moved on each failure would
+            // let the fourth succeed, with nothing in it.
+            for attempt in 1..=4 {
+                let err = mailbox
+                    .check("writer_agent", true, Some(1))
+                    .await
+                    .expect_err("no check of unread mail can succeed without the store id");
+                assert!(
+                    format!("{err:#}").contains("reading mailbox store identity"),
+                    "attempt {attempt}: {err:#}"
+                );
+            }
+
+            // Nothing was written: no cursor, and the loss unacknowledged.
+            let conn = mailbox.conn.lock().await;
+            let cursors: i64 = conn
+                .query_row("SELECT COUNT(*) FROM cursors", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(cursors, 0, "a failed check must not move a cursor");
+            let evicted: (i64, i64) = conn
+                .query_row(
+                    "SELECT unread, acked FROM evicted WHERE persona = 'writer_agent'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(evicted, (2, 0), "a failed check must not clear evictions");
+            conn.execute(
+                "UPDATE store_identity SET value = ?1 WHERE id = 1",
+                [store_id],
+            )
+            .unwrap();
+        }
+        let reopened = Mailbox::open(&db_path).unwrap();
+
+        let peek = reopened.check("writer_agent", false, None).await.unwrap();
+        assert_eq!(bodies(&peek), ["msg 2", "msg 3", "msg 4"]);
+        assert_eq!((peek.remaining, peek.evicted_unread), (0, 2));
+        let other = reopened.check("research_agent", false, None).await.unwrap();
+        assert_eq!(
+            bodies(&other),
+            ["msg 0", "msg 1", "msg 2", "msg 3", "msg 4"]
+        );
+        assert_eq!((other.remaining, other.evicted_unread), (0, 0));
+
+        // The same check now succeeds. Its token names the row its cursor
+        // moved to, so acknowledging that token moves nothing further.
+        let one = reopened.check("writer_agent", true, Some(1)).await.unwrap();
+        assert_eq!(bodies(&one), ["msg 2"]);
+        assert_eq!((one.remaining, one.evicted_unread), (2, 2));
+        assert!(!reopened
+            .ack("writer_agent", &one.ack_token.unwrap())
+            .await
+            .unwrap());
+        let rest = reopened.check("writer_agent", false, None).await.unwrap();
+        assert_eq!(bodies(&rest), ["msg 3", "msg 4"]);
+        assert_eq!((rest.remaining, rest.evicted_unread), (0, 0));
+    }
+
+    /// #601: a reply with no entries names no page, so it needs neither the
+    /// store id nor a write. It succeeds where a reply with mail cannot,
+    /// carries no token, and leaves the cursor and the eviction count alone —
+    /// whether the caller asked for no rows or the mailbox has none.
+    #[tokio::test]
+    async fn an_empty_page_carries_no_token_and_needs_no_store_id() {
+        /// A peek, then two consuming checks: the first cleared nothing, so
+        /// the second reports the same loss.
+        async fn assert_empty_pages(
+            mailbox: &Mailbox,
+            persona: &str,
+            limit: Option<u32>,
+            (remaining, evicted_unread): (i64, i64),
+        ) {
+            for advance in [false, true, true] {
+                let page = mailbox.check(persona, advance, limit).await.unwrap();
+                let case = format!("{persona}, limit {limit:?}, advance {advance}");
+                assert!(page.is_empty(), "{case}");
+                assert_eq!(page.ack_token, None, "{case}");
+                assert_eq!(
+                    (page.remaining, page.more_available, page.evicted_unread),
+                    (remaining, remaining > 0, evicted_unread),
+                    "{case}"
+                );
+            }
+        }
+        let mailbox = Mailbox::open_in_memory().unwrap();
+        let sent: Vec<String> = (0..5).map(|i| format!("msg {i}")).collect();
+        deliver_bodies(&mailbox, "writer_agent", &sent).await;
+        mailbox.gc_with_cap("writer_agent", 3).await.unwrap();
+        mailbox
+            .conn
+            .lock()
+            .await
+            .execute("UPDATE store_identity SET value = x'00' WHERE id = 1", [])
+            .unwrap();
+        // The store id is unreadable here: a page with mail in it fails.
+        let err = mailbox
+            .check("writer_agent", false, Some(1))
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "reading mailbox store identity");
+
+        // Unread mail, none of it asked for.
+        assert_empty_pages(&mailbox, "writer_agent", Some(0), (3, 2)).await;
+        // A persona that was never written to.
+        assert_empty_pages(&mailbox, "research_agent", None, (0, 0)).await;
+        // A backlog the retention cap has taken whole.
+        mailbox.gc_with_cap("writer_agent", 0).await.unwrap();
+        assert_empty_pages(&mailbox, "writer_agent", None, (0, 5)).await;
+
+        let conn = mailbox.conn.lock().await;
+        let cursors: i64 = conn
+            .query_row("SELECT COUNT(*) FROM cursors", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(cursors, 0, "an empty page must not move a cursor");
+    }
+
     /// #413: a row the size budget leaves out of the reply is dropped as it
     /// is read, but it is still read. A column that cannot be read, in a row
     /// past the ones the reply would carry, fails the check and leaves the
@@ -2041,6 +2332,82 @@ mod tests {
         assert_eq!(peek.len(), 1);
         assert_eq!(peek[0].envelope.body, bodies[0]);
         assert_eq!(peek.remaining, 2);
+    }
+
+    #[tokio::test]
+    async fn check_validates_utf8_but_skips_json_decoding_past_the_byte_budget() {
+        let mailbox = Mailbox::open_in_memory().unwrap();
+        let bodies = ["first".to_owned(), "second".to_owned(), "third".to_owned()];
+        deliver_bodies(&mailbox, "writer_agent", &bodies).await;
+        // A zero budget admits only the first row. Even after the second
+        // has been excluded, the third must still be valid SQLite text.
+        let update = "UPDATE messages SET envelope = CAST(?1 AS TEXT) \
+                      WHERE seq = (SELECT MAX(seq) FROM messages)";
+        let invalid: &[u8] = &[0xff];
+        let changed = mailbox
+            .conn
+            .lock()
+            .await
+            .execute(update, [invalid])
+            .unwrap();
+        assert_eq!(changed, 1);
+        let err = mailbox
+            .check_bounded("writer_agent", true, None, 0)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref::<rusqlite::Error>(),
+                Some(rusqlite::Error::Utf8Error(4, _))
+            ),
+            "{err:#}"
+        );
+
+        // Valid text, still invalid JSON. The failed check left the first
+        // message unread, and only that message needs to decode.
+        mailbox.conn.lock().await.execute(update, ["{"]).unwrap();
+        let page = mailbox
+            .check_bounded("writer_agent", true, None, 0)
+            .await
+            .unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].envelope.body, bodies[0]);
+        assert_eq!(page.remaining, 2);
+    }
+
+    #[tokio::test]
+    async fn later_column_error_precedes_decoding_the_first_envelope() {
+        let mailbox = Mailbox::open_in_memory().unwrap();
+        deliver_bodies(&mailbox, "writer_agent", &["first".into(), "second".into()]).await;
+        mailbox
+            .conn
+            .lock()
+            .await
+            .execute_batch(
+                "UPDATE messages SET envelope = '{' WHERE seq = (SELECT MIN(seq) FROM messages); \
+                 UPDATE messages SET redacts = x'00' WHERE seq = (SELECT MAX(seq) FROM messages);",
+            )
+            .unwrap();
+        let err = mailbox
+            .check_bounded("writer_agent", true, None, 0)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<rusqlite::Error>(),
+            Some(&rusqlite::Error::InvalidColumnType(
+                6,
+                "redacts".into(),
+                rusqlite::types::Type::Blob,
+            ))
+        );
+
+        // With the BLOB outside the SQL limit, the first row is still
+        // unread and its JSON error is now the one reported.
+        let err = mailbox
+            .check("writer_agent", true, Some(1))
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "decoding stored envelope");
     }
 
     #[tokio::test]
@@ -2989,6 +3356,177 @@ mod tests {
         assert_eq!(ids, ["$early", "$late"]);
     }
 
+    /// #667: what SQLite plans for [`CAP_THREAD_TARGETS_SQL`] must find the
+    /// cutoff by stepping through `idx_thread_targets_room`, which holds a
+    /// room's rows in rowid order, and never by sorting the room.
+    fn assert_the_thread_target_cap_reads_the_room_index(conn: &Connection) {
+        let mut explain = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {CAP_THREAD_TARGETS_SQL}"))
+            .unwrap();
+        let plan: Vec<String> = explain
+            .query_map(params!["!room:x", MAX_THREAD_TARGETS_PER_ROOM], |row| {
+                row.get("detail")
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            plan.iter().all(|step| !step.contains("TEMP B-TREE")),
+            "the cap sorts: {plan:#?}"
+        );
+        // One read finds the cutoff and one finds the rows at or below it.
+        let reads: Vec<_> = plan
+            .iter()
+            .filter(|step| step.contains("thread_targets"))
+            .collect();
+        assert_eq!(reads.len(), 2, "{plan:#?}");
+        assert!(
+            reads
+                .iter()
+                .all(|step| step.contains("INDEX idx_thread_targets_room (room_id=?")),
+            "the cap reads something other than the room index: {plan:#?}"
+        );
+    }
+
+    /// #667: the cap's own statement, run on a room one row over its cap,
+    /// drops exactly the oldest row and sorts nothing to find it.
+    #[tokio::test]
+    async fn capping_thread_targets_walks_the_room_index_without_sorting() {
+        let mailbox = Mailbox::open_in_memory().unwrap();
+        let cap = MAX_THREAD_TARGETS_PER_ROOM as usize;
+        for i in 0..cap {
+            let id = format!("$root{i}");
+            mailbox
+                .record_thread_target("!room:x", &id, "writer_agent", &id)
+                .await
+                .unwrap();
+        }
+        let conn = mailbox.conn.lock().await;
+        assert_the_thread_target_cap_reads_the_room_index(&conn);
+
+        // Past the cap without the statement that enforces it.
+        conn.execute(
+            "INSERT INTO thread_targets (room_id, thread_root, persona, event_id) \
+             VALUES ('!room:x', '$new', 'writer_agent', '$new')",
+            [],
+        )
+        .unwrap();
+        let mut trim = conn.prepare(CAP_THREAD_TARGETS_SQL).unwrap();
+        let dropped = trim
+            .execute(params!["!room:x", MAX_THREAD_TARGETS_PER_ROOM])
+            .unwrap();
+        assert_eq!(dropped, 1);
+        assert_eq!(
+            trim.get_status(rusqlite::StatementStatus::Sort),
+            0,
+            "finding the cutoff sorted the room"
+        );
+        let oldest: String = conn
+            .query_row(
+                "SELECT thread_root FROM thread_targets WHERE room_id = '!room:x' \
+                 ORDER BY rowid LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(oldest, "$root1", "only `$root0` was over the cap");
+    }
+
+    /// #667: a store written before `idx_thread_targets_room` existed gains
+    /// it on its next open, and the cap that index now serves still counts
+    /// each room alone and still drops the thread addressed longest ago.
+    ///
+    /// Three rooms sit at the cap with their rows interleaved, so a rowid
+    /// cutoff in one falls among the rows of the other two, and the thread
+    /// roots sort in an order that says nothing about their age.
+    #[tokio::test]
+    async fn an_upgraded_store_caps_thread_targets_per_room_oldest_first_across_reopens() {
+        const ROOMS: [&str; 3] = ["!a:x", "!b:x", "!c:x"];
+        let cap = MAX_THREAD_TARGETS_PER_ROOM as usize;
+        let root = |i: usize| format!("$root{:03}", (i * 127 + 250) % cap);
+        let target = |persona: &str, thread_root: String| ThreadTarget {
+            persona: persona.to_owned(),
+            addressed_root: Some(thread_root),
+        };
+        let own = |i: usize| (root(i), target("writer_agent", root(i)));
+        let dir = Scratch::new("sh-mbx-thread-targets");
+        let db_path = dir.join("mailbox.sqlite3");
+        {
+            // The table as #302 created it: the primary key's index is the
+            // only one. That key also rejects a repeated root, so this
+            // fixture fails here unless `root` names `cap` distinct threads.
+            let old = Connection::open(&db_path).unwrap();
+            old.execute_batch(
+                "CREATE TABLE thread_targets (
+                    room_id     TEXT NOT NULL,
+                    thread_root TEXT NOT NULL,
+                    persona     TEXT NOT NULL,
+                    event_id    TEXT NOT NULL,
+                    PRIMARY KEY (room_id, thread_root)
+                );
+                BEGIN;",
+            )
+            .unwrap();
+            for i in 0..cap {
+                for room in ROOMS {
+                    old.execute(
+                        "INSERT INTO thread_targets (room_id, thread_root, persona, event_id) \
+                         VALUES (?1, ?2, 'writer_agent', ?2)",
+                        params![room, root(i)],
+                    )
+                    .unwrap();
+                }
+            }
+            old.execute_batch("COMMIT").unwrap();
+        }
+
+        {
+            let upgraded = Mailbox::open(&db_path).unwrap();
+            assert_the_thread_target_cap_reads_the_room_index(&*upgraded.conn.lock().await);
+            // One room's oldest thread is addressed again, which makes it
+            // that room's newest and leaves the room at its cap.
+            upgraded
+                .record_thread_target("!b:x", &root(0), "reviewer_agent", "$reply")
+                .await
+                .unwrap();
+        }
+        {
+            let reopened = Mailbox::open(&db_path).unwrap();
+            let kept = reopened.thread_targets("!b:x", &[]).await.unwrap();
+            assert_eq!(kept.len(), cap, "a refresh at the cap drops nothing");
+            reopened
+                .record_thread_target("!b:x", "$new", "writer_agent", "$new")
+                .await
+                .unwrap();
+        }
+
+        let reopened = Mailbox::open(&db_path).unwrap();
+        assert_the_thread_target_cap_reads_the_room_index(&*reopened.conn.lock().await);
+        let untouched: std::collections::HashMap<_, _> = (0..cap).map(own).collect();
+        let mut capped: std::collections::HashMap<_, _> = (2..cap).map(own).collect();
+        capped.insert("$reply".to_owned(), target("reviewer_agent", root(0)));
+        capped.insert("$new".to_owned(), target("writer_agent", "$new".to_owned()));
+        for room in ROOMS {
+            let kept = reopened.thread_targets(room, &[]).await.unwrap();
+            // The events of the old store that no longer name a thread.
+            let gone: Vec<_> = (0..cap)
+                .map(root)
+                .filter(|event_id| !kept.contains_key(event_id))
+                .collect();
+            if room == "!b:x" {
+                assert_eq!(
+                    gone,
+                    [root(0), root(1)],
+                    "`$reply` replaced the oldest address and only the next-oldest expired"
+                );
+                assert_eq!(kept, capped);
+            } else {
+                assert!(gone.is_empty(), "{room} lost {gone:?}");
+                assert_eq!(kept, untouched, "{room}");
+            }
+        }
+    }
+
     /// #323: a handoff's logical `in_reply_to` and a nested extension field
     /// are stored inside the envelope column and survive a store reopen, with
     /// the event's native reply target still riding beside them in `matrix`.
@@ -3376,10 +3914,8 @@ mod tests {
 
     #[tokio::test]
     async fn pre_existing_mailbox_db_without_redacts_column_is_upgraded() {
-        let dir = std::env::temp_dir().join(format!("sh-mbx-redacts-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = Scratch::new("sh-mbx-redacts");
         let path = dir.join("mailbox.db");
-        let _ = std::fs::remove_file(&path);
         let e = env("@robb:x", "writer_agent", "old row");
         {
             let conn = Connection::open(&path).unwrap();
@@ -3414,7 +3950,6 @@ mod tests {
         // The new redaction row targets it explicitly.
         assert_eq!(got[1].event_id, "$redaction1");
         assert_eq!(got[1].redaction.as_ref().unwrap().redacts, "$old");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -3438,10 +3973,8 @@ mod tests {
 
     #[tokio::test]
     async fn pre_existing_mailbox_db_without_matrix_column_is_upgraded() {
-        let dir = std::env::temp_dir().join(format!("sh-mbx-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = Scratch::new("sh-mbx");
         let path = dir.join("mailbox.db");
-        let _ = std::fs::remove_file(&path);
         let e = env("@robb:x", "writer_agent", "old row");
         {
             let conn = Connection::open(&path).unwrap();
@@ -3481,7 +4014,6 @@ mod tests {
         assert_eq!(got.len(), 2);
         assert!(got[0].matrix.is_none());
         assert_eq!(got[1].matrix.as_ref().unwrap().mentions, vec!["@bot:x"]);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// #364: a store written before `evicted.acked` existed keeps its pending

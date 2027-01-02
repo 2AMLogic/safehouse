@@ -89,7 +89,7 @@ fn parse_send_file(req: &Value) -> Result<SendFile> {
 
 pub(super) async fn send_file(req: Value, persona: &str, client: &Client) -> Result<Value> {
     let file = parse_send_file(&req)?;
-    let room = super::resolve_room(client, req.get("room").and_then(Value::as_str))?;
+    let room = super::requested_room(client, &req, "room")?;
     // #443: `file` and `room` are owned, and the request still holds the
     // file as Base64.
     drop(req);
@@ -167,7 +167,7 @@ pub(super) async fn fetch_file(req: &Value, client: &Client) -> Result<Value> {
         expected.len() == 64 && expected.bytes().all(|b| b.is_ascii_hexdigit()),
         "`sha256` must be 64 hex characters"
     );
-    let room = super::resolve_room(client, req.get("room").and_then(Value::as_str))?;
+    let room = super::requested_room(client, req, "room")?;
     ensure_encrypted("fetch_file", &room).await?;
     let event = room
         .event(&event_id, None)
