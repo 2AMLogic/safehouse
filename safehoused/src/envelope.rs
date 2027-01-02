@@ -3,6 +3,7 @@
 //! The daemon is the only writer of `from` (§6) and the only place rendering
 //! happens (§8). Agents never see Matrix event JSON; they see envelopes.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::sync::{Mutex, OnceLock};
 
@@ -140,23 +141,32 @@ impl Envelope {
 /// #30 will publish; a `meta` that does not parse against it is never
 /// feed-eligible. Field names are `[A-Za-z0-9_]`-safe per §1.3 (`ref` is a
 /// JSON key, not a Rust identifier — hence the `serde(rename)`).
+///
+/// The strings borrow from the `meta` they were read from (#862). They are
+/// `Cow` rather than `&str` so that serde still says "expected a string" when
+/// a field is not one: an agent reads that in the reply to its `send`.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct CompletionMeta {
+pub struct CompletionMeta<'a> {
     /// Schema discriminator — MUST equal [`COMPLETION_SCHEMA`].
-    pub schema: String,
+    #[serde(borrow)]
+    pub schema: Cow<'a, str>,
     /// The persona that performed the work (mirrors the envelope `from`).
-    pub agent: String,
+    #[serde(borrow)]
+    pub agent: Cow<'a, str>,
     /// Repository the work happened in, e.g. `rjwalters/safehouse`.
-    pub repo: String,
+    #[serde(borrow)]
+    pub repo: Cow<'a, str>,
     /// PR/issue URL or number the completion refers to. `ref` in JSON.
-    #[serde(rename = "ref")]
-    pub reference: String,
+    #[serde(rename = "ref", borrow)]
+    pub reference: Cow<'a, str>,
     /// Terminal outcome.
     pub result: CompletionResult,
     /// RFC3339 timestamp the work started.
-    pub started_at: String,
+    #[serde(borrow)]
+    pub started_at: Cow<'a, str>,
     /// RFC3339 timestamp the work completed.
-    pub completed_at: String,
+    #[serde(borrow)]
+    pub completed_at: Cow<'a, str>,
 }
 
 /// The terminal outcome of a `completion` event. Serializes lowercase
@@ -173,10 +183,10 @@ pub enum CompletionResult {
 /// failure. **Never panics.** Callers on the egress path (#30) MUST treat any
 /// `Err` — and a `completion` envelope with no `meta` at all — as
 /// non-feed-eligible and never publish it.
-pub fn validate_completion_meta(meta: &Value) -> Result<CompletionMeta, String> {
-    // Read `meta` where it is (#479). The typed payload owns its fields
-    // either way, and whatever else `meta` carries (`visibility`, extension
-    // fields) is skipped instead of being copied first.
+pub fn validate_completion_meta(meta: &Value) -> Result<CompletionMeta<'_>, String> {
+    // Read `meta` where it is (#479). The typed payload borrows its strings
+    // from it, and whatever else `meta` carries (`visibility`, extension
+    // fields) is skipped.
     let parsed = CompletionMeta::deserialize(meta)
         .map_err(|e| format!("not a valid completion-v1 object: {e}"))?;
     if parsed.schema != COMPLETION_SCHEMA {
@@ -3071,8 +3081,8 @@ mod tests {
     /// serde unchanged (including the `ref` rename and lowercase `result`).
     #[test]
     fn completion_meta_typed_round_trip() {
-        let parsed =
-            validate_completion_meta(&valid_completion_meta()).expect("valid meta must validate");
+        let meta = valid_completion_meta();
+        let parsed = validate_completion_meta(&meta).expect("valid meta must validate");
         assert_eq!(parsed.result, CompletionResult::Success);
         assert_eq!(
             parsed.reference,
@@ -3080,6 +3090,18 @@ mod tests {
         );
         let back = serde_json::to_value(&parsed).expect("serialize");
         assert_eq!(back, valid_completion_meta());
+    }
+
+    /// Accepting a `meta` copies none of it (#862): every caller keeps the
+    /// original and wants only the verdict.
+    #[test]
+    fn validate_completion_meta_allocates_nothing_on_success() {
+        let meta = valid_completion_meta();
+        let before = crate::test_support::allocations();
+        let parsed = validate_completion_meta(&meta);
+        let allocations = crate::test_support::allocations() - before;
+        assert!(parsed.is_ok(), "{parsed:?}");
+        assert_eq!(allocations, 0);
     }
 
     /// Documented rule (§4a): a `completion` envelope with **missing** `meta`
