@@ -489,29 +489,37 @@ const EMPHASIS: [char; 2] = ['_', '~'];
 /// Each run is tried from its start and from after every `=` in it, always
 /// through to the run's end (#715). So `--build-arg=PAT=ghp_…` is read as the
 /// token it carries, while a JWT with `=` padding is still seen intact rather
-/// than cut at every `=`. Emphasis is dropped from each start. At the end a
-/// run loses its sentence dots and closing emphasis (`_AKIA…_`), and is also
-/// tried with the underscores next to the token put back, since a real token
-/// can end in `_` even when it is struck through (`~~eyJ…_~~`).
+/// than cut at every `=`. Emphasis is dropped from each start. See
+/// [`token_endings`] for how closing emphasis and sentence dots are handled.
 ///
 /// Yields only slices of `word` and allocates nothing. The end is trimmed
 /// once per run and each start is carried into the next, so a long run of
 /// `=`, `_` or `.` is not walked again for every candidate.
 fn tokens(word: &str) -> impl Iterator<Item = &str> {
     word.split(|c| !is_token_char(c) || c == '/')
-        .flat_map(|run| {
-            let bare = run.trim_end_matches(['.', '_', '~']);
-            let closing = &run[bare.len()..];
-            let underscores = closing.len() - closing.trim_start_matches('_').len();
-            let kept = &run[..bare.len() + underscores];
-            iter::once(bare).chain((underscores > 0).then_some(kept))
-        })
+        .flat_map(token_endings)
         .flat_map(|run| {
             iter::successors(Some(run.trim_start_matches(EMPHASIS)), |rest| {
                 let (_, value) = rest.split_once('=')?;
                 Some(value.trim_start_matches(EMPHASIS))
             })
         })
+}
+
+/// Try the fully trimmed run first for exact-length AWS ids. Then restore
+/// trailing underscores one segment at a time. In `payload_.________.~~`,
+/// the first dot separates JWT segments and the second ends the sentence.
+/// A JWT has only three segments. Limit the retries accordingly so even a
+/// long string of `._` pairs cannot make us rescan the run for every pair.
+fn token_endings(run: &str) -> impl Iterator<Item = &str> {
+    let bare = run.trim_end_matches(['.', '_', '~']);
+    iter::successors(Some(bare), move |candidate| {
+        let tail = &run[candidate.len()..];
+        let segment = tail.strip_prefix('.').unwrap_or(tail);
+        let rest = segment.strip_prefix('_')?.trim_start_matches('_');
+        Some(&run[..run.len() - rest.len()])
+    })
+    .take(4) // The bare run plus one ending per JWT segment.
 }
 
 /// The first rule that takes the whole of `token` for a credential: an AWS
@@ -1644,10 +1652,14 @@ mod tests {
         let padded = "eyJhbGciOi.eyJzdWIiOi.dBjftA==";
         let github = "ghp_AbCdEfGhIjKlMnOpQrStUvWxYz012_";
         let jwt = "eyJhbGciOi.eyJzdWIiOi.dBjftJe_";
+        let underscore_signature = "eyJhbGciOi.eyJzdWIiOi.________";
+        let underscore_segments = "eyJhbGciO_.__________.________";
         for (token, rule) in [
             (padded, "JSON Web Token"),
             (github, "GitHub personal access token"),
             (jwt, "JSON Web Token"),
+            (underscore_signature, "JSON Web Token"),
+            (underscore_segments, "JSON Web Token"),
         ] {
             for body in [
                 token.to_owned(),
@@ -1663,6 +1675,7 @@ mod tests {
                 format!("_~~{token}~~_"),
                 format!("~~--env=NAME={token}~~"),
                 format!("~~use {token}.~~"),
+                format!("_use {token}._"),
                 format!("~~{token}~~."),
             ] {
                 assert_eq!(scan_secret(&body).map(|f| f.rule), Some(rule), "{body}");
@@ -1691,9 +1704,11 @@ mod tests {
         };
         let equals = |len: usize| "=".repeat(len);
         let dotted = |len: usize| "=".repeat(len / 2) + &".".repeat(len / 2);
+        let segments = |len: usize| "=".repeat(len / 2) + &"._".repeat(len / 4);
         for (name, body) in [
             ("equals", &equals as &dyn Fn(usize) -> String),
             ("equals then dots", &dotted),
+            ("equals then dot-underscore pairs", &segments),
         ] {
             let small = fastest(&body(8 * 1024));
             let large = fastest(&body(64 * 1024));
