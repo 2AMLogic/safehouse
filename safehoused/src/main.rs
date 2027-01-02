@@ -27,6 +27,7 @@ mod tts;
 use std::{
     env, fs,
     future::Future,
+    io,
     path::PathBuf,
     process::ExitCode,
     sync::Arc,
@@ -36,12 +37,17 @@ use std::{
 use anyhow::{bail, Context, Result};
 use matrix_sdk::{
     authentication::matrix::MatrixSession,
-    config::SyncSettings,
+    config::{RequestConfig, SyncSettings},
     encryption::{recovery::RecoveryState, BackupDownloadStrategy, EncryptionSettings},
     event_handler::Ctx,
     room::MessagesOptions,
     ruma::{
-        api::client::membership::joined_rooms,
+        api::client::{
+            keys::get_keys,
+            membership::joined_rooms,
+            session::login,
+            uiaa::{self, MatrixUserIdentifier, UserIdentifier},
+        },
         events::{
             room::{
                 encrypted::OriginalSyncRoomEncryptedEvent,
@@ -1346,10 +1352,11 @@ fn is_redacted(event: &Value) -> bool {
         || event["content"].as_object().is_none_or(|c| c.is_empty())
 }
 
-/// Cold/warm/recovery boot. The sequence Q-J verified live: build client on an
-/// encrypted sqlite store, login or restore, wait for the E2EE init tasks
-/// (cross-signing bootstrap via MSC3967), then reconcile recovery state with
-/// the mandatory passphrase.
+/// Cold/warm/recovery boot: build the client on an encrypted sqlite store, log
+/// in and save the session if there is none, give the client its session, wait
+/// for the E2EE init tasks (cross-signing bootstrap via MSC3967, or with the
+/// password where the homeserver asks for it), then reconcile recovery state
+/// with the mandatory passphrase.
 async fn boot(config: &Config, secrets: &BootSecrets) -> Result<(Client, InitialSync)> {
     let store_dir = config.state_dir.join("store");
 
@@ -1378,8 +1385,14 @@ async fn boot(config: &Config, secrets: &BootSecrets) -> Result<(Client, Initial
             Err(err) if err.kind() == std::io::ErrorKind::NotFound
         );
 
-    let client = match open_session(config, secrets, &store_dir, existing_session).await {
-        Ok(client) => client,
+    let start = match existing_session {
+        Some(_) => "warm start",
+        None => "cold start, new device",
+    };
+
+    let (client, session) = match open_session(config, secrets, &store_dir, existing_session).await
+    {
+        Ok(opened) => opened,
         Err(err) => {
             if store_is_new {
                 discard_new_store(&store_dir);
@@ -1388,10 +1401,16 @@ async fn boot(config: &Config, secrets: &BootSecrets) -> Result<(Client, Initial
         }
     };
 
+    // This creates the device's keys and starts publishing them, so it comes
+    // after the last point where the store may be removed.
+    client.restore_session(session).await?;
+    println!("safehoused: {start}");
+
     client
         .encryption()
         .wait_for_e2ee_initialization_tasks()
         .await;
+    ensure_cross_signing_published(&client, &secrets.password).await?;
     let catch_up = initial_sync(&client).await?;
 
     let recovery = client.encryption().recovery();
@@ -1437,16 +1456,16 @@ async fn boot(config: &Config, secrets: &BootSecrets) -> Result<(Client, Initial
     Ok((client, catch_up))
 }
 
-/// Open the store and give the client its session: the one saved by an
-/// earlier start, or a new login whose session is saved here. Once this
-/// returns `Ok`, store and session are both on disk. On an error the client is
-/// dropped before this returns.
+/// Open the store and get the session that goes with it: the one saved by an
+/// earlier start, or a new login's, saved here. Once this returns `Ok`, store
+/// and session are both on disk. The client does not have the session yet, so
+/// whatever fails here, no device keys have been created or published (#771).
 async fn open_session(
     config: &Config,
     secrets: &BootSecrets,
     store_dir: &std::path::Path,
     existing_session: Option<fs::File>,
-) -> Result<Client> {
+) -> Result<(Client, MatrixSession)> {
     let client = Client::builder()
         .homeserver_url(&config.homeserver)
         .sqlite_store(store_dir, Some(&secrets.store_passphrase))
@@ -1460,48 +1479,135 @@ async fn open_session(
         .build()
         .await?;
 
-    if let Some(file) = existing_session {
-        let session: MatrixSession = serde_json::from_reader(std::io::BufReader::new(file))?;
-        client.restore_session(session).await?;
-        println!("safehoused: warm start");
-    } else {
-        // Password login, not token restore: it supplies AuthData::Password to
-        // the cross-signing bootstrap, so we don't depend solely on MSC3967.
-        client
-            .matrix_auth()
-            .login_username(&config.username, &secrets.password)
-            .initial_device_display_name("safehoused")
-            .await?;
-        let session = client
-            .matrix_auth()
-            .session()
-            .context("no session after login")?;
-        let session_path = state_dir::session_path(&config.state_dir);
-        state_dir::write_session(&session_path, &serde_json::to_string(&session)?)
-            .with_context(|| format!("writing {}", session_path.display()))?;
-        println!("safehoused: cold start, new device");
+    let session = match existing_session {
+        Some(file) => serde_json::from_reader(std::io::BufReader::new(file))?,
+        None => first_login(&client, config, secrets).await?,
+    };
+    Ok((client, session))
+}
+
+/// Log in with the password and save the session. Not `login_username`: that
+/// also starts a background task which publishes the device's cross-signing
+/// keys and a key backup. If saving the session then failed, removing the
+/// store would delete the only copy of their private half, and the account
+/// could not be started again even from an empty state directory (#771).
+async fn first_login(
+    client: &Client,
+    config: &Config,
+    secrets: &BootSecrets,
+) -> Result<MatrixSession> {
+    let mut request =
+        login::v3::Request::new(login::v3::LoginInfo::Password(login::v3::Password::new(
+            UserIdentifier::Matrix(MatrixUserIdentifier::new(config.username.clone())),
+            secrets.password.clone(),
+        )));
+    request.initial_device_display_name = Some("safehoused".to_owned());
+    let response = client
+        .send(request)
+        .with_request_config(RequestConfig::short_retry())
+        .await?;
+    let session = MatrixSession::from(&response);
+    let session_path = state_dir::session_path(&config.state_dir);
+    state_dir::write_session(&session_path, &serde_json::to_string(&session)?)
+        .with_context(|| format!("writing {}", session_path.display()))?;
+    Ok(session)
+}
+
+/// The SDK saves the identity and signs the device *before* uploading the
+/// identity. Even a fresh SDK identity lookup can return that cached copy
+/// after a rejected upload. Check the homeserver's response directly.
+async fn cross_signing_published(client: &Client, user_id: &UserId) -> Result<bool> {
+    let mut request = get_keys::v3::Request::new();
+    request.device_keys.insert(user_id.to_owned(), Vec::new());
+    let keys = client
+        .send(request)
+        .await
+        .context("querying cross-signing keys")?;
+    match (
+        keys.master_keys.get(user_id),
+        keys.self_signing_keys.get(user_id),
+    ) {
+        (Some(master), Some(signing)) => {
+            master.deserialize()?;
+            signing.deserialize()?;
+            Ok(true)
+        }
+        (None, None) if keys.failures.is_empty() => Ok(false),
+        _ => bail!("incomplete cross-signing key response for {user_id}"),
     }
-    Ok(client)
+}
+
+/// Restore starts an unauthenticated upload and doesn't return its result.
+/// If the homeserver already has the keys, leave them alone, including when
+/// recovery still needs to fetch the private keys for a replacement device.
+async fn ensure_cross_signing_published(client: &Client, password: &str) -> Result<()> {
+    let user_id = client.user_id().context("no user id")?;
+    if cross_signing_published(client, user_id).await? {
+        return Ok(());
+    }
+
+    let encryption = client.encryption();
+    if !encryption
+        .cross_signing_status()
+        .await
+        .is_some_and(|status| status.is_complete())
+    {
+        bail!("no published cross-signing identity or complete local keys for {user_id}");
+    }
+
+    // Repeat the upload of the existing identity to get a fresh interactive
+    // auth session. Only answer a password challenge, and only once.
+    if let Err(err) = encryption.bootstrap_cross_signing(None).await {
+        let Some(challenge) = err.as_uiaa_response().filter(|info| {
+            info.flows
+                .iter()
+                .any(|flow| flow.stages == [uiaa::AuthType::Password])
+        }) else {
+            return Err(err).context("publishing the cross-signing keys");
+        };
+        let mut auth = uiaa::Password::new(user_id.to_owned().into(), password.to_owned());
+        auth.session = challenge.session.clone();
+        encryption
+            .bootstrap_cross_signing(Some(uiaa::AuthData::Password(auth)))
+            .await
+            .context("publishing the cross-signing keys with the password")?;
+    }
+    if !cross_signing_published(client, user_id).await? {
+        bail!("homeserver did not publish the cross-signing keys for {user_id}");
+    }
+    Ok(())
 }
 
 /// Remove the store a first start created and then saved no session for, so
 /// that the next start is a first start again. The caller establishes that
 /// the store is this start's own.
 fn discard_new_store(store_dir: &std::path::Path) {
-    match fs::remove_dir_all(store_dir) {
+    match retry_store_removal(|| fs::remove_dir_all(store_dir)) {
         Ok(()) => eprintln!(
             "safehoused: first start failed before its session was saved; removed the \
              store it created at {}",
             store_dir.display()
         ),
         // It failed before it created one.
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
         Err(err) => eprintln!(
             "safehoused: warning: first start failed before its session was saved, and the \
              store it created could not be removed ({err}); delete {} before starting again",
             store_dir.display()
         ),
     }
+}
+
+/// A file can arrive between `remove_dir_all` scanning the store and its
+/// final `rmdir` (#771). Scan again, but give up on a writer that does not stop.
+fn retry_store_removal(mut remove: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    for _ in 0..2 {
+        match remove() {
+            Err(err) if err.kind() == io::ErrorKind::DirectoryNotEmpty => {}
+            result => return result,
+        }
+    }
+    remove()
 }
 
 /// The room is invite-only from our side: the sealed homeserver has no open
@@ -2263,6 +2369,54 @@ async fn retry_undecryptable(
         }
     }
     registry.record_undecryptable_waiting(waiting);
+}
+
+#[cfg(test)]
+mod store_cleanup_tests {
+    use super::retry_store_removal;
+    use crate::test_support::Scratch;
+    use std::{fs, io::ErrorKind};
+
+    #[test]
+    fn a_file_arriving_during_removal_is_removed_on_the_next_pass() {
+        let dir = Scratch::new("safehoused-store-cleanup");
+        let store = dir.join("store");
+        fs::create_dir(&store).unwrap();
+        let mut attempts = 0;
+        retry_store_removal(|| {
+            attempts += 1;
+            if attempts == 1 {
+                // A file arrives after remove_dir_all has scanned the directory
+                // but before its final rmdir. Force that ordering without a race.
+                fs::write(store.join("late"), b"").unwrap();
+                fs::remove_dir(&store)
+            } else {
+                fs::remove_dir_all(&store)
+            }
+        })
+        .unwrap();
+        assert_eq!(attempts, 2);
+        assert!(!store.exists());
+    }
+
+    #[test]
+    fn only_directory_not_empty_is_retried_and_retries_are_bounded() {
+        for (kind, limit) in [
+            (ErrorKind::DirectoryNotEmpty, 3),
+            (ErrorKind::PermissionDenied, 1),
+            (ErrorKind::NotFound, 1),
+        ] {
+            let mut attempts = 0;
+            let err = retry_store_removal(|| {
+                attempts += 1;
+                assert!(attempts <= limit, "too many attempts for {kind:?}");
+                Err(kind.into())
+            })
+            .unwrap_err();
+            assert_eq!(attempts, limit, "{kind:?}");
+            assert_eq!(err.kind(), kind);
+        }
+    }
 }
 
 /// Config parsing — in particular the #30 `egress` block. These lock in the

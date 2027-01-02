@@ -43,6 +43,10 @@ See `decisions.md` for all nineteen (D1–D19) with rationale. The load-bearing 
    `auto_enable_backups: true`, `backup_download_strategy: OneShot` must be set explicitly. A daemon
    missing these would have **silently stopped working** when Element's "exclude insecure devices"
    rollout landed (~Oct 2026; now cleared — see `open-questions.md`).
+   The SDK can sign the device locally before the homeserver accepts the cross-signing keys.
+   `boot()` checks the master and self-signing keys in `/keys/query` directly, including on a
+   restart after a failed upload. If the keys are missing, it retries the upload and answers
+   a password challenge when offered.
 2. **The recovery passphrase is required config, not `Option`.** It is the only headless path back
    after a crypto-store loss — bootstrap no-ops once a server-side identity exists.
 3. **Pin `matrix-sdk` ≥ 0.19 (the workspace `Cargo.toml` requires `0.19`).** CVE-2026-45056 (to-device sender-binding, fixed 0.16.1) is directly
@@ -55,6 +59,10 @@ See `decisions.md` for all nineteen (D1–D19) with rationale. The load-bearing 
    refused login, an unreachable homeserver, an unwritable `session.json`), so fixing the cause
    and starting again works (#644). A first start that is killed mid-login (Ctrl-C, SIGTERM) still
    leaves its store behind, and the next start refuses it: delete `<state_dir>/store` by hand.
+   Removing it is safe only because no device keys exist yet: a first start saves `session.json`
+   **before** it hands the session to the SDK. Don't go back to `login_username`, which starts
+   publishing cross-signing keys and a key backup at once. Losing their private half locks the
+   account out, even after a wipe (#771).
 5. **Never copy code from `baibot`** (AGPL) — it would make safehoused AGPL virally. Reading it is
    clean; copying is not. `mxlink` is LGPL — also read-only for us. See D8's decision table.
 6. **Never add a TCP listener or an in-process plugin ABI.** Security property *and* licensing
