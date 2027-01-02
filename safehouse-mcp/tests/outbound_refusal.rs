@@ -1,7 +1,7 @@
-//! #656: a token glued to an assignment is refused before the socket is
-//! opened, for a message and for a caption, through the CLI and the MCP
-//! server alike. Every sender passes the one choke point that checks the
-//! outgoing text; this pins that none of the four routes around it.
+//! #656, #715: a token glued to an assignment, or to several, is refused
+//! before the socket is opened, for a message and for a caption, through the
+//! CLI and the MCP server alike. Every sender passes the one choke point that
+//! checks the outgoing text; this pins that none of the four routes around it.
 
 mod common;
 #[path = "common/exchange.rs"]
@@ -21,6 +21,8 @@ use serde_json::{json, Value};
 use tempfile::tempdir;
 
 const LEAK: &str = "GH_PAT=ghp_AbCdEfGhIjKlMnOpQrStUvWxYz0123456";
+/// The same token behind a second `=` (#715).
+const NESTED_LEAK: &str = "docker build --build-arg=GH_PAT=ghp_AbCdEfGhIjKlMnOpQrStUvWxYz0123456 .";
 
 fn assert_no_connection(listener: &UnixListener) {
     listener.set_nonblocking(true).unwrap();
@@ -54,6 +56,7 @@ fn an_assigned_token_is_refused_before_any_socket_is_opened() {
 
     for err in [
         cli(&socket, &["send", "--to", "*", "--body", LEAK]),
+        cli(&socket, &["send", "--to", "*", "--body", NESTED_LEAK]),
         tool(&socket, "safehouse_send", json!({"to": "*", "body": LEAK})),
         cli(
             &socket,
