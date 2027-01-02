@@ -11,7 +11,17 @@ description = "Per-host Matrix E2E daemon for safehouse — owns one device, key
 # without libsqlite3-dev on Linux (see README "Running it" > Prerequisites).
 matrix-sdk = { workspace = true, default-features = true, features = ["bundled-sqlite"] }
 matrix-sdk-store-encryption = { workspace = true }
-tokio = { workspace = true }
+# "process" + "io-util" are for the optional local transcriber (#200,
+# src/transcribe.rs): it pipes decrypted voice-note audio into a configured
+# local subprocess over stdin. The shared "time" feature bounds that subprocess
+# (and the media download) with `tokio::time::timeout`, the same primitive the
+# sync-loop backoff already relies on.
+tokio = { workspace = true, features = [
+    "rt-multi-thread",
+    "signal",
+    "process",
+    "io-util",
+] }
 anyhow = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
