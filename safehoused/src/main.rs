@@ -4573,7 +4573,7 @@ mod catch_up_tests {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
     use super::*;
-    use crate::test_support::Scratch;
+    use crate::test_support::{connect_when_bound, Scratch};
 
     include!("voice_queue_tests.rs");
     include!("leave_tests.rs");
@@ -6527,15 +6527,7 @@ mod catch_up_tests {
         let answer = Duration::from_secs(10);
         let mut agents = Vec::new();
         for persona in personas() {
-            let stream = loop {
-                match tokio::net::UnixStream::connect(&socket).await {
-                    Ok(stream) => break stream,
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                        tokio::task::yield_now().await
-                    }
-                    Err(err) => panic!("connect: {err}"),
-                }
-            };
+            let stream = connect_when_bound(&socket).await;
             let mut agent = BufReader::new(stream);
             let hello = format!("{}\n", json!({"op": "hello", "persona": persona}));
             agent.write_all(hello.as_bytes()).await.expect("hello");
