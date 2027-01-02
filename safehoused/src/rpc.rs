@@ -1392,6 +1392,14 @@ async fn handle_op(
                     .to_raw_any(),
                 );
             }
+            if let Some(parent) = &parent {
+                // Include the new room's half of the link at creation (#768).
+                // Only the Space's half needs the new room id.
+                request.initial_state.push(
+                    InitialStateEvent::new(parent.room_id().to_owned(), space_parent(client)?)
+                        .to_raw_any(),
+                );
+            }
             if let Some(invites) = invites {
                 for user in invites {
                     let user = user
@@ -1414,7 +1422,7 @@ async fn handle_op(
                 // #303: from here the room exists, so a failed link must not
                 // answer with a bare error. That reads as "nothing was made",
                 // and retrying the create makes a second room with this name.
-                if let Err(err) = link_room_to_space(client, parent, &room).await {
+                if let Err(err) = write_space_child(client, parent, &room).await {
                     return Ok(unlinked_room_reply(reply, &err));
                 }
             }
@@ -1487,13 +1495,14 @@ async fn handle_op(
                 space.room_id().as_str()
             );
             let room = requested_room(client, &req, "room").context("resolving `room`")?;
-            // Idempotent: only skip the write when *both* halves are already
-            // present. A half-link (one side written, the other lost to a
-            // mid-write crash) reports `false` and is repaired by re-running the
-            // overwrite-idempotent link — retrying must never error or duplicate.
+            // State is keyed by (type, state_key), so rewriting both events
+            // repairs either missing half without duplicating the other.
             let already = space_child_fully_linked(&space, &room).await?;
             if !already {
-                link_room_to_space(client, &space, &room).await?;
+                write_space_child(client, &space, &room).await?;
+                room.send_state_event_for_key(space.room_id(), space_parent(client)?)
+                    .await
+                    .context("writing m.space.parent in the child room")?;
             }
             Ok(json!({
                 "ok": true,
@@ -2591,37 +2600,29 @@ fn own_server_name(client: &Client) -> Result<OwnedServerName> {
         .to_owned())
 }
 
-/// Link `child` under `space` by writing both halves of the reciprocal
-/// `m.space` relationship (spec §m.space.child / §m.space.parent): the
-/// `m.space.child` in the space keyed by the child's id, and the
-/// `m.space.parent` in the child keyed by the space's id. State events are
-/// keyed by (type, state_key), so re-writing is inherently idempotent — no
-/// duplicate rows, just an overwrite with identical content.
-async fn link_room_to_space(client: &Client, space: &Room, child: &Room) -> Result<()> {
+/// The child's `m.space.parent` content, shared by creation and repair.
+fn space_parent(client: &Client) -> Result<SpaceParentEventContent> {
+    let mut parent = SpaceParentEventContent::new(vec![own_server_name(client)?]);
+    parent.canonical = true;
+    Ok(parent)
+}
+
+/// Write the reciprocal link in the Space, keyed by the child's id.
+async fn write_space_child(client: &Client, space: &Room, child: &Room) -> Result<()> {
     let via = vec![own_server_name(client)?];
     space
-        .send_state_event_for_key(child.room_id(), SpaceChildEventContent::new(via.clone()))
+        .send_state_event_for_key(child.room_id(), SpaceChildEventContent::new(via))
         .await
         .context("writing m.space.child in the space")?;
-    let mut parent = SpaceParentEventContent::new(via);
-    parent.canonical = true; // the only parent we set, so it's canonical
-    child
-        .send_state_event_for_key(space.room_id(), parent)
-        .await
-        .context("writing m.space.parent in the child room")?;
     Ok(())
 }
 
-/// `create_room`'s reply when the room was created and set up but linking it
-/// under its parent Space failed (#303): `created` is the reply a clean create
-/// would have sent, so the caller still gets `room_id` and `parent_space` (the
-/// Space the request resolved to, not yet a confirmed parent).
+/// #303: the room already names its parent, but writing `m.space.child` in
+/// the Space failed. Keep `room_id` and `parent_space` from the success reply
+/// so the caller can finish the link with `add_to_space` before the next sync.
 ///
-/// It stays `ok: false`, because the caller asked for a linked room and does
-/// not have one; `partial` tells it apart from a create that made nothing.
-/// `link_error` names the half that failed. The remedy is `add_to_space` with
-/// the two ids, which repairs a half-written link (`space_child_fully_linked`)
-/// and addresses the room by id, so it needs no sync to have named it first.
+/// The link is incomplete, so the reply still has `ok: false`. `partial`
+/// distinguishes this from a create that made nothing.
 fn unlinked_room_reply(mut created: Value, link_error: &anyhow::Error) -> Value {
     let link_error = format!("{link_error:#}");
     let error = format!(
@@ -2641,11 +2642,7 @@ fn unlinked_room_reply(mut created: Value, link_error: &anyhow::Error) -> Value 
 /// Whether `space` and `child` already advertise *both* halves of the
 /// reciprocal `m.space` link — the child-side `m.space.child` in the space and
 /// the parent-side `m.space.parent` in the child, each with a non-empty `via`.
-/// This is the idempotency guard for `add_to_space`: only a *full* link short-
-/// circuits the write. A half-link (one side written, the other missing because
-/// a crash landed between the two `send_state_event_for_key` calls) reports
-/// `false`, so the caller re-runs the overwrite-idempotent link and repairs the
-/// missing half rather than skipping it.
+/// `add_to_space` can skip both writes only if the link is complete.
 async fn space_child_fully_linked(space: &Room, child: &Room) -> Result<bool> {
     let child_side = space
         .get_state_event_static_for_key::<SpaceChildEventContent, _>(child.room_id())
@@ -7093,9 +7090,8 @@ mod tests {
     struct FakeSpaceState {
         /// Refuse `createRoom` itself.
         fail_create: bool,
-        /// How many `m.space.parent` writes (the second half of a link) to
-        /// refuse before accepting one.
-        fail_parent_writes: usize,
+        /// Refuse the first attempt to link the new room from the Space.
+        fail_child_write: bool,
         /// Accepted state: `(room, type, state_key)` to `(event id, content)`.
         state: std::collections::BTreeMap<(String, String, String), (String, Value)>,
         next_event: usize,
@@ -7217,9 +7213,9 @@ mod tests {
                             Some(content) => (200, content.clone()),
                             None => (404, json!({"errcode": "M_NOT_FOUND", "error": "not found"})),
                         }),
-                        "PUT" if kind == "m.space.parent" && self.fail_parent_writes > 0 => {
-                            self.fail_parent_writes -= 1;
-                            refused("m.space.parent")
+                        "PUT" if kind == "m.space.child" && self.fail_child_write => {
+                            self.fail_child_write = false;
+                            refused("m.space.child")
                         }
                         "PUT" => {
                             let event_id = self.put(room, kind, key, body.clone());
@@ -8324,14 +8320,13 @@ mod tests {
         )
     }
 
-    /// #303: the room is created and set up, then the second half of the
-    /// Space link is refused. The reply is still an error, but it carries what
-    /// the caller needs to finish the link with `add_to_space` rather than
-    /// create the room a second time.
+    /// #303: the new room names its parent, but the Space refuses the child.
+    /// The error carries the ids the caller needs to finish the link with
+    /// `add_to_space` without creating a second room.
     #[tokio::test]
     async fn create_room_reports_the_created_room_when_the_space_link_fails() {
         let hs = FakeHomeserver::with_space(FakeSpaceState {
-            fail_parent_writes: 1,
+            fail_child_write: true,
             ..FakeSpaceState::new()
         })
         .await;
@@ -8356,7 +8351,7 @@ mod tests {
             })
         );
         assert!(
-            link_error.contains("writing m.space.parent in the child room"),
+            link_error.contains("writing m.space.child in the space"),
             "{failed}"
         );
         assert!(
@@ -8366,11 +8361,11 @@ mod tests {
                 && error.contains(FAKE_SPACE),
             "{failed}"
         );
-        // The room was fully set up, and only the first half of the link landed.
+        // Both encryption and the parent were part of creation.
         assert!(hs
             .space_state(FAKE_CHILD, "m.room.encryption", "")
             .is_some());
-        assert_eq!(link_halves(&hs), (json!(["example.org"]), Value::Null));
+        assert_eq!(link_halves(&hs), (Value::Null, json!(["example.org"])));
 
         // The repair the reply points at, with the ids it returned.
         send(
@@ -8406,6 +8401,39 @@ mod tests {
         assert_eq!(creates.len(), 1, "{creates:?}");
     }
 
+    #[tokio::test]
+    async fn add_to_space_repairs_a_missing_parent_in_an_existing_room() {
+        let mut state = FakeSpaceState::new();
+        state.put(
+            FAKE_CHILD,
+            "m.room.member",
+            FAKE_BOT,
+            json!({"membership": "join"}),
+        );
+        state.put(
+            FAKE_SPACE,
+            "m.space.child",
+            FAKE_CHILD,
+            json!({"via": ["example.org"]}),
+        );
+        let hs = FakeHomeserver::with_space(state).await;
+        let (mut write, mut read) = spawn_live_conn(&hs).await;
+        assert_eq!(link_halves(&hs), (json!(["example.org"]), Value::Null));
+
+        let reply = ask(
+            &mut write,
+            &mut read,
+            json!({"op": "add_to_space", "space": FAKE_SPACE, "room": FAKE_CHILD}),
+        )
+        .await;
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(reply["already_linked"], false);
+        assert_eq!(
+            hs.space_state(FAKE_CHILD, "m.space.parent", FAKE_SPACE),
+            Some(json!({"via": ["example.org"], "canonical": true}))
+        );
+    }
+
     /// #303: when the homeserver refuses the room itself there is nothing to
     /// link or repair, and the reply must not read as though a room existed.
     #[tokio::test]
@@ -8425,30 +8453,46 @@ mod tests {
         assert_eq!(link_halves(&hs), (Value::Null, Value::Null));
     }
 
-    /// #303 leaves a create that links cleanly exactly as it was.
+    /// #768: only the Space's half needs a write after creation, even when
+    /// the new room is itself a Space. Keep the success reply unchanged.
     #[tokio::test]
     async fn create_room_under_a_space_links_both_halves_and_keeps_its_reply() {
-        let hs = FakeHomeserver::with_space(FakeSpaceState::new()).await;
-        let (mut write, mut read) = spawn_live_conn(&hs).await;
-
-        send(&mut write, create_under_space()).await;
-        assert_eq!(
-            recv(&mut read).await,
-            json!({
-                "ok": true,
-                "id": 1,
-                "room_id": FAKE_CHILD,
-                "name": "ops",
-                "type": "room",
-                "parent_space": FAKE_SPACE,
-            })
-        );
-        assert_eq!(
-            link_halves(&hs),
-            (json!(["example.org"]), json!(["example.org"]))
-        );
-        let creates = hs.requests_matching("POST", "/createRoom");
-        assert_eq!(creates.len(), 1, "{creates:?}");
+        for (space, kind) in [(false, "room"), (true, "space")] {
+            let hs = FakeHomeserver::with_space(FakeSpaceState::new()).await;
+            let (mut write, mut read) = spawn_live_conn(&hs).await;
+            let mut req = create_under_space();
+            req["space"] = json!(space);
+            assert_eq!(
+                ask(&mut write, &mut read, req).await,
+                json!({
+                    "ok": true,
+                    "id": 1,
+                    "room_id": FAKE_CHILD,
+                    "name": "ops",
+                    "type": kind,
+                    "parent_space": FAKE_SPACE,
+                })
+            );
+            let creates = hs.requests_matching("POST", "/createRoom");
+            assert_eq!(creates.len(), 1, "{creates:?}");
+            let parent = json!({
+                "type": "m.space.parent",
+                "state_key": FAKE_SPACE,
+                "content": {"via": ["example.org"], "canonical": true},
+            });
+            assert!(creates[0].body["initial_state"]
+                .as_array()
+                .unwrap()
+                .contains(&parent));
+            assert!(hs
+                .requests_matching("PUT", "/state/m.space.parent")
+                .is_empty());
+            assert_eq!(hs.requests_matching("PUT", "/state/m.space.child").len(), 1);
+            assert_eq!(
+                link_halves(&hs),
+                (json!(["example.org"]), json!(["example.org"]))
+            );
+        }
     }
 
     #[tokio::test]
