@@ -81,16 +81,16 @@ See `decisions.md` for all nineteen (D1–D19) with rationale. The load-bearing 
     on the inode), so one left behind by a crash is not a stale lock.
 11. **Don't call `Room::leave()` (#760).** In matrix-sdk 0.19 it also leaves every predecessor of
     the room, so leaving an upgraded room took the daemon out of the older one as well.
-    `leave::leave_and_forget` sends the one `/leave` itself and `leave::mark_left` moves that room
-    to `Left` in the store; boot cleanup (`reconcile_left_rooms`) uses `mark_left` alone and sends
-    nothing. Moving a room to `Left` must also delete its invite marker — the SDK's record of
-    whose invite the daemon accepted, which lets that user supply the room's older keys for a
-    day. The SDK's call for that is private, so `leave::InviteMarkers` deletes the row through a
-    second handle on the crypto store, opened on first need with the store passphrase.
-    The SDK writes that row and the room's state under a lock it keeps private, so anything that
-    joins or leaves a room holds `leave::lock_room` from its request until the store is updated.
-    That `/leave` also turns off the client's retries: the SDK's default resends it after a 429, a
-    5xx or any `M_LIMIT_EXCEEDED`.
+    `leave::leave_and_forget` sends one `/leave` with retries disabled. The SDK's defaults retry
+    a 429, a 5xx or any `M_LIMIT_EXCEEDED`. Boot cleanup (`reconcile_left_rooms`) calls only
+    `leave::mark_left` and sends nothing.
+    Moving a room to `Left` must clear the SDK's record of whose invite the daemon accepted.
+    That record lets the inviter supply the room's older keys for a day. `leave::InviteMarkers`
+    clears it through the crypto store shared with the client.
+    Joins and leaves hold `leave::lock_room` from the request through the store update. Sync can
+    still save a new invitation during either `/leave` or `/forget`. Both `mark_left` and the
+    state store in `matrix_store.rs` check for it under the SDK's lock. The queued join needs
+    those member events to identify the new inviter, and boot needs them to retry a failed join.
 
 ## Recommended first moves (in order)
 
