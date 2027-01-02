@@ -39,17 +39,14 @@ set -euo pipefail
 if [ -t 1 ]; then
 	C_BOLD=$(printf '\033[1m')
 	C_BLUE=$(printf '\033[34m')
-	C_GREEN=$(printf '\033[32m')
 	C_RESET=$(printf '\033[0m')
 else
 	C_BOLD=""
 	C_BLUE=""
-	C_GREEN=""
 	C_RESET=""
 fi
 
 step() { printf '%s==>%s %s\n' "$C_BLUE$C_BOLD" "$C_RESET" "$*"; }
-ok() { printf '%s ok %s %s\n' "$C_GREEN" "$C_RESET" "$*"; }
 die() {
 	printf 'fail: %s\n' "$*" >&2
 	exit 1
@@ -103,6 +100,6 @@ unset SAFEHOUSE_ADMIN_PASSWORD PROVISION_ADMIN_PASSWORD
 
 [ "$STATUS" -eq 0 ] || die "deactivation failed — see output above."
 
-printf '\n'
-ok "done — the account is deactivated. If it did not already leave the fleet room as part of"
-ok "deactivation, remove it from the room's member list by hand."
+# Nothing is added on success: the provisioner's summary above says whether the
+# server acknowledged the command. Its zero exit alone does not — a missing or
+# ambiguous reply exits zero too.

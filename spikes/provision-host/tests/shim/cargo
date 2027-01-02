@@ -1,0 +1,8 @@
+#!/bin/sh
+# Stands in for cargo when reply_correlation.rs runs scripts/deprovision-host.sh:
+# the wrapper's one Cargo call runs the binary under test, without a build.
+[ "$*" = "run --quiet -p provision-host -- deactivate" ] || {
+	echo "unexpected cargo call: $*" >&2
+	exit 64
+}
+exec "$PROVISION_HOST_BIN" deactivate
