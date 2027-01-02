@@ -56,7 +56,7 @@ use matrix_sdk::{
     },
     Client, Error as MatrixError, Room, RoomState,
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, value::RawValue, Value};
 
 use crate::{
@@ -2052,9 +2052,8 @@ async fn transcribe_audio_body(
     let outcome = match ready {
         Some(outcome) => outcome,
         None => {
-            let audio_content = content.clone();
             transcriber
-                .transcribe(&note, || fetch_audio(client.clone(), audio_content))
+                .transcribe(&note, || fetch_audio(client.clone(), &*content))
                 .await
         }
     };
@@ -2091,10 +2090,17 @@ async fn transcribe_audio_body(
 /// `use_cache: false`: the media store would otherwise persist decrypted
 /// voice-note audio on disk for a one-shot read. The transcript is the
 /// artifact worth keeping; the plaintext audio is not.
-async fn fetch_audio(client: Client, content: Value) -> std::result::Result<Vec<u8>, String> {
+///
+/// `content` is a `Value` or a `&Value`. The live path still needs its
+/// content afterwards and lends it; the queue and the backfill give theirs
+/// up, so it is freed by the parse rather than held through the download.
+async fn fetch_audio<'de, D>(client: Client, content: D) -> std::result::Result<Vec<u8>, String>
+where
+    D: Deserializer<'de, Error = serde_json::Error>,
+{
     // Only the media needs a typed parse. Mentions and relations don't
     // affect the download, even on an edited note.
-    let msgtype: MessageType = serde_json::from_value(content)
+    let msgtype = MessageType::deserialize(content)
         .map_err(|err| format!("the event content is not a message: {err}"))?;
     let MessageType::Audio(audio) = &msgtype else {
         return Err("the event is not m.audio".to_owned());
@@ -4453,6 +4459,9 @@ mod live_transcript_tests {
         let body = content["body"].as_str().unwrap().to_owned();
         assert!(body.contains("voice-message-recording.ogg"), "{body}");
         assert!(body.contains("transcription failed"), "{body}");
+        // The lent content parsed: it was the download that failed.
+        assert!(!body.contains("the event content is not"), "{body}");
+        assert!(!body.contains("the event is not"), "{body}");
         assert_eq!(voice.stored(VOICE_ID).await, None);
     }
 
@@ -4524,6 +4533,43 @@ mod live_transcript_tests {
              {max_seconds}/{max_millis} placeholder to trim with) voice-message-recording.ogg"
         );
         assert_eq!(voice.stored(VOICE_ID).await.as_deref(), Some(body.as_str()));
+    }
+
+    /// #894: the live path lends the content to the media parse. It used to
+    /// copy all of it, unused extension data included, even for a note it
+    /// then skipped without a download.
+    #[tokio::test]
+    async fn a_live_note_is_not_copied_for_a_download_that_is_skipped() {
+        const EXTENSION_STRINGS: usize = 4_096;
+
+        let client = offline_client().await;
+        let voice = live_voice_notes(&client, None);
+        let mut content = audio_content(600_250);
+        content["org.example.extension"] = json!(vec!["unused"; EXTENSION_STRINGS]);
+        let extension = content["org.example.extension"].clone();
+
+        let before = test_support::allocations();
+        let posted = transcribe_audio_body(
+            Some(&voice),
+            &client,
+            VOICE_ID,
+            "!r:example.org",
+            &mut content,
+            None,
+        )
+        .await;
+        let allocations = test_support::allocations() - before;
+
+        assert!(posted.is_none());
+        // A copy makes at least one request per string.
+        assert!(
+            allocations < EXTENSION_STRINGS,
+            "{allocations} allocator requests: the content was copied"
+        );
+        let body = content["body"].as_str().unwrap();
+        assert!(body.contains("max_seconds"), "{body}");
+        assert_eq!(voice.stored(VOICE_ID).await.as_deref(), Some(body));
+        assert_eq!(content["org.example.extension"], extension);
     }
 
     #[tokio::test]
