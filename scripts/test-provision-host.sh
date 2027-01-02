@@ -511,4 +511,14 @@ args_case bash "$WRAPPER" --user retired-bot
 not_called "$label"
 pass "$label: --user is not an onboarding option"
 
+# Bash's nocasematch lets the parser's case arm take --User as --user. It must
+# be refused all the same, not read and ignored while onboarding goes ahead.
+label="bash -O nocasematch provision-host.sh --host studio --User retired-bot"
+args_case bash -O nocasematch "$WRAPPER" --host studio --User retired-bot
+[ "$(cat "$CASE/status")" != 0 ] || { show_args; fail "$label: the wrapper succeeded"; }
+[ "$(cat "$CASE/stderr")" = "fail: unknown argument: --User (try --help)" ] ||
+	{ show_args; fail "$label: --User was not refused as an unknown argument"; }
+not_called "$label"
+pass "$label: refused before cargo"
+
 echo "all provision-host.sh and deprovision-host.sh tests passed"

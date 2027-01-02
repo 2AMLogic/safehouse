@@ -14,12 +14,12 @@
 # The sourcing wrapper defines `usage` (prints its own help, exits 0) and
 # `die` (prints to stderr, exits non-zero) before calling parse_host_args.
 
-# parse_host_args OPTIONS [ARGUMENT...]
+# parse_host_args ALLOW_USER [ARGUMENT...]
 #
-# Reads a wrapper's command line into HOST and USER_OVERRIDE. OPTIONS is the
-# value-taking options that wrapper accepts, separated by spaces: "--host" for
-# onboarding, "--host --user" for teardown. Where --user is not accepted it is
-# an unknown argument, like any other word.
+# Reads a wrapper's command line into HOST and USER_OVERRIDE. --host is always
+# accepted. ALLOW_USER says whether --user is too: "no" for onboarding, "yes"
+# for teardown. Anything but "yes" makes --user an unknown argument, like any
+# other word.
 #
 # An option that is not given leaves its variable empty, whatever the
 # environment held, and a repeated one keeps its last value. -h or --help
@@ -29,7 +29,7 @@
 #
 # shellcheck disable=SC2034 # HOST and USER_OVERRIDE are read by the wrapper
 parse_host_args() {
-	local accepted=" $1 "
+	local allow_user=$1
 	shift
 	HOST=""
 	USER_OVERRIDE=""
@@ -37,10 +37,10 @@ parse_host_args() {
 		case "$1" in
 		-h | --help) usage ;;
 		--host | --user)
-			case "$accepted" in
-			*" $1 "*) ;;
-			*) die "unknown argument: $1 (try --help)" ;;
-			esac
+			# [[ ]] matches --user as the case above does, nocasematch included.
+			if [[ "$1" == --user ]] && [ "$allow_user" != yes ]; then
+				die "unknown argument: $1 (try --help)"
+			fi
 			[ -n "${2:-}" ] || die "$1 requires a value"
 			case "$2" in
 			-h | --help)

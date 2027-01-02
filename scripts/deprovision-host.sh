@@ -71,7 +71,7 @@ REPO_ROOT=$(unset CDPATH; cd -P -- "$SCRIPT_DIR/.." && pwd)
 # (issue #711), which sets HOST and USER_OVERRIDE.
 # shellcheck source-path=SCRIPTDIR source=host-args.sh
 . "$SCRIPT_DIR/host-args.sh"
-parse_host_args "--host --user" "$@"
+parse_host_args yes "$@"
 [ -n "$HOST" ] || [ -n "$USER_OVERRIDE" ] || die "one of --host <name> or --user <bot-login> is required"
 
 command -v cargo >/dev/null 2>&1 ||
