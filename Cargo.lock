@@ -2941,6 +2941,7 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "futures-util",
+ "hashlink",
  "libc",
  "matrix-sdk",
  "matrix-sdk-crypto",
