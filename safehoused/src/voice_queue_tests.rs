@@ -9,9 +9,14 @@ struct Gate {
     dir: test_support::Scratch,
     /// Whether each transcript is also posted to the room as a notice.
     post_transcript: bool,
+    /// The exported transcript store key; see [`Self::cipher`].
+    cipher: Vec<u8>,
 }
 
 impl Gate {
+    /// Seals the exported transcript store key. Any 32 bytes will do.
+    const EXPORT_KEY: [u8; 32] = [0; 32];
+
     /// The directory is the script's `$1` and, from the `cd` on, where its
     /// three markers are; it is never spliced into the text (#688). Pasted in
     /// unquoted, a directory with a space in its path split every filename:
@@ -30,6 +35,9 @@ impl Gate {
         Gate {
             dir: test_support::Scratch::new(name),
             post_transcript: true,
+            cipher: StoreCipher::new()
+                .and_then(|cipher| cipher.export_with_key(&Self::EXPORT_KEY))
+                .expect("transcript store key"),
         }
     }
 
@@ -39,6 +47,14 @@ impl Gate {
             post_transcript: false,
             ..Gate::new(name)
         }
+    }
+
+    /// The transcript store key, the same at every start, so a restarted
+    /// daemon reads what the last one stored. Opening the store with a
+    /// passphrase would run PBKDF2 each time, over a second in a test build
+    /// (#730); a test in `transcripts.rs` covers that reopen from disk.
+    fn cipher(&self) -> StoreCipher {
+        StoreCipher::import_with_key(&Self::EXPORT_KEY, &self.cipher).expect("transcript store key")
     }
 
     /// Where the markers are, and where the daemon's state goes.
@@ -356,7 +372,7 @@ async fn a_note_holds_up_its_own_room_only() {
 /// mailbox got. The job is run as `run_backfill` runs it.
 #[tokio::test]
 async fn a_read_during_a_live_transcription_does_not_transcribe_the_note_again() {
-    let (hs, dir, gate, mut daemon) = voice_daemon("safehoused-voice-read-live").await;
+    let (hs, gate, mut daemon) = voice_daemon("safehoused-voice-read-live").await;
     let audio = note("$note");
     hs.post(audio.clone());
     daemon.sync_until_caught_up(&hs).await;
@@ -410,7 +426,7 @@ async fn a_read_during_a_live_transcription_does_not_transcribe_the_note_again()
     assert_eq!(row["attachment"]["name"], "voice.ogg");
     let queue = daemon.backfill.as_mut().unwrap();
     assert!(queue.try_recv().is_err(), "a delivered note was queued again");
-    finish(daemon, &gate, &dir);
+    gate.finish(daemon);
 }
 
 /// The wait after a failed sync is far longer than the test, so the note can
@@ -766,6 +782,18 @@ async fn notes_waiting_in_two_rooms_are_both_transcribed() {
 }
 
 #[tokio::test]
+async fn a_note_with_a_malformed_mention_is_transcribed_and_delivered() {
+    let (hs, gate, mut daemon) = voice_daemon("safehoused-voice-mention").await;
+    let mut audio = note("$note");
+    audio["content"]["m.mentions"] = json!({"user_ids": ["robb"]});
+    hs.post(audio);
+    gate.release();
+    daemon.sync_until_mail(1).await;
+    assert_eq!(daemon.bodies().await, pairs(&[("$note", HEARD)]));
+    gate.finish(daemon);
+}
+
+#[tokio::test]
 async fn queued_audio_keeps_the_edit_and_rechecks_for_stored_transcripts() {
     let (hs, gate, mut daemon) = voice_daemon("safehoused-voice-edit").await;
     let mut edit = note("$edit");
@@ -822,8 +850,7 @@ async fn queued_audio_keeps_the_edit_and_rechecks_for_stored_transcripts() {
 }
 
 /// An edited note at the size cap is downloaded, where one over it (above)
-/// is not. The download parses the corrected content as a message, which an
-/// edit is only while its `m.new_content` is still in it.
+/// is not. The download uses the outer audio source.
 #[tokio::test]
 async fn an_edited_note_within_the_size_cap_is_transcribed_in_order() {
     let (hs, gate, mut daemon) = voice_daemon("safehoused-voice-edit-heard").await;
@@ -844,6 +871,46 @@ async fn an_edited_note_within_the_size_cap_is_transcribed_in_order() {
         daemon.bodies().await,
         pairs(&[("$edit", HEARD), ("$after", "after")])
     );
+    gate.finish(daemon);
+}
+
+/// #707: the duration cap is exact for a note that waits in the queue. One
+/// 250 ms over it reads 10:00 like one exactly at it, but is delivered as its
+/// file name and the reason, with no download, no transcriber run and no post
+/// to the room. The command here has no placeholder to trim with.
+#[tokio::test]
+async fn a_queued_note_just_over_the_duration_cap_is_not_downloaded() {
+    let (hs, gate, mut daemon) = voice_daemon("safehoused-voice-over-cap").await;
+    let mut over = note("$over");
+    over["content"]["info"] = json!({"duration": 600_250});
+    hs.post(over.clone());
+    // The gate stays shut: a transcriber run would hold the note here.
+    daemon.sync_until_mail(1).await;
+    let skipped = "🎙 (audio, 10:00 — not transcribed: 10:00.250 is longer than the 10:00 \
+                   transcribe.max_seconds cap, and transcribe.command has no \
+                   {max_seconds}/{max_millis} placeholder to trim with) voice.ogg";
+    // History reuses the final skip and keeps the original attachment name.
+    daemon.assert_note_attachment(&over, "voice.ogg").await;
+    assert_eq!(daemon.bodies().await, pairs(&[("$over", skipped)]));
+    let queue = daemon.backfill.as_mut().unwrap();
+    assert!(queue.try_recv().is_err(), "a skipped note was queued again");
+    {
+        let log = hs.log.lock().unwrap();
+        assert_eq!((log.downloads, log.sends), (0, 0));
+    }
+
+    let mut at = note("$at");
+    at["content"]["info"] = json!({"duration": 600_000});
+    hs.post(at);
+    daemon.sync_until_caught_up(&hs).await;
+    assert!(daemon.bodies().await.is_empty());
+    gate.release();
+    daemon.sync_until_mail(1).await;
+    assert_eq!(
+        daemon.bodies().await,
+        pairs(&[("$at", "🎙 (audio, 10:00) words")])
+    );
+    assert_eq!(hs.log.lock().unwrap().downloads, 1);
     gate.finish(daemon);
 }
 

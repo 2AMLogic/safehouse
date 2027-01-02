@@ -339,13 +339,19 @@ broadcast persona sees the same `matrix` as a directly-addressed one. Every key 
 
 | key | type | source |
 | --- | --- | --- |
-| `mentions` | array of Matrix user ids | `m.mentions.user_ids` |
+| `mentions` | array of strings | String entries of `m.mentions.user_ids` as sent, without validating the user ids |
 | `formatted_body` | string (HTML) | `formatted_body` when `format == "org.matrix.custom.html"`; carries `https://matrix.to/#/<mxid>` pills. Omitted on events that embed a safehouse envelope |
 | `in_reply_to` | event id | `m.relates_to.m.in_reply_to.event_id` for a genuine reply (the `is_falling_back: true` pointer on thread messages is not a reply) |
 | `thread_root` | event id | `m.relates_to` with `rel_type: m.thread` |
 | `replaces` | event id | `m.relates_to` with `rel_type: m.replace`, on a human's edit only (§5.4): the event the edit replaces, as its sender claims |
 | `sender_display_name` | string | the sender's display name from locally stored room-member state; omitted if unresolved |
 | `joined_members` | integer | the room's joined-member count from the SDK's cached room summary as of the last processed sync (not a live homeserver query). `2` means a direct room |
+| `attachment` | object | `msgtype`, `name` and optional `mimetype` and `size` for an image, file, video or audio message |
+
+Delivery requires valid sender and event ids and string `msgtype` and `body` fields. The daemon
+reads optional metadata on a best-effort basis. A malformed mention or reply can still accompany
+a delivered message. An `attachment` can describe an image or file even when the sender omitted
+the media source and `fetch_media` cannot download it.
 
 A mention names the daemon's Matrix **user**, not a persona; with several local personas the daemon
 cannot tell which was meant, so it passes the facts through and the agent decides (D16). Because
