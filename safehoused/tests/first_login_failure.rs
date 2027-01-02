@@ -18,13 +18,14 @@ mod common;
 mod refused;
 #[path = "../src/test_support/scratch_dir.rs"]
 mod scratch_dir;
+use scratch_dir::Scratch;
 
 use std::{
     collections::BTreeMap,
     convert::Infallible,
     fs::{self, File},
     io::ErrorKind,
-    path::{Path, PathBuf},
+    path::Path,
     process::Stdio,
     time::{Duration, Instant},
 };
@@ -49,21 +50,6 @@ const COLD_START: &str = "cold start, new device";
 
 /// The stub's answer to a login it refuses.
 const REFUSAL: &str = "Invalid username or password";
-
-/// A scratch directory of the test's own, removed when the test ends.
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn new() -> Self {
-        Self(scratch_dir::tempdir("safehoused-first-login"))
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 
 /// A loopback homeserver that knows two endpoints: the version list the SDK
 /// asks for first, and the password login. Anything else is a 404.
@@ -241,8 +227,8 @@ fn files(dir: &Path) -> BTreeMap<String, Vec<u8>> {
 
 #[tokio::test]
 async fn a_failed_first_login_does_not_block_the_next_start() {
-    let scratch = Scratch::new();
-    let dir = &scratch.0;
+    let scratch = Scratch::new("safehoused-first-login");
+    let dir = scratch.path();
     let state_dir = dir.join("state");
     fs::create_dir(&state_dir).unwrap();
     let store = state_dir.join("store");
@@ -339,8 +325,8 @@ async fn a_failed_first_login_does_not_block_the_next_start() {
 
 #[tokio::test]
 async fn a_login_whose_session_cannot_be_saved_leaves_no_store_either() {
-    let scratch = Scratch::new();
-    let dir = &scratch.0;
+    let scratch = Scratch::new("safehoused-first-login");
+    let dir = scratch.path();
     let state_dir = dir.join("state");
     fs::create_dir(&state_dir).unwrap();
     let store = state_dir.join("store");
@@ -387,8 +373,8 @@ async fn a_login_whose_session_cannot_be_saved_leaves_no_store_either() {
 
 #[tokio::test]
 async fn a_store_path_the_start_did_not_create_is_not_removed() {
-    let scratch = Scratch::new();
-    let dir = &scratch.0;
+    let scratch = Scratch::new("safehoused-first-login");
+    let dir = scratch.path();
     // Both the quote and the literal backslash must survive the TOML round trip.
     let state_dir = dir.join(r#"state"\t"#);
     fs::create_dir(&state_dir).unwrap();

@@ -36,15 +36,15 @@ const SAFEHOUSED: &str = env!("CARGO_BIN_EXE_safehoused");
 /// failure case.
 const EXIT_DEADLINE: Duration = Duration::from_secs(60);
 
-/// The daemon's own scratch directory functions, compiled from the same file
-/// its unit fixtures take them from. `tempdir` gives a directory under the OS
-/// temp dir that this process made, under a name nothing else has — never one
-/// that was already there.
+/// The daemon's own scratch directory guard, compiled from the same file its
+/// unit fixtures take it from: a directory under the OS temp dir that this
+/// process made, under a name nothing else has — never one that was already
+/// there — removed when the guard drops.
 #[path = "../src/test_support/scratch_dir.rs"]
 mod scratch_dir;
-use scratch_dir::tempdir;
+use scratch_dir::Scratch;
 
-/// The prefix [`tempdir`] gives this suite's scratch directories.
+/// The prefix [`Scratch::new`] gives this suite's scratch directories.
 const SCRATCH: &str = "safehoused-state-dir-lock";
 
 /// Hold the state directory the way a running `safehoused` does.
@@ -95,7 +95,8 @@ fn entries(dir: &Path) -> BTreeSet<String> {
 
 #[test]
 fn a_start_against_a_held_state_dir_exits_before_touching_anything() {
-    let dir = tempdir(SCRATCH);
+    let scratch = Scratch::new(SCRATCH);
+    let dir = scratch.path();
     let state_dir = dir.join("state");
     fs::create_dir_all(&state_dir).unwrap();
     fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o775)).unwrap();
@@ -111,7 +112,7 @@ fn a_start_against_a_held_state_dir_exits_before_touching_anything() {
     let homeserver = TcpListener::bind("127.0.0.1:0").unwrap();
     homeserver.set_nonblocking(true).unwrap();
     let config = write_config(
-        &dir,
+        dir,
         &state_dir,
         &format!("http://{}", homeserver.local_addr().unwrap()),
     );
@@ -171,16 +172,15 @@ fn a_start_against_a_held_state_dir_exits_before_touching_anything() {
     );
 
     assert_eq!(mode(&state_dir), 0o700);
-
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
 fn print_config_and_schema_version_take_no_lock() {
-    let dir = tempdir(SCRATCH);
+    let scratch = Scratch::new(SCRATCH);
+    let dir = scratch.path();
     let state_dir = dir.join("state");
     fs::create_dir_all(&state_dir).unwrap();
-    let config = write_config(&dir, &state_dir, "http://127.0.0.1:1");
+    let config = write_config(dir, &state_dir, "http://127.0.0.1:1");
     let _held = hold(&state_dir);
 
     // Both are meant to be run next to a live daemon: the installer asks a
@@ -203,12 +203,10 @@ fn print_config_and_schema_version_take_no_lock() {
     // And neither leaves a lock file behind in a directory no daemon has
     // started in yet.
     let fresh = dir.join("fresh");
-    let config = write_config(&dir, &fresh, "http://127.0.0.1:1");
+    let config = write_config(dir, &fresh, "http://127.0.0.1:1");
     let out = safehoused(&["--print-config", config.to_str().unwrap()]);
     assert!(out.status.success());
     assert!(!fresh.exists(), "--print-config creates no state directory");
-
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 /// A first start on a fresh host — no state directory yet — with `extra`
@@ -221,13 +219,14 @@ fn print_config_and_schema_version_take_no_lock() {
 /// checked after `boot()` had logged in, synced and set up recovery, so a
 /// typo registered a device and left a session and a store behind.
 fn assert_refused_from_the_config_alone(extra: &str, names: &[&str]) {
-    let dir = tempdir(SCRATCH);
+    let scratch = Scratch::new(SCRATCH);
+    let dir = scratch.path();
     let state_dir = dir.join("state");
     // Stands in for the homeserver: any connection at all is a failure.
     let homeserver = TcpListener::bind("127.0.0.1:0").unwrap();
     homeserver.set_nonblocking(true).unwrap();
     let config = write_config_with(
-        &dir,
+        dir,
         &state_dir,
         &format!("http://{}", homeserver.local_addr().unwrap()),
         extra,
@@ -256,8 +255,6 @@ fn assert_refused_from_the_config_alone(extra: &str, names: &[&str]) {
         !state_dir.exists(),
         "an invalid config creates no state directory, lock file included; stderr: {stderr}"
     );
-
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -333,13 +330,14 @@ fn a_valid_config_using_every_optional_block_reaches_boot() {
     // let a config through when personas, [egress], [transcribe] and [tts]
     // are all valid. `boot` then stops at a store with no session.json, a
     // failure that involves no homeserver, so the test stays offline.
-    let dir = tempdir(SCRATCH);
+    let scratch = Scratch::new(SCRATCH);
+    let dir = scratch.path();
     let state_dir = dir.join("state");
     fs::create_dir_all(state_dir.join("store")).unwrap();
     let homeserver = TcpListener::bind("127.0.0.1:0").unwrap();
     homeserver.set_nonblocking(true).unwrap();
     let config = write_config_with(
-        &dir,
+        dir,
         &state_dir,
         &format!("http://{}", homeserver.local_addr().unwrap()),
         &format!(
@@ -372,8 +370,6 @@ fn a_valid_config_using_every_optional_block_reaches_boot() {
         homeserver.accept().map(|_| ()).map_err(|err| err.kind()),
         Err(ErrorKind::WouldBlock),
     );
-
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 /// The suite's scratch directories are ones it made (#745). The fixture that
@@ -390,7 +386,8 @@ fn a_valid_config_using_every_optional_block_reaches_boot() {
 #[test]
 fn the_suite_leaves_a_reused_pids_leftovers_alone() {
     const THIS_TEST: &str = "the_suite_leaves_a_reused_pids_leftovers_alone";
-    let tmp = tempdir(SCRATCH);
+    let scratch = Scratch::new(SCRATCH);
+    let tmp = scratch.path();
 
     // A pid is known only once its process exists. So the process starts out
     // as a shell that waits for a line on stdin, then `exec`s this test
@@ -399,7 +396,7 @@ fn the_suite_leaves_a_reused_pids_leftovers_alone() {
         .args(["-c", r#"read -r _go && exec "$@""#, "sh"])
         .arg(std::env::current_exe().unwrap())
         .args(["--exact", "--skip", THIS_TEST])
-        .env("TMPDIR", &tmp)
+        .env("TMPDIR", tmp)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -429,7 +426,7 @@ fn the_suite_leaves_a_reused_pids_leftovers_alone() {
     );
 
     assert_eq!(
-        entries(&tmp),
+        entries(tmp),
         (0..10).map(|n| format!("{SCRATCH}-{pid}-{n}")).collect(),
         "every leftover is still there, and the rerun removed all it made"
     );
@@ -445,6 +442,4 @@ fn the_suite_leaves_a_reused_pids_leftovers_alone() {
             contents(n)
         );
     }
-
-    fs::remove_dir_all(&tmp).unwrap();
 }

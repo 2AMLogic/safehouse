@@ -1,6 +1,6 @@
 //! Shared `#[cfg(test)]`-only helpers used by more than one module's test
 //! suite. Consolidated here so the collision-avoidance rationale in
-//! [`tempdir`] lives in exactly one place instead of drifting between
+//! [`tempdir_in`] lives in exactly one place instead of drifting between
 //! per-module copies (#105).
 
 pub(crate) mod refused;
@@ -30,10 +30,19 @@ use crate::{
 
 // In a file of their own, with no imports from the daemon, so that
 // `tests/state_dir_lock.rs` and `tests/first_login_failure.rs` can compile
-// the same file (#745, #857).
+// the same file (#745, #857). That file owns `Scratch` too; what only the
+// daemon's own tests use is here, because an item no integration test reaches
+// is dead code in its crate (#1063).
 mod scratch_dir;
-pub(crate) use scratch_dir::tempdir;
-use scratch_dir::tempdir_in;
+pub(crate) use scratch_dir::Scratch;
+use scratch_dir::{temp_root, tempdir_in};
+
+/// A fresh directory under the OS temp dir, named and made as [`tempdir_in`]
+/// does, for a test that removes it itself. [`Scratch::new`] is the same
+/// directory with an owner.
+pub(crate) fn tempdir(prefix: &str) -> PathBuf {
+    tempdir_in(&temp_root(), prefix)
+}
 
 /// Counts the calling thread's allocator requests, so a test can pin how
 /// many a piece of work makes without seeing the tests running beside it
@@ -78,55 +87,21 @@ pub(crate) fn allocations() -> usize {
     ALLOCATIONS.get()
 }
 
-/// A scratch directory the test owns outright, removed with everything in it
-/// when the guard drops — on the unwind from a failed assertion too.
-///
-/// The only way to make one is [`tempdir`] / [`tempdir_in`], which create the
-/// directory and fail if the name is already taken; the path is private so a
-/// test cannot wrap a directory it did not create. That is what makes the
-/// recursive delete safe. The fixtures this replaced named their directory
-/// after the process id alone and opened it with `create_dir_all`, so a
-/// reused pid adopted whatever an earlier run had left there: a stale file
-/// was read as the test's own input, and the whole directory was deleted at
-/// the end (#584).
-pub(crate) struct Scratch(PathBuf);
-
 impl Scratch {
-    /// A fresh directory under the OS temp dir; `prefix` as for [`tempdir`].
-    pub(crate) fn new(prefix: &str) -> Self {
-        Self(tempdir(prefix))
-    }
-
-    /// A fresh directory under `root`, for a fixture whose paths must stay
-    /// short (a Unix socket address).
-    pub(crate) fn new_in(root: &Path, prefix: &str) -> Self {
-        Self(tempdir_in(root, prefix))
-    }
-
-    pub(crate) fn path(&self) -> &Path {
-        &self.0
-    }
-
     /// The path of `name` inside the directory. Creates nothing.
     pub(crate) fn join(&self, name: impl AsRef<Path>) -> PathBuf {
-        self.0.join(name)
+        self.path().join(name)
     }
 
     /// Write `contents` — text or bytes — to `name` inside the directory and
     /// set its permission bits to exactly `mode`, whatever the umask. Returns
     /// the file's path; `name` also resolves relative to [`Scratch::path`].
     pub(crate) fn write(&self, name: &str, contents: impl AsRef<[u8]>, mode: u32) -> PathBuf {
-        let path = self.0.join(name);
+        let path = self.path().join(name);
         std::fs::write(&path, contents).unwrap_or_else(|err| panic!("write {path:?}: {err}"));
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))
             .unwrap_or_else(|err| panic!("chmod {mode:o} {path:?}: {err}"));
         path
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
