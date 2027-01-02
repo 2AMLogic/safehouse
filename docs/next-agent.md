@@ -218,6 +218,13 @@ and the egress publisher starts only after the batch is routed, so an overdue co
 batch retracts is never published. A first sync with **no** saved position (cold start) is a page of
 room history, not a catch-up, and is still not delivered — that would re-file consumed mail.
 
+**Replay cutoff while paging (#724).** That replay reads history newest first, so
+`collect_recent_events` takes the IDs still to be routed (the batch and the voice queue) and lets
+go of everything it holds each time one of them turns up: what it has read so far is newer. Only
+the events older than all of them are kept and replayed, instead of the whole window being held for
+the caller to truncate. An event dropped this way still counts toward the 500-event window;
+counting only what is kept would page further back and could restore a stale route.
+
 **Quiet restart (#486).** `boot` waits on that first sync before the RPC socket is served, so a
 resumed first sync asks for `timeout=0`. With nothing missed, the homeserver would otherwise hold it
 for the SDK's default 30 s long poll (`ignore_timeout_on_first_sync` does not apply to `sync_once`).
