@@ -367,6 +367,11 @@ fn a_login_whose_session_cannot_be_saved_leaves_no_store_either() {
         "the store of a login that saved no session is removed: {}",
         start.stderr
     );
+    assert!(
+        !start.stderr.contains("could not be removed"),
+        "successful cleanup must not ask for manual deletion: {}",
+        start.stderr
+    );
     assert!(!session.exists());
 
     // With the obstacle gone, the same command is a first start again.

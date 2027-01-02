@@ -27,6 +27,7 @@ mod tts;
 use std::{
     env, fs,
     future::Future,
+    io,
     path::PathBuf,
     process::ExitCode,
     sync::Arc,
@@ -1382,7 +1383,7 @@ async fn boot(config: &Config, secrets: &BootSecrets) -> Result<(Client, Initial
         Ok(client) => client,
         Err(err) => {
             if store_is_new {
-                discard_new_store(&store_dir);
+                discard_new_store(&store_dir).await;
             }
             return Err(err);
         }
@@ -1487,21 +1488,36 @@ async fn open_session(
 /// Remove the store a first start created and then saved no session for, so
 /// that the next start is a first start again. The caller establishes that
 /// the store is this start's own.
-fn discard_new_store(store_dir: &std::path::Path) {
-    match fs::remove_dir_all(store_dir) {
+async fn discard_new_store(store_dir: &std::path::Path) {
+    match retry_store_removal(|| fs::remove_dir_all(store_dir)).await {
         Ok(()) => eprintln!(
             "safehoused: first start failed before its session was saved; removed the \
              store it created at {}",
             store_dir.display()
         ),
         // It failed before it created one.
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
         Err(err) => eprintln!(
             "safehoused: warning: first start failed before its session was saved, and the \
              store it created could not be removed ({err}); delete {} before starting again",
             store_dir.display()
         ),
     }
+}
+
+/// A file can arrive between `remove_dir_all` scanning the store and its
+/// final `rmdir` (#771). Give late writes a moment to finish and scan again,
+/// but don't keep a failed boot waiting on a persistent writer.
+async fn retry_store_removal(mut remove: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    for delay_ms in [10, 20] {
+        match remove() {
+            Err(err) if err.kind() == io::ErrorKind::DirectoryNotEmpty => {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            }
+            result => return result,
+        }
+    }
+    remove()
 }
 
 /// The room is invite-only from our side: the sealed homeserver has no open
@@ -2263,6 +2279,56 @@ async fn retry_undecryptable(
         }
     }
     registry.record_undecryptable_waiting(waiting);
+}
+
+#[cfg(test)]
+mod store_cleanup_tests {
+    use super::retry_store_removal;
+    use crate::test_support::Scratch;
+    use std::{fs, io::ErrorKind};
+
+    #[tokio::test(start_paused = true)]
+    async fn a_file_arriving_during_removal_is_removed_on_the_next_pass() {
+        let dir = Scratch::new("safehoused-store-cleanup");
+        let store = dir.join("store");
+        fs::create_dir(&store).unwrap();
+        let mut attempts = 0;
+        retry_store_removal(|| {
+            attempts += 1;
+            if attempts == 1 {
+                // A file arrives after remove_dir_all has scanned the directory
+                // but before its final rmdir. Force that ordering without a race.
+                fs::write(store.join("late"), b"").unwrap();
+                fs::remove_dir(&store)
+            } else {
+                fs::remove_dir_all(&store)
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(attempts, 2);
+        assert!(!store.exists());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_directory_not_empty_is_retried_and_retries_are_bounded() {
+        for (kind, limit) in [
+            (ErrorKind::DirectoryNotEmpty, 3),
+            (ErrorKind::PermissionDenied, 1),
+            (ErrorKind::NotFound, 1),
+        ] {
+            let mut attempts = 0;
+            let err = retry_store_removal(|| {
+                attempts += 1;
+                assert!(attempts <= limit, "too many attempts for {kind:?}");
+                Err(kind.into())
+            })
+            .await
+            .unwrap_err();
+            assert_eq!(attempts, limit, "{kind:?}");
+            assert_eq!(err.kind(), kind);
+        }
+    }
 }
 
 /// Config parsing — in particular the #30 `egress` block. These lock in the
