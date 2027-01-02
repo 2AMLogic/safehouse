@@ -902,8 +902,10 @@ surface, so a repository whose material must not leave the session can be named 
 
 ```
 # ~/.config/safehouse/firewall — one rule per line, # comments
+# firewall-format: 2
 path ~/2am/notebook                  # this directory and everything under it
 remote 2AMLogic/notebook             # any git remote of the invoking repo containing this
+path ~/work/c#-notes                 # a # inside a name needs the firewall-format line
 ```
 
 If a rule matches, the shim refuses the whole invocation, including MCP server mode. The error
@@ -914,11 +916,11 @@ text still appears in the error**, so use a credential-free substring such as `2
 in a `remote` rule. To identify the remote, run `git remote -v` in that directory only where
 it's safe to display embedded tokens.
 
-The firewall fails **closed** if an explicitly configured file is missing, the file doesn't parse,
-or a `remote` rule requires a repository config the shim can't read. With no deny file, behavior is
-unchanged. `--help` and `--version` still work from inside a denied repository because they reach
-no room. Everything else is refused before the shim acts on an argument: it reports the firewall,
-not a mistake in the flags, and reads no `send-image` file.
+The firewall fails **closed** if an explicitly configured file is missing, the file doesn't parse
+or has an ambiguous `#` (below), or a `remote` rule requires a repository config the shim can't
+read. With no deny file, behavior is unchanged. `--help` and `--version` still work from inside a
+denied repository because they reach no room. Everything else is refused before the shim acts on an
+argument: it reports the firewall, not a mistake in the flags, and reads no `send-image` file.
 
 `path` rules match whole directory names. `path /` covers every working directory. `path ~` and
 `path ~/` cover `$HOME` and everything under it. If `HOME` is set to an empty string, `~` expands to
@@ -927,6 +929,28 @@ not a mistake in the flags, and reads no `send-image` file.
 The shim checks both the literal and resolved paths on each side, so a rule written through a
 symlink (`~/work` → another mount) still fires from the resolved directory and vice versa. If a
 rule path cannot be resolved, the shim still checks its literal path.
+
+A `#` starts a comment only at the start of a line or after whitespace (a space or a tab), as in a
+shell. Anywhere else it is part of the name (#681), which has two consequences:
+
+- **A rule with a `#` in its name needs the line `# firewall-format: 2` above the first rule.**
+  Releases before #681 cut every line at its first `#`, so `path ~/plain#note` protected
+  `~/plain`; now it names a directory called `plain#note`. The shim can't tell which was meant.
+  Without the format line, it refuses to run **from any directory** and lists every such line.
+
+  Check each line listed, and put a space before every `#` that starts a comment. If a name really
+  contains `#`, then also add the format line. It settles every rule in the file, so add it only
+  once each listed line is right. Older releases ignore it, so both edits can be made before an
+  upgrade. To list the lines on a host that hasn't been upgraded:
+
+  ```sh
+  grep -nE '[^[:space:]]#' "${SAFEHOUSE_FIREWALL:-${XDG_CONFIG_HOME:-$HOME/.config}/safehouse/firewall}"
+  ```
+
+  The command can also list comments that contain a `#`, such as `# C# notes`. Those are fine.
+- **A name cannot contain whitespace followed by `#`.** `path ~/work/my #1 idea` is read as
+  `path ~/work/my` and a comment, because the deny file has no quoting. Deny the parent directory
+  instead (`path ~/work`).
 
 `remote` rules read only the invoking repository's own git config — `insteadOf` rewrites, `[include]`
 directives, and remotes defined in `~/.gitconfig` are *not* followed, so name the URL substring as
