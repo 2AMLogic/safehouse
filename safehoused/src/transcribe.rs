@@ -518,6 +518,27 @@ pub fn apply_body(content: &mut Value, body: &str) {
     map.remove("format");
 }
 
+impl TranscribeConfig {
+    /// One-line boot summary for the startup log. It shows `command` as the
+    /// operator wrote it, so take it before [`Transcriber::open`], which
+    /// keeps only the expanded command.
+    pub fn describe(&self) -> String {
+        format!(
+            "{} (max {}, timeout {}s, max {} bytes, backfill {} per read{})",
+            self.command.join(" "),
+            format_duration(self.max_seconds),
+            self.timeout_seconds,
+            self.max_bytes,
+            self.backfill_per_read,
+            if self.post_transcript {
+                ", posting transcripts to the room"
+            } else {
+                ""
+            }
+        )
+    }
+}
+
 /// Substitute the duration-cap placeholders into argv. Both stand for the
 /// configured cap whatever the note (there is no per-note limit), so a
 /// command written with `-t {max_seconds}` is run the same way on short and
@@ -590,12 +611,9 @@ fn decoded(raw: &[u8]) -> impl Iterator<Item = char> + '_ {
 /// event-dispatch path as an `Option<Arc<_>>` so the disabled case stays a
 /// pure no-op.
 pub struct Transcriber {
-    /// As configured. `config.command` is the template, placeholders and
-    /// all, and is what the startup log shows ([`Self::describe`]).
+    /// As configured, except that `config.command` is what runs: its
+    /// duration-cap placeholders are already expanded ([`render_command`]).
     config: TranscribeConfig,
-    /// What runs: `config.command` with its duration-cap placeholders
-    /// expanded ([`render_command`]).
-    argv: Vec<String>,
     /// Whether the command was handed the cap, and so trims over-long audio
     /// itself. Such a note is transcribed in part; without this it is not
     /// transcribed at all ([`Self::plan`]).
@@ -636,16 +654,16 @@ impl Transcriber {
     /// Touches neither the disk nor the homeserver, and must stay that way:
     /// `run()` calls it before the state lock and `boot()`, so that a bad
     /// `[transcribe]` block is refused before the daemon logs in (#687).
-    pub fn open(config: TranscribeConfig) -> Result<Arc<Self>> {
+    pub fn open(mut config: TranscribeConfig) -> Result<Arc<Self>> {
         validate_transcribe_config(&config)
             .map_err(|e| anyhow::anyhow!("invalid transcribe config: {e}"))?;
-        let argv = render_command(&config);
-        // A placeholder expands to digits, never to itself, so the argv
+        let command = render_command(&config);
+        // A placeholder expands to digits, never to itself, so the result
         // differs from the template exactly when the template has one.
-        let command_trims = argv != config.command;
+        let command_trims = command != config.command;
+        config.command = command;
         Ok(Arc::new(Self {
             config,
-            argv,
             command_trims,
             slot: Arc::new(Mutex::new(())),
             live: watch::Sender::new(0),
@@ -661,23 +679,6 @@ impl Transcriber {
     /// The `read` backfill bound (config `backfill_per_read`, #231).
     pub fn backfill_per_read(&self) -> usize {
         self.config.backfill_per_read
-    }
-
-    /// One-line boot summary for the startup log.
-    pub fn describe(&self) -> String {
-        format!(
-            "{} (max {}, timeout {}s, max {} bytes, backfill {} per read{})",
-            self.config.command.join(" "),
-            format_duration(self.config.max_seconds),
-            self.config.timeout_seconds,
-            self.config.max_bytes,
-            self.config.backfill_per_read,
-            if self.config.post_transcript {
-                ", posting transcripts to the room"
-            } else {
-                ""
-            }
-        )
     }
 
     /// Apply the pre-download caps. Unknown duration/size are *not* treated
@@ -880,7 +881,8 @@ impl Transcriber {
         audio: Vec<u8>,
     ) -> std::result::Result<String, (FailureKind, String)> {
         let (program, args) = self
-            .argv
+            .config
+            .command
             .split_first()
             .ok_or_else(|| (FailureKind::Spawn, "transcribe.command is empty".to_owned()))?;
         let seconds = self.config.timeout_seconds;
@@ -1318,9 +1320,20 @@ mod tests {
             "max_millis",
         ]);
         config.max_seconds = 90;
-        let t = Transcriber::open(config.clone()).unwrap();
+        // The startup log shows the command as the operator wrote it.
         assert_eq!(
-            t.argv,
+            config.describe(),
+            format!(
+                "/bin/whisper -t {{max_seconds}} --duration={{max_millis}}ms \
+                 {{max_seconds}}:{{max_seconds}}:{{max_millis}}{{max_millis}} \
+                 {{max_second}} max_millis \
+                 (max 1:30, timeout 10s, max {DEFAULT_MAX_BYTES} bytes, \
+                 backfill {DEFAULT_BACKFILL_PER_READ} per read)"
+            )
+        );
+        let t = Transcriber::open(config).unwrap();
+        assert_eq!(
+            t.config.command,
             [
                 "/bin/whisper",
                 "-t",
@@ -1332,14 +1345,21 @@ mod tests {
             ]
         );
         assert!(t.command_trims);
-        // The startup log shows the command as the operator wrote it.
-        let template = config.command.join(" ");
-        assert!(t.describe().starts_with(&template), "{}", t.describe());
 
-        // Nothing to expand: the argv is the template, and it cannot trim.
-        let config = cfg(&["/bin/whisper", "-f", "-", "{max_second}", "max_millis"]);
+        // Nothing to expand: the command stays the template, and it cannot trim.
+        let mut config = cfg(&["/bin/whisper", "-f", "-", "{max_second}", "max_millis"]);
+        config.post_transcript = true;
+        assert_eq!(
+            config.describe(),
+            format!(
+                "/bin/whisper -f - {{max_second}} max_millis \
+                 (max 10:00, timeout 10s, max {DEFAULT_MAX_BYTES} bytes, \
+                 backfill {DEFAULT_BACKFILL_PER_READ} per read, \
+                 posting transcripts to the room)"
+            )
+        );
         let t = Transcriber::open(config.clone()).unwrap();
-        assert_eq!(t.argv, config.command);
+        assert_eq!(t.config.command, config.command);
         assert!(!t.command_trims);
     }
 
@@ -1349,7 +1369,10 @@ mod tests {
         config.max_seconds = u64::MAX;
         let t = Transcriber::open(config).unwrap();
         let max = u64::MAX.to_string();
-        assert_eq!(t.argv, ["/bin/whisper", max.as_str(), max.as_str()]);
+        assert_eq!(
+            t.config.command,
+            ["/bin/whisper", max.as_str(), max.as_str()]
+        );
         // No `info.duration` is over it.
         assert_eq!(
             t.plan(&voice_note(Some(u64::MAX), None)),
