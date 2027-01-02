@@ -138,14 +138,19 @@ fn serve(stream: TcpStream, server: Arc<Mutex<Homeserver>>) {
     }
 }
 
-/// The message text in the body of a `/send` request.
+/// The message text in the body of a `/send` request, which must be a
+/// plain-text message and nothing more.
 fn sent_text(body: &[u8]) -> String {
-    serde_json::from_slice::<serde_json::Value>(body)
-        .expect("the provisioner sends JSON")
-        .get("body")
-        .and_then(|body| body.as_str())
-        .expect("an m.room.message carries a body")
-        .to_owned()
+    let content: serde_json::Value =
+        serde_json::from_slice(body).expect("the provisioner sends JSON");
+    let text = content["body"]
+        .as_str()
+        .expect("an m.room.message carries a body");
+    assert_eq!(
+        content,
+        serde_json::json!({"msgtype": "m.text", "body": text})
+    );
+    text.to_owned()
 }
 
 /// Configures the provisioner with a homeserver that sends `replies` in

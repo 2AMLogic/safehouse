@@ -9,9 +9,9 @@ description = "One-shot fleet-side host onboarding via Matrix admin-room automat
 matrix-sdk = { workspace = true }
 tokio = { workspace = true }
 anyhow = { workspace = true }
-serde_json = { workspace = true }
 
 [dev-dependencies]
+serde_json = { workspace = true }
 tempfile = { version = "3", default-features = false }
 # Same requirement as safehoused, so the lockfile carries one TOML parser
 # (#591). Parses the documented homeserver config in tests/sealed_homeserver.rs.

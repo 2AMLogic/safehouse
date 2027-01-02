@@ -87,12 +87,11 @@ use matrix_sdk::{
     config::SyncSettings,
     event_handler::Ctx,
     ruma::{
-        events::room::message::{OriginalSyncRoomMessageEvent, Relation},
+        events::room::message::{OriginalSyncRoomMessageEvent, Relation, RoomMessageEventContent},
         OwnedEventId, OwnedRoomAliasId, OwnedRoomId, ServerName, UserId,
     },
     Client, Room,
 };
-use serde_json::json;
 
 fn required(var: &str) -> Result<String> {
     env::var(var).with_context(|| format!("{var} must be set"))
@@ -547,10 +546,9 @@ async fn main() -> Result<()> {
         logged
     );
     let sent = room
-        .send_raw(
-            "m.room.message",
-            json!({"msgtype": "m.text", "body": command.join(&new_password)}),
-        )
+        .send(RoomMessageEventContent::text_plain(
+            command.join(&new_password),
+        ))
         .await
         .with_context(|| match &password_file_path {
             // The send outcome is ambiguous (the server may have executed the
@@ -672,6 +670,8 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use serde_json::json;
 
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
