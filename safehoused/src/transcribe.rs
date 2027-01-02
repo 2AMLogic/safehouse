@@ -2282,7 +2282,7 @@ mod tests {
                 })
                 .await;
             let backfill = t
-                .transcribe_backfill(&note, || {
+                .transcribe_backfill(&note, async { true }, || {
                     let audio = audio.clone();
                     async move { Ok::<_, String>(audio) }
                 })
@@ -2292,7 +2292,7 @@ mod tests {
                 transcript,
             };
             assert_eq!(live, expected);
-            assert_eq!(backfill, expected);
+            assert_eq!(backfill, Some(expected));
         }
     }
 }
