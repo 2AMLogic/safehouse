@@ -660,7 +660,7 @@ reply is sent, so a reply that never arrives is mail lost from the mailbox. To a
 `check` with `"peek": true`, store the result, then send `{"op": "ack", "token": <ack_token>}`.
 `safehouse_check` and `safehouse-mcp check --consume` do this themselves: they acknowledge only after
 the output is written and flushed. Delivery is therefore **at-least-once**: if the shim stops, or the
-`ack` fails, the same entries come again, so recognise a repeat by its `event_id`. A daemon that does
+`ack` fails, the same entries may come again, so recognise a repeat by its `event_id`. A daemon that does
 not list `ack` in `ops` gets the old consuming `check`. See
 [envelope-v1 §7e](docs/protocol/envelope-v1.md#7e-acknowledging-after-delivery--ack_token-and-the-ack-op).
 
