@@ -3862,6 +3862,7 @@ mod redaction_tests {
     use super::*;
     use crate::envelope::Envelope;
     use crate::mailbox::Mailbox;
+    use crate::test_support::Scratch;
 
     fn test_registry(personas: &[&str]) -> Arc<Registry> {
         Registry::new(
@@ -4033,7 +4034,7 @@ mod redaction_tests {
 
     #[tokio::test]
     async fn only_typed_redactions_count_as_live_and_only_usable_targets_act() {
-        let dir = test_support::tempdir("safehoused-redaction-test");
+        let dir = Scratch::new("safehoused-redaction-test");
         let room = "!egressroom:x";
         let egress = Egress::open(
             egress_config(&[room], dir.join("sink.jsonl")),
@@ -4067,12 +4068,11 @@ mod redaction_tests {
             .unwrap()
             .is_empty());
         assert_eq!(egress.publish_due(i64::MAX).await.unwrap().len(), 1);
-        std::fs::remove_dir_all(dir).ok();
     }
 
     #[tokio::test]
     async fn egress_room_notifies_mailbox_and_retracts_independently() {
-        let dir = crate::test_support::tempdir("safehoused-redaction-test");
+        let dir = Scratch::new("safehoused-redaction-test");
         let egress = Egress::open(
             egress_config(&["!egressroom:x"], dir.join("sink.jsonl")),
             &dir.join("egress.sqlite3"),
@@ -4105,7 +4105,6 @@ mod redaction_tests {
             published.is_empty(),
             "the redaction must still retract the pending egress row"
         );
-        std::fs::remove_dir_all(dir).ok();
     }
 
     #[tokio::test]
@@ -4115,7 +4114,7 @@ mod redaction_tests {
         // room-independent; the retraction is not — the pending row for the
         // same target id, queued in the allowlisted room, is untouched
         // (retract is keyed by (room, event)).
-        let dir = crate::test_support::tempdir("safehoused-redaction-test");
+        let dir = Scratch::new("safehoused-redaction-test");
         let egress = Egress::open(
             egress_config(&["!egressroom:x"], dir.join("sink.jsonl")),
             &dir.join("egress.sqlite3"),
@@ -4147,7 +4146,6 @@ mod redaction_tests {
             1,
             "a redaction outside the egress room must not retract anything"
         );
-        std::fs::remove_dir_all(dir).ok();
     }
 
     #[tokio::test]
@@ -4155,7 +4153,7 @@ mod redaction_tests {
         // #535: a pending row outlives the restart that takes its room off
         // `[egress].rooms`, and `publish_due` does not ask which rooms are
         // listed. The redaction has to reach it all the same.
-        let dir = crate::test_support::tempdir("safehoused-redaction-test");
+        let dir = Scratch::new("safehoused-redaction-test");
         let (db, sink) = (dir.join("egress.sqlite3"), dir.join("sink.jsonl"));
         let egress = Egress::open(egress_config(&["!egressroom:x"], sink.clone()), &db).unwrap();
         queued_egress(egress.as_ref(), "$target1").await;
@@ -4178,7 +4176,6 @@ mod redaction_tests {
              whether or not its room is still listed"
         );
         assert!(!sink.exists(), "nothing may reach the public feed");
-        std::fs::remove_dir_all(dir).ok();
     }
 
     #[tokio::test]
@@ -4187,7 +4184,7 @@ mod redaction_tests {
         // (drop its table from a second connection), then verify the
         // notification attempt fails *loudly but harmlessly* while the
         // egress retraction still happens.
-        let dir = crate::test_support::tempdir("safehoused-redaction-test");
+        let dir = Scratch::new("safehoused-redaction-test");
         let mailbox = Mailbox::open(&dir.join("mailbox.sqlite3")).unwrap();
         let registry = Registry::new(vec!["writer_agent".to_owned()], mailbox);
         let egress = Egress::open(
@@ -4217,7 +4214,6 @@ mod redaction_tests {
             published.is_empty(),
             "a mailbox delivery failure must not suppress the egress retraction"
         );
-        std::fs::remove_dir_all(dir).ok();
     }
 }
 
