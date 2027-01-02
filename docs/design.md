@@ -191,11 +191,11 @@ The design choices:
 
 The behavior lives next to the code, so a change is written once: the four bounds and the `max_bytes`
 caveat, the fallback body, the `{max_seconds}` / `{max_millis}` wrapper contract and exit status 65,
-and the process-group stop in `safehoused/src/transcribe.rs`; the per-room queue, its bound, and how
-redactions, edits and late room keys keep their place in `safehoused/src/deferred.rs`; stored
-transcripts, which outcomes are final, and the bounded `read` backfill in
-`safehoused/src/transcripts.rs`; operator settings, the wrapper contract and `post_transcript` in
-`safehoused/example-config.toml`.
+and the process-group stop in `safehoused/src/transcribe.rs`; the per-room queue, its bound, how
+redactions and edits keep their place, and how events with late keys enter the queue in
+`safehoused/src/deferred.rs`; stored transcripts, which outcomes are final, and the bounded `read`
+backfill in `safehoused/src/transcripts.rs`; operator settings, the wrapper contract and
+`post_transcript` in `safehoused/example-config.toml`.
 
 #### 4.1.4 Local text-to-speech (#277)
 
@@ -229,9 +229,9 @@ The design choices:
   on the sending host *and* on a peer safehoused sharing the room, which would also transcribe it
   and deliver it a second time.
 
-The behavior lives next to the code: the four bounds, the `when` values and how "the message being
-answered was a voice note" is tracked, and the process-group stop in `safehoused/src/tts.rs`;
-`handle_op("send")` and the `audio_event_id` / `audio_error` reply fields in
+The behavior lives next to the code: the four bounds, the `when` values and the process-group stop
+in `safehoused/src/tts.rs`; `handle_op("send")`, the `audio_event_id` / `audio_error` reply fields,
+and how "the message being answered was a voice note" is tracked (`ThreadState`) in
 `safehoused/src/rpc.rs`; operator settings, the wrapper contract and the `when` values in
 `safehoused/example-config.toml`. `safehouse-mcp` forwards `speak` on `safehouse_send` and takes
 `--speak` / `--no-speak` on `send`.
