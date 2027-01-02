@@ -93,6 +93,29 @@ const OPS: &[&str] = &[
     "ack",
 ];
 
+/// Adds the capability fields that an accepted `hello` and every `status`
+/// reply both carry. Both replies are built through here, so a field added
+/// for one cannot be left out of the other:
+///
+/// - `known_types` (#95): the envelope `type`s this build knows. A caller
+///   newer than this daemon can see the skew up front instead of inferring
+///   it from a message that came back degraded, or from a log line on
+///   someone else's host.
+/// - `version` (#101): see [`DAEMON_VERSION`].
+/// - `ops` (#220): see [`OPS`].
+/// - `max_file_bytes` (#388): see [`file::MAX_FILE_BYTES`].
+///
+/// They are additions to the *local socket* replies only: the Matrix wire
+/// format is untouched, and a caller that ignores them behaves as it did
+/// before they existed.
+fn with_capabilities(mut reply: Value) -> Value {
+    reply["known_types"] = json!(envelope::KNOWN_TYPES);
+    reply["version"] = json!(DAEMON_VERSION);
+    reply["ops"] = json!(OPS);
+    reply["max_file_bytes"] = json!(file::MAX_FILE_BYTES);
+    reply
+}
+
 /// The longest reaction `key` the `react` op accepts, in UTF-8 bytes (#220):
 /// room for a single emoji — including multi-codepoint ones like a flag or a
 /// skin-toned hand (8 bytes each) — or a short word, and nothing that could
@@ -658,7 +681,12 @@ impl Registry {
         let last_event = secs_ago(*self.last_event_received_at.lock().unwrap());
         let last_sync = secs_ago(*self.last_sync_completed_at.lock().unwrap());
         let retry = *self.retry_state.lock().unwrap();
-        json!({
+        // The capability fields are the ones an accepted `hello` carries.
+        // `status` is the one op that needs no persona, so "connected, but
+        // which types does it know?" and "is this host on a stale build?"
+        // are answerable by a healthcheck, not only by an agent that has
+        // already handshaked.
+        with_capabilities(json!({
             "ok": true,
             "connected": retry.is_none(),
             "last_event_received_secs_ago": last_event,
@@ -667,21 +695,7 @@ impl Registry {
             "undecryptable_waiting": self.undecryptable_waiting.load(std::sync::atomic::Ordering::Relaxed),
             "retry_attempt": retry.map(|r| r.attempt),
             "retry_backoff_secs": retry.map(|r| r.backoff_secs),
-            // #95: same advertisement as the `hello` reply, on the one op that
-            // needs no persona — so "connected, but which types does it know?"
-            // is answerable by a healthcheck, not only by an agent that has
-            // already handshaked.
-            "known_types": envelope::KNOWN_TYPES,
-            // #101: same rationale as `known_types` above, but for the
-            // running binary's own version rather than its envelope-type
-            // vocabulary — lets a healthcheck answer "is this host on a
-            // stale build" without needing `hello` first.
-            "version": DAEMON_VERSION,
-            // #220: the ops this build answers, as in the `hello` reply.
-            "ops": OPS,
-            // #388: the `send_file`/`fetch_file` size limit, in bytes.
-            "max_file_bytes": file::MAX_FILE_BYTES,
-        })
+        }))
     }
 
     /// Record that an unsupported-version envelope from `sender` at `version`
@@ -955,31 +969,11 @@ async fn handle_conn(stream: UnixStream, client: Client, registry: Arc<Registry>
 
                 let mut reply = if op == "hello" {
                     match registry.register_push(&req, &tx, &mut registration) {
-                        Ok(()) => {
-                            json!({
-                                "ok": true,
-                                "user_id": client.user_id().map(|u| u.to_string()),
-                                "device_id": client.device_id().map(|d| d.to_string()),
-                                // #95: advertise the envelope `type`s this
-                                // build knows, so a newer caller can detect
-                                // skew at handshake instead of inferring it
-                                // from a degraded message (or a log line on
-                                // someone else's host). Purely additive to
-                                // the *local socket* reply — the Matrix wire
-                                // format is untouched, and a caller that
-                                // ignores this field behaves exactly as
-                                // before.
-                                "known_types": envelope::KNOWN_TYPES,
-                                // #101: the running binary's own version —
-                                // see `DAEMON_VERSION`'s doc comment.
-                                "version": DAEMON_VERSION,
-                                // #220: the ops this build answers — see
-                                // `OPS`'s doc comment.
-                                "ops": OPS,
-                                // #388: see `file::MAX_FILE_BYTES`.
-                                "max_file_bytes": file::MAX_FILE_BYTES,
-                            })
-                        }
+                        Ok(()) => with_capabilities(json!({
+                            "ok": true,
+                            "user_id": client.user_id().map(|u| u.to_string()),
+                            "device_id": client.device_id().map(|d| d.to_string()),
+                        })),
                         Err(e) => json!({"ok": false, "error": e.to_string()}),
                     }
                 } else if op == "status" {
@@ -1433,7 +1427,7 @@ async fn handle_op(
             // the natural "create Space, then create child into it by name"
             // sequence fails. Wait (bounded) for the state to arrive before
             // acknowledging, so a follow-up op can address the room by `name`.
-            await_room_name_visible(client, room.room_id(), name).await;
+            await_room_name_visible(&room, name).await;
             Ok(reply)
         }
         "invite" => {
@@ -2513,25 +2507,38 @@ struct OutboundSend {
 /// homeserver is struggling, where blocking the RPC longer helps nobody.
 const CREATE_ROOM_VISIBILITY_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Poll the store until the just-created `room_id` resolves to `name`, or the
-/// bounded wait expires. Timeout is soft: the room exists either way, only
-/// by-name addressing lags until the next sync — log it and move on.
-async fn await_room_name_visible(client: &Client, room_id: &RoomId, name: &str) {
-    let deadline = tokio::time::Instant::now() + CREATE_ROOM_VISIBILITY_TIMEOUT;
-    loop {
-        if let Some(room) = client.get_room(room_id) {
-            if room.name().as_deref() == Some(name) {
-                return;
-            }
+/// Wait until the just-created `room` has synced and resolves to `name`, or
+/// the bounded wait expires. The SDK announces each change to a room's
+/// details, so nothing is polled.
+///
+/// The SDK reports an empty `m.room.name` as no name at all, so an empty
+/// `name` is matched by an unnamed room (#779); compared as given it could
+/// never match, and the reply sat out the whole limit. The room must have
+/// synced as well, because an unnamed room matches an empty `name` before any
+/// state arrives, and `is_space` would not yet see a new Space.
+///
+/// Timeout is soft: the room exists either way, only by-name addressing lags
+/// until the next sync — log it and move on.
+async fn await_room_name_visible(room: &Room, name: &str) {
+    // Subscribed before the first look, so no change can fall between the two.
+    let mut updates = room.subscribe_info();
+    let named = async {
+        while !(room.is_state_partially_or_fully_synced()
+            && room.name().unwrap_or_default() == name)
+        {
+            // `room` holds what is being watched, so this ends only on a change.
+            updates.next().await;
         }
-        if tokio::time::Instant::now() >= deadline {
-            eprintln!(
-                "safehoused: created room {room_id} still not name-resolvable after \
-                 {CREATE_ROOM_VISIBILITY_TIMEOUT:?} — by-name addressing lags until the next sync"
-            );
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    if timeout(CREATE_ROOM_VISIBILITY_TIMEOUT, named)
+        .await
+        .is_err()
+    {
+        eprintln!(
+            "safehoused: created room {} still not name-resolvable after \
+             {CREATE_ROOM_VISIBILITY_TIMEOUT:?} — by-name addressing lags until the next sync",
+            room.room_id()
+        );
     }
 }
 
@@ -3064,63 +3071,64 @@ mod tests {
             .contains("requires persona"));
     }
 
-    /// #95: the handshake advertises the type vocabulary, so a caller newer
-    /// than this daemon can see the skew up front instead of inferring it from
-    /// a message that came back degraded.
+    /// `status`, asked before any `hello` so that a healthcheck can read it,
+    /// and an accepted `hello` advertise the same capabilities: the envelope
+    /// type vocabulary (#95), the running binary's version (#101), every op
+    /// this build answers (#220) and the file size limit (#388). Each is
+    /// compared whole, so one reply cannot lose an entry the other keeps.
     #[tokio::test]
-    async fn hello_advertises_known_types() {
+    async fn status_and_hello_advertise_the_same_capabilities() {
         let (mut write, mut read, _registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
-        send(
-            &mut write,
-            json!({"op": "hello", "persona": "writer_agent"}),
-        )
-        .await;
-        let reply = recv(&mut read).await;
-        assert_eq!(reply["known_types"], json!(envelope::KNOWN_TYPES));
-        assert!(reply["known_types"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("digest")));
-    }
+        let status = call(&mut write, &mut read, json!({"op": "status"})).await;
+        let handshake = json!({"op": "hello", "persona": "writer_agent"});
+        let hello = call(&mut write, &mut read, handshake).await;
 
-    /// #101: the handshake also advertises the running binary's own
-    /// version, mirroring `known_types` above — provisioning-parity
-    /// counterpart to #95's envelope-type skew signal.
-    #[tokio::test]
-    async fn hello_advertises_daemon_version() {
-        let (mut write, mut read, _registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
-        send(
-            &mut write,
-            json!({"op": "hello", "persona": "writer_agent"}),
-        )
-        .await;
-        let reply = recv(&mut read).await;
-        assert_eq!(reply["version"], json!(DAEMON_VERSION));
         assert_eq!(DAEMON_VERSION, env!("CARGO_PKG_VERSION"));
+        for (op, reply) in [("status", &status), ("hello", &hello)] {
+            assert_eq!(reply["ok"], true, "{op}: {reply}");
+            assert_eq!(
+                reply["known_types"],
+                json!(envelope::KNOWN_TYPES),
+                "{op}: {reply}"
+            );
+            assert_eq!(reply["version"], json!(DAEMON_VERSION), "{op}: {reply}");
+            // The whole list in its order, not a sample of it.
+            assert_eq!(reply["ops"], json!(OPS), "{op}: {reply}");
+            assert_eq!(
+                reply["max_file_bytes"],
+                json!(file::MAX_FILE_BYTES),
+                "{op}: {reply}"
+            );
+
+            let types = reply["known_types"].as_array().unwrap();
+            assert!(types.contains(&json!("digest")), "{op}: {types:?}");
+            let ops = reply["ops"].as_array().unwrap();
+            for name in ["send", "react", "redact", "reactions"] {
+                assert!(ops.contains(&json!(name)), "{op} lacks {name}: {ops:?}");
+            }
+        }
+
+        // Beyond `ok` and the echoed `id`, the capabilities are all that the
+        // two replies share. Identity stays with the handshake and health
+        // stays with `status`.
+        let mut shared: Vec<&str> = status
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .filter(|key| !["ok", "id"].contains(key) && hello.get(key).is_some())
+            .collect();
+        shared.sort_unstable();
+        assert_eq!(shared, ["known_types", "max_file_bytes", "ops", "version"]);
+        for key in ["user_id", "device_id"] {
+            assert!(hello.get(key).is_some(), "hello lacks {key}: {hello}");
+        }
+        for key in ["connected", "rooms"] {
+            assert!(status.get(key).is_some(), "status lacks {key}: {status}");
+        }
     }
 
     // ---- `status` op (#85) — liveness/staleness observability -------------
-
-    /// #95: same advertisement on the one op that needs no persona, so a
-    /// healthcheck can report skew alongside "connected".
-    #[tokio::test]
-    async fn status_advertises_known_types_before_hello() {
-        let (mut write, mut read, _registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
-        send(&mut write, json!({"op": "status"})).await;
-        let reply = recv(&mut read).await;
-        assert_eq!(reply["known_types"], json!(envelope::KNOWN_TYPES));
-    }
-
-    /// #101: same rationale as `status_advertises_known_types_before_hello`
-    /// — `status` needs no persona, so it's the healthcheck-friendly place
-    /// to answer "is this host on a stale build".
-    #[tokio::test]
-    async fn status_advertises_daemon_version_before_hello() {
-        let (mut write, mut read, _registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
-        send(&mut write, json!({"op": "status"})).await;
-        let reply = recv(&mut read).await;
-        assert_eq!(reply["version"], json!(DAEMON_VERSION));
-    }
 
     #[tokio::test]
     async fn status_is_queryable_before_hello() {
@@ -6715,30 +6723,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn hello_and_status_advertise_react_and_redact() {
-        let (mut write, mut read, _registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
-        send(&mut write, json!({"op": "status"})).await;
-        let status = recv(&mut read).await;
-        send(
-            &mut write,
-            json!({"op": "hello", "persona": "writer_agent"}),
-        )
-        .await;
-        let hello = recv(&mut read).await;
-        for reply in [&status, &hello] {
-            let ops: Vec<&str> = reply["ops"]
-                .as_array()
-                .expect("`ops` is an array")
-                .iter()
-                .map(|v| v.as_str().unwrap())
-                .collect();
-            assert!(ops.contains(&"react") && ops.contains(&"redact"), "{ops:?}");
-            assert!(ops.contains(&"reactions"), "{ops:?}");
-            assert!(ops.contains(&"send"), "{ops:?}");
-        }
-    }
-
-    #[tokio::test]
     async fn react_and_redact_require_hello_first() {
         let (mut write, mut read, _registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
         for op in ["react", "redact"] {
@@ -7348,6 +7332,11 @@ mod tests {
         /// How many `m.space.parent` writes (the second half of a link) to
         /// refuse before accepting one.
         fail_parent_writes: usize,
+        /// #779: how many syncs hand out the room `createRoom` makes before
+        /// one carries its `m.room.name`. `usize::MAX` never sends the name.
+        unnamed_syncs: usize,
+        /// How many syncs have handed that room out without its name so far.
+        unnamed_syncs_served: usize,
         /// Accepted state: `(room, type, state_key)` to `(event id, content)`.
         state: std::collections::BTreeMap<(String, String, String), (String, Value)>,
         next_event: usize,
@@ -7388,12 +7377,21 @@ mod tests {
                 .map(|(_, content)| content)
         }
 
-        /// Every joined room with all of its state, as a sync returns it.
-        /// `next_batch` moves whenever the state does: the SDK discards a
-        /// response whose token it has already seen.
-        fn sync(&self) -> Value {
+        /// Every joined room with all of its state, as a sync returns it,
+        /// less the new room's name while `unnamed_syncs` holds it back.
+        /// `next_batch` moves whenever the state does, and with each sync
+        /// that holds the name back: the SDK discards a response whose token
+        /// it has already seen.
+        fn sync(&mut self) -> Value {
+            let unnamed = self.content(FAKE_CHILD, "m.room.create", "").is_some()
+                && self.unnamed_syncs_served < self.unnamed_syncs;
+            let next_batch = format!("s{}-{}", self.next_event, self.unnamed_syncs_served);
+            self.unnamed_syncs_served += usize::from(unnamed);
             let mut join = serde_json::Map::new();
             for ((room, kind, key), (event_id, content)) in &self.state {
+                if unnamed && room == FAKE_CHILD && kind == "m.room.name" {
+                    continue;
+                }
                 let entry = join.entry(room.clone()).or_insert_with(|| {
                     json!({
                         "state": {"events": []},
@@ -7409,7 +7407,7 @@ mod tests {
                     }));
             }
             json!({
-                "next_batch": format!("s{}", self.next_event),
+                "next_batch": next_batch,
                 "rooms": {"join": join},
             })
         }
@@ -7585,6 +7583,20 @@ mod tests {
         fn space_state(&self, room: &str, kind: &str, key: &str) -> Option<Value> {
             let space = self.space.as_ref().expect("a `with_space` homeserver");
             space.lock().unwrap().content(room, kind, key).cloned()
+        }
+
+        /// #779: how many syncs a `with_space` homeserver has answered with
+        /// the new room but not its name.
+        fn unnamed_syncs_served(&self) -> usize {
+            let space = self.space.as_ref().expect("a `with_space` homeserver");
+            space.lock().unwrap().unnamed_syncs_served
+        }
+
+        /// The new room as the daemon's own client holds it.
+        fn daemon_child_room(&self) -> Room {
+            let client = self.client.lock().unwrap().clone().expect("a client");
+            let child = <&RoomId>::try_from(FAKE_CHILD).expect("room id");
+            client.get_room(child).expect("the daemon knows the room")
         }
 
         async fn serve_one(
@@ -8390,6 +8402,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sync_delivers_addressed_messages_with_malformed_optional_fields() {
+        let mut room = EditRoom::start().await;
+        for (id, mut content) in [
+            (
+                "$bad_id",
+                json!({"msgtype": "m.text", "m.mentions": {"user_ids": ["robb"]}}),
+            ),
+            (
+                "$null_ids",
+                json!({"msgtype": "m.text", "m.mentions": {"user_ids": null}}),
+            ),
+            (
+                "$room",
+                json!({"msgtype": "m.text", "m.mentions": {"room": "true"}}),
+            ),
+            (
+                "$reply",
+                json!({"msgtype": "m.text", "m.relates_to": {"m.in_reply_to": {}}}),
+            ),
+            ("$image", json!({"msgtype": "m.image"})),
+        ] {
+            content["body"] = json!("@research-agent check the figures");
+            room.deliver(id, content).await;
+            let row = room.read_latest().await;
+            assert_eq!(row["event_id"], id);
+            assert_eq!(row["envelope"]["to"], "research_agent");
+            assert_eq!(row["envelope"]["body"], "check the figures");
+
+            let got = room.check("research_agent").await;
+            assert_eq!(got.len(), 1, "{id}: {got:?}");
+            assert_eq!(got[0]["event_id"], id);
+            assert_eq!(got[0]["envelope"], row["envelope"]);
+            assert!(room.check("writer_agent").await.is_empty());
+            if id == "$bad_id" {
+                assert_eq!(got[0]["matrix"]["mentions"], json!(["robb"]));
+            }
+            if id == "$image" {
+                assert_eq!(row["attachment"]["msgtype"], "m.image");
+                assert_eq!(got[0]["matrix"]["attachment"], row["attachment"]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn sync_requires_a_string_msgtype_and_body() {
+        let mut room = EditRoom::start().await;
+        for (id, content) in [
+            ("$no_type", json!({"body": "hi"})),
+            ("$no_body", json!({"msgtype": "m.text"})),
+            ("$bad_type", json!({"msgtype": null, "body": "hi"})),
+            ("$bad_body", json!({"msgtype": "m.text", "body": 42})),
+        ] {
+            room.deliver(id, content).await;
+            assert_eq!(room.read_latest().await["event_id"], id);
+            for persona in ["research_agent", "writer_agent"] {
+                assert!(room.check(persona).await.is_empty(), "{id}: {persona}");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn sync_delivers_edits_with_unusable_replacement_content() {
         let mut room = EditRoom::start().await;
         room.deliver("$orig", text("@research-agent check the figures"))
@@ -8701,6 +8774,152 @@ mod tests {
         );
         let creates = hs.requests_matching("POST", "/createRoom");
         assert_eq!(creates.len(), 1, "{creates:?}");
+    }
+
+    /// #779: the SDK reports an empty `m.room.name` as no name, so the wait
+    /// for `""` to appear could not end before its limit, and then warned
+    /// about a name that was never coming. The reply now follows the room's
+    /// first sync, which also makes a new Space usable as one straight away.
+    #[tokio::test]
+    async fn create_room_with_an_empty_name_replies_once_the_room_has_synced() {
+        for (space, kind) in [(false, "room"), (true, "space")] {
+            let hs = FakeHomeserver::with_space(FakeSpaceState::new()).await;
+            let (mut write, mut read) = spawn_live_conn(&hs).await;
+            let asked = Instant::now();
+            let reply = ask(
+                &mut write,
+                &mut read,
+                json!({"op": "create_room", "id": 1, "name": "", "space": space}),
+            )
+            .await;
+            // The warning is logged only by a wait that ran to its limit.
+            let waited = asked.elapsed();
+            assert!(waited < CREATE_ROOM_VISIBILITY_TIMEOUT, "{waited:?}");
+            assert_eq!(
+                reply,
+                json!({
+                    "ok": true,
+                    "id": 1,
+                    "room_id": FAKE_CHILD,
+                    "name": "",
+                    "type": kind,
+                    "parent_space": null,
+                })
+            );
+            let room = hs.daemon_child_room();
+            assert!(room.is_state_partially_or_fully_synced());
+            assert_eq!(room.name(), None);
+            assert_eq!(room.is_space(), space);
+            if space {
+                let linked = ask(
+                    &mut write,
+                    &mut read,
+                    json!({"op": "add_to_space", "id": 2, "space": FAKE_CHILD, "room": FAKE_SPACE}),
+                )
+                .await;
+                assert_eq!(
+                    linked,
+                    json!({
+                        "ok": true,
+                        "id": 2,
+                        "space": FAKE_CHILD,
+                        "room": FAKE_SPACE,
+                        "already_linked": false,
+                    })
+                );
+            }
+        }
+    }
+
+    /// #779: a homeserver may sync a new room before its name. Replying as
+    /// soon as the room has synced would bring back #58, where the next op
+    /// cannot find the room by the name this one just reported.
+    #[tokio::test]
+    async fn create_room_waits_for_a_name_that_syncs_after_the_room() {
+        const UNNAMED_SYNCS: usize = 15;
+        let hs = FakeHomeserver::with_space(FakeSpaceState {
+            unnamed_syncs: UNNAMED_SYNCS,
+            ..FakeSpaceState::new()
+        })
+        .await;
+        let (mut write, mut read) = spawn_live_conn(&hs).await;
+
+        let asked = Instant::now();
+        let reply = ask(
+            &mut write,
+            &mut read,
+            json!({"op": "create_room", "name": "ops"}),
+        )
+        .await;
+        assert_eq!(reply["ok"], true, "{reply}");
+        // Not before the name: every sync that held it back had gone out.
+        assert_eq!(hs.unnamed_syncs_served(), UNNAMED_SYNCS);
+        assert_eq!(hs.daemon_child_room().name().as_deref(), Some("ops"));
+        // And not because the wait ran out.
+        let waited = asked.elapsed();
+        assert!(waited < CREATE_ROOM_VISIBILITY_TIMEOUT, "{waited:?}");
+
+        let linked = ask(
+            &mut write,
+            &mut read,
+            json!({"op": "add_to_space", "id": 2, "space": FAKE_SPACE, "room": "ops"}),
+        )
+        .await;
+        assert_eq!(
+            linked,
+            json!({
+                "ok": true,
+                "id": 2,
+                "space": FAKE_SPACE,
+                "room": FAKE_CHILD,
+                "already_linked": false,
+            })
+        );
+    }
+
+    /// #779: the limit still ends the wait for a name that does not come
+    /// (#58). The room exists, so the reply is a success all the same.
+    ///
+    /// This sits through the limit in real time. Pausing tokio's clock once
+    /// the wait had begun did not skip it: with the sync loop's requests
+    /// still in flight, that version of this test took ten minutes of CPU to
+    /// pass.
+    #[tokio::test]
+    async fn create_room_gives_up_on_a_name_that_never_syncs() {
+        let hs = FakeHomeserver::with_space(FakeSpaceState {
+            unnamed_syncs: usize::MAX,
+            ..FakeSpaceState::new()
+        })
+        .await;
+        let (mut write, mut read) = spawn_live_conn(&hs).await;
+
+        let asked = Instant::now();
+        let create = json!({"op": "create_room", "id": 1, "name": "ops"});
+        let reply = tokio::time::timeout(
+            3 * CREATE_ROOM_VISIBILITY_TIMEOUT,
+            ask(&mut write, &mut read, create),
+        )
+        .await
+        .expect("create_room is still waiting after three times its limit");
+        // The whole limit, and so the warning, which only its expiry logs.
+        let waited = asked.elapsed();
+        assert!(waited >= CREATE_ROOM_VISIBILITY_TIMEOUT, "{waited:?}");
+        assert_eq!(
+            reply,
+            json!({
+                "ok": true,
+                "id": 1,
+                "room_id": FAKE_CHILD,
+                "name": "ops",
+                "type": "room",
+                "parent_space": null,
+            })
+        );
+        // The room had synced all along. Only its name was missing.
+        assert!(hs.unnamed_syncs_served() > 1);
+        let room = hs.daemon_child_room();
+        assert!(room.is_state_partially_or_fully_synced());
+        assert_eq!(room.name(), None);
     }
 
     #[tokio::test]
@@ -9594,18 +9813,6 @@ mod tests {
                 "file": {"url": "mxc://example.org/0"}});
             let meta = envelope::matrix_meta_from_content(&content);
             assert_eq!(meta.attachment, Some(attachment));
-        }
-    }
-
-    #[tokio::test]
-    async fn hello_and_status_state_the_file_limit() {
-        let (mut write, mut read, _registry) = spawn_conn(vec!["writer_agent".to_owned()]).await;
-        for req in [
-            json!({"op": "status"}),
-            json!({"op": "hello", "persona": "writer_agent"}),
-        ] {
-            let reply = ask(&mut write, &mut read, req).await;
-            assert_eq!(reply["max_file_bytes"], file::MAX_FILE_BYTES, "{reply}");
         }
     }
 
