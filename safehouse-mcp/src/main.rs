@@ -83,35 +83,39 @@ fn main() -> Result<()> {
         })
         .collect::<Result<Vec<_>>>()?;
 
+    // The command line is read once (#648), and reading it touches nothing.
+    // What it asks for is acted on below.
+    let line = parse_args(&raw_args);
+
     // Answer --help/--version before anything else so they work regardless of
     // whether stdin is a TTY, a pipe, or /dev/null (e.g. in CI).
-    for arg in &raw_args {
-        match arg.as_str() {
-            "--help" | "-h" => {
-                print_usage(&mut std::io::stdout());
-                return Ok(());
-            }
-            "--version" | "-V" => {
-                println!("safehouse-mcp {}", env!("CARGO_PKG_VERSION"));
-                return Ok(());
-            }
-            _ => {}
+    match line.request {
+        Some(Request::Help) => {
+            print_usage(&mut std::io::stdout());
+            return Ok(());
         }
+        Some(Request::Version) => {
+            println!("safehouse-mcp {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        None => {}
     }
 
     // Invention firewall (#181): refuse the whole invocation — MCP server mode
     // included — when this working directory or its git remote is on the
     // operator's deny list. Checked after --help/--version (which reach no
-    // room and leak nothing) and before any op is built, because the refusal
-    // is about *where this ran*, not about which op it was asked for.
+    // room and leak nothing) and before any op is built or any file it needs
+    // is read, because the refusal is about *where this ran*, not about which
+    // op it was asked for. A mistake in the arguments is reported after it
+    // for the same reason.
     guard::enforce_firewall()?;
 
     // One-shot operator CLI: `safehouse-mcp <subcommand> [flags...]`. Only
     // dispatches for a recognized subcommand name in first position, so a
     // bare invocation (no args) falls through unchanged to the stdio MCP
     // server below — see AC "no subcommand preserves existing behavior".
-    if let Some(sub) = raw_args.first() {
-        if let Some(command) = build_cli_op(sub, &raw_args[1..])? {
+    if let Some(sub) = line.sub {
+        if let Some(command) = build_cli_op(sub, line.flags)? {
             return run_cli(sub, command);
         }
         if !sub.starts_with('-') {
@@ -186,6 +190,12 @@ fn serve_stdio(input: impl BufRead, output: &mut impl Write, temp_dir: &Path) ->
         let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
         // Only a missing id denotes a notification. Echo an explicit null.
         let Some(id) = msg.get("id") else { continue };
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        let image_call = method == "tools/call"
+            && matches!(
+                msg["params"]["name"].as_str(),
+                Some("safehouse_send_image" | "safehouse_fetch_media")
+            );
         // Built here because `tools/call` takes the frame.
         let mut reply = json!({"jsonrpc": "2.0", "id": id});
         let result = match method {
@@ -198,7 +208,12 @@ fn serve_stdio(input: impl BufRead, output: &mut impl Write, temp_dir: &Path) ->
                 "serverInfo": {"name": "safehouse-mcp", "version": env!("CARGO_PKG_VERSION")},
             }))),
             "ping" => Ok(Response::plain(json!({}))),
-            "tools/list" => Ok(Response::plain(json!({"tools": tool_definitions()}))),
+            "tools/list" => {
+                // Moved in like the reply below: json! would copy every definition.
+                let mut result = json!({});
+                result["tools"] = tool_definitions();
+                Ok(Response::plain(result))
+            }
             "tools/call" => handle_tool_call(msg, temp_dir),
             other => Err(anyhow::anyhow!("method not found: {other}")),
         };
@@ -211,9 +226,19 @@ fn serve_stdio(input: impl BufRead, output: &mut impl Write, temp_dir: &Path) ->
         };
         // Move the payload into place. Interpolating it in json! copies even large images.
         reply[key] = response.value;
-        writeln!(output, "{reply}")?;
-        output.flush()?;
+        // Delivered means written and flushed, and nothing less (#364).
+        send_line(output, &reply)?;
         response.after_delivery.finish();
+
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        if image_call {
+            // glibc can keep tens of MiB on the heap after repeated images.
+            // Drop the reply first as it may still own the inline Base64.
+            drop(reply);
+            // SAFETY: malloc_trim takes only a padding size. Zero asks glibc
+            // to release as many free pages as possible before we go idle.
+            unsafe { libc::malloc_trim(0) };
+        }
     }
     Ok(())
 }
@@ -329,7 +354,7 @@ fn print_usage(out: &mut impl Write) {
     );
 }
 
-/// A CLI subcommand, parsed: the op the daemon will see, plus whatever only
+/// A CLI subcommand, built: the op the daemon will see, plus whatever only
 /// the shim does with the reply.
 #[derive(Debug)]
 struct CliCommand {
@@ -339,31 +364,22 @@ struct CliCommand {
     output: Option<PathBuf>,
 }
 
-impl CliCommand {
-    fn op(op: Value) -> Self {
-        Self { op, output: None }
-    }
+/// What this binary answers by itself, under two spellings each. Neither
+/// reaches a room, so `main` answers before it consults the firewall.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Request {
+    Help,
+    Version,
 }
 
-/// Builds a CLI subcommand from its arguments. Returns `Ok(None)` when `sub`
-/// isn't a recognized subcommand name, signaling the caller to fall through
-/// to stdio-MCP-server mode instead. Socket-free — the unit tests
-/// below exercise this directly, no daemon required.
-fn build_cli_op(sub: &str, args: &[String]) -> Result<Option<CliCommand>> {
-    let command = match sub {
-        "read" => CliCommand::op(build_read_op(args)?),
-        "send" => CliCommand::op(build_send_op(args)?),
-        "send-image" => CliCommand::op(build_send_image_op(args)?),
-        "check" => CliCommand::op(build_check_op(args)?),
-        "list-rooms" => CliCommand::op(build_list_rooms_op(args)?),
-        "status" => CliCommand::op(build_status_op(args)?),
-        "invite" => CliCommand::op(build_invite_op(args)?),
-        "leave" => CliCommand::op(build_leave_op(args)?),
-        "members" => CliCommand::op(build_members_op(args)?),
-        "fetch-media" => build_fetch_media_op(args)?,
-        _ => return Ok(None),
-    };
-    Ok(Some(command))
+impl Request {
+    fn named(word: &str) -> Option<Self> {
+        match word {
+            "--help" | "-h" => Some(Self::Help),
+            "--version" | "-V" => Some(Self::Version),
+            _ => None,
+        }
+    }
 }
 
 /// What one command-line flag does to the op being built.
@@ -380,188 +396,253 @@ enum Flag {
     Default,
 }
 
-/// The one argument loop behind every subcommand: fills `op` from `args`,
-/// accepting only the flags in `flags`. A repeated flag's last value wins,
-/// and every flag named in `required` must appear. Whatever else a subcommand
-/// checks, it checks on the op this returns.
-fn parse_flags(
-    sub: &str,
-    args: &[String],
-    mut op: Value,
-    flags: &[(&str, Flag)],
-    required: &[&str],
-) -> Result<Value> {
-    let mut seen = Vec::new();
-    let mut args = args.iter();
-    while let Some(arg) = args.next() {
-        let Some(&(flag, kind)) = flags.iter().find(|(flag, _)| flag == arg) else {
-            bail!("{sub}: unknown argument {arg:?}");
-        };
-        let mut value = || {
-            args.next()
-                .with_context(|| format!("{flag} requires a value"))
-        };
-        match kind {
-            Flag::Text(field) => op[field] = json!(value()?),
-            Flag::Count(field) => {
-                let raw = value()?;
-                let count: u64 = raw.parse().with_context(|| {
-                    format!("{flag} must be a non-negative integer, got {raw:?}")
-                })?;
-                op[field] = json!(count);
-            }
-            Flag::Set(field, on) => op[field] = json!(on),
-            Flag::Default => {}
-        }
-        seen.push(flag);
-    }
-    for flag in required {
-        anyhow::ensure!(seen.contains(flag), "{sub}: {flag} is required");
-    }
-    Ok(op)
-}
+/// What `flag` does for the subcommand `sub`, or `None` if `sub` does not
+/// take it. A word that is no subcommand takes no flag at all.
+fn flag_kind(sub: &str, flag: &str) -> Option<Flag> {
+    Some(match (sub, flag) {
+        ("read", "--room") => Flag::Text("room"),
+        ("read", "--limit") => Flag::Count("limit"),
 
-fn build_read_op(args: &[String]) -> Result<Value> {
-    let flags = [
-        ("--room", Flag::Text("room")),
-        ("--limit", Flag::Count("limit")),
-    ];
-    parse_flags("read", args, json!({"op": "read"}), &flags, &[])
-}
-
-fn build_send_op(args: &[String]) -> Result<Value> {
-    let flags = [
-        ("--to", Flag::Text("to")),
-        ("--body", Flag::Text("body")),
-        ("--type", Flag::Text("type")),
-        ("--task-id", Flag::Text("task_id")),
-        ("--thread-root", Flag::Text("thread_root")),
-        ("--room", Flag::Text("room")),
-        ("--wake", Flag::Set("wake", true)),
+        ("send", "--to") => Flag::Text("to"),
+        ("send", "--body") => Flag::Text("body"),
+        ("send", "--type") => Flag::Text("type"),
+        ("send", "--task-id") => Flag::Text("task_id"),
+        ("send", "--thread-root") => Flag::Text("thread_root"),
+        ("send", "--room") => Flag::Text("room"),
+        ("send", "--wake") => Flag::Set("wake", true),
         // #277: ask for, or decline, a spoken copy of this reply. Which
         // one the daemon does otherwise is `[tts].when` on its side.
-        ("--speak", Flag::Set("speak", true)),
-        ("--no-speak", Flag::Set("speak", false)),
-    ];
-    let required = ["--to", "--body"];
-    let op = parse_flags("send", args, json!({"op": "send"}), &flags, &required)?;
-    if let Some(kind) = op.get("type").and_then(Value::as_str) {
-        anyhow::ensure!(
-            KNOWN_MESSAGE_TYPES.contains(&kind),
-            "send: --type must be one of {KNOWN_MESSAGE_TYPES:?}, got {kind:?}"
-        );
-    }
-    Ok(op)
-}
+        ("send", "--speak") => Flag::Set("speak", true),
+        ("send", "--no-speak") => Flag::Set("speak", false),
 
-fn build_send_image_op(args: &[String]) -> Result<Value> {
-    let flags = [
-        ("--file", Flag::Text("file")),
-        ("--room", Flag::Text("room")),
-        ("--caption", Flag::Text("caption")),
-        ("--to", Flag::Text("to")),
-        ("--reply-to", Flag::Text("reply_to")),
-    ];
-    send_image::build_op(&parse_flags("send-image", args, json!({}), &flags, &[])?)
-}
+        ("send-image", "--file") => Flag::Text("file"),
+        ("send-image", "--room") => Flag::Text("room"),
+        ("send-image", "--caption") => Flag::Text("caption"),
+        ("send-image", "--to") => Flag::Text("to"),
+        ("send-image", "--reply-to") => Flag::Text("reply_to"),
 
-/// `check` inverts the MCP tool's default: run bare, this is always a
-/// stateless peek (no cursor advance). Advancing the persona's mailbox
-/// cursor requires the explicit `--consume` flag. This is the read-vs-check
-/// trap the issue calls out — the CLI makes the safe choice the default.
-fn build_check_op(args: &[String]) -> Result<Value> {
-    let flags = [
-        ("--consume", Flag::Set("peek", false)),
+        ("check", "--consume") => Flag::Set("peek", false),
         // Already the default; accepted so `--peek` is always valid to
         // write explicitly at the call site. It sets nothing, so beside a
         // `--consume` the check still consumes.
-        ("--peek", Flag::Default),
-        ("--limit", Flag::Count("limit")),
-    ];
-    let op = json!({"op": "check", "peek": true});
-    parse_flags("check", args, op, &flags, &[])
+        ("check", "--peek") => Flag::Default,
+        ("check", "--limit") => Flag::Count("limit"),
+
+        ("invite", "--room") => Flag::Text("room"),
+        ("invite", "--user") => Flag::Text("user"),
+
+        // `--reason` is recorded on the membership event the room's other
+        // members see.
+        ("leave", "--room") => Flag::Text("room"),
+        ("leave", "--reason") => Flag::Text("reason"),
+
+        ("members", "--room") => Flag::Text("room"),
+
+        // `--event-id` is the `event_id` of a `read` row or `check` entry
+        // that carries an `attachment`. `--output` never reaches the daemon:
+        // it only says where the shim writes the bytes (see `media.rs`).
+        ("fetch-media", "--event-id") => Flag::Text("event_id"),
+        ("fetch-media", "--room") => Flag::Text("room"),
+        ("fetch-media", "--output") => Flag::Text("output"),
+
+        // `list-rooms` and `status` take no flags.
+        _ => return None,
+    })
 }
 
-fn build_list_rooms_op(args: &[String]) -> Result<Value> {
-    parse_flags("list-rooms", args, json!({"op": "list_rooms"}), &[], &[])
+/// A `--limit`-style value as the number it must be.
+fn count(flag: &str, raw: &str) -> Result<u64> {
+    raw.parse()
+        .with_context(|| format!("{flag} must be a non-negative integer, got {raw:?}"))
 }
 
-/// Onboarding a new fleet host into an existing room (#94): sends the
-/// daemon's `invite` RPC op (`safehoused/src/rpc.rs`) from an
-/// already-onboarded host's socket — see README "Running it" step 4,
-/// "Onboarding a new fleet host into an existing room". The daemon on the
-/// *receiving* end auto-joins via `on_invite`; this CLI is only the sending
-/// half.
-fn build_invite_op(args: &[String]) -> Result<Value> {
-    let flags = [
-        ("--room", Flag::Text("room")),
-        ("--user", Flag::Text("user")),
-    ];
-    let required = ["--room", "--user"];
-    parse_flags("invite", args, json!({"op": "invite"}), &flags, &required)
+/// The flags of a command line in the order given: each one's name, what it
+/// does, and its value as borrowed from the command line (empty for a flag
+/// that takes none).
+type Flags<'a> = Vec<(&'a str, Flag, &'a str)>;
+
+/// A command line, as [`parse_args`] read it.
+struct Parsed<'a> {
+    /// The first word: a subcommand's name, if [`build_cli_op`] knows it.
+    sub: Option<&'a str>,
+    /// `--help` or `--version`, if the command line asks for one.
+    request: Option<Request>,
+    /// The flags after the first word, or what is wrong with them.
+    flags: Result<Flags<'a>>,
 }
 
-/// Getting the daemon out of a room (#201): sends the daemon's `leave` RPC op,
-/// which leaves *and* forgets it. Deliberately a CLI subcommand only and **not**
-/// an MCP tool, exactly as `invite` is: this is an operator action against the
-/// host's own socket, not something an agent should reach for mid-conversation.
+/// The one reading of the command line (#648), left to right. It touches
+/// nothing — no file, no socket — so `main` can act on what it found in the
+/// order that is safe: a request for help, the firewall, then the subcommand.
 ///
-/// `--room` is required — there is no "the only joined room" shorthand for a
-/// destructive op — and `--reason` is recorded on the membership event the
-/// room's other members see.
-fn build_leave_op(args: &[String]) -> Result<Value> {
-    let flags = [
-        ("--room", Flag::Text("room")),
-        ("--reason", Flag::Text("reason")),
-    ];
-    parse_flags("leave", args, json!({"op": "leave"}), &flags, &["--room"])
-}
-
-/// Who is in a room (#250): sends the daemon's `members` RPC op, which lists
-/// the joined and invited members. Read-only, so `--room` is optional like
-/// `read`'s: with one joined room the daemon's shorthand picks it.
-fn build_members_op(args: &[String]) -> Result<Value> {
-    let flags = [("--room", Flag::Text("room"))];
-    parse_flags("members", args, json!({"op": "members"}), &flags, &[])
-}
-
-/// Opening one attachment (#366): sends the daemon's `fetch_media` op, which
-/// downloads and decrypts that one event's image or file. `--event-id` is the
-/// `event_id` of a `read` row or `check` entry that carries an `attachment`;
-/// `--room` is optional like `read`'s. `--output` never reaches the daemon:
-/// it only says where the shim writes the bytes (see `media.rs`).
-fn build_fetch_media_op(args: &[String]) -> Result<CliCommand> {
-    let flags = [
-        ("--event-id", Flag::Text("event_id")),
-        ("--room", Flag::Text("room")),
-        ("--output", Flag::Text("output")),
-    ];
-    let op = json!({"op": "fetch_media"});
-    let mut op = parse_flags("fetch-media", args, op, &flags, &["--event-id"])?;
-    // Taken back out of the op: the path is the shim's, not the daemon's.
-    let output = match op.as_object_mut().and_then(|op| op.remove("output")) {
-        Some(Value::String(path)) => {
-            // Refused here, before the daemon downloads anything. The
-            // write itself is create-new too (`media.rs`), so a file that
-            // appears in between is still left alone.
-            anyhow::ensure!(
-                !Path::new(&path).exists(),
-                "fetch-media: refusing to overwrite {path}, which already exists"
-            );
-            Some(PathBuf::from(path))
+/// A word is a value only when it directly follows a flag that takes one;
+/// every other word stands where a flag may. That decides what `--help`,
+/// `-h`, `--version` and `-V` mean:
+///
+/// - Where a flag may stand, such a word is a request. The first one is
+///   answered, whatever else is wrong with the command line.
+/// - As a value it is an error that names the flag, and no request elsewhere
+///   on the line is answered. It may have been meant either way (`leave
+///   --room fleet --reason --help`), and both guesses are unsafe: answering
+///   skips the command and exits 0, which a script takes for success, and
+///   taking it literally runs the command that help was asked about.
+///
+/// Any other value is taken as given, leading dashes included. Of the other
+/// mistakes, the first from the left is the one reported.
+fn parse_args(args: &[String]) -> Parsed<'_> {
+    let mut args = args.iter().map(String::as_str);
+    let sub = args.next();
+    let sub_name = sub.unwrap_or_default();
+    let mut request = sub.and_then(Request::named);
+    let mut flags = Vec::new();
+    // Kept rather than returned: a later word can still be a request.
+    let mut mistake = None;
+    while let Some(arg) = args.next() {
+        if let Some(asked) = Request::named(arg) {
+            request.get_or_insert(asked);
+            continue;
         }
-        _ => None,
-    };
-    Ok(CliCommand { op, output })
+        let Some(kind) = flag_kind(sub_name, arg) else {
+            mistake.get_or_insert_with(|| anyhow::anyhow!("{sub_name}: unknown argument {arg:?}"));
+            continue;
+        };
+        let mut value = "";
+        if matches!(kind, Flag::Text(_) | Flag::Count(_)) {
+            let Some(given) = args.next() else {
+                mistake.get_or_insert_with(|| anyhow::anyhow!("{arg} requires a value"));
+                break;
+            };
+            if let Some(asked) = Request::named(given) {
+                let asked = match asked {
+                    Request::Help => "help",
+                    Request::Version => "the version",
+                };
+                let flags = Err(anyhow::anyhow!(
+                    "{sub_name}: {arg} cannot take {given:?} as its value, because that \
+                     word asks for {asked}; nothing was run"
+                ));
+                return Parsed {
+                    sub,
+                    request: None,
+                    flags,
+                };
+            }
+            value = given;
+        }
+        if let Flag::Count(_) = kind {
+            if let Err(err) = count(arg, value) {
+                mistake.get_or_insert(err);
+            }
+        }
+        flags.push((arg, kind, value));
+    }
+    let flags = mistake.map_or(Ok(flags), Err);
+    Parsed {
+        sub,
+        request,
+        flags,
+    }
 }
 
-/// #85 — the daemon's liveness/staleness one-liner: `last_event_received`
-/// vs. `last_sync_completed` (are they diverging?), connection state, and any
-/// in-progress retry/backoff attempt, so diagnosing "is this cut off" doesn't
-/// require reading a multi-MB log and running `lsof`. Takes no flags, same
-/// shape as `list-rooms`.
-fn build_status_op(args: &[String]) -> Result<Value> {
-    parse_flags("status", args, json!({"op": "status"}), &[], &[])
+/// Builds a CLI subcommand from its flags as [`parse_args`] read them.
+/// Returns `Ok(None)` when `sub` isn't a recognized subcommand name, signaling
+/// the caller to fall through to stdio-MCP-server mode instead. Never opens
+/// the socket — the unit tests below exercise this directly, no daemon
+/// required — but `send-image` reads its file and `fetch-media` looks at its
+/// `--output` path here, so `main` calls this only once the firewall has let
+/// the invocation through.
+fn build_cli_op(sub: &str, flags: Result<Flags<'_>>) -> Result<Option<CliCommand>> {
+    // The op before any flag is applied, and the flags it cannot go without.
+    let (mut op, required): (Value, &[&str]) = match sub {
+        "read" => (json!({"op": "read"}), &[]),
+        "send" => (json!({"op": "send"}), &["--to", "--body"]),
+        // The arguments `send_image::build_op` makes the op from, below.
+        "send-image" => (json!({}), &[]),
+        // `check` inverts the MCP tool's default: run bare, this is always a
+        // stateless peek (no cursor advance). Advancing the persona's mailbox
+        // cursor requires the explicit `--consume` flag. This is the
+        // read-vs-check trap the issue calls out — the CLI makes the safe
+        // choice the default.
+        "check" => (json!({"op": "check", "peek": true}), &[]),
+        "list-rooms" => (json!({"op": "list_rooms"}), &[]),
+        // #85 — the daemon's liveness/staleness one-liner:
+        // `last_event_received` vs. `last_sync_completed` (are they
+        // diverging?), connection state, and any in-progress retry/backoff
+        // attempt, so diagnosing "is this cut off" doesn't require reading a
+        // multi-MB log and running `lsof`.
+        "status" => (json!({"op": "status"}), &[]),
+        // Onboarding a new fleet host into an existing room (#94): sends the
+        // daemon's `invite` RPC op (`safehoused/src/rpc.rs`) from an
+        // already-onboarded host's socket — see README "Running it" step 4,
+        // "Onboarding a new fleet host into an existing room". The daemon on
+        // the *receiving* end auto-joins via `on_invite`; this CLI is only
+        // the sending half.
+        "invite" => (json!({"op": "invite"}), &["--room", "--user"]),
+        // Getting the daemon out of a room (#201): sends the daemon's `leave`
+        // RPC op, which leaves *and* forgets it. Deliberately a CLI
+        // subcommand only and **not** an MCP tool, exactly as `invite` is:
+        // this is an operator action against the host's own socket, not
+        // something an agent should reach for mid-conversation. `--room` is
+        // required — there is no "the only joined room" shorthand for a
+        // destructive op.
+        "leave" => (json!({"op": "leave"}), &["--room"]),
+        // Who is in a room (#250): sends the daemon's `members` RPC op, which
+        // lists the joined and invited members. Read-only, so `--room` is
+        // optional like `read`'s: with one joined room the daemon's shorthand
+        // picks it.
+        "members" => (json!({"op": "members"}), &[]),
+        // Opening one attachment (#366): sends the daemon's `fetch_media` op,
+        // which downloads and decrypts that one event's image or file.
+        // `--room` is optional like `read`'s.
+        "fetch-media" => (json!({"op": "fetch_media"}), &["--event-id"]),
+        _ => return Ok(None),
+    };
+    let flags = flags?;
+    // A repeated flag's last value wins.
+    for &(flag, kind, value) in &flags {
+        match kind {
+            Flag::Text(field) => op[field] = json!(value),
+            Flag::Count(field) => op[field] = json!(count(flag, value)?),
+            Flag::Set(field, on) => op[field] = json!(on),
+            Flag::Default => {}
+        }
+    }
+    for &needed in required {
+        anyhow::ensure!(
+            flags.iter().any(|&(flag, ..)| flag == needed),
+            "{sub}: {needed} is required"
+        );
+    }
+
+    // Whatever else a subcommand checks, it checks on the op as built.
+    let mut output = None;
+    match sub {
+        "send" => {
+            if let Some(kind) = op.get("type").and_then(Value::as_str) {
+                anyhow::ensure!(
+                    KNOWN_MESSAGE_TYPES.contains(&kind),
+                    "send: --type must be one of {KNOWN_MESSAGE_TYPES:?}, got {kind:?}"
+                );
+            }
+        }
+        "send-image" => op = send_image::build_op(&op)?,
+        "fetch-media" => {
+            // Taken back out of the op: the path is the shim's, not the daemon's.
+            if let Some(Value::String(path)) = op.as_object_mut().and_then(|op| op.remove("output"))
+            {
+                // Refused here, before the daemon downloads anything. The
+                // write itself is create-new too (`media.rs`), so a file that
+                // appears in between is still left alone.
+                anyhow::ensure!(
+                    !Path::new(&path).exists(),
+                    "fetch-media: refusing to overwrite {path}, which already exists"
+                );
+                output = Some(PathBuf::from(path));
+            }
+        }
+        _ => {}
+    }
+    Ok(Some(CliCommand { op, output }))
 }
 
 /// #364: tells the daemon that a `check` reply has been written out, so its
@@ -658,17 +739,29 @@ fn handle_tool_call(mut msg: Value, temp_dir: &Path) -> Result<Response> {
     let mut args = msg
         .pointer_mut("/params/arguments")
         .map(Value::take)
-        .unwrap_or_default();
+        .unwrap_or_else(|| json!({}));
     let name = msg
         .pointer("/params/name")
         .and_then(Value::as_str)
         .unwrap_or("");
-    // The named op with each listed field the caller gave. A null counts as
-    // omitted, and nothing unlisted is forwarded.
+    // Looking up fields on a non-object would turn a malformed peek into
+    // a consuming check for the default page (#685).
+    if name == "safehouse_check" && !args.is_object() {
+        return Ok(tool_error(anyhow::anyhow!(
+            "check `arguments` must be an object"
+        )));
+    }
+
+    // Forward only listed fields. Keep explicit nulls where daemon_call
+    // must reject them before a consuming read or a single-room fallback.
     let mut request = |op: &str, fields: &[&str]| {
         let mut req = json!({"op": op});
         for &field in fields {
-            if let Some(value) = args.get_mut(field).filter(|v| !v.is_null()) {
+            let keep_null = matches!(
+                (op, field),
+                ("check", "peek" | "limit") | ("fetch_media", "room")
+            );
+            if let Some(value) = args.get_mut(field).filter(|v| keep_null || !v.is_null()) {
                 req[field] = value.take();
             }
         }
@@ -696,24 +789,8 @@ fn handle_tool_call(mut msg: Value, temp_dir: &Path) -> Result<Response> {
         "safehouse_add_to_space" => request("add_to_space", &["space", "room"]),
         "safehouse_list_rooms" => json!({"op": "list_rooms"}),
         "safehouse_read" => request("read", &["room", "limit"]),
-        "safehouse_check" => {
-            let mut op = json!({"op": "check"});
-            // Preserve explicit nulls so daemon_call validates them.
-            for field in ["peek", "limit"] {
-                if let Some(value) = args.get_mut(field) {
-                    op[field] = value.take();
-                }
-            }
-            op
-        }
-        "safehouse_fetch_media" => {
-            let mut op = request("fetch_media", &["event_id"]);
-            // Only omission permits the daemon's single-room fallback.
-            if let Some(room) = args.get_mut("room") {
-                op["room"] = room.take();
-            }
-            op
-        }
+        "safehouse_check" => request("check", &["peek", "limit"]),
+        "safehouse_fetch_media" => request("fetch_media", &["event_id", "room"]),
         other => bail!("unknown tool: {other}"),
     };
     let op_name = op
@@ -779,8 +856,8 @@ fn tool_result(op_name: &str, reply: Value) -> Result<Value> {
 /// this process — past it, it is in the daemon, the homeserver, and every
 /// member's key backup, and nothing sent can be un-sent. A malformed `check`
 /// argument is refused here too (#313): it never reaches the daemon, whose
-/// default for an omitted `peek` is a consuming read. Likewise, a malformed
-/// `fetch_media` room must never become an implicit single-room selection.
+/// default for an omitted `peek` is a consuming read. Older daemons also
+/// treat malformed room selectors as omitted and may pick the wrong room.
 ///
 /// #364: a consuming `check` against a daemon that lists `ack` is sent as a
 /// peek, and the returned token is what the caller must [`acknowledge`] once
@@ -788,11 +865,19 @@ fn tool_result(op_name: &str, reply: Value) -> Result<Value> {
 fn daemon_call(mut op: Value) -> Result<(Value, Option<String>)> {
     guard::check_outbound_op(&op)?;
     validate_check_args(&op)?;
-    if op["op"] == "fetch_media" && op.get("room").is_some_and(|room| !room.is_string()) {
-        bail!("fetch_media `room` must be a string");
+    let op_name = op["op"].as_str().unwrap_or_default();
+    let room_fields: &[&str] = match op_name {
+        "create_room" => &["parent"], // `space` here is a boolean.
+        "add_to_space" => &["space", "room"],
+        _ => &["room"],
+    };
+    for &field in room_fields {
+        if op.get(field).is_some_and(|value| !value.is_string()) {
+            bail!("{op_name} `{field}` must be a string");
+        }
     }
     let socket = env::var("SAFEHOUSED_SOCKET").context("SAFEHOUSED_SOCKET must be set")?;
-    let persona = if op.get("op").and_then(Value::as_str) == Some("status") {
+    let persona = if op_name == "status" {
         None
     } else {
         Some(env::var("SAFEHOUSE_PERSONA").context("SAFEHOUSE_PERSONA must be set")?)
@@ -824,7 +909,7 @@ fn daemon_call(mut op: Value) -> Result<(Value, Option<String>)> {
             .is_some_and(|ops| ops.iter().any(|name| name == "ack"));
     }
 
-    let is_check = op.get("op").and_then(Value::as_str) == Some("check");
+    let is_check = op_name == "check";
     let deferred = is_check && can_ack && op.get("peek") != Some(&Value::Bool(true));
     if deferred {
         op["peek"] = json!(true);
@@ -858,9 +943,14 @@ fn daemon_call(mut op: Value) -> Result<(Value, Option<String>)> {
     Ok((reply, token.and_then(|t| t.as_str().map(str::to_owned))))
 }
 
-/// Writes `value` as one line without building that line first (#457): an
-/// image request already holds up to 14 MB of Base64. The JSON is formatted
-/// through a small buffer, which a string that large bypasses.
+/// Writes `value` as one line and flushes it, without building that line
+/// first (#457): an image request already holds up to 14 MB of Base64. The
+/// JSON is formatted through a small buffer, which a string that large
+/// bypasses.
+///
+/// A reply to the MCP client goes out this way too (#596). Formatted straight
+/// into stdout, a room history leaves in writes of a kilobyte at most, which
+/// is all that stream's own line buffer holds.
 fn send_line(writer: &mut impl Write, value: &Value) -> Result<()> {
     let mut out = BufWriter::new(writer);
     let sent = writeln!(out, "{value}").and_then(|()| out.flush());
@@ -1022,42 +1112,70 @@ mod tests {
         v.iter().map(|s| s.to_string()).collect()
     }
 
+    /// A tool as an MCP client is told of it: the entry called `name` under
+    /// `result.tools` in the reply to one `tools/list` request. Reading the
+    /// reply, not `tool_definitions()`, is what notices a list that is built
+    /// but does not reach the client where it looks.
+    fn listed_tool(name: &str) -> Value {
+        let frame = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).to_string();
+        let mut out = Vec::new();
+        serve_stdio(frame.as_bytes(), &mut out, &env::temp_dir()).unwrap();
+        let reply: Value = serde_json::from_slice(&out).unwrap();
+        let tools = reply.pointer("/result/tools").and_then(Value::as_array);
+        let tools = tools.expect("the tools/list reply should carry a result.tools array");
+        let tool = tools.iter().find(|tool| tool["name"] == name);
+        tool.unwrap_or_else(|| panic!("result.tools does not list {name}"))
+            .clone()
+    }
+
+    /// Reads `sub` and `flags` as one command line and builds its command,
+    /// as `main` does either side of the firewall.
+    fn cli_command(sub: &str, flags: &[&str]) -> Result<Option<CliCommand>> {
+        let line = args(&[&[sub], flags].concat());
+        build_cli_op(sub, parse_args(&line).flags)
+    }
+
+    /// The op [`cli_command`] builds for a word that is a subcommand.
+    fn cli_op(sub: &str, flags: &[&str]) -> Result<Value> {
+        cli_command(sub, flags).map(|command| command.expect("a subcommand").op)
+    }
+
     #[test]
     fn unrecognized_subcommand_falls_through() {
         // `Ok(None)` is the signal main() uses to fall back to stdio-MCP-server
         // mode — a bare invocation (empty argv) must never be routed to the
         // CLI dispatcher at all, and any non-subcommand first word must not
         // be mistaken for one.
-        assert!(build_cli_op("not-a-subcommand", &[]).unwrap().is_none());
-        assert!(build_cli_op("--help", &[]).unwrap().is_none());
+        assert!(cli_command("not-a-subcommand", &[]).unwrap().is_none());
+        assert!(cli_command("--help", &[]).unwrap().is_none());
     }
 
     #[test]
     fn read_defaults_to_no_room_or_limit() {
-        let op = build_read_op(&[]).unwrap();
+        let op = cli_op("read", &[]).unwrap();
         assert_eq!(op, json!({"op": "read"}));
     }
 
     #[test]
     fn read_parses_room_and_limit() {
-        let op = build_read_op(&args(&["--room", "fleet-ops", "--limit", "5"])).unwrap();
+        let op = cli_op("read", &["--room", "fleet-ops", "--limit", "5"]).unwrap();
         assert_eq!(op, json!({"op": "read", "room": "fleet-ops", "limit": 5}));
     }
 
     #[test]
     fn read_rejects_unknown_flag() {
-        assert!(build_read_op(&args(&["--bogus"])).is_err());
+        assert!(cli_op("read", &["--bogus"]).is_err());
     }
 
     #[test]
     fn read_rejects_non_numeric_limit() {
-        assert!(build_read_op(&args(&["--limit", "not-a-number"])).is_err());
+        assert!(cli_op("read", &["--limit", "not-a-number"]).is_err());
     }
 
     #[test]
     fn limit_needs_a_value_and_it_cannot_be_negative() {
         for sub in ["read", "check"] {
-            let err = |flags: &[&str]| build_cli_op(sub, &args(flags)).unwrap_err().to_string();
+            let err = |flags: &[&str]| cli_command(sub, flags).unwrap_err().to_string();
             assert_eq!(err(&["--limit"]), "--limit requires a value");
             assert_eq!(
                 err(&["--limit", "-1"]),
@@ -1068,8 +1186,7 @@ mod tests {
 
     #[test]
     fn every_subcommand_words_a_flag_mistake_the_same_way() {
-        let err =
-            |sub: &str, flags: &[&str]| build_cli_op(sub, &args(flags)).unwrap_err().to_string();
+        let err = |sub: &str, flags: &[&str]| cli_command(sub, flags).unwrap_err().to_string();
         assert_eq!(
             err("members", &["--bogus"]),
             "members: unknown argument \"--bogus\""
@@ -1091,28 +1208,231 @@ mod tests {
         );
     }
 
+    // ---- `--help` and `--version` are read where they stand (#648) ---------
+
+    const SUBCOMMANDS: [&str; 10] = [
+        "read",
+        "send",
+        "send-image",
+        "check",
+        "list-rooms",
+        "status",
+        "invite",
+        "leave",
+        "members",
+        "fetch-media",
+    ];
+
+    const REQUESTS: [(&str, Request); 4] = [
+        ("--help", Request::Help),
+        ("-h", Request::Help),
+        ("--version", Request::Version),
+        ("-V", Request::Version),
+    ];
+
+    /// What [`parse_args`] makes of a command line: its request, and whether
+    /// its flags are in order (`Ok`) or what is wrong with them.
+    fn read(line: &[&str]) -> (Option<Request>, Result<(), String>) {
+        let line = args(line);
+        let parsed = parse_args(&line);
+        let flags = parsed.flags.map(drop).map_err(|err| err.to_string());
+        (parsed.request, flags)
+    }
+
+    /// Every subcommand paired with each of its flags that takes a value.
+    fn value_slots() -> Vec<(&'static str, &'static str)> {
+        let flags = [
+            "--room",
+            "--limit",
+            "--to",
+            "--body",
+            "--type",
+            "--task-id",
+            "--thread-root",
+            "--wake",
+            "--speak",
+            "--no-speak",
+            "--file",
+            "--caption",
+            "--reply-to",
+            "--consume",
+            "--peek",
+            "--user",
+            "--reason",
+            "--event-id",
+            "--output",
+        ];
+        let mut slots = Vec::new();
+        for sub in SUBCOMMANDS {
+            for flag in flags {
+                if let Some(Flag::Text(_) | Flag::Count(_)) = flag_kind(sub, flag) {
+                    slots.push((sub, flag));
+                }
+            }
+        }
+        slots
+    }
+
+    /// The reported case and every one like it: `send --body --version`
+    /// printed the version and exited 0, with nothing sent.
+    #[test]
+    fn a_request_word_in_a_value_slot_is_an_error_naming_the_flag() {
+        let slots = value_slots();
+        assert_eq!(slots.len(), 22, "{slots:?}");
+        for (sub, flag) in slots {
+            for (word, _) in REQUESTS {
+                let (request, flags) = read(&[sub, flag, word]);
+                assert_eq!(request, None, "{sub} {flag} {word}");
+                let err = flags.unwrap_err();
+                assert!(
+                    err.starts_with(&format!("{sub}: {flag} cannot take {word:?} as its value")),
+                    "{err}"
+                );
+                assert!(err.ends_with("nothing was run"), "{err}");
+                // The command is not built, whatever else is on the line.
+                assert!(
+                    cli_command(sub, &[flag, word]).is_err(),
+                    "{sub} {flag} {word}"
+                );
+                // A request made elsewhere on the line does not excuse it.
+                for line in [
+                    [sub, "--help", flag, word],
+                    [sub, flag, word, "--version"],
+                    [sub, "--bogus", flag, word],
+                ] {
+                    assert_eq!(read(&line), (None, Err(err.clone())), "{line:?}");
+                }
+            }
+        }
+        assert_eq!(
+            read(&["leave", "--room", "fleet", "--reason", "--help"]).1,
+            Err(
+                "leave: --reason cannot take \"--help\" as its value, because that word asks \
+                 for help; nothing was run"
+                    .to_owned()
+            )
+        );
+        assert_eq!(
+            read(&["send", "--to", "*", "--body", "-V"]).1,
+            Err(
+                "send: --body cannot take \"-V\" as its value, because that word asks for the \
+                 version; nothing was run"
+                    .to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn a_request_word_where_a_flag_may_stand_is_a_request() {
+        assert_eq!(read(&[]), (None, Ok(())));
+        for (word, request) in REQUESTS {
+            let asked = Some(request);
+            // Alone, before a subcommand, and after one.
+            assert_eq!(read(&[word]).0, asked);
+            assert_eq!(read(&[word, "send", "--body", "-h"]).0, asked);
+            for sub in SUBCOMMANDS {
+                assert_eq!(read(&[sub, word]).0, asked, "{sub} {word}");
+            }
+            // Trailing, after flags with and without a value.
+            assert_eq!(
+                read(&["send", "--to", "x", "--body", "hi", "--wake", word]).0,
+                asked
+            );
+            assert_eq!(read(&["check", "--consume", word]).0, asked);
+            // Whatever else is wrong with the line, as before: a missing
+            // flag, an unknown one, a bad number, or no subcommand at all.
+            assert_eq!(read(&["send", word]).0, asked);
+            assert_eq!(read(&["read", "--bogus", word]).0, asked);
+            assert_eq!(read(&["read", "--limit", "many", word]).0, asked);
+            // Only a subcommand's own flags take a value.
+            assert_eq!(read(&["status", "--room", word]).0, asked);
+            assert_eq!(read(&["not-a-subcommand", "--room", word]).0, asked);
+            assert_eq!(read(&["--room", word]).0, asked);
+        }
+        // The first of several is the one answered.
+        assert_eq!(read(&["read", "-V", "--help"]).0, Some(Request::Version));
+        assert_eq!(read(&["-h", "--version"]).0, Some(Request::Help));
+    }
+
+    /// Only the four words are held back. Anything else after a flag that
+    /// takes a value is that value, however much it looks like a flag.
+    #[test]
+    fn any_other_leading_dash_value_is_taken_as_given() {
+        for value in [
+            "--other",
+            "--helpful",
+            "--versions",
+            "--Help",
+            "-H",
+            "-v",
+            "-hh",
+            "--",
+            "-",
+            "",
+            "--body",
+        ] {
+            assert_eq!(
+                cli_op("send", &["--to", value, "--body", value]).unwrap(),
+                json!({"op": "send", "to": value, "body": value}),
+            );
+            assert_eq!(
+                cli_op("leave", &["--room", "fleet", "--reason", value]).unwrap(),
+                json!({"op": "leave", "room": "fleet", "reason": value}),
+            );
+            assert_eq!(read(&["read", "--room", value]), (None, Ok(())));
+        }
+    }
+
+    /// Reading the command line looks at no file, so it can come before the
+    /// firewall. The file checks belong to building the command, after it.
+    #[test]
+    fn only_building_the_command_looks_at_its_files() {
+        let scratch = tempfile::tempdir().unwrap();
+        let taken = scratch.path().join("keep.png");
+        std::fs::write(&taken, b"original").unwrap();
+        let missing = scratch.path().join("missing.png");
+        let lines = [
+            ["send-image", "--file", missing.to_str().unwrap(), "", ""],
+            [
+                "fetch-media",
+                "--event-id",
+                "$e:x",
+                "--output",
+                taken.to_str().unwrap(),
+            ],
+        ];
+        for line in lines {
+            let line: Vec<&str> = line.into_iter().filter(|word| !word.is_empty()).collect();
+            assert_eq!(read(&line), (None, Ok(())), "{line:?}");
+            assert!(cli_command(line[0], &line[1..]).is_err(), "{line:?}");
+        }
+    }
+
     #[test]
     fn send_requires_to_and_body() {
-        assert!(build_send_op(&[]).is_err());
-        assert!(build_send_op(&args(&["--to", "research_agent"])).is_err());
-        assert!(build_send_op(&args(&["--body", "hi"])).is_err());
+        assert!(cli_op("send", &[]).is_err());
+        assert!(cli_op("send", &["--to", "research_agent"]).is_err());
+        assert!(cli_op("send", &["--body", "hi"]).is_err());
     }
 
     #[test]
     fn send_builds_full_op() {
-        let op = build_send_op(&args(&[
-            "--to",
-            "research_agent",
-            "--body",
-            "status?",
-            "--type",
-            "task",
-            "--task-id",
-            "abc123",
-            "--room",
-            "fleet-ops",
-            "--wake",
-        ]))
+        let op = cli_op(
+            "send",
+            &[
+                "--to",
+                "research_agent",
+                "--body",
+                "status?",
+                "--type",
+                "task",
+                "--task-id",
+                "abc123",
+                "--room",
+                "fleet-ops",
+                "--wake",
+            ],
+        )
         .unwrap();
         assert_eq!(
             op,
@@ -1130,14 +1450,10 @@ mod tests {
 
     #[test]
     fn send_rejects_unknown_message_type() {
-        let err = build_send_op(&args(&[
-            "--to",
-            "x",
-            "--body",
-            "hi",
-            "--type",
-            "not-a-real-type",
-        ]))
+        let err = cli_op(
+            "send",
+            &["--to", "x", "--body", "hi", "--type", "not-a-real-type"],
+        )
         .unwrap_err();
         assert!(err.to_string().contains("--type"));
     }
@@ -1146,7 +1462,7 @@ mod tests {
     fn send_checks_only_the_last_of_a_repeated_type() {
         let send = |first: &str, last: &str| {
             let flags = ["--to", "x", "--body", "hi", "--type", first, "--type", last];
-            build_send_op(&args(&flags))
+            cli_op("send", &flags)
         };
         assert_eq!(send("not-a-real-type", "task").unwrap()["type"], "task");
         let err = send("task", "not-a-real-type").unwrap_err().to_string();
@@ -1158,7 +1474,7 @@ mod tests {
     fn send_takes_a_thread_root_and_the_help_lists_it() {
         let flags = ["--to", "x", "--body", "hi", "--thread-root", "$root:x"];
         assert_eq!(
-            build_send_op(&args(&flags)).unwrap(),
+            cli_op("send", &flags).unwrap(),
             json!({"op": "send", "to": "x", "body": "hi", "thread_root": "$root:x"})
         );
         let mut help = Vec::new();
@@ -1172,25 +1488,21 @@ mod tests {
     #[test]
     fn send_defaults_to_no_speak_field_so_the_daemons_policy_decides() {
         // Omitted is not the same as false: the daemon follows `[tts].when`.
-        let op = build_send_op(&args(&["--to", "x", "--body", "hi"])).unwrap();
+        let op = cli_op("send", &["--to", "x", "--body", "hi"]).unwrap();
         assert!(op.get("speak").is_none(), "{op}");
     }
 
     #[test]
     fn send_forwards_speak_and_no_speak_as_booleans() {
-        let op = build_send_op(&args(&["--to", "x", "--body", "hi", "--speak"])).unwrap();
+        let op = cli_op("send", &["--to", "x", "--body", "hi", "--speak"]).unwrap();
         assert_eq!(op["speak"], json!(true));
-        let op = build_send_op(&args(&["--to", "x", "--body", "hi", "--no-speak"])).unwrap();
+        let op = cli_op("send", &["--to", "x", "--body", "hi", "--no-speak"]).unwrap();
         assert_eq!(op["speak"], json!(false));
         // Last one wins, like any repeated flag.
-        let op = build_send_op(&args(&[
-            "--to",
-            "x",
-            "--body",
-            "hi",
-            "--speak",
-            "--no-speak",
-        ]))
+        let op = cli_op(
+            "send",
+            &["--to", "x", "--body", "hi", "--speak", "--no-speak"],
+        )
         .unwrap();
         assert_eq!(op["speak"], json!(false));
     }
@@ -1198,13 +1510,7 @@ mod tests {
     #[test]
     fn safehouse_send_tool_forwards_speak_and_documents_it() {
         // The tool-call path forwards the argument the schema advertises.
-        let tools = tool_definitions();
-        let send = tools
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|t| t["name"] == "safehouse_send")
-            .unwrap();
+        let send = listed_tool("safehouse_send");
         let props = &send["inputSchema"]["properties"];
         assert_eq!(props["speak"]["type"], json!("boolean"));
         let desc = props["speak"]["description"].as_str().unwrap();
@@ -1225,19 +1531,19 @@ mod tests {
     fn check_defaults_to_peek_true() {
         // The read-vs-check trap the issue names: a bare `check` must never
         // advance a persona's mailbox cursor.
-        let op = build_check_op(&[]).unwrap();
+        let op = cli_op("check", &[]).unwrap();
         assert_eq!(op, json!({"op": "check", "peek": true}));
     }
 
     #[test]
     fn check_consume_flips_peek_false() {
-        let op = build_check_op(&args(&["--consume"])).unwrap();
+        let op = cli_op("check", &["--consume"]).unwrap();
         assert_eq!(op, json!({"op": "check", "peek": false}));
     }
 
     #[test]
     fn check_explicit_peek_flag_stays_peek_true() {
-        let op = build_check_op(&args(&["--peek"])).unwrap();
+        let op = cli_op("check", &["--peek"]).unwrap();
         assert_eq!(op, json!({"op": "check", "peek": true}));
     }
 
@@ -1245,7 +1551,7 @@ mod tests {
     fn check_consume_beside_an_explicit_peek_still_consumes() {
         // `--peek` names the default and sets nothing, whichever comes first.
         for flags in [["--consume", "--peek"], ["--peek", "--consume"]] {
-            let op = build_check_op(&args(&flags)).unwrap();
+            let op = cli_op("check", &flags).unwrap();
             assert_eq!(op, json!({"op": "check", "peek": false}), "{flags:?}");
         }
     }
@@ -1291,10 +1597,9 @@ mod tests {
     /// partial create is repaired with `safehouse_add_to_space`, not retried.
     #[test]
     fn space_tool_descriptions_document_the_partial_create_repair() {
-        let tools = tool_definitions();
         let description = |name: &str| {
-            let tool = tools.as_array().unwrap().iter().find(|t| t["name"] == name);
-            tool.unwrap()["description"].as_str().unwrap().to_owned()
+            let tool = listed_tool(name);
+            tool["description"].as_str().unwrap().to_owned()
         };
         let create = description("safehouse_create_room");
         for needed in [
@@ -1324,13 +1629,7 @@ mod tests {
     /// notifications as control data and never infer deletion from absence.
     #[test]
     fn check_tool_description_documents_redaction_notifications() {
-        let tools = tool_definitions();
-        let check = tools
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|t| t["name"] == "safehouse_check")
-            .unwrap();
+        let check = listed_tool("safehouse_check");
         let desc = check["description"].as_str().unwrap();
         for needed in [
             "redaction",
@@ -1351,13 +1650,7 @@ mod tests {
     /// was said.
     #[test]
     fn check_tool_description_documents_evicted_unread() {
-        let tools = tool_definitions();
-        let check = tools
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|t| t["name"] == "safehouse_check")
-            .unwrap();
+        let check = listed_tool("safehouse_check");
         let desc = check["description"].as_str().unwrap();
         for needed in [
             "evicted_unread",
@@ -1375,7 +1668,7 @@ mod tests {
 
     #[test]
     fn check_parses_limit() {
-        let op = build_check_op(&args(&["--limit", "10"])).unwrap();
+        let op = cli_op("check", &["--limit", "10"]).unwrap();
         assert_eq!(op, json!({"op": "check", "peek": true, "limit": 10}));
     }
 
@@ -1492,22 +1785,22 @@ mod tests {
     #[test]
     fn list_rooms_takes_no_arguments() {
         assert_eq!(
-            build_list_rooms_op(&[]).unwrap(),
+            cli_op("list-rooms", &[]).unwrap(),
             json!({"op": "list_rooms"})
         );
-        assert!(build_list_rooms_op(&args(&["--room", "x"])).is_err());
+        assert!(cli_op("list-rooms", &["--room", "x"]).is_err());
     }
 
     #[test]
     fn members_takes_an_optional_room() {
-        assert_eq!(build_members_op(&[]).unwrap(), json!({"op": "members"}));
+        assert_eq!(cli_op("members", &[]).unwrap(), json!({"op": "members"}));
         assert_eq!(
-            build_members_op(&args(&["--room", "operator"])).unwrap(),
+            cli_op("members", &["--room", "operator"]).unwrap(),
             json!({"op": "members", "room": "operator"})
         );
-        assert!(build_members_op(&args(&["--limit", "3"])).is_err());
+        assert!(cli_op("members", &["--limit", "3"]).is_err());
         assert_eq!(
-            build_cli_op("members", &args(&["--room", "!r:x"]))
+            cli_command("members", &["--room", "!r:x"])
                 .unwrap()
                 .unwrap()
                 .op,
@@ -1519,8 +1812,8 @@ mod tests {
 
     #[test]
     fn status_takes_no_arguments() {
-        assert_eq!(build_status_op(&[]).unwrap(), json!({"op": "status"}));
-        assert!(build_status_op(&args(&["--bogus"])).is_err());
+        assert_eq!(cli_op("status", &[]).unwrap(), json!({"op": "status"}));
+        assert!(cli_op("status", &["--bogus"]).is_err());
     }
 
     // ---- `status` needs no persona (#300) ---------------------------------
@@ -1684,15 +1977,19 @@ mod tests {
 
     // ---- request lines are streamed to the socket (#457) -------------------
 
-    /// A socket stand-in that takes at most 4096 bytes per `write`, as
-    /// `deadline::Timed` does. Once `room` bytes are in, the next `write`
-    /// fails with `fault`. Every call after that one is counted.
+    /// A stream stand-in that takes at most 4096 bytes per `write`, as
+    /// `deadline::Timed` does. Once `room` bytes are in, the next `write` or
+    /// `flush` fails with `fault`. Every call after that one is counted.
     struct Faulty {
         taken: Vec<u8>,
         room: usize,
         fault: std::io::ErrorKind,
         failed: bool,
         later_calls: usize,
+        /// The `write` calls that took bytes.
+        writes: usize,
+        /// How much was in at each `flush` that succeeded.
+        flushed_at: Vec<usize>,
     }
 
     impl Faulty {
@@ -1703,6 +2000,8 @@ mod tests {
                 fault,
                 failed: false,
                 later_calls: 0,
+                writes: 0,
+                flushed_at: Vec::new(),
             }
         }
     }
@@ -1719,11 +2018,19 @@ mod tests {
                 return Err(self.fault.into());
             }
             self.taken.extend_from_slice(&buf[..n]);
+            self.writes += 1;
             Ok(n)
         }
 
         fn flush(&mut self) -> std::io::Result<()> {
-            self.later_calls += usize::from(self.failed);
+            if self.failed {
+                self.later_calls += 1;
+            } else if self.taken.len() == self.room {
+                self.failed = true;
+                return Err(self.fault.into());
+            } else {
+                self.flushed_at.push(self.taken.len());
+            }
             Ok(())
         }
     }
@@ -1781,6 +2088,183 @@ mod tests {
         }
     }
 
+    // ---- replies are streamed to the client the same way (#596) ------------
+
+    /// A stand-in for `safehoused` that gives each op the reply listed for it.
+    fn daemon_answering(socket: &Path, replies: Value) {
+        let listener = UnixListener::bind(socket).expect("bind fixture socket");
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut writer = stream.expect("accept fixture connection");
+                let reader = BufReader::new(writer.try_clone().unwrap());
+                for line in reader.lines().map_while(std::io::Result::ok) {
+                    let request: Value = serde_json::from_str(&line).unwrap();
+                    let reply = &replies[request["op"].as_str().unwrap()];
+                    if writeln!(writer, "{reply}").is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+    }
+
+    /// A `read` reply of `rows` messages whose bodies are mostly escapes.
+    fn room_history(rows: usize) -> Value {
+        let body = "\"quoted\" back\\slash\ttab\r\nnul\u{0} é \u{1f600} \u{2028} ".repeat(8);
+        let messages: Vec<Value> = (0..rows)
+            .map(|row| json!({"event_id": format!("$e{row}:x"), "from": "peer", "body": body}))
+            .collect();
+        json!({"ok": true, "room": "ops", "messages": messages})
+    }
+
+    /// The line `serve_stdio` owes a request with this `id`.
+    fn reply_line(id: Value, key: &str, payload: Value) -> String {
+        let mut reply = json!({"jsonrpc": "2.0", "id": id});
+        reply[key] = payload;
+        format!("{reply}\n")
+    }
+
+    /// A session is the same bytes as when each reply was formatted straight
+    /// into the stream: one line for each request, in order, and each flushed
+    /// where it ends. Between them the replies are a few bytes, many short
+    /// pieces that overflow the write buffer, and a single string many times
+    /// its size, so anything one reply left behind would show in the next.
+    #[test]
+    fn a_session_reaches_the_client_byte_for_byte() {
+        let env = SocketEnv::new("stdio-session", Some("reader_agent"));
+        let png: Vec<u8> = b"\x89PNG\r\n\x1a\n"
+            .iter()
+            .copied()
+            .chain((0..200_000u32).map(|i| (i % 251) as u8))
+            .collect();
+        let history = room_history(100);
+        // #303: the room exists, and the reply says so although it failed.
+        let half_made = json!({
+            "ok": false, "error": "linking the room to its space failed",
+            "room_id": "!new:x", "parent_space": "!space:x",
+        });
+        let image = media_reply("image/png", "shot.png", &png);
+        daemon_answering(
+            &env.socket,
+            json!({
+                "hello": {"ok": true, "ops": []},
+                "read": history,
+                "create_room": half_made,
+                "fetch_media": image,
+            }),
+        );
+        let call = |id: u64, tool: &str, arguments: Value| {
+            json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+                   "params": {"name": tool, "arguments": arguments}})
+            .to_string()
+        };
+        let frames = [
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"}).to_string(),
+            json!({"jsonrpc": "2.0", "id": "list", "method": "tools/list"}).to_string(),
+            call(2, "safehouse_read", json!({"room": "ops", "limit": 100})),
+            check_frame(json!({"peek": "false"})),
+            call(4, "safehouse_create_room", json!({"name": "ops"})),
+            fetch_media_frame(5, json!({"event_id": "$shot:example.org"})),
+            json!({"jsonrpc": "2.0", "id": 6, "method": "unknown"}).to_string(),
+            json!({"jsonrpc": "2.0", "id": null, "method": "ping"}).to_string(),
+        ];
+        let mut client = Faulty::new(usize::MAX, std::io::ErrorKind::BrokenPipe);
+        serve_stdio(frames.join("\n").as_bytes(), &mut client, &env::temp_dir()).unwrap();
+
+        let refusal = tool_text("check `peek` must be a boolean".into(), true);
+        let shown = media::tool_result(image, &env::temp_dir()).unwrap().value;
+        let lines = [
+            reply_line(
+                json!("list"),
+                "result",
+                json!({"tools": tool_definitions()}),
+            ),
+            reply_line(json!(2), "result", tool_result("read", history).unwrap()),
+            reply_line(json!(1), "result", refusal),
+            reply_line(
+                json!(4),
+                "result",
+                tool_result("create_room", half_made).unwrap(),
+            ),
+            reply_line(json!(5), "result", shown),
+            reply_line(
+                json!(6),
+                "error",
+                json!({"code": -32601, "message": "method not found: unknown"}),
+            ),
+            reply_line(Value::Null, "result", json!({})),
+        ];
+        assert!(client.taken == lines.concat().into_bytes());
+        let ends: Vec<usize> = lines
+            .iter()
+            .scan(0, |end, line| {
+                *end += line.len();
+                Some(*end)
+            })
+            .collect();
+        assert_eq!(client.flushed_at, ends);
+    }
+
+    /// A reply the client did not take whole is the last thing written: what
+    /// it took is a prefix of the session, the error is the stream's own, and
+    /// neither the rest of that reply nor the next one is offered. Only a
+    /// whole reply is flushed, and a flush that fails ends the session too.
+    #[test]
+    fn a_failed_write_or_flush_ends_the_session_with_the_clients_error() {
+        use std::io::ErrorKind::{BrokenPipe, TimedOut, WouldBlock};
+        let frames = [
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).to_string(),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "ping"}).to_string(),
+        ]
+        .join("\n");
+        let mut whole = Faulty::new(usize::MAX, BrokenPipe);
+        serve_stdio(frames.as_bytes(), &mut whole, &env::temp_dir()).unwrap();
+        let all = whole.taken;
+        // The first reply does not fit the write buffer, so it leaves in parts.
+        let first = whole.flushed_at[0];
+        assert_eq!(whole.flushed_at, [first, all.len()]);
+        assert!(first > 8193, "{first}");
+
+        // With exactly a reply's bytes in, it is that reply's flush that fails.
+        let rooms = [0, 1, 4096, 8192, 8193, first - 1, first, first + 1];
+        for room in rooms.into_iter().chain([all.len() - 1, all.len()]) {
+            for fault in [WouldBlock, TimedOut, BrokenPipe] {
+                let mut client = Faulty::new(room, fault);
+                let err =
+                    serve_stdio(frames.as_bytes(), &mut client, &env::temp_dir()).unwrap_err();
+                let case = format!("after {room} bytes, {fault:?}");
+                assert!(client.taken == all[..room], "{case}");
+                assert_eq!(client.later_calls, 0, "{case}");
+                let kind = err.downcast_ref::<std::io::Error>().map(|e| e.kind());
+                assert_eq!(kind, Some(fault), "{case}");
+                let flushed: &[usize] = if room > first { &[first] } else { &[] };
+                assert_eq!(client.flushed_at, flushed, "{case}");
+            }
+        }
+    }
+
+    /// What the buffer is for: a reply reaches the client in blocks, where
+    /// writing the JSON straight to the stream makes a call for each fragment
+    /// of it. How large a block is belongs to the standard library, so the
+    /// bound sits far from both.
+    #[test]
+    fn a_reply_reaches_the_client_in_blocks() {
+        let frame = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).to_string();
+        let mut client = Faulty::new(usize::MAX, std::io::ErrorKind::BrokenPipe);
+        serve_stdio(frame.as_bytes(), &mut client, &env::temp_dir()).unwrap();
+
+        let reply: Value = serde_json::from_slice(&client.taken).unwrap();
+        let mut unbuffered = Faulty::new(usize::MAX, std::io::ErrorKind::BrokenPipe);
+        writeln!(unbuffered, "{reply}").unwrap();
+        assert!(unbuffered.taken == client.taken);
+        assert!(
+            client.writes * 20 < unbuffered.writes,
+            "{} writes, {} unbuffered",
+            client.writes,
+            unbuffered.writes
+        );
+    }
+
     // ---- acknowledge after delivery (#364) --------------------------------
 
     /// A stand-in for `safehoused` that keeps one persona's mailbox: the
@@ -1798,7 +2282,7 @@ mod tests {
             let rows = Arc::new(Mutex::new(args(rows)));
             let (seen, mail) = (requests.clone(), rows.clone());
             std::thread::spawn(move || {
-                let mut cursor = 0;
+                let mut cursor: usize = 0;
                 for stream in listener.incoming() {
                     let mut writer = stream.expect("accept fixture connection");
                     let reader = BufReader::new(writer.try_clone().unwrap());
@@ -1810,7 +2294,9 @@ mod tests {
                             "hello" => json!({"ok": true, "ops": ["check"]}),
                             "check" => {
                                 let mail = mail.lock().unwrap();
-                                let unread = &mail[cursor..];
+                                let limit = req["limit"].as_u64().unwrap_or(u64::MAX) as usize;
+                                let end = cursor.saturating_add(limit).min(mail.len());
+                                let unread = &mail[cursor..end];
                                 let peek = req["peek"] == true;
                                 let mut reply = json!({
                                     "ok": true,
@@ -1818,10 +2304,10 @@ mod tests {
                                     "messages": unread,
                                 });
                                 if lists_ack && !unread.is_empty() {
-                                    reply["ack_token"] = json!(mail.len().to_string());
+                                    reply["ack_token"] = json!(end.to_string());
                                 }
                                 if !peek {
-                                    cursor = mail.len();
+                                    cursor = end;
                                 }
                                 reply
                             }
@@ -1884,12 +2370,8 @@ mod tests {
     }
 
     fn cli_check(flags: &[&str], output: &mut impl Write) -> Result<bool> {
-        run_cli_to(
-            "check",
-            CliCommand::op(build_check_op(&args(flags)).unwrap()),
-            output,
-            &env::temp_dir(),
-        )
+        let command = cli_command("check", flags).unwrap().unwrap();
+        run_cli_to("check", command, output, &env::temp_dir())
     }
 
     #[test]
@@ -1921,6 +2403,75 @@ mod tests {
                 json!({"jsonrpc": "2.0", "id": null, "result": {}}),
             ]
         );
+    }
+
+    /// #685: a double-encoded peek must never become a consuming default check.
+    #[test]
+    fn check_rejects_non_object_arguments_before_hello() {
+        for lists_ack in [false, true] {
+            for arguments in [
+                json!(r#"{"peek":true,"limit":1}"#),
+                json!([{"peek": true, "limit": 1}]),
+                json!(false),
+                json!(1),
+                Value::Null,
+            ] {
+                let env = SocketEnv::new("check-args", Some("writer_agent"));
+                let daemon = FakeMailbox::start(&env.socket, lists_ack, &["$a", "$b"]);
+                let mut out = Vec::new();
+                mcp_check(arguments.clone(), &mut out).unwrap();
+
+                let reply: Value = serde_json::from_slice(&out).unwrap();
+                let result = &reply["result"];
+                assert_eq!(result["isError"], true, "{arguments}: {reply}");
+                assert!(result["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("arguments"));
+                // unread() sends its own hello and peek.
+                assert!(daemon.requests.lock().unwrap().is_empty());
+                assert_eq!(daemon.unread(), json!(["$a", "$b"]));
+            }
+        }
+    }
+
+    #[test]
+    fn check_preserves_defaults_peeks_and_page_limits() {
+        let omitted = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                             "params": {"name": "safehouse_check"}})
+        .to_string();
+        for lists_ack in [false, true] {
+            for (frame, messages, advanced, unread) in [
+                (omitted.clone(), json!(["$a", "$b"]), true, json!([])),
+                (check_frame(json!({})), json!(["$a", "$b"]), true, json!([])),
+                (
+                    check_frame(json!({"peek": true, "limit": 1})),
+                    json!(["$a"]),
+                    false,
+                    json!(["$a", "$b"]),
+                ),
+                (
+                    check_frame(json!({"limit": 1})),
+                    json!(["$a"]),
+                    true,
+                    json!(["$b"]),
+                ),
+            ] {
+                let env = SocketEnv::new("check-page", Some("writer_agent"));
+                let daemon = FakeMailbox::start(&env.socket, lists_ack, &["$a", "$b"]);
+                let mut out = Vec::new();
+                serve_stdio(frame.as_bytes(), &mut out, &env::temp_dir()).unwrap();
+
+                let reply: Value = serde_json::from_slice(&out).unwrap();
+                let expected = json!({"ok": true, "advanced": advanced, "messages": messages});
+                assert_eq!(
+                    reply["result"],
+                    tool_result("check", expected).unwrap(),
+                    "{frame}"
+                );
+                assert_eq!(daemon.unread(), unread, "{frame}");
+            }
+        }
     }
 
     /// The client goes away after the daemon has read the rows: nothing is
@@ -2023,8 +2574,7 @@ mod tests {
 
     #[test]
     fn build_cli_op_dispatches_by_subcommand() {
-        let built =
-            |sub: &str, flags: &[&str]| build_cli_op(sub, &args(flags)).unwrap().unwrap().op;
+        let built = |sub: &str, flags: &[&str]| cli_command(sub, flags).unwrap().unwrap().op;
         assert_eq!(built("list-rooms", &[]), json!({"op": "list_rooms"}));
         assert_eq!(
             built("read", &["--room", "x"]),
@@ -2042,18 +2592,18 @@ mod tests {
     }
 
     #[test]
-    fn build_invite_op_requires_room_and_user() {
-        assert!(build_invite_op(&args(&["--user", "@bot:example.com"])).is_err());
-        assert!(build_invite_op(&args(&["--room", "x"])).is_err());
+    fn invite_requires_room_and_user() {
+        assert!(cli_op("invite", &["--user", "@bot:example.com"]).is_err());
+        assert!(cli_op("invite", &["--room", "x"]).is_err());
     }
 
     #[test]
-    fn build_leave_op_requires_room_and_passes_a_reason_through() {
+    fn leave_requires_room_and_passes_a_reason_through() {
         // #201: no "the only joined room" shorthand for a destructive op.
-        assert!(build_leave_op(&args(&["--reason", "done"])).is_err());
-        assert!(build_leave_op(&args(&["--bogus"])).is_err());
+        assert!(cli_op("leave", &["--reason", "done"]).is_err());
+        assert!(cli_op("leave", &["--bogus"]).is_err());
         assert_eq!(
-            build_leave_op(&args(&["--room", "!r:x", "--reason", "project finished"])).unwrap(),
+            cli_op("leave", &["--room", "!r:x", "--reason", "project finished"]).unwrap(),
             json!({"op": "leave", "room": "!r:x", "reason": "project finished"})
         );
     }
@@ -2096,66 +2646,37 @@ mod tests {
         .to_string()
     }
 
-    /// A directory of the test's own, for `fetch-media --output`, removed on
-    /// drop.
-    struct Scratch(PathBuf);
-
-    impl Scratch {
-        fn new(tag: &str) -> Self {
-            let path = std::env::temp_dir().join(format!(
-                "safehouse-mcp-scratch-{tag}-{}",
-                std::process::id()
-            ));
-            let _ = std::fs::remove_dir_all(&path);
-            std::fs::create_dir_all(&path).unwrap();
-            Self(path)
-        }
-
-        fn output(&self, name: &str) -> PathBuf {
-            self.0.join(name)
-        }
-
-        fn entries(&self) -> Vec<String> {
-            let mut names: Vec<String> = std::fs::read_dir(&self.0)
-                .unwrap()
-                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-                .collect();
-            names.sort();
-            names
-        }
-    }
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
+    fn entries(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
     }
 
     #[test]
     fn fetch_media_takes_an_event_id_and_an_optional_room() {
-        let command = build_cli_op(
-            "fetch-media",
-            &args(&["--event-id", "$e:x", "--room", "ops"]),
-        )
-        .unwrap()
-        .unwrap();
+        let command = cli_command("fetch-media", &["--event-id", "$e:x", "--room", "ops"])
+            .unwrap()
+            .unwrap();
         assert_eq!(
             command.op,
             json!({"op": "fetch_media", "event_id": "$e:x", "room": "ops"})
         );
         assert_eq!(command.output, None);
-        assert!(build_fetch_media_op(&[]).is_err());
-        assert!(build_fetch_media_op(&args(&["--room", "ops"])).is_err());
-        assert!(build_fetch_media_op(&args(&["--event-id", "$e:x", "--bogus"])).is_err());
+        assert!(cli_command("fetch-media", &[]).is_err());
+        assert!(cli_command("fetch-media", &["--room", "ops"]).is_err());
+        assert!(cli_command("fetch-media", &["--event-id", "$e:x", "--bogus"]).is_err());
     }
 
     #[test]
     fn fetch_media_output_is_the_shims_business_and_never_reaches_the_daemon() {
-        let scratch = Scratch::new("fetch-output-flag");
-        let output = scratch.output("new.png");
-        let command = build_cli_op(
+        let scratch = tempfile::tempdir().unwrap();
+        let output = scratch.path().join("new.png");
+        let command = cli_command(
             "fetch-media",
-            &args(&["--event-id", "$e:x", "--output", output.to_str().unwrap()]),
+            &["--event-id", "$e:x", "--output", output.to_str().unwrap()],
         )
         .unwrap()
         .unwrap();
@@ -2167,13 +2688,13 @@ mod tests {
     /// daemon never downloads an attachment that cannot be written.
     #[test]
     fn fetch_media_cli_refuses_to_overwrite_before_calling_the_daemon() {
-        let scratch = Scratch::new("fetch-overwrite");
-        let output = scratch.output("keep.png");
+        let scratch = tempfile::tempdir().unwrap();
+        let output = scratch.path().join("keep.png");
         std::fs::write(&output, b"original").unwrap();
 
-        let err = build_cli_op(
+        let err = cli_command(
             "fetch-media",
-            &args(&["--event-id", "$x:e", "--output", output.to_str().unwrap()]),
+            &["--event-id", "$x:e", "--output", output.to_str().unwrap()],
         )
         .unwrap_err()
         .to_string();
@@ -2186,13 +2707,16 @@ mod tests {
     /// neither value stays in the op.
     #[test]
     fn fetch_media_checks_only_the_last_output_and_sends_neither() {
-        let scratch = Scratch::new("fetch-output-repeated");
-        let (taken, free) = (scratch.output("keep.png"), scratch.output("new.png"));
+        let scratch = tempfile::tempdir().unwrap();
+        let (taken, free) = (
+            scratch.path().join("keep.png"),
+            scratch.path().join("new.png"),
+        );
         std::fs::write(&taken, b"original").unwrap();
         let build = |first: &Path, last: &Path| {
             let (first, last) = (first.to_str().unwrap(), last.to_str().unwrap());
             let flags = ["--event-id", "$e:x", "--output", first, "--output", last];
-            build_cli_op("fetch-media", &args(&flags))
+            cli_command("fetch-media", &flags)
         };
 
         let command = build(&taken, &free).unwrap().unwrap();
@@ -2289,7 +2813,7 @@ mod tests {
 
     #[test]
     fn undelivered_fetch_media_removes_automatic_files() {
-        let scratch = Scratch::new("fetch-undelivered");
+        let scratch = tempfile::tempdir().unwrap();
         let frame = fetch_media_frame(1, json!({"event_id": "$shot:example.org"}));
         let pdf = media_reply("application/pdf", "report.pdf", b"%PDF-1.7");
         let long = media_reply(
@@ -2306,18 +2830,19 @@ mod tests {
                 );
                 let mut closed = Closed { accepts_writes };
                 let err = if cli {
-                    let command =
-                        build_fetch_media_op(&args(&["--event-id", "$shot:example.org"])).unwrap();
-                    run_cli_to("fetch-media", command, &mut closed, &scratch.0).unwrap_err()
+                    let command = cli_command("fetch-media", &["--event-id", "$shot:example.org"])
+                        .unwrap()
+                        .unwrap();
+                    run_cli_to("fetch-media", command, &mut closed, scratch.path()).unwrap_err()
                 } else {
-                    serve_stdio(frame.as_bytes(), &mut closed, &scratch.0).unwrap_err()
+                    serve_stdio(frame.as_bytes(), &mut closed, scratch.path()).unwrap_err()
                 };
                 assert_eq!(daemon.join().unwrap().len(), 2);
                 assert_eq!(
                     err.downcast_ref::<std::io::Error>().unwrap().kind(),
                     std::io::ErrorKind::BrokenPipe
                 );
-                assert!(scratch.entries().is_empty());
+                assert!(entries(scratch.path()).is_empty());
             }
         }
     }
@@ -2364,22 +2889,22 @@ mod tests {
                 media_reply("application/pdf", "../../report.pdf", pdf),
             ],
         );
-        let scratch = Scratch::new("fetch-cli");
-        let output = scratch.output("report.pdf");
+        let scratch = tempfile::tempdir().unwrap();
+        let output = scratch.path().join("report.pdf");
 
-        let command = build_cli_op(
+        let command = cli_command(
             "fetch-media",
-            &args(&[
+            &[
                 "--event-id",
                 "$r:example.org",
                 "--output",
                 output.to_str().unwrap(),
-            ]),
+            ],
         )
         .unwrap()
         .unwrap();
         let mut out = Vec::new();
-        assert!(run_cli_to("fetch-media", command, &mut out, &scratch.0).unwrap());
+        assert!(run_cli_to("fetch-media", command, &mut out, scratch.path()).unwrap());
 
         let seen = daemon.join().unwrap();
         assert_eq!(seen[1]["op"], json!("fetch_media"));
@@ -2401,7 +2926,7 @@ mod tests {
             std::fs::metadata(&output).unwrap().permissions().mode() & 0o777,
             0o600
         );
-        assert_eq!(scratch.entries(), ["report.pdf"]);
+        assert_eq!(entries(scratch.path()), ["report.pdf"]);
     }
 
     /// A daemon error, base64 that does not decode, or a size that disagrees
@@ -2459,21 +2984,21 @@ mod tests {
                 &env.socket,
                 vec![json!({"ok": true, "ops": ["fetch_media"]}), reply],
             );
-            let scratch = Scratch::new(&tag);
-            let output = scratch.output("out.bin");
-            let command = build_cli_op(
+            let scratch = tempfile::tempdir().unwrap();
+            let output = scratch.path().join("out.bin");
+            let command = cli_command(
                 "fetch-media",
-                &args(&[
+                &[
                     "--event-id",
                     "$x:example.org",
                     "--output",
                     output.to_str().unwrap(),
-                ]),
+                ],
             )
             .unwrap()
             .unwrap();
             let mut out = Vec::new();
-            let outcome = run_cli_to("fetch-media", command, &mut out, &scratch.0);
+            let outcome = run_cli_to("fetch-media", command, &mut out, scratch.path());
             daemon.join().unwrap();
             if daemon_error {
                 assert!(!outcome.unwrap(), "{expected}");
@@ -2494,9 +3019,9 @@ mod tests {
                 );
             }
             assert!(
-                scratch.entries().is_empty(),
+                entries(scratch.path()).is_empty(),
                 "{expected}: {:?}",
-                scratch.entries()
+                entries(scratch.path())
             );
         }
     }
@@ -2508,13 +3033,7 @@ mod tests {
         assert!(String::from_utf8(help)
             .unwrap()
             .contains("send-image --file PATH"));
-        let tools = tool_definitions();
-        let tool = tools
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|tool| tool["name"] == "safehouse_send_image")
-            .unwrap();
+        let tool = listed_tool("safehouse_send_image");
         let schema = &tool["inputSchema"];
         assert_eq!(schema["required"], json!(["file"]));
         for field in ["file", "room", "caption", "to", "reply_to"] {
@@ -2524,13 +3043,7 @@ mod tests {
 
     #[test]
     fn fetch_media_tool_is_listed_with_its_arguments() {
-        let tools = tool_definitions();
-        let tool = tools
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|t| t["name"] == "safehouse_fetch_media")
-            .unwrap();
+        let tool = listed_tool("safehouse_fetch_media");
         assert_eq!(tool["inputSchema"]["required"], json!(["event_id"]));
         assert_eq!(
             tool["inputSchema"]["properties"]["event_id"]["type"],
@@ -2637,8 +3150,8 @@ mod tests {
     fn each_tool_forwards_only_its_own_arguments() {
         let env = SocketEnv::new("tool-args", Some("reader_agent"));
         let requests = record_daemon_requests(&env.socket);
-        let scratch = Scratch::new("tool-args");
-        let image = scratch.output("shot.gif");
+        let scratch = tempfile::tempdir().unwrap();
+        let image = scratch.path().join("shot.gif");
         std::fs::write(&image, b"GIF89a").unwrap();
 
         // A tool, its `arguments` (`None`: the key is absent), and the request
@@ -2663,6 +3176,11 @@ mod tests {
                     json!({"to": "*", "body": "hello", "type": null, "room": null, "speak": null}),
                 ),
                 Some(json!({"id": 1, "op": "send", "to": "*", "body": "hello"})),
+            ),
+            (
+                "safehouse_send",
+                Some(json!({"to": "*", "body": "hello", "room": {"room_id": "!other:x"}})),
+                None,
             ),
             // The daemon, not the shim, reports what a send is missing.
             ("safehouse_send", None, Some(json!({"id": 1, "op": "send"}))),
@@ -2699,9 +3217,24 @@ mod tests {
                 Some(json!({"id": 1, "op": "create_room", "name": "ops", "invite": []})),
             ),
             (
+                "safehouse_create_room",
+                Some(json!({"name": "ops", "parent": {"room_id": "!space:x"}})),
+                None,
+            ),
+            (
                 "safehouse_add_to_space",
                 Some(json!({"space": "fleet", "room": "ops", "op": "leave"})),
                 Some(json!({"id": 1, "op": "add_to_space", "space": "fleet", "room": "ops"})),
+            ),
+            (
+                "safehouse_add_to_space",
+                Some(json!({"space": "fleet", "room": false})),
+                None,
+            ),
+            (
+                "safehouse_add_to_space",
+                Some(json!({"space": 1, "room": "ops"})),
+                None,
             ),
             (
                 "safehouse_list_rooms",
@@ -2713,6 +3246,7 @@ mod tests {
                 Some(json!({"room": null, "limit": 5, "peek": false})),
                 Some(json!({"id": 1, "op": "read", "limit": 5})),
             ),
+            ("safehouse_read", Some(json!({"room": ["ops"]})), None),
             (
                 "safehouse_read",
                 Some(Value::Null),

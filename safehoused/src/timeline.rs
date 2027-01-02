@@ -205,8 +205,15 @@ pub async fn route_response(
             .await;
         let mut position = None;
         let mut last_saved = false;
+        // Whether the room's voice queue holds anything: read once, not for
+        // every event (#625).
+        let mut waiting = None;
         for (event, deliver) in batch.events.iter().zip(deliverable) {
-            if rooms.deferred.defer(&room, contexts, event, deliver).await {
+            let queued = rooms
+                .deferred
+                .defer(&room, contexts, event, deliver, &mut waiting)
+                .await;
+            if queued {
                 // Held durably, so the position may pass it.
             } else if deliver {
                 route_timeline_event(client, &room, contexts, event, Turn::default()).await;
