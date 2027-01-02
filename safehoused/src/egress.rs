@@ -786,7 +786,7 @@ impl Egress {
 /// normally reaches the file in one `write`. That is not an atomicity
 /// guarantee: `write_all` issues another `write` after a short one.
 fn append_record(out: &mut impl Write, body: Value) -> std::io::Result<()> {
-    out.write_all(crate::json_line(body).as_bytes())
+    out.write_all(crate::json_line(body)?.as_bytes())
 }
 
 /// Current wall-clock time in whole seconds since the Unix epoch.
