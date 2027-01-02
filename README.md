@@ -674,6 +674,11 @@ except `null` for an optional room selector. Where the table allows `room` to be
 or passing `null` selects the sole joined room. The same applies to `space` on `add_to_space`.
 An omitted or `null` `parent` creates the room outside any Space.
 
+Use the documented JSON types even for optional fields. For example, send `"task_id": "629"`
+and `"wake": true`. A numeric task ID or a quoted boolean returns `ok: false` with an error naming
+the field, and the daemon sends nothing. JSON `null` works like omission for these fields.
+The `check` op rejects explicit `null` for both `peek` and `limit` to protect the unread cursor.
+
 After `hello`, each socket receives one push per eligible live event, even when several sockets
 share a persona. A subsequent successful `hello` updates the persona for that socket. A rejected
 `hello` leaves the previous persona in effect. Push lines carry an `event` field and omit `id`.
