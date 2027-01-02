@@ -8361,6 +8361,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sync_delivers_addressed_messages_with_malformed_optional_fields() {
+        let mut room = EditRoom::start().await;
+        for (id, mut content) in [
+            (
+                "$bad_id",
+                json!({"msgtype": "m.text", "m.mentions": {"user_ids": ["robb"]}}),
+            ),
+            (
+                "$null_ids",
+                json!({"msgtype": "m.text", "m.mentions": {"user_ids": null}}),
+            ),
+            (
+                "$room",
+                json!({"msgtype": "m.text", "m.mentions": {"room": "true"}}),
+            ),
+            (
+                "$reply",
+                json!({"msgtype": "m.text", "m.relates_to": {"m.in_reply_to": {}}}),
+            ),
+            ("$image", json!({"msgtype": "m.image"})),
+        ] {
+            content["body"] = json!("@research-agent check the figures");
+            room.deliver(id, content).await;
+            let row = room.read_latest().await;
+            assert_eq!(row["event_id"], id);
+            assert_eq!(row["envelope"]["to"], "research_agent");
+            assert_eq!(row["envelope"]["body"], "check the figures");
+
+            let got = room.check("research_agent").await;
+            assert_eq!(got.len(), 1, "{id}: {got:?}");
+            assert_eq!(got[0]["event_id"], id);
+            assert_eq!(got[0]["envelope"], row["envelope"]);
+            assert!(room.check("writer_agent").await.is_empty());
+            if id == "$bad_id" {
+                assert_eq!(got[0]["matrix"]["mentions"], json!(["robb"]));
+            }
+            if id == "$image" {
+                assert_eq!(row["attachment"]["msgtype"], "m.image");
+                assert_eq!(got[0]["matrix"]["attachment"], row["attachment"]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn sync_requires_a_string_msgtype_and_body() {
+        let mut room = EditRoom::start().await;
+        for (id, content) in [
+            ("$no_type", json!({"body": "hi"})),
+            ("$no_body", json!({"msgtype": "m.text"})),
+            ("$bad_type", json!({"msgtype": null, "body": "hi"})),
+            ("$bad_body", json!({"msgtype": "m.text", "body": 42})),
+        ] {
+            room.deliver(id, content).await;
+            assert_eq!(room.read_latest().await["event_id"], id);
+            for persona in ["research_agent", "writer_agent"] {
+                assert!(room.check(persona).await.is_empty(), "{id}: {persona}");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn sync_delivers_edits_with_unusable_replacement_content() {
         let mut room = EditRoom::start().await;
         room.deliver("$orig", text("@research-agent check the figures"))

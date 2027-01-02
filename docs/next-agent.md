@@ -329,7 +329,10 @@ change: over a cap, undecodable audio) is also stored, encrypted, per event id
 (`safehoused/src/transcripts.rs`), so `read` returns the transcript for an `m.audio` row; transient
 failures are not stored and are retried by a later `read`. Old notes are backfilled in the
 background, at most `backfill_per_read` (default 2) per `read`, at lower priority than live notes: a
-live note cancels a running backfill, so the backfill never delays a live note.
+live note cancels a running backfill, so the backfill never delays a live note. **#707:**
+`max_seconds` is compared with `info.duration` to the millisecond (`Transcriber::plan`); rounding to
+the second is for display only. The command's `{max_seconds}`/`{max_millis}` placeholders always
+stand for the configured cap, so they are expanded once, in `Transcriber::open`.
 
 ### 9. ~~Text replies become voice (#277)~~ ✅ DONE
 `safehoused/src/tts.rs` — an **opt-in** `[tts]` config block, the reverse of #200: an agent's text
