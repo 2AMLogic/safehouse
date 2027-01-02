@@ -1070,15 +1070,16 @@ async fn handle_op(
                         Ok(claim) => {
                             // A new inbound turn can arrive while Matrix is accepting the text.
                             // Decide speech from the same snapshot as the rich-reply fallback.
-                            let should_speak = match registry.tts.get() {
-                                Some(synth) => tts::should_speak(
-                                    synth.when(),
-                                    outbound.speak,
-                                    env.kind == "chat",
-                                    threads.inbound_was_voice(room_id, root.as_deref(), &env.to),
-                                ),
-                                None => outbound.speak == Some(true),
-                            };
+                            // With no `[tts]`, only an explicit request goes on to
+                            // `speak_reply`, which reports that speech is not configured.
+                            let when = registry
+                                .tts
+                                .get()
+                                .map_or(tts::SpeakWhen::Explicit, |synth| synth.when());
+                            let should_speak =
+                                tts::should_speak(when, outbound.speak, env.kind == "chat", || {
+                                    threads.inbound_was_voice(room_id, root.as_deref(), &env.to)
+                                });
                             break (root, relation, should_speak, claim);
                         }
                         Err(in_flight) => in_flight,
