@@ -154,8 +154,7 @@ only thing §5 envelope synthesis has to work from — is the file name. Unconfi
 it holds the room keys, so it is the only one that can decrypt the attachment. Doing it here gives
 every agent on the host the result instead of making each re-implement media decryption.
 
-When configured (`safehoused/src/transcribe.rs`, applied in `on_message` *before*
-`envelope::from_event_json`):
+The design choices:
 
 - **Local subprocess only, deliberately.** The configured `transcribe.command` is an absolute local
   path, executed with the decrypted media bytes on stdin; the module opens no network connection of
@@ -164,123 +163,39 @@ When configured (`safehoused/src/transcribe.rs`, applied in `on_message` *before
   hosted transcription API would quietly undo that for every voice note in the room. A hosted
   backend is therefore something an operator must build and point `command` at explicitly. The
   recommended transcriber is whisper.cpp on the host.
-- **Bounded four ways, with one caveat.** A size cap (`max_bytes`) checked against the
-  sender-advertised `info.size` before download (only if the sender included it) and against the
-  real byte count after; a duration cap (`max_seconds`); a wall-clock cap (`timeout_seconds`); and a
-  daemon-wide single-flight slot, so a burst of voice notes can never fan out into N concurrent
-  transcriber processes on a small host. The caveat: `info.size` is sender-controlled and may be
-  omitted or understated, and matrix-sdk has no streaming/size-capped download, so the whole
-  attachment is buffered before the post-download check; the real memory bound is the homeserver's
-  upload limit, not `max_bytes`. `timeout_seconds` bounds three sequential stages (download, slot
-  wait, subprocess), so one note can take up to ~3x it. A streaming download remains an open
-  follow-on. The transcript folded into the body is length-clamped too — a mis-configured command
-  must not be able to push an unbounded body into every mailbox. Nor into the daemon's memory
-  (#739): only the first 1 MiB of the command's stdout is kept and the rest is read and discarded,
-  so the command still runs to its own exit and its status and the timeout decide the outcome.
-  The cost shows only when whitespace fills nearly all of that first 1 MiB: a transcript that
-  starts after it reads as "produced no text", and one that resumes after it ends at the padding,
-  without the truncation marker.
-- **Only the note's own room waits (#389, `safehoused/src/deferred.rs`).** The transcriber runs in
-  its own task; routing stays on the sync task. A note, and everything that follows it in its
-  room, is queued in the mailbox database and routed in order once the note is ready. Other rooms,
-  later sync responses and the RPC socket (including at a warm boot) are not held up.
-  - *Durable.* An event is committed to the queue before the routing position moves past it and is
-    removed only after it has been routed, so a restart routes what is left without paging history
-    for it, however far the position has moved. The position therefore means "filed or queued". A
-    late-key event is queued before it stops waiting for its key. Queued events are stored
-    decrypted, like mailbox envelopes, and include the attachment's media key.
-  - *Bounded.* Once a sync response is routed, at most 500 events wait per room
-    (`MAX_WAITING_PER_ROOM`). Beyond that the note in front is delivered as its file name plus the
-    reason, not stored, so a later `read` backfills it. Nothing is dropped.
-  - *One live note at a time*, the longest waiting first, so notes never time out on each other's
-    single-flight slot. The backfill is held off while any note is waiting.
-  - *Redactions and edits* stay behind the event they target, so the note is delivered and then the
-    redaction or edit. Their egress retraction happens on arrival, a superseded event is not
-    queued for publication, and its transcript is not posted to the room. Whether an event was
-    superseded is read from the queue once, as it is routed, and only when the answer can change
-    something: a public feed is configured, or a transcript notice is about to be posted (#738).
-  - *Leaving (and rejoining)* keeps what arrived while the daemon was in the room, in order. The
-    exception: a room forgotten and then a daemon restart before delivery drops its queue, with a
-    log line.
-- **Never silently partial.** The daemon does not attempt to trim an encoded Opus/Ogg stream. Audio
-  over `max_seconds` is either trimmed *by the command* (when `command` carries a
-  `{max_seconds}`/`{max_millis}` placeholder, substituted into argv) with the body saying
-  `first 10:00 transcribed`, or not transcribed at all with the body saying why. The cap is exact
-  (#707): `info.duration` is compared in milliseconds, so a note 250 ms over it is over it, and only
-  the duration a body shows is rounded to the second. A skip reason that would otherwise read
-  "10:00 is longer than the 10:00 cap" gives the milliseconds (`10:00.250`). Both placeholders
-  stand for the configured cap whatever the note, so they are substituted once, at boot.
-- **Never a silent drop.** Every failure path — download/decrypt error, missing binary, non-zero
-  exit, timeout, empty output, over-cap audio — falls back to today's behavior (the file name) plus
-  a visible note naming the reason. The message is always delivered.
-- **The event stays the source of truth.** Transcription rewrites the synthesized envelope's `body`
-  and leaves the original `m.audio` event untouched. Both `check` and `read` use the sender's
-  `filename` for the attachment name, falling back to the message body after any edit and before
-  transcription. The usual 200-character limit applies. The wire format is unchanged
-  (`protocol/envelope-v1.md` §10). Optionally (`post_transcript`) the transcript is echoed back into
-  the room as a threaded `m.notice` under the voice note, addressed at the note's sender so §7
-  routing matches no persona and it reaches no agent mailbox — the agents already have the
-  transcript as the body; that copy is the humans'.
-- **Room history reads the same body (#231).** A final outcome (transcript body, or file name plus
-  failure note) is stored under the event id (`safehoused/src/transcripts.rs`), so the `read` op
-  returns for an `m.audio` row exactly what the mailbox delivered, not the file name. The store is
-  the matrix-sdk state store the daemon already opens with `store_passphrase`, as custom values;
-  that store hashes a custom key but keeps the value in the clear, so each entry is sealed with a
-  daemon-owned `StoreCipher` (XChaCha20-Poly1305), itself kept in the same store sealed under
-  `store_passphrase`, and keyed by `hash_key(event_id)`. Text only: audio is never written anywhere
-  (`get_file(.., use_cache: false)`). Entries are not removed when the note is redacted (room
-  history is not deleted, claude-bot#282). A voice note `read` meets with nothing stored (older
-  than transcription being on, or from before the daemon joined) is queued for a **bounded
-  backfill**: at most `transcribe.backfill_per_read` notes per `read` (default 2, newest first, `0`
-  turns it off), worked one at a time by a background task. The `read` never waits; it returns the
-  file name until the transcript is stored, and a later `read` picks it up. Re-reads and a late
-  live delivery reuse the stored body.
-  - *Only final outcomes are stored.* `FailureKind::is_final` (`transcribe.rs`) is the one place
-    that decides. Final: a transcript; over `max_bytes` or `max_seconds`; empty decrypted audio; a
-    transcriber that exits 0 with no text, or exits **65** (`EX_DATAERR`: "this audio cannot be
-    decoded" — the contract for a transcriber wrapper). Transient, so not stored: a media download
-    error or timeout, a single-flight slot timeout, a transcriber that cannot be started, is killed
-    at `timeout_seconds`, or exits any other way (OOM kill, binary mid-upgrade), and a preempted
-    backfill run. A transient live failure is still delivered with its note; a later `read` finds
-    nothing stored and backfills the note. A note that keeps failing transiently is retried at most
-    3 times per daemon run, so it cannot hold the per-read budget for ever. Whether a note is queued
-    or running and how often it has failed are one record under one lock, so reads that overlap the
-    end of a run cannot queue it a fourth time: it is passed over, and the slot goes to the next
-    older note (#589).
-  - *Live notes come first.* A live note holds up its room while it waits, so it must never wait
-    behind a backfill. The backfill worker starts a run only while no live note is in flight or
-    waiting, and a live note that starts during a run cancels it at once
-    (dropping the run stops its transcriber's whole process group, below, and frees the slot once
-    the group is gone, at most `TERM_GRACE` = 2s later). The cancelled note
-    is not stored and not counted as an attempt; a later `read` queues it again. So the backfill
-    delays no live note and can never cause its slot timeout.
-  - *The backfill defers to a live outcome (#678).* A `read` can queue a note that is still being
-    transcribed live, and the worker then waits for that very note. The worker looks the store up
-    only once that wait is over, as the first step of its run, and the live path stores its
-    outcome before it lets the backfill go. A final live outcome therefore ends the job with
-    nothing downloaded, run or written (no attempt is counted), and history keeps the body the
-    mailbox got. Only a transient live failure, which stores nothing, leaves the job to run: it is
-    the retry.
-  - *A transcriber is stopped as a process group.* The command is spawned as the leader of its own
-    process group. When it is cut short (the `timeout_seconds` cap on any run, live or backfill, or
-    a cancelled backfill run), the whole group gets SIGTERM, then SIGKILL once the leader exits or
-    2s pass, and the leader is reaped. Killing only the direct child would leave a wrapper's
-    `ffmpeg`/`whisper-cli` running beside the next transcription (breaking single-flight on a small
-    host) and its decrypted-audio temp files on disk. Requirements on a transcriber command: keep
-    its children in its process group (no `setsid`/`setpgid`), and, if it writes decrypted audio
-    to temporary files, delete them on SIGTERM; SIGKILL leaves it no chance to.
 - **Transcription is not a routing decision.** It runs for every observed `m.audio` event, before §7
   decides who the envelope reaches, including in rooms the daemon only mirrors. Making it conditional
   on "will this reach an agent" would mean a second, divergent notion of delivery alongside the one
   §7 already owns, and would make a room's transcript history depend on which personas happened to be
-  configured when each note arrived.
+  configured when each note arrived. The same argument is commented at the call site in
+  `safehoused/src/main.rs`.
+- **The event stays the source of truth.** Transcription rewrites the synthesized envelope's `body`
+  and leaves the original `m.audio` event untouched. The wire format is unchanged
+  (`protocol/envelope-v1.md` §10).
+- **Only the note's own room waits (#389, `safehoused/src/deferred.rs`).** The transcriber runs in
+  its own task; routing stays on the sync task. A note, and everything that follows it in its
+  room, is queued in the mailbox database and routed in order once the note is ready; other rooms,
+  later sync responses and the RPC socket are not held up. Queued events are stored decrypted, like
+  mailbox envelopes, **and include the attachment's media key**.
+- **Never a silent drop, never silently partial.** Every failure path falls back to the file name
+  plus a visible note naming the reason — the message is always delivered. The daemon does not trim
+  an encoded Opus/Ogg stream: audio over `max_seconds` is trimmed *by the command* or not
+  transcribed at all, and the body says which.
 - **Known limitation: a new-thread voice note cannot address a persona (#206).** The synthesized
   body starts with the `🎙 (voice note, 0:42) ` prefix, and §5.1 explicit addressing only matches a
   leading `@token` as the first character of `body`. The transcript starts after the mic marker, and
   speech-to-text rarely yields a literal `@` anyway, so a voice note that opens a new thread lands as
   an unaddressed §5.3 broadcast that wakes no one. A typed `@agent` message starts the thread; voice
   replies inside an agent-resolved thread already route via §5.2. Deliberately not "fixed" in §5.1 or
-  the body shape (operator ruling, 2026-10-02).
+  the body shape (operator ruling, 2026-10-02). `protocol/envelope-v1.md` §10 records it too.
+
+The behavior lives next to the code, so a change is written once: the four bounds and the `max_bytes`
+caveat, the fallback body, the `{max_seconds}` / `{max_millis}` wrapper contract and exit status 65,
+and the process-group stop in `safehoused/src/transcribe.rs`; the per-room queue, its bound, and how
+redactions, edits and late room keys keep their place in `safehoused/src/deferred.rs`; stored
+transcripts, which outcomes are final, and the bounded `read` backfill in
+`safehoused/src/transcripts.rs`; operator settings, the wrapper contract and `post_transcript` in
+`safehoused/example-config.toml`.
 
 #### 4.1.4 Local text-to-speech (#277)
 
@@ -291,50 +206,35 @@ conversation.
 **Off by default.** With no `tts` block in the daemon config no reply is ever synthesized. A `send`
 that asks for speech anyway still succeeds and reports why there is no audio.
 
-When configured (`safehoused/src/tts.rs`, driven from `handle_op("send")` in `rpc.rs`):
+The design choices:
 
-- **Text first, always.** The `send` op posts the text envelope event *before* synthesis starts.
-  Every TTS failure — missing binary, non-zero exit, empty or oversized output, a slot, process or
-  upload timeout, an upload error — is logged to stderr and reported in band as `audio_error` on an
-  `ok: true` reply carrying the text `event_id`; a success adds `audio_event_id`. Nothing about
-  speech can lose the text or hold it up beyond the bounds below.
+- **Text first, always.** The `send` op posts the text envelope event *before* synthesis starts, so
+  nothing about speech can lose the text or hold it up beyond its bounds.
 - **Local subprocess only, deliberately.** `tts.command` is an absolute local path run with the
   plain spoken text on stdin; the module opens no network connection of its own. The reply arrived
   end-to-end encrypted, and a hosted speech API would undo that. The recommended engine is `piper`
-  piped into `ffmpeg` for Opus-in-Ogg (the wrapper is the operator's; `example-config.toml` sketches
-  one). Synthesis cost on a small host is unbenchmarked.
-- **Bounded, four ways.** `max_chars` on the text handed to the engine — Markdown stripped via
-  `pulldown-cmark`, the `<from> → <to>` header never included, cut on a UTF-8 character/whitespace
-  boundary — while the room's text event keeps the full body; `timeout_seconds` on each of three
-  *sequential* stages (single-flight slot wait, subprocess, attachment upload), so a speaking send
-  answers within ~3x it; a daemon-wide single-flight slot, so a burst of replies cannot fan out into
-  N engines; and `max_bytes` on the output, enforced while reading (`take(max_bytes + 1)`). A
-  synthesizer runs as the leader of its own process group and is stopped as one, through the same
-  `transcribe::Running` the transcriber uses, so a wrapper's `piper`/`ffmpeg` children stop with it.
+  piped into `ffmpeg` for Opus-in-Ogg; the wrapper is the operator's.
 - **When to speak: a `speak` option on `send`, plus `tts.when`.** There is no separate `send_audio`
   op — agents hold neither engines nor audio bytes, and a second op would duplicate `send`'s
   envelope/thread/task_id routing or force two calls per reply. `"speak": true` speaks regardless of
-  policy (and of envelope type); `"speak": false` declines; omitted, `tts.when` decides: `"explicit"`
-  never; `"always"` on every `chat` reply; `"voice_reply"` (the default) only when the message being
-  answered was an `m.audio` event. That is tracked in `ThreadState` from non-own inbound events —
-  per thread (the latest non-own message in the thread), and on the main timeline per Matrix user
-  the reply is addressed to — and reset by the next typed message. Own replies never count: the
-  question is whether the message *being answered* was spoken. `safehouse-mcp` forwards `speak` on
-  `safehouse_send` and takes `--speak` / `--no-speak` on `send`.
-- **A separate `m.audio` event related to the text, not a caption.** `AttachmentInfo::Voice` makes
-  it an MSC3245 voice message (`msgtype: "m.audio"` plus `org.matrix.msc3245.voice`), encrypted like
-  any attachment in an encrypted room, with `duration` derived from the Ogg Opus granule position
-  when it can be. It relates to the text event via `m.relates_to`: an `m.thread` reply inside a
-  thread (a known root, or a `task_id` send that just became the root), otherwise a plain rich
-  reply. An `m.audio` with an MSC2530 caption was rejected — the text would wait on synthesis, and a
-  voice bubble is not a Markdown renderer — as was always starting a new thread, which would hide
-  the bubble behind a thread indicator on a main-timeline conversation.
-- **Never its own input.** Every voice reply carries `org.safehouse.tts` (`{v, from,
-  source_event_id}`). `on_message` returns early for any event carrying it, and `read` never queues
-  one for transcript backfill — on the sending host *and* on a peer safehoused sharing the room.
-  Without that, `from_event_json` would synthesize a human-style envelope from the bot's account
-  and deliver the bot's own speech into every persona's mailbox, and a peer daemon would transcribe
-  it and deliver it a second time.
+  policy (and of envelope type); `"speak": false` declines; omitted, `tts.when` decides.
+- **A separate `m.audio` event related to the text, not a caption.** It relates to the text event
+  via `m.relates_to`: an `m.thread` reply inside a thread, otherwise a plain rich reply. An
+  `m.audio` with an MSC2530 caption was rejected — the text would wait on synthesis, and a voice
+  bubble is not a Markdown renderer — as was always starting a new thread, which would hide the
+  bubble behind a thread indicator on a main-timeline conversation.
+- **Never its own input.** Every voice reply carries `org.safehouse.tts`, and `on_message` returns
+  early for any event carrying it. Without that, `from_event_json` would synthesize a human-style
+  envelope from the bot's account and deliver the bot's own speech into every persona's mailbox —
+  on the sending host *and* on a peer safehoused sharing the room, which would also transcribe it
+  and deliver it a second time.
+
+The behavior lives next to the code: the four bounds, the `when` values and how "the message being
+answered was a voice note" is tracked, and the process-group stop in `safehoused/src/tts.rs`;
+`handle_op("send")` and the `audio_event_id` / `audio_error` reply fields in
+`safehoused/src/rpc.rs`; operator settings, the wrapper contract and the `when` values in
+`safehoused/example-config.toml`. `safehouse-mcp` forwards `speak` on `safehouse_send` and takes
+`--speak` / `--no-speak` on `send`.
 
 ### 4.2 Agents — ephemeral, behind the daemon
 
