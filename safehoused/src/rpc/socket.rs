@@ -413,7 +413,13 @@ impl BoundListener {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::Scratch;
     use std::{fs, future::Future, time::Duration};
+
+    fn socket_dir(prefix: &str) -> Scratch {
+        // A long TMPDIR can exceed the Unix socket address limit before bind().
+        Scratch::new_in(Path::new("/tmp"), prefix)
+    }
 
     async fn assert_accepts<T>(path: &Path, accept: impl Future<Output = io::Result<T>>) {
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -426,7 +432,7 @@ mod tests {
 
     #[tokio::test]
     async fn refused_connection_does_not_displace_a_live_owner() {
-        let dir = crate::test_support::tempdir_in(Path::new("/tmp"), "sh-refused");
+        let dir = socket_dir("sh-refused");
         let path = dir.join("sock");
         // Between bind and listen, a live stream socket refuses connections on
         // both Linux and macOS. This gives the same errno as a full macOS queue.
@@ -441,14 +447,13 @@ mod tests {
         );
         let listener = owner.listen(1).unwrap();
         assert_accepts(&path, listener.accept()).await;
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
     async fn bind_and_cleanup_follow_the_open_directory_across_a_handoff() {
         use std::os::unix::fs::symlink;
 
-        let dir = crate::test_support::tempdir_in(Path::new("/tmp"), "sh-handoff");
+        let dir = socket_dir("sh-handoff");
         let state = dir.join("state");
         let link = dir.join("current");
         fs::create_dir(&state).unwrap();
@@ -472,13 +477,12 @@ mod tests {
         drop(owner);
         assert!(!retired.join("sock").try_exists().unwrap());
         assert_accepts(&link.join("sock"), replacement.accept()).await;
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
     async fn a_foreign_sidecar_directory_keeps_its_listener() {
         use std::os::unix::fs::DirBuilderExt;
-        let dir = crate::test_support::tempdir_in(Path::new("/tmp"), "sh-sidecar");
+        let dir = socket_dir("sh-sidecar");
         let private = dir.join("sock.safehoused-rpc");
         fs::DirBuilder::new().mode(0o700).create(&private).unwrap();
         let other = private.join("listener-0");
@@ -494,7 +498,6 @@ mod tests {
         assert_accepts(&dir.join("sock"), owner.accept()).await;
         drop(owner);
         assert_accepts(&other, listener.accept()).await;
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
@@ -517,7 +520,7 @@ mod tests {
             return;
         }
 
-        let dir = crate::test_support::tempdir_in(Path::new("/tmp"), "sh-emfile");
+        let dir = socket_dir("sh-emfile");
         let sidecar = dir.join("sock.safehoused-rpc");
         fs::create_dir(&sidecar).unwrap();
         fs::set_permissions(&sidecar, fs::Permissions::from_mode(0o700)).unwrap();
@@ -529,11 +532,11 @@ mod tests {
                 "--exact",
                 "rpc::socket::tests::staging_retries_preserve_the_occupied_slot",
             ])
-            .env(CHILD_DIR, &dir)
+            .env(CHILD_DIR, dir.path())
             .status()
             .unwrap();
         assert!(status.success());
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
         assert_eq!(fs::read_dir(&sidecar).unwrap().count(), 1);
 
         let path = dir.join("sock");
@@ -543,13 +546,12 @@ mod tests {
         drop(owner);
         assert_eq!(fs::metadata(&occupied).unwrap().ino(), inode);
         assert_eq!(fs::read_dir(&sidecar).unwrap().count(), 1);
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn staging_acquisition_uses_only_the_locked_sidecar() {
-        let dir = crate::test_support::tempdir_in(Path::new("/tmp"), "sh-stage-private");
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o770)).unwrap();
+        let dir = socket_dir("sh-stage-private");
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o770)).unwrap();
         let slot = dir.join("sock.safehoused-rpc-new-0");
         let sidecar = dir.join("sock.safehoused-rpc");
         let guard = SocketPath::acquire(&dir.join("sock")).unwrap();
@@ -562,17 +564,16 @@ mod tests {
             fs::metadata(sidecar.join(&stage.name)).unwrap().ino(),
             stage.id.st_ino
         );
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
         drop(stage);
         assert_eq!(fs::metadata(&slot).unwrap().ino(), slot_id);
         assert_eq!(fs::read_dir(&sidecar).unwrap().count(), 0);
         drop(guard);
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn staging_cleanup_preserves_a_replacement_directory() {
-        let dir = crate::test_support::tempdir_in(Path::new("/tmp"), "sh-stage-replaced");
+        let dir = socket_dir("sh-stage-replaced");
         let guard = SocketPath::acquire(&dir.join("sock")).unwrap();
         let stage = Staging::create(&guard).unwrap();
         let sidecar = dir.join("sock.safehoused-rpc");
@@ -581,12 +582,11 @@ mod tests {
         fs::create_dir(&path).unwrap();
         drop(stage);
         assert!(path.is_dir());
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
     async fn staged_bind_skips_an_occupied_slot() {
-        let dir = crate::test_support::tempdir_in(Path::new("/tmp"), "sh-bind-occupied");
+        let dir = socket_dir("sh-bind-occupied");
         let path = dir.join("sock");
         let mut guard = SocketPath::acquire(&path).unwrap();
         let slot = dir.join("sock.safehoused-rpc/new-0");
@@ -598,12 +598,11 @@ mod tests {
         assert_accepts(&path, listener.accept()).await;
         drop(guard);
         assert_accepts(&occupied, existing.accept()).await;
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
     async fn staged_cleanup_preserves_a_replacement_socket() {
-        let dir = crate::test_support::tempdir_in(Path::new("/tmp"), "sh-stage-socket");
+        let dir = socket_dir("sh-stage-socket");
         let guard = SocketPath::acquire(&dir.join("sock")).unwrap();
         let mut stage = Staging::create(&guard).unwrap();
         let path = dir
@@ -617,12 +616,11 @@ mod tests {
 
         drop(stage);
         assert_accepts(&path, replacement.accept()).await;
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
     async fn failed_listen_cleans_up_the_successful_bind() {
-        let dir = crate::test_support::tempdir_in(Path::new("/tmp"), "sh-listen");
+        let dir = socket_dir("sh-listen");
         let guard = SocketPath::acquire(&dir.join("sock")).unwrap();
         let mut stage = Staging::create(&guard).unwrap();
         let path = dir.join("sock.safehoused-rpc").join(&stage.name);
@@ -631,7 +629,6 @@ mod tests {
         assert!(socket.listen(1).is_err());
         drop(stage);
         assert!(!path.try_exists().unwrap());
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(target_os = "macos")]
@@ -662,11 +659,11 @@ mod tests {
 
         #[tokio::test]
         async fn published_socket_inherits_file_only_rules_like_a_direct_bind() {
-            let dir = crate::test_support::tempdir_in(Path::new("/tmp"), "sh-file-acl");
+            let dir = socket_dir("sh-file-acl");
             let path = dir.join("sock");
             let direct = dir.join("direct");
             // This rule applies to the parent alone. It must not reach the socket.
-            add_rule(&dir, "group:everyone allow readattr");
+            add_rule(dir.path(), "group:everyone allow readattr");
             for (rule, effect) in [
                 ("group:staff allow add_file,file_inherit", "allow"),
                 (
@@ -674,7 +671,7 @@ mod tests {
                     "deny",
                 ),
             ] {
-                add_rule(&dir, rule);
+                add_rule(dir.path(), rule);
                 let reference = UnixListener::bind(&direct).unwrap();
                 let expected = acl(&direct);
                 assert!(
@@ -702,18 +699,17 @@ mod tests {
                 drop(reference);
                 fs::remove_file(&direct).unwrap();
             }
-            fs::remove_dir_all(dir).unwrap();
         }
 
         #[tokio::test]
         async fn directory_inherited_grants_disqualify_both_helpers() {
-            let dir = crate::test_support::tempdir_in(Path::new("/tmp"), "sh-dir-acl");
+            let dir = socket_dir("sh-dir-acl");
             let path = dir.join("sock");
             let sidecar = dir.join("sock.safehoused-rpc");
             // Start with a private sidecar so the first attempt reaches staging.
             drop(BoundListener::bind(&path).unwrap());
             add_rule(
-                &dir,
+                dir.path(),
                 "group:everyone allow search,add_file,delete_child,directory_inherit,only_inherit",
             );
             assert!(
@@ -724,7 +720,7 @@ mod tests {
 
             // A new sidecar inherits the same grant despite its owner-only mode.
             fs::remove_dir(&sidecar).unwrap();
-            assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
             assert!(
                 matches!(SocketPath::acquire(&path), Err(e) if e.kind() == io::ErrorKind::PermissionDenied)
             );
@@ -734,7 +730,6 @@ mod tests {
                 matches!(BoundListener::bind(&path), Err(e) if e.kind() == io::ErrorKind::PermissionDenied)
             );
             assert!(!path.try_exists().unwrap());
-            fs::remove_dir_all(dir).unwrap();
         }
     }
 
@@ -782,14 +777,14 @@ mod tests {
             .unwrap();
         }
 
-        let dir = crate::test_support::tempdir_in(Path::new("/tmp"), "sh-acl");
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o2770)).unwrap();
+        let dir = socket_dir("sh-acl");
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o2770)).unwrap();
         let path = dir.join("sock");
         let direct = dir.join("direct");
         // An ACL for sockets may omit directory search or even read access.
         // Exercise the first bind and a restart under the same policy.
         for (owner_acl, group) in [(6, 6), (6, 6), (2, 6), (7, 0), (7, 7), (7, 0)] {
-            set_default_acl(&dir, owner_acl, group);
+            set_default_acl(dir.path(), owner_acl, group);
             let reference = UnixListener::bind(&direct).unwrap();
             let expected = fs::metadata(&direct).unwrap();
             drop(reference);
@@ -810,8 +805,8 @@ mod tests {
         }
         // The sidecar still carries its original default ACL. A later bind
         // must also honor removal of the parent's ACL and setgid bit.
-        rustix::fs::removexattr(&dir, "system.posix_acl_default").unwrap();
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o770)).unwrap();
+        rustix::fs::removexattr(dir.path(), "system.posix_acl_default").unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o770)).unwrap();
         let guard = SocketPath::acquire(&path).unwrap();
         let stage = Staging::create(&guard).unwrap();
         assert_eq!(stage.dir.metadata().unwrap().mode() & 0o2000, 0);
@@ -831,18 +826,17 @@ mod tests {
         // Only the persistent ownership directory is left behind.
         let sidecar = fs::metadata(dir.join("sock.safehoused-rpc")).unwrap();
         assert_eq!(sidecar.mode() & 0o777, 0o700);
-        let left: Vec<_> = fs::read_dir(&dir)
+        let left: Vec<_> = fs::read_dir(dir.path())
             .unwrap()
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(left, ["sock.safehoused-rpc"]);
-        fs::remove_dir_all(dir).unwrap();
     }
 
     /// The handoff an external writer of the public name has to follow.
     #[tokio::test]
     async fn a_writer_holding_the_sidecar_lock_publishes_after_cleanup() {
-        let dir = crate::test_support::tempdir_in(Path::new("/tmp"), "sh-lock");
+        let dir = socket_dir("sh-lock");
         let path = dir.join("sock");
         let owner = BoundListener::bind(&path).unwrap();
         let sidecar = File::open(dir.join("sock.safehoused-rpc")).unwrap();
@@ -861,7 +855,6 @@ mod tests {
         replacement.set_nonblocking(true).unwrap();
         let replacement = UnixListener::from_std(replacement).unwrap();
         assert_accepts(&path, replacement.accept()).await;
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
@@ -873,7 +866,7 @@ mod tests {
             std::process::exit(0);
         }
 
-        let dir = crate::test_support::tempdir_in(Path::new("/tmp"), "sh-stale");
+        let dir = socket_dir("sh-stale");
         let path = dir.join("sock");
         let crash = || {
             let status = std::process::Command::new(std::env::current_exe().unwrap())
@@ -904,6 +897,5 @@ mod tests {
             matches!(BoundListener::bind(&path), Err(e) if e.kind() == io::ErrorKind::AddrInUse)
         );
         assert_accepts(&path, foreign.accept()).await;
-        fs::remove_dir_all(dir).unwrap();
     }
 }
