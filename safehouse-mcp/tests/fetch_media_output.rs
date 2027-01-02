@@ -39,8 +39,14 @@ fn an_output_link_that_leads_to_no_file_is_refused_and_reaches_no_daemon() {
         assert_eq!(fs::read_link(&link).unwrap(), Path::new(target), "{name}");
     }
 
-    // Nothing was written through the dangling link, and nobody called.
-    assert!(fs::symlink_metadata(dir.path().join("missing.pdf")).is_err());
+    // Nothing was written, through the dangling link or beside it, and nobody
+    // called.
+    let mut names: Vec<_> = fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["daemon.sock", "dangling.pdf", "loop.pdf"]);
     listener.set_nonblocking(true).unwrap();
     assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
 }
