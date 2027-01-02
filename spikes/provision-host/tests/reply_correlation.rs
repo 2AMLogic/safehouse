@@ -16,6 +16,7 @@ use std::{
     net::{TcpListener, TcpStream},
     process::{Command, Output},
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 const ROOM: &str = "!admin:example.test";
@@ -31,14 +32,17 @@ const USER_ID: &str = "USER_ID=@safehoused-t:example.test";
 /// A server reply: the event it answers, and its body.
 type Reply = (&'static str, &'static str);
 
-/// What the fixture has seen: whether the command arrived and was answered,
-/// how many syncs have been served, and the text of each command sent.
-#[derive(Default)]
-struct Seen {
-    arrived: bool,
-    answered: bool,
-    syncs: usize,
+enum AfterSend {
+    Replies(Vec<Reply>),
+    BadGateway,
+    DropConnection,
+}
+
+struct Homeserver {
+    after_send: AfterSend,
     commands: Vec<String>,
+    syncs: usize,
+    syncs_after_send: usize,
 }
 
 fn sync_body(since: usize, replies: &[Reply]) -> String {
@@ -66,7 +70,7 @@ fn sync_body(since: usize, replies: &[Reply]) -> String {
     .to_string()
 }
 
-fn serve(stream: TcpStream, seen: Arc<Mutex<Seen>>, replies: Vec<Reply>) {
+fn serve(stream: TcpStream, server: Arc<Mutex<Homeserver>>) {
     let mut reader = BufReader::new(stream.try_clone().unwrap());
     let mut stream = stream;
     loop {
@@ -102,18 +106,21 @@ fn serve(stream: TcpStream, seen: Arc<Mutex<Seen>>, replies: Vec<Reply>) {
                     .to_owned(),
             )
         } else if path.contains("/send/m.room.message/") {
-            let mut seen = seen.lock().unwrap();
-            seen.arrived = true;
-            seen.commands.push(sent_text(&body));
+            server.lock().unwrap().commands.push(sent_text(&body));
             ("200 OK", format!(r#"{{"event_id":"{OURS}"}}"#))
         } else if path.contains("/sync") {
-            let mut state = seen.lock().unwrap();
-            // The replies go out once, on the first sync after the command.
-            let due = state.arrived && !state.answered;
-            state.answered |= due;
+            let mut state = server.lock().unwrap();
             state.syncs += 1;
-            let replies = if due { &replies[..] } else { &[] };
-            ("200 OK", sync_body(state.syncs, replies))
+            if !state.commands.is_empty() {
+                state.syncs_after_send += 1;
+            }
+            // Fail every sync after the command, or deliver replies on the first one only.
+            match (&state.after_send, state.syncs_after_send) {
+                (AfterSend::BadGateway, 1..) => ("502 Bad Gateway", "{}".to_owned()),
+                (AfterSend::DropConnection, 1..) => return,
+                (AfterSend::Replies(replies), 1) => ("200 OK", sync_body(state.syncs, replies)),
+                _ => ("200 OK", sync_body(state.syncs, &[])),
+            }
         } else {
             (
                 "404 Not Found",
@@ -144,16 +151,24 @@ fn sent_text(body: &[u8]) -> String {
 /// Configures the provisioner with a homeserver that sends `replies` in
 /// order. The second item is where that homeserver records what the
 /// provisioner sends.
-fn provision(mode: &str, replies: &[Reply]) -> (Command, Arc<Mutex<Seen>>) {
+fn provision(mode: &str, replies: &[Reply]) -> (Command, Arc<Mutex<Homeserver>>) {
+    provision_with(mode, AfterSend::Replies(replies.to_vec()))
+}
+
+fn provision_with(mode: &str, after_send: AfterSend) -> (Command, Arc<Mutex<Homeserver>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    let replies = replies.to_vec();
-    let seen = Arc::default();
-    let recorded = Arc::clone(&seen);
+    let server = Arc::new(Mutex::new(Homeserver {
+        after_send,
+        commands: Vec::new(),
+        syncs: 0,
+        syncs_after_send: 0,
+    }));
+    let shared = Arc::clone(&server);
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
-            let (seen, replies) = (Arc::clone(&recorded), replies.clone());
-            std::thread::spawn(move || serve(stream, seen, replies));
+            let server = Arc::clone(&shared);
+            std::thread::spawn(move || serve(stream, server));
         }
     });
     let mut command = Command::new(env!("CARGO_BIN_EXE_provision-host"));
@@ -166,12 +181,12 @@ fn provision(mode: &str, replies: &[Reply]) -> (Command, Arc<Mutex<Seen>>) {
         .env("PROVISION_ADMIN_ROOM", ROOM)
         .env("PROVISION_HOST", "t")
         .env("PROVISION_ACK_TIMEOUT_SECS", "20");
-    (command, seen)
+    (command, server)
 }
 
 /// The one command the provisioner sent into the admin room.
-fn sent(seen: &Arc<Mutex<Seen>>) -> String {
-    let commands = &seen.lock().unwrap().commands;
+fn sent(server: &Arc<Mutex<Homeserver>>) -> String {
+    let commands = &server.lock().unwrap().commands;
     assert_eq!(commands.len(), 1, "expected one command, saw {commands:?}");
     commands[0].clone()
 }
@@ -212,6 +227,49 @@ fn assert_rejected(password: &str, replies: &[Reply]) {
         matches!(handoff, Err(e) if e.kind() == io::ErrorKind::NotFound),
         "a rejected handoff must be removed"
     );
+}
+
+/// Bound the child itself so a regression cannot leave the test waiting
+/// for the SDK's full retry budget.
+async fn assert_unconfirmed_create(failure: AfterSend) -> usize {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("pw");
+    let (command, server) = provision_with("create", failure);
+    let mut command = tokio::process::Command::from(command);
+    command
+        .env("PROVISION_ACK_TIMEOUT_SECS", "1")
+        .env("PROVISION_NEW_PASSWORD", "fixture-pw")
+        .env("PROVISION_PASSWORD_FILE", &file)
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(Duration::from_secs(25), command.output())
+        .await
+        .expect("provision-host exceeded 25s with a 1s reply wait")
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("warning: no reply observed within 1s"),
+        "{stdout}"
+    );
+    assert_eq!(fs::read_to_string(file).unwrap(), "fixture-pw");
+    assert_eq!(
+        sent(&server),
+        "!admin users create_user safehoused-t fixture-pw"
+    );
+    let syncs = server.lock().unwrap().syncs_after_send;
+    assert!(syncs > 0, "no sync attempted after the command");
+    syncs
+}
+
+#[tokio::test]
+async fn repeated_502s_do_not_extend_the_reply_wait_indefinitely() {
+    assert_unconfirmed_create(AfterSend::BadGateway).await;
+}
+
+#[tokio::test]
+async fn dropped_connections_do_not_spin_during_the_reply_wait() {
+    let syncs = assert_unconfirmed_create(AfterSend::DropConnection).await;
+    assert!(syncs <= 4, "sent {syncs} syncs in a one-second wait");
 }
 
 #[test]
