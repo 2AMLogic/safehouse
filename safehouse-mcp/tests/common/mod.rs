@@ -1,7 +1,8 @@
 use std::{
+    io::Read,
     path::Path,
     process::{Child, Command, Output, Stdio},
-    thread,
+    thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
@@ -20,15 +21,36 @@ pub fn shim(socket: &Path, timeout: &str, args: &[&str]) -> Command {
     command
 }
 
-/// Waits for `child`, failing rather than hanging if it never exits.
+/// Waits for `child`, failing rather than hanging if it never exits. Its
+/// output is read meanwhile, as it can be more than a pipe holds.
 pub fn finish(mut child: Child) -> Output {
+    let stdout = drain(child.stdout.take());
+    let stderr = drain(child.stderr.take());
     let start = Instant::now();
-    while child.try_wait().unwrap().is_none() {
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
         if start.elapsed() > Duration::from_secs(20) {
             child.kill().unwrap();
             panic!("the shim did not exit");
         }
         thread::sleep(Duration::from_millis(10));
+    };
+    Output {
+        status,
+        stdout: stdout.join().unwrap(),
+        stderr: stderr.join().unwrap(),
     }
-    child.wait_with_output().unwrap()
+}
+
+/// Reads `pipe` to its end on a thread. A pipe the test took reads as empty.
+fn drain(pipe: Option<impl Read + Send + 'static>) -> JoinHandle<Vec<u8>> {
+    thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(mut pipe) = pipe {
+            pipe.read_to_end(&mut bytes).unwrap();
+        }
+        bytes
+    })
 }

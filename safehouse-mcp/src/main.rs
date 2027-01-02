@@ -548,8 +548,6 @@ fn build_cli_op(sub: &str, fields: Result<Fields>) -> Result<Option<CliCommand>>
         Ok(op)
     };
 
-    // Keep one arm per command. scripts/test-install-skill.sh reads these
-    // arms to check that the commands documented in the skill exist.
     let mut output = None;
     let op = match sub {
         "read" => apply_flags(json!({"op": "read"}), &[])?,

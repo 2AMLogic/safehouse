@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Tests for scripts/install-skill.sh and the skill it installs (issue #181).
 # Hermetic: installs into a temp HOME / temp repo, touches nothing real.
+# The commands and tools the skill names are checked against the built shim, in
+# safehouse-mcp/tests/skill_names.rs.
 #
 #   scripts/test-install-skill.sh
 set -euo pipefail
@@ -24,24 +26,6 @@ desc=$(sed -n 's/^description: *//p' <<<"$fm")
 [[ "$name" =~ ^[a-z0-9-]{1,64}$ ]] || fail "name '$name' not [a-z0-9-]{1,64}"
 if [ -z "$desc" ] || [ "${#desc}" -gt 1024 ]; then fail "description missing or > 1024 chars"; fi
 pass "frontmatter portable (name=$name, description ${#desc} chars)"
-
-# --- the skill may document a subset of the shim's commands and tools -------
-LC_ALL=C grep -Eo '(safehouse-mcp[[:blank:]]+|safehouse_)[a-z][a-z0-9_-]*' "$SRC" |
-    tr -s '[:blank:]' ' ' | LC_ALL=C sort -u >"$T/used"
-
-# Read only the CLI dispatch arms and advertised tools. Private parser names
-# can change, and test requests can still mention a removed tool.
-awk -F'"' '
-    /^fn build_cli_op\(/, /^}/ {
-        if (/^[[:space:]]*"[^"]+"[[:space:]]*=>/) print "safehouse-mcp " $2
-    }
-    /^fn tool_definitions\(/, /^}/ {
-        if (/^[[:space:]]*"name":[[:space:]]*"safehouse_/) print $4
-    }
-' "$HERE/../safehouse-mcp/src/main.rs" | LC_ALL=C sort -u >"$T/offered"
-missing=$(LC_ALL=C comm -23 "$T/used" "$T/offered")
-[ -z "$missing" ] || fail "skill documents unknown commands or tools: $missing"
-pass "documented subcommands and MCP tools exist in safehouse-mcp"
 
 # --- user-level install -----------------------------------------------------
 HOME="$T/home" "$INSTALL" >/dev/null
