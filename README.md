@@ -360,6 +360,16 @@ export SAFEHOUSE_FLEET_ROOM='!fleet-room-id:example.com'
 scripts/provision-host.sh --host studio
 ```
 
+**A help flag is never a host or login name (issue #711).** `--host`, and `--user` on
+`scripts/deprovision-host.sh`, take the next word as their value. `-h` and `--help` are refused
+there: `--host --help` fails, naming both words, before anything is sent. It used to create or
+deactivate the account of a host called `--help`, and `--user retired-bot --host --help` deactivated
+`retired-bot`. Neither word can therefore be a host label or a bot login for these scripts, and an
+install whose `SAFEHOUSE_HOST_LABEL` (what `scripts/install.sh` passes as `--host`; default: the
+machine's short hostname) is one of them stops at the account step with the same error. Any other
+value is kept as given, leading dashes included, and after a complete option either word still
+prints that script's help.
+
 **The invite addresses the new account by its full Matrix ID, never by the homeserver URL (issue #510).** The
 provisioner reports the new account as `USER_ID=@<bot>:<server-name>`, taking the server name from
 the admin account's own ID as the login returned it, and the wrapper uses that one ID for the
@@ -673,6 +683,11 @@ Pass a joined room's id, name or alias as a string in `room`, in `space` on `add
 except `null` for an optional room selector. Where the table allows `room` to be omitted, omitting it
 or passing `null` selects the sole joined room. The same applies to `space` on `add_to_space`.
 An omitted or `null` `parent` creates the room outside any Space.
+
+Use the documented JSON types even for optional fields. For example, send `"task_id": "629"`
+and `"wake": true`. A numeric task ID or a quoted boolean returns `ok: false` with an error naming
+the field, and the daemon sends nothing. JSON `null` works like omission for these fields.
+The `check` op rejects explicit `null` for both `peek` and `limit` to protect the unread cursor.
 
 After `hello`, each socket receives one push per eligible live event, even when several sockets
 share a persona. A subsequent successful `hello` updates the persona for that socket. A rejected
