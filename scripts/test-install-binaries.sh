@@ -12,7 +12,12 @@ command -v cargo >/dev/null 2>&1 || fail "cargo not found"
 export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
 export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
 export HOME="$T/home"
+# The workspace checks below compare against $ROOT/target/release, so the real
+# builds get exactly that layout: the target directory is pinned here, and a
+# build target exported by the caller is dropped, because Cargo would put the
+# pair under target/<triple>/release instead.
 export CARGO_TARGET_DIR="$ROOT/target"
+unset CARGO_BUILD_TARGET
 BIN_DIR="$HOME/.local/bin"
 export PATH="$BIN_DIR:$PATH"
 want=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$ROOT/safehouse-mcp/Cargo.toml")
@@ -65,6 +70,10 @@ printf '[workspace]\nresolver = "2"\nmembers = ["safehoused", "safehouse-mcp"]\n
 for crate in safehoused safehouse-mcp; do
 	printf '[package]\nname = "%s"\nversion = "0.0.0"\nedition = "2021"\n' "$crate" >"$FIX/$crate/Cargo.toml"
 done
+# From here on every command is for the stand-in checkout: its own home, and no
+# Cargo output override except the ones a case names in front of its command.
+export HOME="$FIX_HOME"
+unset CARGO_TARGET_DIR
 
 generation() {
 	local crate
@@ -72,9 +81,6 @@ generation() {
 		printf 'fn main() { println!("%s"); }\n' "$1" >"$FIX/$crate/src/main.rs"
 	done
 }
-# in_fixture [VAR=value ...] command... — run from outside the stand-in checkout,
-# with only the Cargo output overrides named here.
-in_fixture() { outside env -u CARGO_TARGET_DIR -u CARGO_BUILD_TARGET HOME="$FIX_HOME" "$@"; }
 # installed_from <generation> <directory Cargo built into> <case>
 installed_from() {
 	local bin got
@@ -86,17 +92,17 @@ installed_from() {
 }
 
 generation one
-in_fixture CARGO_TARGET_DIR="$T/target-one" "$FIX_INSTALL" --binaries-only ||
+CARGO_TARGET_DIR="$T/target-one" outside "$FIX_INSTALL" --binaries-only ||
 	fail "installer failed on a clean checkout with CARGO_TARGET_DIR set"
 installed_from one "$T/target-one/release" "clean checkout, CARGO_TARGET_DIR set"
 pass "with CARGO_TARGET_DIR set, a clean checkout installs the pair Cargo built there"
 
 generation two
-in_fixture "$FIX_INSTALL" --binaries-only || fail "installer failed with the default target directory"
+outside "$FIX_INSTALL" --binaries-only || fail "installer failed with the default target directory"
 installed_from two "$FIX/target/release" "default target directory in a quoted checkout path"
 pass "both installed files match Cargo's output when the checkout path contains double quotes"
 generation three
-in_fixture CARGO_TARGET_DIR="$T/target-three" "$FIX_INSTALL" --binaries-only ||
+CARGO_TARGET_DIR="$T/target-three" outside "$FIX_INSTALL" --binaries-only ||
 	fail "installer failed with CARGO_TARGET_DIR set over a checkout holding an earlier build"
 for bin in safehoused safehouse-mcp; do
 	[ "$("$FIX/target/release/$bin")" = two ] ||
@@ -108,7 +114,7 @@ pass "with CARGO_TARGET_DIR set, a checkout holding an earlier build still insta
 host=$(rustc -vV | sed -n 's/^host: //p')
 [ -n "$host" ] || fail "could not read the host triple from rustc -vV"
 generation four
-in_fixture CARGO_TARGET_DIR="$T/target-three" CARGO_BUILD_TARGET="$host" "$FIX_INSTALL" --binaries-only ||
+CARGO_TARGET_DIR="$T/target-three" CARGO_BUILD_TARGET="$host" outside "$FIX_INSTALL" --binaries-only ||
 	fail "installer failed with a build target set"
 installed_from four "$T/target-three/$host/release" "build target set"
 pass "with a build target set, the pair comes from the per-target directory, not the earlier build beside it"
