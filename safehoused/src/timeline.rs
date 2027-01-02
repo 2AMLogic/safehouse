@@ -183,7 +183,7 @@ pub async fn route_response(
                 .await
                 .unwrap_or_default();
             unrouted.extend(batch.events.iter().filter_map(event_id));
-            replay_room_history(&room, &contexts.registry, batch.before.clone(), &unrouted).await;
+            replay_room_history(&room, &contexts.registry, batch.before, &unrouted).await;
         }
         let deliverable = if pass == Pass::ColdBoot {
             vec![false; batch.events.len()]
@@ -205,18 +205,19 @@ pub async fn route_response(
             .await;
         let mut position = None;
         let mut last_saved = false;
-        for (event, deliver) in batch.events.iter().zip(deliverable) {
-            if rooms.deferred.defer(&room, contexts, event, deliver).await {
+        // Release each event's raw JSON before the next delivery can stall.
+        for (event, deliver) in batch.events.into_iter().zip(deliverable) {
+            if rooms.deferred.defer(&room, contexts, &event, deliver).await {
                 // Held durably, so the position may pass it.
             } else if deliver {
-                route_timeline_event(client, &room, contexts, event, Turn::default()).await;
+                route_timeline_event(client, &room, contexts, &event, Turn::default()).await;
             } else {
-                observe_thread(&room, contexts, event, &recorded).await;
+                observe_thread(&room, contexts, &event, &recorded).await;
             }
             if !is_joined {
                 continue;
             }
-            let Some(event_id) = event_id(event) else {
+            let Some(event_id) = event_id(&event) else {
                 // The batch save still uses the last usable ID.
                 last_saved = false;
                 continue;

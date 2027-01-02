@@ -5823,6 +5823,46 @@ mod catch_up_tests {
         stopped_mid_response(true).await;
     }
 
+    /// #660: /messages supplies the first 90 events. Stop in the ack of
+    /// the first event from /sync, after filing it but before saving its ID.
+    #[tokio::test]
+    async fn a_stop_after_backfill_resumes_at_the_first_sync_event() {
+        let hs = Homeserver::start().await;
+        let dir = test_support::Scratch::new("safehoused-stop-after-backfill");
+        hs.post(human("$baseline", None, "history"));
+        let mut daemon = Daemon::start(&hs, dir.path()).await;
+
+        let mut expected = Vec::new();
+        for n in 1..=100 {
+            let id = format!("$event{n}");
+            hs.post(if n == 91 {
+                stopper(&id)
+            } else {
+                handoff(&id, "*", "handoff")
+            });
+            expected.push(id);
+        }
+        hs.log.lock().unwrap().stall_next_send = true;
+        daemon.sync_until_stalled(&hs).await;
+        let mailbox = &daemon.contexts.registry.mailbox;
+        assert_eq!(
+            mailbox.routing_position(ROOM).await.unwrap().as_deref(),
+            Some("$event90")
+        );
+        drop(daemon);
+
+        let daemon = Daemon::start(&hs, dir.path()).await;
+        for persona in personas() {
+            assert_eq!(
+                event_ids(&daemon.check(&persona).await),
+                expected,
+                "{persona}"
+            );
+            assert!(daemon.check(&persona).await.is_empty());
+        }
+        assert_eq!(daemon.contexts.registry.status()["unfilled_sync_gaps"], 0);
+    }
+
     #[tokio::test]
     async fn a_stop_between_two_rooms_recovers_the_second() {
         let hs = Homeserver::start().await;
