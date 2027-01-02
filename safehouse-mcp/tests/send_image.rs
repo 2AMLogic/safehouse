@@ -1,6 +1,9 @@
 //! Exercise both public image senders against a private Unix socket.
 
 mod common;
+#[cfg(target_os = "linux")]
+#[path = "common/memory.rs"]
+mod memory;
 
 use std::{
     fs,
@@ -379,11 +382,68 @@ fn the_mcp_tool_sends_a_full_size_image_whole_before_any_answer() {
     a_full_size_image_arrives_whole_before_any_answer(false);
 }
 
+/// One figure of each sender's memory, as its median over `samples` fresh
+/// processes: the CLI's, then the MCP tool's. Each process is given the
+/// full-size `image` to send, and runs with glibc's own allocator settings
+/// whatever this test inherited. A daemon reads its `hello` and leaves the
+/// rest to `sample`, which gets the process ID and both directions of the
+/// connection, and returns the figure in KiB. The process is killed after
+/// that. Both medians are printed, with `figure` to say what they are, before
+/// either is returned, and so before either can fail.
+#[cfg(target_os = "linux")]
+fn median_kib_of_fresh_senders(
+    image: &Path,
+    samples: usize,
+    figure: &str,
+    sample: impl Fn(u32, &mut dyn Write, &mut dyn BufRead) -> u64,
+) -> [(&'static str, u64); 2] {
+    let file = image.to_str().unwrap();
+    let call = json!({
+        "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+        "params": {"name": "safehouse_send_image", "arguments": {"file": file}}
+    });
+    let socket = image.with_file_name("daemon.sock");
+    [true, false].map(|via_cli| {
+        let mut kib: Vec<u64> = Vec::new();
+        for _ in 0..samples {
+            let listener = UnixListener::bind(&socket).unwrap();
+            let args: &[&str] = if via_cli {
+                &["send-image", "--file", file]
+            } else {
+                &[]
+            };
+            let mut child = memory::measured_shim(&socket, "30", args).spawn().unwrap();
+            // Held open, so that the MCP server stays up after its one call.
+            let mut stdin = child.stdin.take().unwrap();
+            if !via_cli {
+                writeln!(stdin, "{call}").unwrap();
+            }
+            // Held open as well: a sender that loses its daemon exits.
+            let (stream, _) = listener.accept().unwrap();
+            let mut requests = BufReader::new(&stream);
+            let mut hello = String::new();
+            requests.read_line(&mut hello).unwrap();
+            assert!(hello.contains("\"hello\""), "{hello}");
+            kib.push(sample(child.id(), &mut &stream, &mut requests));
+            child.kill().unwrap();
+            child.wait().unwrap();
+            fs::remove_file(&socket).unwrap();
+        }
+        kib.sort_unstable();
+        let median = kib[kib.len() / 2];
+        let sender = if via_cli { "CLI" } else { "MCP" };
+        println!("{sender}: {median} KiB {figure}, of {kib:?}");
+        (sender, median)
+    })
+}
+
 /// #530: what each sender still holds once a daemon has read a full-size
 /// request to the end of its line and has yet to answer, as the median
 /// resident memory of seven fresh processes. They are fresh because glibc's
 /// default is to return a freed buffer of this size to the system only the
-/// first time, and afterwards to keep it for reuse. It is not for CI, because
+/// first time, and afterwards to keep it for reuse. They get that default
+/// whatever this test inherited (#682): under a higher mmap threshold the
+/// freed Base64 stays on the heap, and resident. It is not for CI, because
 /// the figure depends on the allocator and the build. Run it by hand, on
 /// Linux, against a release build:
 ///
@@ -394,51 +454,17 @@ fn the_mcp_tool_sends_a_full_size_image_whole_before_any_answer() {
 fn a_sender_awaiting_its_reply_no_longer_holds_the_image() {
     let dir = tempdir().unwrap();
     let (image, bytes) = full_size_image(dir.path());
-    let file = image.to_str().unwrap();
-    let call = json!({
-        "jsonrpc": "2.0", "id": 7, "method": "tools/call",
-        "params": {"name": "safehouse_send_image", "arguments": {"file": file}}
+    let encoded = bytes.len().div_ceil(3) * 4;
+    let encoded_kib = (encoded / 1024) as u64;
+    let medians = median_kib_of_fresh_senders(&image, 7, "resident", |pid, daemon, requests| {
+        writeln!(daemon, "{}", json!({"id":0, "ok":true})).unwrap();
+        let mut request = String::new();
+        requests.read_line(&mut request).unwrap();
+        // All of it: the shim has nothing left to write.
+        assert!(request.ends_with('\n') && request.len() > encoded);
+        memory::rss_kib(pid)
     });
-    let encoded_kib = bytes.len().div_ceil(3) * 4 / 1024;
-    let socket = dir.path().join("daemon.sock");
-    for via_cli in [true, false] {
-        let mut resident_kib: Vec<usize> = Vec::new();
-        for _ in 0..7 {
-            let listener = UnixListener::bind(&socket).unwrap();
-            let args: &[&str] = if via_cli {
-                &["send-image", "--file", file]
-            } else {
-                &[]
-            };
-            let mut child = shim(&socket, "30", args).spawn().unwrap();
-            // Held open, so that the MCP server stays up after its one call.
-            let mut stdin = child.stdin.take().unwrap();
-            if !via_cli {
-                writeln!(stdin, "{call}").unwrap();
-            }
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
-            lines.next().unwrap().unwrap();
-            writeln!(stream, "{}", json!({"id":0, "ok":true})).unwrap();
-            let request = lines.next().unwrap().unwrap();
-            assert!(request.len() > encoded_kib * 1024);
-            // The line can be read before the shim is back from writing it.
-            thread::sleep(std::time::Duration::from_millis(120));
-            let rollup = fs::read_to_string(format!("/proc/{}/smaps_rollup", child.id())).unwrap();
-            let rss = rollup.lines().find_map(|line| line.strip_prefix("Rss:"));
-            resident_kib.push(
-                rss.and_then(|kib| kib.trim().strip_suffix("kB"))
-                    .and_then(|kib| kib.trim().parse().ok())
-                    .unwrap_or_else(|| panic!("no Rss in {rollup}")),
-            );
-            child.kill().unwrap();
-            child.wait().unwrap();
-            fs::remove_file(&socket).unwrap();
-        }
-        resident_kib.sort_unstable();
-        let median = resident_kib[resident_kib.len() / 2];
-        let sender = if via_cli { "CLI" } else { "MCP" };
-        println!("{sender}: {median} KiB resident, of {resident_kib:?}");
+    for (sender, median) in medians {
         assert!(
             median < encoded_kib,
             "{sender}: {median} KiB resident could still hold the {encoded_kib} KiB of Base64"
@@ -462,52 +488,11 @@ fn a_sender_awaiting_its_reply_no_longer_holds_the_image() {
 fn a_sender_building_its_request_never_holds_the_file_beside_its_base64() {
     let dir = tempdir().unwrap();
     let (image, bytes) = full_size_image(dir.path());
-    let file = image.to_str().unwrap();
-    let call = json!({
-        "jsonrpc": "2.0", "id": 7, "method": "tools/call",
-        "params": {"name": "safehouse_send_image", "arguments": {"file": file}}
+    let file_kib = (bytes.len() / 1024) as u64;
+    let encoded_kib = (bytes.len().div_ceil(3) * 4 / 1024) as u64;
+    let medians = median_kib_of_fresh_senders(&image, 9, "at peak", |pid, _, _| {
+        memory::proc_kib(pid, "status", "VmHWM:")
     });
-    let file_kib = bytes.len() / 1024;
-    let encoded_kib = bytes.len().div_ceil(3) * 4 / 1024;
-    let socket = dir.path().join("daemon.sock");
-    let mut medians = Vec::new();
-    for via_cli in [true, false] {
-        let mut peak_kib: Vec<usize> = Vec::new();
-        for _ in 0..9 {
-            let listener = UnixListener::bind(&socket).unwrap();
-            let args: &[&str] = if via_cli {
-                &["send-image", "--file", file]
-            } else {
-                &[]
-            };
-            let mut child = shim(&socket, "30", args).spawn().unwrap();
-            // Held open, so that the MCP server stays up after its one call.
-            let mut stdin = child.stdin.take().unwrap();
-            if !via_cli {
-                writeln!(stdin, "{call}").unwrap();
-            }
-            // Held open as well: a sender that loses its daemon exits.
-            let (stream, _) = listener.accept().unwrap();
-            let hello = BufReader::new(&stream).lines().next().unwrap().unwrap();
-            assert!(hello.contains("\"hello\""), "{hello}");
-            let status = fs::read_to_string(format!("/proc/{}/status", child.id())).unwrap();
-            let peak = status.lines().find_map(|line| line.strip_prefix("VmHWM:"));
-            peak_kib.push(
-                peak.and_then(|kib| kib.trim().strip_suffix("kB"))
-                    .and_then(|kib| kib.trim().parse().ok())
-                    .unwrap_or_else(|| panic!("no VmHWM in {status}")),
-            );
-            child.kill().unwrap();
-            child.wait().unwrap();
-            fs::remove_file(&socket).unwrap();
-        }
-        peak_kib.sort_unstable();
-        let median = peak_kib[peak_kib.len() / 2];
-        let sender = if via_cli { "CLI" } else { "MCP" };
-        println!("{sender}: {median} KiB at peak, of {peak_kib:?}");
-        medians.push((sender, median));
-    }
-    // Both figures are printed before either can fail.
     for (sender, median) in medians {
         assert!(
             median < file_kib + encoded_kib,

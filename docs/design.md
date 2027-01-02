@@ -174,7 +174,12 @@ When configured (`safehoused/src/transcribe.rs`, applied in `on_message` *before
   upload limit, not `max_bytes`. `timeout_seconds` bounds three sequential stages (download, slot
   wait, subprocess), so one note can take up to ~3x it. A streaming download remains an open
   follow-on. The transcript folded into the body is length-clamped too — a mis-configured command
-  must not be able to push an unbounded body into every mailbox.
+  must not be able to push an unbounded body into every mailbox. Nor into the daemon's memory
+  (#739): only the first 1 MiB of the command's stdout is kept and the rest is read and discarded,
+  so the command still runs to its own exit and its status and the timeout decide the outcome.
+  The cost shows only when whitespace fills nearly all of that first 1 MiB: a transcript that
+  starts after it reads as "produced no text", and one that resumes after it ends at the padding,
+  without the truncation marker.
 - **Only the note's own room waits (#389, `safehoused/src/deferred.rs`).** The transcriber runs in
   its own task; routing stays on the sync task. A note, and everything that follows it in its
   room, is queued in the mailbox database and routed in order once the note is ready. Other rooms,
@@ -191,7 +196,9 @@ When configured (`safehoused/src/transcribe.rs`, applied in `on_message` *before
     single-flight slot. The backfill is held off while any note is waiting.
   - *Redactions and edits* stay behind the event they target, so the note is delivered and then the
     redaction or edit. Their egress retraction happens on arrival, a superseded event is not
-    queued for publication, and its transcript is not posted to the room.
+    queued for publication, and its transcript is not posted to the room. Whether an event was
+    superseded is read from the queue once, as it is routed, and only when the answer can change
+    something: a public feed is configured, or a transcript notice is about to be posted (#738).
   - *Leaving (and rejoining)* keeps what arrived while the daemon was in the room, in order. The
     exception: a room forgotten and then a daemon restart before delivery drops its queue, with a
     log line.
@@ -202,8 +209,10 @@ When configured (`safehoused/src/transcribe.rs`, applied in `on_message` *before
 - **Never a silent drop.** Every failure path — download/decrypt error, missing binary, non-zero
   exit, timeout, empty output, over-cap audio — falls back to today's behavior (the file name) plus
   a visible note naming the reason. The message is always delivered.
-- **The event stays the source of truth.** Only the synthesized envelope's `body` is rewritten; the
-  original `m.audio` event is never modified or redacted. The wire format is unchanged
+- **The event stays the source of truth.** Transcription rewrites the synthesized envelope's `body`
+  and leaves the original `m.audio` event untouched. Both `check` and `read` use the sender's
+  `filename` for the attachment name, falling back to the message body after any edit and before
+  transcription. The usual 200-character limit applies. The wire format is unchanged
   (`protocol/envelope-v1.md` §10). Optionally (`post_transcript`) the transcript is echoed back into
   the room as a threaded `m.notice` under the voice note, addressed at the note's sender so §7
   routing matches no persona and it reaches no agent mailbox — the agents already have the
@@ -241,6 +250,13 @@ When configured (`safehoused/src/transcribe.rs`, applied in `on_message` *before
     the group is gone, at most `TERM_GRACE` = 2s later). The cancelled note
     is not stored and not counted as an attempt; a later `read` queues it again. So the backfill
     delays no live note and can never cause its slot timeout.
+  - *The backfill defers to a live outcome (#678).* A `read` can queue a note that is still being
+    transcribed live, and the worker then waits for that very note. The worker looks the store up
+    only once that wait is over, as the first step of its run, and the live path stores its
+    outcome before it lets the backfill go. A final live outcome therefore ends the job with
+    nothing downloaded, run or written (no attempt is counted), and history keeps the body the
+    mailbox got. Only a transient live failure, which stores nothing, leaves the job to run: it is
+    the retry.
   - *A transcriber is stopped as a process group.* The command is spawned as the leader of its own
     process group. When it is cut short (the `timeout_seconds` cap on any run, live or backfill, or
     a cancelled backfill run), the whole group gets SIGTERM, then SIGKILL once the leader exits or

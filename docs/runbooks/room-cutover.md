@@ -46,9 +46,12 @@ scripts/room-cutover.sh \
 ```
 
 The `create_room` request includes `m.room.encryption` in the replacement
-room's initial state and invites every identity you passed. The script prints
-the new room ID and the per-host rollout commands with that ID substituted in.
-Every invited bot's own `safehoused` auto-joins on its next sync.
+room's initial state and invites every identity you passed. Once the reply
+confirms the room, the script prints the new room ID and the per-host rollout
+commands with that ID substituted in. Every invited bot's own `safehoused`
+auto-joins on its next sync. If the script stops without a room ID, see
+[If the script stops with "No confirmed room ID"](#if-the-script-stops-with-no-confirmed-room-id)
+before running it again.
 
 **Before rollout**, run `safehouse-mcp list-rooms` and confirm that the new
 room ID shows `"encrypted": true`. A homeserver can accept creation but ignore
@@ -64,6 +67,12 @@ to skip the prompt for scripted/non-interactive use; without a tty on stdin
 and without `--yes`, the script refuses to proceed rather than run
 unattended against a live socket.
 
+**A flag is never a value.** `--room-name` and `--invite` refuse `--dry-run`,
+`--help` and `-h` as their value and stop before anything is sent. A scripted
+call that loses its room name (`--yes --room-name --dry-run --invite ""`)
+would otherwise create a live room named `--dry-run` with the prompt already
+skipped. Any other value is kept as given, leading dashes included.
+
 **Try it dry first.** `scripts/room-cutover.sh --dry-run` (with or without
 `--room-name`/`--invite`) renders the exact JSON-RPC frame that would be sent
 and the rollout commands, without opening the daemon socket at all — this is
@@ -77,9 +86,44 @@ against a socket you control, not the fleet's), confirm it appears in
 `create_room` (Matrix has no room-deletion RPC; the room just sits unused
 until someone leaves it by hand in Element).
 
-If `create_room` fails, nothing was created — a malformed Matrix user ID in
-`--invite` aborts the whole call before the room is made (safehoused
-validates every invite entry up front), so just fix the list and re-run.
+### If the script stops with "No confirmed room ID"
+
+The script sends `create_room` once and never retries it. It prints the
+rollout commands only for a reply that confirms the room and carries its ID.
+Anything else ends with the shim's or the daemon's own message, then
+`No confirmed room ID`, and a non-zero exit. **That is not the same as
+"nothing was created".** A timeout does not cancel work the daemon has
+started, so a lost reply can leave a room behind. Running the script again
+would then make a second room with the same name and invite everyone twice,
+and neither room can be deleted. What to do depends on the message.
+
+**Fix and re-run only when the failure is known to precede creation:**
+
+- `invalid user id in invite`: a malformed Matrix user ID in `--invite`
+  aborts the whole call before the room is made. safehoused validates every
+  invite entry before it asks the homeserver for anything. Fix the list.
+- ``The `create_room` request was not sent.``: the shim timed out while
+  connecting or during the handshake.
+- `daemon rejected persona`: the handshake was refused, so no request
+  followed.
+
+**For anything else, look before you retry.** That covers a timeout that
+says `The result is unknown`, `daemon closed the connection`, an empty or
+cut-off reply, a run you interrupted, and a homeserver error passed on by
+the daemon.
+
+1. Run `safehouse-mcp list-rooms` against the same socket. Look for a room
+   that is new: not the room you are replacing, and not in the registry
+   above. Its `name_untrusted` is the `--room-name` you passed.
+2. Allow for sync lag before deciding it is not there. The daemon may still
+   be waiting on the homeserver, and a room's name arrives with a later sync
+   than the room itself, so a new room can be listed without its name at
+   first. Wait and list again.
+3. If the room is there, it is the replacement: **do not run the script
+   again.** Confirm its ID and `"encrypted": true` as described above. Take
+   the rollout commands from `scripts/room-cutover.sh --dry-run` and put
+   that ID in place of the placeholder `!DRY-RUN-PLACEHOLDER-ROOM-ID:example.com`.
+4. Re-run the script only if the room is still not there.
 
 ## Rollout — per-host env layer
 

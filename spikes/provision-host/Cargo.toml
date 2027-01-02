@@ -12,4 +12,7 @@ anyhow = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
-toml = "0.8"
+tempfile = { version = "3", default-features = false }
+# Same requirement as safehoused, so the lockfile carries one TOML parser
+# (#591). Parses the documented homeserver config in tests/sealed_homeserver.rs.
+toml = "1.1"

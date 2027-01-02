@@ -20,7 +20,8 @@
 #   2. Prints the new room ID and the per-host rollout commands — the env
 #      layer (launchd vs systemd) and the egress-allowlist step, rendered
 #      with the real room ID — then points at the runbook for the re-enable
-#      order, the traps and the dead-room registry.
+#      order, the traps and the dead-room registry. Only a reply that
+#      confirms the room gets this far (see "No confirmed room ID" below).
 #
 # It reads NO baked secrets or identities: the hosting persona/socket come
 # from the SAFEHOUSED_SOCKET / SAFEHOUSE_PERSONA env vars already documented
@@ -31,6 +32,14 @@
 #
 # A user id that fails Matrix user-id validation aborts create_room entirely
 # (before any room is created) — safe to just fix the list and re-run.
+#
+# No confirmed room ID: create_room is sent once and never retried, and the
+# rollout commands are printed only for a reply that says the room exists and
+# carries its ID. Anything else stops with "No confirmed room ID" and a
+# non-zero exit, and that is NOT the same as "nothing was created": when the
+# reply is lost (a timeout, a closed connection) the daemon may already have
+# made the room. Check `safehouse-mcp list-rooms` before re-running, or the
+# fleet gets a second room and a second round of invites (see the runbook).
 #
 # Usage:
 #   scripts/room-cutover.sh --room-name NAME --invite "@bot-a:example.com @bot-b:example.com" [--dry-run]
@@ -54,6 +63,12 @@
 #                       scripted/non-interactive use). Only affects a real,
 #                       non-dry-run invocation.
 #   -h, --help         Show this help.
+#
+# --room-name and --invite take the next word as their value. The words
+# --dry-run, --help and -h are refused there: `--room-name --dry-run` is an
+# error that names both, not a room called "--dry-run", so a scripted call that
+# loses a value cannot go live under --yes in place of the preview it asked
+# for. Any other value is kept as given, leading dashes included.
 #
 # Safety gate on the live path: a non-dry-run invocation prints the exact
 # SAFEHOUSED_SOCKET / SAFEHOUSE_PERSONA / room name it is about to act
@@ -99,8 +114,11 @@ usage() {
 
 DRY_RUN=0
 ROOM_NAME=""
-INVITE_LIST=""
-INVITE_GIVEN=0
+# INVITE_LIST stays unset until --invite is given: that is how an omitted
+# --invite is told apart from an explicitly empty --invite "" further down.
+# Unsetting it here also drops an INVITE_LIST inherited from the environment,
+# which would otherwise pass for a list the operator chose.
+unset INVITE_LIST
 CONFIRMED=0
 
 while [ $# -gt 0 ]; do
@@ -114,15 +132,24 @@ while [ $# -gt 0 ]; do
 		CONFIRMED=1
 		shift
 		;;
-	--room-name)
-		[ $# -ge 2 ] || die "--room-name requires a value"
-		ROOM_NAME="$2"
-		shift 2
-		;;
-	--invite)
-		[ $# -ge 2 ] || die "--invite requires a value"
-		INVITE_LIST="$2"
-		INVITE_GIVEN=1
+	--room-name | --invite)
+		# Both options take the next word as their value, so both go through
+		# the one check. A word that asks for a preview or for help is never
+		# that value: taking it literally would turn
+		# `--yes --room-name --dry-run --invite ""` into a live create_room
+		# for a room named "--dry-run". Any other value is kept as given,
+		# leading dashes included.
+		[ $# -ge 2 ] || die "$1 requires a value"
+		case "$2" in
+		--dry-run | --help | -h)
+			die "$1 requires a value, but the next argument is the flag $2 — nothing was sent"
+			;;
+		esac
+		if [ "$1" = "--room-name" ]; then
+			ROOM_NAME="$2"
+		else
+			INVITE_LIST="$2"
+		fi
 		shift 2
 		;;
 	*) die "unknown argument: $1 (try --help)" ;;
@@ -140,7 +167,7 @@ fi
 # Only an omitted --invite is missing. An explicitly empty --invite "" is the
 # operator's choice of zero invitees (a scratch room is a legitimate live-run
 # test) and is kept as given, in the preview too.
-if [ "$INVITE_GIVEN" -eq 0 ]; then
+if [ -z "${INVITE_LIST+x}" ]; then
 	[ "$DRY_RUN" -eq 1 ] || die "--invite is required (or pass --dry-run)"
 	INVITE_LIST="@safehouse-bot:example.com @safehoused-worker1:example.com"
 	warn "--invite not given — using sample identities for this dry run"
@@ -149,8 +176,12 @@ fi
 command -v jq >/dev/null 2>&1 ||
 	die "jq not found — install it (e.g. 'brew install jq' / 'apt install jq') and re-run."
 
-SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-REPO_ROOT=$(cd "$SCRIPT_DIR/.." && pwd)
+# The checkout is the one this script's own path leads to on the filesystem
+# (#764): a logical cd cancels `link/..` before following the link and so
+# picked the caller's directory, and a set CDPATH made cd print into the lookup.
+# CDPATH is unset rather than blanked: dash takes an empty CDPATH as "." and prints.
+SCRIPT_DIR=$(dirname -- "${BASH_SOURCE[0]}")
+REPO_ROOT=$(unset CDPATH; cd -P -- "$SCRIPT_DIR/.." && pwd)
 
 # ---------------------------------------------------------------------------
 # Step 1: create_room (with invite) — over the socket.
@@ -197,14 +228,40 @@ else
 	fi
 
 	step "Creating replacement room '$ROOM_NAME' via $SAFEHOUSED_SOCKET as $SAFEHOUSE_PERSONA, inviting: $INVITE_LIST"
-	CREATE_REPLY=$(printf '%s\n' "$CREATE_FRAME" | (cd "$REPO_ROOT" && cargo run --quiet -p safehouse-mcp))
-	CREATE_IS_ERROR=$(printf '%s' "$CREATE_REPLY" | jq -r '.result.isError // false')
-	[ "$CREATE_IS_ERROR" = "false" ] ||
-		die "create_room failed: $(printf '%s' "$CREATE_REPLY" | jq -r '.result.content[0].text // .')"
-	CREATE_TEXT=$(printf '%s' "$CREATE_REPLY" | jq -r '.result.content[0].text')
-	ROOM_ID=$(printf '%s' "$CREATE_TEXT" | jq -r '.room_id')
-	if [ -z "$ROOM_ID" ] || [ "$ROOM_ID" = "null" ]; then
-		die "create_room reply carried no room_id: $CREATE_TEXT"
+	CREATE_STATUS=0
+	CREATE_REPLY=$(printf '%s\n' "$CREATE_FRAME" | (cd "$REPO_ROOT" && cargo run --quiet -p safehouse-mcp)) ||
+		CREATE_STATUS=$?
+	# One filter decides whether a room is confirmed, and it yields an ID for
+	# nothing less than the shim's success wrapping (safehouse-mcp tool_result):
+	# exactly one response whose result.isError is false, whose text decodes to
+	# the daemon's reply, with ok true and a string room_id starting with "!".
+	# Every other outcome — an error result, a missing or non-string ID, a cut-off
+	# or malformed reply, no reply, two replies — leaves ROOM_ID unconfirmed.
+	if [ "$CREATE_STATUS" -ne 0 ] || ! ROOM_ID=$(printf '%s' "$CREATE_REPLY" | jq -ers '
+		select(length == 1) | .[0]
+		| select(type == "object") | .result
+		| select(type == "object" and .isError == false)
+		| .content[0].text | fromjson
+		| select(type == "object" and .ok == true)
+		| .room_id | select(type == "string" and startswith("!"))' 2>/dev/null); then
+		# Unconfirmed is not "failed": the daemon may have created the room and
+		# only the reply was lost (a timeout, a closed connection), so this must
+		# never read as "nothing was created" (#722). Show what came back — the
+		# shim's or daemon's own words when there are any — and send the operator
+		# to look before a retry makes a second room and invites everyone twice.
+		CREATE_DETAIL=$(printf '%s' "$CREATE_REPLY" | jq -r '.result.content[0].text // .' 2>/dev/null) ||
+			CREATE_DETAIL=$CREATE_REPLY
+		if [ "$CREATE_STATUS" -ne 0 ]; then
+			CREATE_DETAIL="the safehouse-mcp run exited with status $CREATE_STATUS${CREATE_DETAIL:+: $CREATE_DETAIL}"
+		elif [ -z "$CREATE_DETAIL" ]; then
+			CREATE_DETAIL="safehouse-mcp printed no reply"
+		fi
+		printf 'fail: create_room was not confirmed: %s\n' "$CREATE_DETAIL" >&2
+		# shellcheck disable=SC2016 # the backticks are literal, not a command substitution
+		printf 'fail: No confirmed room ID. If the request may have gone out, check `safehouse-mcp list-rooms` before retrying.\n' >&2
+		# cargo's own failure status passes through; anything else is 1.
+		[ "$CREATE_STATUS" -ne 0 ] || CREATE_STATUS=1
+		exit "$CREATE_STATUS"
 	fi
 	ok "created $ROOM_ID"
 fi

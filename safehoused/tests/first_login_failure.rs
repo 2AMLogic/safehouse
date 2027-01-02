@@ -1,0 +1,421 @@
+//! A first start that fails before it has saved a session (issue #644).
+//!
+//! The first start creates `<state_dir>/store` before it logs in, and writes
+//! `session.json` only once the login has succeeded. A store left behind by a
+//! failed login used to be refused by every later start, even after the
+//! password was corrected or the homeserver came back.
+//!
+//! These tests run the real binary. The homeserver is a loopback stub that
+//! answers the login and nothing else, which is all a start needs to reach
+//! the point where its session is on disk.
+
+#[path = "../src/test_support/refused.rs"]
+mod refused;
+
+use std::{
+    collections::BTreeMap,
+    fs::{self, File},
+    io::{BufRead, BufReader, Read, Write},
+    net::{TcpListener, TcpStream},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        Arc,
+    },
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+const SAFEHOUSED: &str = env!("CARGO_BIN_EXE_safehoused");
+
+/// Every start here ends within seconds, by exiting or by being stopped at
+/// the line the test waits for. This only bounds a daemon that does neither.
+const EXIT_DEADLINE: Duration = Duration::from_secs(60);
+
+/// What the daemon prints once a first login has succeeded and its session
+/// is saved.
+const COLD_START: &str = "cold start, new device";
+
+/// The stub's answer to a login it refuses.
+const REFUSAL: &str = "Invalid username or password";
+
+/// A scratch directory of the test's own, removed when the test ends.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> Self {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "safehoused-first-login-{}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        // `create_dir`, not `create_dir_all`: never adopt a directory an
+        // earlier run left under the same name.
+        fs::create_dir(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A loopback homeserver that knows two endpoints: the version list the SDK
+/// asks for first, and the password login. Anything else is a 404.
+struct Homeserver {
+    url: String,
+    accept_logins: Arc<AtomicBool>,
+    logins: Arc<AtomicUsize>,
+}
+
+impl Homeserver {
+    /// Starts out refusing every login.
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let homeserver = Self {
+            url: format!("http://{}", listener.local_addr().unwrap()),
+            accept_logins: Arc::default(),
+            logins: Arc::default(),
+        };
+        let (accept_logins, logins) = (
+            Arc::clone(&homeserver.accept_logins),
+            Arc::clone(&homeserver.logins),
+        );
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let (accept_logins, logins) = (Arc::clone(&accept_logins), Arc::clone(&logins));
+                thread::spawn(move || serve(stream, &accept_logins, &logins));
+            }
+        });
+        homeserver
+    }
+
+    fn accept_logins(&self) {
+        self.accept_logins.store(true, Ordering::SeqCst);
+    }
+
+    /// How many login requests have arrived so far.
+    fn logins(&self) -> usize {
+        self.logins.load(Ordering::SeqCst)
+    }
+}
+
+/// Answer the requests on one connection until the client closes it.
+fn serve(stream: TcpStream, accept_logins: &AtomicBool, logins: &AtomicUsize) {
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut stream = stream;
+    loop {
+        let mut request = String::new();
+        if reader.read_line(&mut request).unwrap_or(0) == 0 {
+            return;
+        }
+        let mut length = 0;
+        loop {
+            let mut header = String::new();
+            if reader.read_line(&mut header).unwrap_or(0) == 0 {
+                return;
+            }
+            let header = header.to_ascii_lowercase();
+            if let Some(value) = header.strip_prefix("content-length:") {
+                length = value.trim().parse().unwrap();
+            }
+            if header == "\r\n" {
+                break;
+            }
+        }
+        let mut body = vec![0; length];
+        if reader.read_exact(&mut body).is_err() {
+            return;
+        }
+        let mut request = request.split(' ');
+        let (method, path) = (request.next(), request.next().unwrap_or(""));
+        let (status, response) = if path.ends_with("/versions") {
+            ("200 OK", r#"{"versions":["v1.11"]}"#.to_owned())
+        } else if method == Some("POST") && path.ends_with("/login") {
+            logins.fetch_add(1, Ordering::SeqCst);
+            if accept_logins.load(Ordering::SeqCst) {
+                (
+                    "200 OK",
+                    r#"{"user_id":"@safehoused:stub.test","access_token":"t","device_id":"STUB"}"#
+                        .to_owned(),
+                )
+            } else {
+                (
+                    "403 Forbidden",
+                    format!(r#"{{"errcode":"M_FORBIDDEN","error":"{REFUSAL}"}}"#),
+                )
+            }
+        } else {
+            (
+                "404 Not Found",
+                r#"{"errcode":"M_NOT_FOUND","error":"not in this stub"}"#.to_owned(),
+            )
+        };
+        let written = write!(
+            stream,
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{response}",
+            response.len()
+        );
+        if written.is_err() {
+            return;
+        }
+    }
+}
+
+/// A minimal valid config pointing at `state_dir` and `homeserver`.
+fn write_config(dir: &Path, state_dir: &Path, homeserver: &str) -> PathBuf {
+    let path = dir.join("config.toml");
+    fs::write(
+        &path,
+        format!(
+            "homeserver = \"{homeserver}\"\n\
+             username = \"safehoused\"\n\
+             password = \"pw\"\n\
+             state_dir = \"{}\"\n\
+             store_passphrase = \"sp\"\n\
+             recovery_passphrase = \"rp\"\n",
+            state_dir.display()
+        ),
+    )
+    .unwrap();
+    path
+}
+
+/// How one `safehoused <config>` start ended.
+struct Start {
+    /// `None` if the test stopped it.
+    exit_code: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+/// Run `safehoused <config>` until it exits. With `until`, stop it as soon as
+/// it has printed that line instead: a start that gets past the login goes on
+/// to sync against a stub that has nothing to sync.
+fn safehoused(dir: &Path, config: &Path, until: Option<&str>) -> Start {
+    let (stdout, stderr) = (dir.join("stdout"), dir.join("stderr"));
+    let printed = |path: &Path| fs::read_to_string(path).unwrap();
+    let mut child = Command::new(SAFEHOUSED)
+        .arg(config)
+        // No SAFEHOUSED_CONFIG, and no proxy between the daemon and loopback.
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(File::create(&stdout).unwrap())
+        .stderr(File::create(&stderr).unwrap())
+        .spawn()
+        .expect("spawning safehoused");
+    let started = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        let reached = until.is_some_and(|line| printed(&stdout).contains(line));
+        if reached || started.elapsed() > EXIT_DEADLINE {
+            child.kill().unwrap();
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    Start {
+        exit_code: child.wait().unwrap().code(),
+        stdout: printed(&stdout),
+        stderr: printed(&stderr),
+    }
+}
+
+/// Every file directly inside `dir`, by name, with its contents.
+fn files(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+    fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            (
+                entry.file_name().into_string().unwrap(),
+                fs::read(entry.path()).unwrap(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn a_failed_first_login_does_not_block_the_next_start() {
+    let scratch = Scratch::new();
+    let dir = &scratch.0;
+    let state_dir = dir.join("state");
+    fs::create_dir(&state_dir).unwrap();
+    let store = state_dir.join("store");
+    let session = state_dir.join("session.json");
+    // Mail from an earlier life of this state directory. Undoing a failed
+    // start means removing the store it created, not wiping the directory.
+    let mailbox = state_dir.join("mailbox.sqlite3");
+    fs::write(&mailbox, b"mail from before").unwrap();
+    let homeserver = Homeserver::start();
+    let config = write_config(dir, &state_dir, &homeserver.url);
+
+    // A wrong password: the homeserver refuses the login.
+    let start = safehoused(dir, &config, None);
+    assert_eq!(start.exit_code, Some(1), "stderr: {}", start.stderr);
+    assert!(
+        start.stderr.contains(REFUSAL),
+        "the start reports the homeserver's refusal: {}",
+        start.stderr
+    );
+    assert_eq!(homeserver.logins(), 1);
+    assert!(
+        !store.exists(),
+        "a refused first login leaves no store behind"
+    );
+
+    // The homeserver is down. The start has to get as far as trying it.
+    let start = {
+        let (_port, url) = refused::endpoint();
+        write_config(dir, &state_dir, &url);
+        safehoused(dir, &config, None)
+    };
+    assert_eq!(start.exit_code, Some(1), "stderr: {}", start.stderr);
+    assert!(
+        !start.stderr.contains("session.json is missing"),
+        "the start after a refused login is not refused for a leftover store: {}",
+        start.stderr
+    );
+    let connection_refused = std::io::Error::from_raw_os_error(libc::ECONNREFUSED);
+    assert!(
+        start.stderr.contains(&connection_refused.to_string()),
+        "the start should report a refused connection to the homeserver: {}",
+        start.stderr
+    );
+    assert_eq!(
+        homeserver.logins(),
+        1,
+        "this start was pointed at a port with no homeserver"
+    );
+    assert_eq!(
+        files(&state_dir).into_keys().collect::<Vec<_>>(),
+        ["mailbox.sqlite3", "safehoused.lock"],
+        "neither failed start left a store, a session or anything else behind"
+    );
+
+    // The password is right and the homeserver is back.
+    homeserver.accept_logins();
+    write_config(dir, &state_dir, &homeserver.url);
+    let start = safehoused(dir, &config, Some(COLD_START));
+    assert!(
+        start.stdout.contains(COLD_START),
+        "after two failed first starts the third logs in; stdout: {} stderr: {}",
+        start.stdout,
+        start.stderr
+    );
+    assert_eq!(homeserver.logins(), 2);
+    assert!(session.is_file(), "the session is saved");
+    assert!(store.is_dir(), "and so is the store that goes with it");
+    assert_eq!(
+        fs::read(&mailbox).unwrap(),
+        b"mail from before",
+        "the mailbox is not part of what a failed start undoes"
+    );
+
+    // The session goes missing from under a store that has had one. That
+    // store may hold room keys: it is refused, as before, and left alone.
+    let kept = files(&store);
+    assert!(!kept.is_empty());
+    fs::remove_file(&session).unwrap();
+    let start = safehoused(dir, &config, None);
+    assert_eq!(start.exit_code, Some(1), "stderr: {}", start.stderr);
+    assert!(
+        start.stderr.contains("session.json is missing"),
+        "a store that lost its session is refused: {}",
+        start.stderr
+    );
+    assert_eq!(homeserver.logins(), 2, "and no login is attempted");
+    assert!(
+        files(&store) == kept,
+        "a store from an earlier start is never removed or changed"
+    );
+    assert!(!session.exists());
+    assert_eq!(fs::read(&mailbox).unwrap(), b"mail from before");
+}
+
+#[test]
+fn a_login_whose_session_cannot_be_saved_leaves_no_store_either() {
+    let scratch = Scratch::new();
+    let dir = &scratch.0;
+    let state_dir = dir.join("state");
+    fs::create_dir(&state_dir).unwrap();
+    let store = state_dir.join("store");
+    let session = state_dir.join("session.json");
+    // The session is written under this name first. A directory there cannot
+    // be replaced, so the login goes through and its session is never saved:
+    // what a disk that fills up between the two looks like.
+    let in_the_way = state_dir.join("session.json.tmp");
+    fs::create_dir(&in_the_way).unwrap();
+    let homeserver = Homeserver::start();
+    homeserver.accept_logins();
+    let config = write_config(dir, &state_dir, &homeserver.url);
+
+    let start = safehoused(dir, &config, None);
+    assert_eq!(start.exit_code, Some(1), "stderr: {}", start.stderr);
+    assert!(
+        start
+            .stderr
+            .contains(&format!("writing {}", session.display())),
+        "the start reports the session it could not save: {}",
+        start.stderr
+    );
+    assert_eq!(homeserver.logins(), 1);
+    assert!(
+        !store.exists(),
+        "the store of a login that saved no session is removed: {}",
+        start.stderr
+    );
+    assert!(!session.exists());
+
+    // With the obstacle gone, the same command is a first start again.
+    fs::remove_dir(&in_the_way).unwrap();
+    let start = safehoused(dir, &config, Some(COLD_START));
+    assert!(
+        start.stdout.contains(COLD_START),
+        "stdout: {} stderr: {}",
+        start.stdout,
+        start.stderr
+    );
+    assert_eq!(homeserver.logins(), 2);
+    assert!(session.is_file());
+    assert!(store.is_dir());
+}
+
+#[test]
+fn a_store_path_the_start_did_not_create_is_not_removed() {
+    let scratch = Scratch::new();
+    let dir = &scratch.0;
+    let state_dir = dir.join("state");
+    fs::create_dir(&state_dir).unwrap();
+    // The store lives on another volume, and that volume is not mounted.
+    // `Path::exists` follows the link and reports nothing there, so this
+    // start is taken for a first one, and it fails: the store cannot be
+    // created through the link.
+    let store = state_dir.join("store");
+    let elsewhere = dir.join("unmounted").join("store");
+    std::os::unix::fs::symlink(&elsewhere, &store).unwrap();
+    let homeserver = Homeserver::start();
+    let config = write_config(dir, &state_dir, &homeserver.url);
+
+    let start = safehoused(dir, &config, None);
+
+    assert_eq!(start.exit_code, Some(1), "stderr: {}", start.stderr);
+    assert_eq!(
+        homeserver.logins(),
+        0,
+        "the start fails at the store, before any login: {}",
+        start.stderr
+    );
+    assert_eq!(
+        fs::read_link(&store).ok(),
+        Some(elsewhere),
+        "the operator's link is still there for when the volume is back"
+    );
+}

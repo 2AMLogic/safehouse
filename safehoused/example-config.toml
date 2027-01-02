@@ -263,7 +263,9 @@ recovery_passphrase = "change-me-as-well"
 #
 # argv of the local transcriber. It receives the raw decrypted media bytes on
 # stdin and writes the transcript to stdout; a non-zero exit (with its first
-# stderr line) becomes the visible failure note. Container/codec handling is
+# stderr line) becomes the visible failure note. Only the first 1 MiB of
+# stdout is read into the transcript (which is then cut to 16,000 characters);
+# anything after that is discarded. Container/codec handling is
 # the command's business: a Matrix voice note is typically Opus-in-Ogg, which
 # `whisper-cli` cannot read directly, so in practice this points at a small
 # wrapper that pipes stdin through ffmpeg into whisper.cpp, e.g.

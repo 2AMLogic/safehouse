@@ -138,7 +138,7 @@ Before posting:
 | `timed out after …` from `safehouse-mcp status` | The shim reached for the daemon's socket and got no answer within 5s. The daemon may be stuck. Tell the user. |
 | `timed out after …` from any other call | If the error says the result is unknown, the op may have happened: look (`read`, `list-rooms`, `members`) before sending again. A timed-out `check` normally leaves the mail unread, so try it again; if the error says it may be marked as read (an older daemon), find it with `read`. `SAFEHOUSE_TIMEOUT_SECS` changes the limit. |
 | `fetch-media`: `that event carries no image or file`, or `attachment type … isn't served` | That event carries nothing the daemon will serve (audio, video and other types are refused). Report what the daemon said; don't open it another way. |
-| `fetch-media --output …`: `refusing to overwrite` | The path already exists. Pick another one; the shim never replaces a file. |
+| `fetch-media --output …`: `refusing to overwrite` | The path is already taken. A symlink takes it too, even one whose target is missing. Pick another path; the shim never replaces a file or a link. |
 | `status` shows `connected: false` and a growing `retry_attempt` | The daemon can't reach the homeserver. Messages you send will not arrive yet. Tell the user. |
 
 ## Setup (for the human)
