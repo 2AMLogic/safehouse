@@ -569,7 +569,14 @@ install_systemd() {
 	local unit="$unitdir/safehoused.service"
 	mkdir -p "$unitdir"
 
-	cat >"$unit" <<-UNIT
+	# The unit is the same text on every host: the quoted delimiter keeps the
+	# shell from expanding anything in it. ExecStart names $BIN and $CONFIG
+	# through %h instead — both sit under $HOME, and the user manager that
+	# finds this unit under $HOME resolves %h to that same directory. Pasting
+	# the two paths in as text made systemd parse them a second time, so a
+	# home directory with a space in it named a different executable than the
+	# one just verified (#763).
+	cat >"$unit" <<-'UNIT'
 		[Unit]
 		Description=safehoused — per-host Matrix daemon (safehouse)
 		After=network-online.target
@@ -577,7 +584,11 @@ install_systemd() {
 
 		[Service]
 		Type=simple
-		ExecStart=$BIN $CONFIG
+		# %h is this user's home directory. systemd fills it in after it has
+		# split the line into arguments, so a space or a "%" in that path
+		# stays part of the argument. The leading ":" (systemd 242 or newer)
+		# turns off $VARIABLE substitution, so a "$" in it is kept as well.
+		ExecStart=:%h/.local/bin/safehoused %h/.config/safehoused/config.toml
 		Restart=always
 		RestartSec=5
 		# Stop with SIGINT so the daemon runs its clean-shutdown path (socket

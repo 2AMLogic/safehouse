@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Tests for the boot-verification step of scripts/install.sh (issue #311): a
 # host is reported ready only when the daemon reaches the sync loop AND then
-# exits cleanly after the installer asks it to stop.
+# exits cleanly after the installer asks it to stop. The run that passes goes
+# on to service registration, so it also checks the systemd unit written there
+# (issue #763).
 #
 # Hermetic: each case runs a copy of the installer from a throwaway checkout
 # with a temp HOME, a stub `cargo` that "builds" a stand-in daemon, and stub
@@ -261,8 +263,12 @@ assert_not_installed
 pass "no service is registered and no handoff is printed after an exit that was not requested"
 
 # --- the daemon boots, then shuts down cleanly --------------------------------
-setup_case clean-shutdown
-run_case clean-shutdown 0
+# The one case that reaches service registration, so its home is the awkward
+# one (issue #763): a space, which a command line is split on, and "%u", which
+# systemd replaces with the user's name wherever it expands specifiers.
+CLEAN='clean shutdown%u'
+setup_case "$CLEAN"
+run_case "$CLEAN" 0
 [ "$RC" -eq 0 ] || fail "installer failed (exit $RC) although the daemon shut down cleanly$(transcript)"
 grep -q "boot verified" "$OUT" || fail "installer did not report the boot verified$(transcript)"
 case "$(uname -s)" in
@@ -272,10 +278,51 @@ Darwin)
 	grep -q '^launchctl bootstrap ' "$CALLS" || fail "launchd agent was not bootstrapped: $(cat "$CALLS")"
 	;;
 *)
-	[ -f "$CASE_HOME/.config/systemd/user/safehoused.service" ] ||
-		fail "systemd unit was not written$(transcript)"
+	unit="$CASE_HOME/.config/systemd/user/safehoused.service"
+	[ -f "$unit" ] || fail "systemd unit was not written$(transcript)"
 	grep -qxF 'systemctl --user enable --now safehoused.service' "$CALLS" ||
 		fail "systemd unit was not enabled: $(cat "$CALLS")"
+
+	# The unit reaches both paths through %h, the user manager's own home, and
+	# carries no path from this host for a shell or systemd to split or rewrite.
+	exec_start=$(grep '^ExecStart' "$unit") || fail "the unit has no ExecStart: $(cat "$unit")"
+	[ "$exec_start" = 'ExecStart=:%h/.local/bin/safehoused %h/.config/safehoused/config.toml' ] ||
+		fail "the unit does not start the daemon by its home-relative paths: $exec_start"
+	if grep -qF "$CASE_HOME" "$unit"; then
+		fail "the unit carries this host's home directory: $(grep -F "$CASE_HOME" "$unit")"
+	fi
+	# Those two paths are the binary the installer installed and the config it
+	# verified the boot with.
+	[ -x "$CASE_HOME/.local/bin/safehoused" ] ||
+		fail "the unit's executable is not where the installer installed the daemon"
+	[ -f "$CASE_HOME/.config/safehoused/config.toml" ] ||
+		fail "the unit's config argument is not the config the installer verified"
+	for setting in Restart=always RestartSec=5 KillSignal=SIGINT TimeoutStopSec=120 WantedBy=default.target; do
+		grep -qxF "$setting" "$unit" || fail "the unit lost its $setting setting: $(cat "$unit")"
+	done
+	pass "the unit is the same text on every host and keeps its restart and shutdown settings"
+
+	# systemd's own reading of the unit, with the case's home as the user
+	# manager's home. verify loads the unit and checks that ExecStart names an
+	# executable file; it starts nothing. The environment is emptied and the
+	# runtime directory is private, so nothing of this session reaches it.
+	if command -v systemd-analyze >/dev/null 2>&1; then
+		mkdir "$T/$CLEAN/runtime" "$T/$CLEAN/empty-home"
+		analyze() {
+			env -i PATH="$PATH" HOME="$1" XDG_RUNTIME_DIR="$T/$CLEAN/runtime" \
+				systemd-analyze --user --generators=no verify "$unit" 2>&1
+		}
+		verdict=$(analyze "$CASE_HOME") ||
+			fail "systemd rejects the unit when the home directory is '$CASE_HOME': $verdict"
+		# The same unit under a home with no daemon in it must be refused, or
+		# the run above proved nothing about where %h led.
+		if verdict=$(analyze "$T/$CLEAN/empty-home"); then
+			fail "systemd accepts the unit under a home with no daemon installed: $verdict"
+		fi
+		pass "systemd finds the daemon through %h in a home directory named with a space and %u"
+	else
+		echo "skip - systemd-analyze not found, so systemd itself did not read the unit"
+	fi
 	;;
 esac
 grep -q "loom handoff" "$OUT" || fail "the loom handoff was not printed$(transcript)"
